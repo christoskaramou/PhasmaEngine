@@ -178,6 +178,13 @@ namespace pe
             v.AddMember("ssao_intensity", p.ssao_intensity, alloc);
             v.AddMember("ssao_power", p.ssao_power, alloc);
             v.AddMember("ssao_samples", p.ssao_samples, alloc);
+            v.AddMember("gtao", p.gtao, alloc);
+            v.AddMember("gtao_radius", p.gtao_radius, alloc);
+            v.AddMember("gtao_falloff", p.gtao_falloff, alloc);
+            v.AddMember("gtao_intensity", p.gtao_intensity, alloc);
+            v.AddMember("gtao_power", p.gtao_power, alloc);
+            v.AddMember("gtao_slices", p.gtao_slices, alloc);
+            v.AddMember("gtao_steps", p.gtao_steps, alloc);
             v.AddMember("fxaa", p.fxaa, alloc);
             v.AddMember("taa", p.taa, alloc);
             v.AddMember("cas_sharpening", p.cas_sharpening, alloc);
@@ -224,6 +231,13 @@ namespace pe
             F("ssao_intensity", p.ssao_intensity);
             F("ssao_power", p.ssao_power);
             I("ssao_samples", p.ssao_samples);
+            B("gtao", p.gtao);
+            F("gtao_radius", p.gtao_radius);
+            F("gtao_falloff", p.gtao_falloff);
+            F("gtao_intensity", p.gtao_intensity);
+            F("gtao_power", p.gtao_power);
+            I("gtao_slices", p.gtao_slices);
+            I("gtao_steps", p.gtao_steps);
             B("fxaa", p.fxaa);
             B("taa", p.taa);
             B("cas_sharpening", p.cas_sharpening);

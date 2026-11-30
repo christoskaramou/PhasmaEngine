@@ -313,6 +313,8 @@ namespace pe
                 return "sprite_outline";
             case RenderType::Additive:
                 return "additive";
+            case RenderType::UnlitAlpha:
+                return "unlit_alpha";
             default:
                 return "unknown";
             }
@@ -2600,6 +2602,7 @@ namespace pe
                                         else if (rt == "lines") newRT = RenderType::Lines;
                                         else if (rt == "sprite_outline") newRT = RenderType::SpriteOutline;
                                         else if (rt == "additive") newRT = RenderType::Additive;
+                                        else if (rt == "unlit_alpha") newRT = RenderType::UnlitAlpha;
                                         if (newRT != mesh.renderType)
                                         {
                                             inst->SetRenderType(newRT);
@@ -3806,6 +3809,7 @@ namespace pe
             result["taa"] = settings.taa;
             result["fxaa"] = settings.fxaa;
             result["ssao"] = settings.ssao;
+            result["gtao"] = settings.gtao;
             result["forward_plus"] = settings.forward_plus;
             result["ray_tracing_supported"] = settings.ray_tracing_support;
 

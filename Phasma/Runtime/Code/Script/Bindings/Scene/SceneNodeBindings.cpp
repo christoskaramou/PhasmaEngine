@@ -220,7 +220,8 @@ namespace pe
                     PostProcessProfile &p = z->postProcess;
                     if (key == "color_grading_mask") { p.color_grading_mask = value.is<std::string>() ? value.as<std::string>() : std::string{}; s->MarkDirty(); return; }
                     static const std::unordered_map<std::string_view, bool PostProcessProfile::*> B = {
-                        {"ssao", &PostProcessProfile::ssao}, {"fxaa", &PostProcessProfile::fxaa},
+                        {"ssao", &PostProcessProfile::ssao}, {"gtao", &PostProcessProfile::gtao},
+                        {"fxaa", &PostProcessProfile::fxaa},
                         {"taa", &PostProcessProfile::taa}, {"cas_sharpening", &PostProcessProfile::cas_sharpening},
                         {"ssr", &PostProcessProfile::ssr}, {"tonemapping", &PostProcessProfile::tonemapping},
                         {"color_grading", &PostProcessProfile::color_grading}, {"dof", &PostProcessProfile::dof},
@@ -229,6 +230,8 @@ namespace pe
                     static const std::unordered_map<std::string_view, float PostProcessProfile::*> F = {
                         {"ssao_radius", &PostProcessProfile::ssao_radius}, {"ssao_bias", &PostProcessProfile::ssao_bias},
                         {"ssao_intensity", &PostProcessProfile::ssao_intensity}, {"ssao_power", &PostProcessProfile::ssao_power},
+                        {"gtao_radius", &PostProcessProfile::gtao_radius}, {"gtao_falloff", &PostProcessProfile::gtao_falloff},
+                        {"gtao_intensity", &PostProcessProfile::gtao_intensity}, {"gtao_power", &PostProcessProfile::gtao_power},
                         {"cas_sharpness", &PostProcessProfile::cas_sharpness},
                         {"color_grading_lift_r", &PostProcessProfile::color_grading_lift_r},
                         {"color_grading_lift_g", &PostProcessProfile::color_grading_lift_g},
@@ -249,6 +252,8 @@ namespace pe
                         {"IBL_intensity", &PostProcessProfile::IBL_intensity}};
                     static const std::unordered_map<std::string_view, int PostProcessProfile::*> I = {
                         {"ssao_samples", &PostProcessProfile::ssao_samples},
+                        {"gtao_slices", &PostProcessProfile::gtao_slices},
+                        {"gtao_steps", &PostProcessProfile::gtao_steps},
                         {"motion_blur_samples", &PostProcessProfile::motion_blur_samples}};
                     if (auto it = B.find(key); it != B.end())
                         p.*(it->second) = value.as<bool>();

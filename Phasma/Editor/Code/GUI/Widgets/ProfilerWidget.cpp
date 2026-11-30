@@ -179,6 +179,7 @@ namespace pe
             {"LightOpaque", {"viewport", nullptr}, {nullptr}},
             {"LightTransparent", {"viewport", nullptr}, {nullptr}},
             {"SSAOPass", {"ssao", nullptr}, {nullptr}},
+            {"GTAOPass", {"gtao", nullptr}, {nullptr}},
             {"SSR", {"viewport", nullptr}, {nullptr}},
             {"FXAA", {"viewport", nullptr}, {nullptr}},
             {"TAA", {"viewport", nullptr}, {nullptr}},

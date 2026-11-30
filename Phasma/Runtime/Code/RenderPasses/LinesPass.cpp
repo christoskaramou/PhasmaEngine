@@ -18,6 +18,8 @@ namespace pe
     {
         if (!m_spriteOutlinePassInfo)
             m_spriteOutlinePassInfo = std::make_unique<PassInfo>();
+        if (!m_unlitAlphaPassInfo)
+            m_unlitAlphaPassInfo = std::make_unique<PassInfo>();
         if (!m_additivePassInfo)
             m_additivePassInfo = std::make_unique<PassInfo>();
 
@@ -70,28 +72,33 @@ namespace pe
             Settings::Get<SceneSettings>().reverse_depth ? 1.0f : -1.0f;
         m_spriteOutlinePassInfo->Update();
 
-        m_additivePassInfo->name = "Additive_pipeline";
-        m_additivePassInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditiveVS.hlsl",
-                                                          .entryPoint = "mainVS",
-                                                          .stage = PE_SHADER_STAGE_VERTEX,
-                                                          .defines = std::vector<Define>{}});
-        m_additivePassInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditivePS.hlsl",
-                                                          .entryPoint = "mainPS",
-                                                          .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                          .defines = std::vector<Define>{}});
-        m_additivePassInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_additivePassInfo->topology = PE_TOPOLOGY_TRIANGLE_LIST;
-        m_additivePassInfo->cullMode = PE_CULL_MODE_NONE;
-        m_additivePassInfo->blendEnable = true;
-        m_additivePassInfo->colorBlendAttachments = {BlendState::AdditiveAlpha};
-        m_additivePassInfo->colorFormats = {m_viewportRT->GetFormat()};
-        m_additivePassInfo->depthFormat = m_depthRT->GetFormat();
-        m_additivePassInfo->depthTestEnable = true;
-        m_additivePassInfo->depthWriteEnable = false;
-        m_additivePassInfo->depthCompareOp = Settings::Get<SceneSettings>().reverse_depth
-                                                 ? PE_COMPARE_OP_GREATER_OR_EQUAL
-                                                 : PE_COMPARE_OP_LESS_OR_EQUAL;
-        m_additivePassInfo->Update();
+        const auto initUnlitPass = [&](PassInfo &info, const char *name, const BlendState &blend)
+        {
+            info.name = name;
+            info.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditiveVS.hlsl",
+                                               .entryPoint = "mainVS",
+                                               .stage = PE_SHADER_STAGE_VERTEX,
+                                               .defines = std::vector<Define>{}});
+            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditivePS.hlsl",
+                                               .entryPoint = "mainPS",
+                                               .stage = PE_SHADER_STAGE_FRAGMENT,
+                                               .defines = std::vector<Define>{}});
+            info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
+            info.topology = PE_TOPOLOGY_TRIANGLE_LIST;
+            info.cullMode = PE_CULL_MODE_NONE;
+            info.blendEnable = true;
+            info.colorBlendAttachments = {blend};
+            info.colorFormats = {m_viewportRT->GetFormat()};
+            info.depthFormat = m_depthRT->GetFormat();
+            info.depthTestEnable = true;
+            info.depthWriteEnable = false;
+            info.depthCompareOp = Settings::Get<SceneSettings>().reverse_depth
+                                      ? PE_COMPARE_OP_GREATER_OR_EQUAL
+                                      : PE_COMPARE_OP_LESS_OR_EQUAL;
+            info.Update();
+        };
+        initUnlitPass(*m_unlitAlphaPassInfo, "UnlitAlpha_pipeline", BlendState::Default);
+        initUnlitPass(*m_additivePassInfo, "Additive_pipeline", BlendState::AdditiveAlpha);
         m_lastGeometryVersion = ~0ull;
     }
 
@@ -117,7 +124,7 @@ namespace pe
             outlineUniforms->Update();
         }
 
-        if (scene.HasAdditiveMeshes())
+        if (scene.HasAdditiveMeshes() || scene.HasUnlitAlphaMeshes())
         {
             const uint64_t geoVersion = scene.GetGeometryVersion();
             if (geoVersion != m_lastGeometryVersion)
@@ -125,17 +132,30 @@ namespace pe
                 m_lastGeometryVersion = geoVersion;
                 for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
                 {
-                    const auto &additiveSets = m_additivePassInfo->GetDescriptors(i);
-                    Descriptor *additiveUniforms = additiveSets[0];
-                    additiveUniforms->SetSampler(1, scene.GetDefaultSampler());
-                    additiveUniforms->Update();
+                    for (PassInfo *info : {m_unlitAlphaPassInfo.get(), m_additivePassInfo.get()})
+                    {
+                        const auto &sets = info->GetDescriptors(i);
+                        Descriptor *uniforms = sets[0];
+                        uniforms->SetSampler(1, scene.GetDefaultSampler());
+                        uniforms->Update();
+                    }
                 }
             }
 
-            const auto &additiveSets = m_additivePassInfo->GetDescriptors(frame);
-            Descriptor *additiveUniforms = additiveSets[0];
-            additiveUniforms->SetBuffer(0, scene.GetUniforms(frame));
-            additiveUniforms->Update();
+            if (scene.HasUnlitAlphaMeshes())
+            {
+                const auto &sets = m_unlitAlphaPassInfo->GetDescriptors(frame);
+                Descriptor *uniforms = sets[0];
+                uniforms->SetBuffer(0, scene.GetUniforms(frame));
+                uniforms->Update();
+            }
+            if (scene.HasAdditiveMeshes())
+            {
+                const auto &sets = m_additivePassInfo->GetDescriptors(frame);
+                Descriptor *uniforms = sets[0];
+                uniforms->SetBuffer(0, scene.GetUniforms(frame));
+                uniforms->Update();
+            }
         }
     }
 
@@ -144,7 +164,7 @@ namespace pe
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
         Scene *scene = m_scene;
         m_scene = nullptr;
-        if (!scene->HasLinesMeshes() && !scene->HasAdditiveMeshes())
+        if (!scene->HasLinesMeshes() && !scene->HasAdditiveMeshes() && !scene->HasUnlitAlphaMeshes())
             return;
 
         struct PushConstants_Lines
@@ -246,12 +266,12 @@ namespace pe
             }
         }
 
-        if (scene->HasAdditiveMeshes())
+        const auto drawUnlitBatch = [&](PassInfo &passInfo, RenderType targetType)
         {
             const uint32_t linearColor = SceneUsesLinearColor() ? 1u : 0u;
             const size_t imageViewCount = scene->GetImageViews().size();
 
-            cmd->BindPipeline(*m_additivePassInfo);
+            cmd->BindPipeline(passInfo);
             cmd->BindVertexBuffer(scene->GetBuffer(), scene->GetVerticesOffset());
 
             for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
@@ -276,7 +296,7 @@ namespace pe
                         continue;
 
                     const Mesh &mesh = scene->GetMesh(meshIdx);
-                    if (mesh.renderType != RenderType::Additive || mesh.indexCount == 0)
+                    if (mesh.renderType != targetType || mesh.indexCount == 0)
                         continue;
 
                     const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
@@ -301,7 +321,12 @@ namespace pe
                     cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.vertexOffset, 0);
                 }
             }
-        }
+        };
+
+        if (scene->HasUnlitAlphaMeshes())
+            drawUnlitBatch(*m_unlitAlphaPassInfo, RenderType::UnlitAlpha);
+        if (scene->HasAdditiveMeshes())
+            drawUnlitBatch(*m_additivePassInfo, RenderType::Additive);
 
         cmd->EndPass();
 

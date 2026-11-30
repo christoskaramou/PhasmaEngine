@@ -97,6 +97,13 @@ namespace pe
         float ssao_intensity = 0.5f;
         float ssao_power = 1.0f;
         int ssao_samples = 16;
+        bool gtao = false;
+        float gtao_radius = 0.5f;
+        float gtao_falloff = 0.615f;
+        float gtao_intensity = 1.0f;
+        float gtao_power = 1.5f;
+        int gtao_slices = 3;
+        int gtao_steps = 3;
         bool fxaa = false;
         bool taa = true;
         bool cas_sharpening = true;
@@ -285,6 +292,7 @@ namespace pe
     struct PostProcessBlend
     {
         float ssao = 1.0f;
+        float gtao = 1.0f;
         float fxaa = 1.0f;
         float taa = 1.0f;
         float cas_sharpening = 1.0f;

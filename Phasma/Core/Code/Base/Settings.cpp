@@ -24,7 +24,7 @@ namespace pe
         static const PostProcessProfile disabled = []
         {
             PostProcessProfile p;
-            p.ssao = p.fxaa = p.taa = p.cas_sharpening = p.ssr = p.tonemapping = p.color_grading = p.dof =
+            p.ssao = p.gtao = p.fxaa = p.taa = p.cas_sharpening = p.ssr = p.tonemapping = p.color_grading = p.dof =
                 p.bloom = p.motion_blur = p.IBL = false;
             return p;
         }();

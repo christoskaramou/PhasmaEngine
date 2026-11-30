@@ -31,7 +31,8 @@ namespace pe
     {
         return mesh.renderType != RenderType::Lines &&
                mesh.renderType != RenderType::SpriteOutline &&
-               mesh.renderType != RenderType::Additive;
+               mesh.renderType != RenderType::Additive &&
+               mesh.renderType != RenderType::UnlitAlpha;
     }
 
     static bool IsOpenPBRSkinningMesh(const Mesh &mesh, const NodeGpuData &node)
@@ -1875,6 +1876,7 @@ namespace pe
         m_hasTransmissionMeshes = false;
         m_hasLinesMeshes = false;
         m_hasAdditiveMeshes = false;
+        m_hasUnlitAlphaMeshes = false;
         m_alphaBlendMeshCount = 0;
         m_transmissionMeshCount = 0;
         m_meshConstants->Map();
@@ -1900,6 +1902,11 @@ namespace pe
                 else if (mesh.renderType == RenderType::Additive)
                 {
                     m_hasAdditiveMeshes = true;
+                    continue;
+                }
+                else if (mesh.renderType == RenderType::UnlitAlpha)
+                {
+                    m_hasUnlitAlphaMeshes = true;
                     continue;
                 }
                 else if (mesh.renderType == RenderType::AlphaBlend)

@@ -19,6 +19,7 @@
 #include "RenderPasses/VoxelHiZPyramidPass.h"
 #include "RenderPasses/FXAAPass.h"
 #include "RenderPasses/ForwardPlusLightCullingPass.h"
+#include "RenderPasses/GTAOPass.h"
 #include "RenderPasses/GbufferPass.h"
 #include "RenderPasses/GridPass.h"
 #include "RenderPasses/LightPass.h"
@@ -72,6 +73,7 @@ namespace pe
             {SceneRenderGraphPassId::GBufferOpaque, 300, "GBufferOpaque", &SceneRenderGraphPassComponents::gbufferOpaque},
             {SceneRenderGraphPassId::VoxelHiZ, 310, "VoxelHiZ", &SceneRenderGraphPassComponents::voxelHiZPyramid},
             {SceneRenderGraphPassId::SSAO, 400, "SSAO", &SceneRenderGraphPassComponents::ssao},
+            {SceneRenderGraphPassId::GTAO, 400, "GTAO", &SceneRenderGraphPassComponents::gtao},
             {SceneRenderGraphPassId::VisibilityDebug, 305, "VisibilityDebug", &SceneRenderGraphPassComponents::visibilityDebug},
             {SceneRenderGraphPassId::MaterialThin, 307, "MaterialThin", &SceneRenderGraphPassComponents::materialThin},
             {SceneRenderGraphPassId::ForwardPlusLightCulling, 450, "ForwardPlusLightCulling",
@@ -150,6 +152,7 @@ namespace pe
             {
             case SceneRenderGraphPassId::Shadow:
             case SceneRenderGraphPassId::SSAO:
+            case SceneRenderGraphPassId::GTAO:
             case SceneRenderGraphPassId::SSR:
             case SceneRenderGraphPassId::FXAA:
             case SceneRenderGraphPassId::TAA:
@@ -217,6 +220,8 @@ namespace pe
                 return isPassEnabled(SceneRenderGraphPassId::GBufferTransparent);
             if (component == components.ssao)
                 return isPassEnabled(SceneRenderGraphPassId::SSAO);
+            if (component == components.gtao)
+                return isPassEnabled(SceneRenderGraphPassId::GTAO);
             if (component == components.forwardPlusLightCulling)
                 return isPassEnabled(SceneRenderGraphPassId::ForwardPlusLightCulling);
             if (component == components.lightOpaque)
@@ -408,6 +413,7 @@ namespace pe
         CreateSceneRenderGraphPassComponent<GbufferOpaquePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<GbufferTransparentPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<SSAOPass>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<GTAOPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<ForwardPlusLightCullingPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<LightOpaquePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<LightTransparentPass>(renderPassComponents);
@@ -602,6 +608,7 @@ namespace pe
         scenePasses.depthLate = GetGlobalComponent<DepthLatePass>();
         scenePasses.gbufferOpaque = GetGlobalComponent<GbufferOpaquePass>();
         scenePasses.ssao = GetGlobalComponent<SSAOPass>();
+        scenePasses.gtao = GetGlobalComponent<GTAOPass>();
         scenePasses.forwardPlusLightCulling = GetGlobalComponent<ForwardPlusLightCullingPass>();
         scenePasses.lightOpaque = GetGlobalComponent<LightOpaquePass>();
         scenePasses.gbufferTransparent = GetGlobalComponent<GbufferTransparentPass>();
@@ -670,12 +677,19 @@ namespace pe
         const bool renderSSR = pp.ssr && renderRaster;
         // As in Unreal, Lumen reflections (ReflectionPass, on with GI) replace screen-space reflections.
         const bool lumenReflections = gs.global_illumination && hasRayTracingGeometry;
-        const bool renderSSAO = pp.ssao && renderRaster;
+#if defined(PE_ANDROID)
+        // LightPass forces m_ubo.ssao = 0 on Android until native AO passes are validated there; skip GTAO compute too.
+        const bool gtaoEnabled = false;
+#else
+        const bool gtaoEnabled = pp.gtao;
+#endif
+        const bool renderGTAO = gtaoEnabled && renderRaster;
+        const bool renderSSAO = pp.ssao && !gtaoEnabled && renderRaster;
         const bool probeGizmoToggled = gs.draw_gi_probes || gs.draw_screen_probes;
         const bool probeGizmos = gs.global_illumination && hasRayTracingGeometry && probeGizmoToggled;
         const bool editorOverlays = gs.draw_aabbs || gs.draw_grid || probeGizmos;
         const bool needDepth = renderRaster || needVelocity || pp.dof || pp.motion_blur || editorOverlays;
-        const bool needGBuffer = renderRaster || needVelocity || renderSSR || renderSSAO;
+        const bool needGBuffer = renderRaster || needVelocity || renderSSR || renderSSAO || renderGTAO;
 
         if (UsesDx12RenderOrchestration())
         {
@@ -700,7 +714,8 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, dx12NeedGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && dx12NeedGBuffer);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && !gtaoEnabled && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
                            gs.forward_plus && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, dx12RenderRaster);
@@ -759,6 +774,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, renderSSAO);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling, gs.forward_plus && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.global_illumination && hasRayTracingGeometry);

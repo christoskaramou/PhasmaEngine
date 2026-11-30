@@ -776,6 +776,8 @@ namespace pe
         static constexpr float PostProcessProfile::*kF[] = {
             &PostProcessProfile::ssao_radius, &PostProcessProfile::ssao_bias,
             &PostProcessProfile::ssao_intensity, &PostProcessProfile::ssao_power,
+            &PostProcessProfile::gtao_radius, &PostProcessProfile::gtao_falloff,
+            &PostProcessProfile::gtao_intensity, &PostProcessProfile::gtao_power,
             &PostProcessProfile::cas_sharpness, &PostProcessProfile::color_grading_lift_r,
             &PostProcessProfile::color_grading_lift_g, &PostProcessProfile::color_grading_lift_b,
             &PostProcessProfile::color_grading_gamma_r, &PostProcessProfile::color_grading_gamma_g,
@@ -789,14 +791,33 @@ namespace pe
         for (auto m : kF)
             dst.*m = dst.*m + (src.*m - dst.*m) * t;
         static constexpr int PostProcessProfile::*kI[] = {&PostProcessProfile::ssao_samples,
+                                                          &PostProcessProfile::gtao_slices,
+                                                          &PostProcessProfile::gtao_steps,
                                                           &PostProcessProfile::motion_blur_samples};
         for (auto m : kI)
             dst.*m = static_cast<int>(std::lround(dst.*m + (src.*m - dst.*m) * t));
         // Bools mid-blend: ON if EITHER side wants it (the t>=1 early-return already snapped to the
         // target). So an effect off->on turns on at the START of the blend (and its params ramp in),
         // while on->off stays on through the blend and only cuts off once fully blended (at the end).
+        // Exception: when both profiles have AO enabled (SSAO <-> GTAO handoff), switch algorithm at
+        // the midpoint (t >= 0.5) so contact shading stays continuous instead of dropping out.
+        const bool dstAO = dst.ssao || dst.gtao;
+        const bool srcAO = src.ssao || src.gtao;
+        if (dstAO && srcAO)
+        {
+            if (t >= 0.5f)
+            {
+                dst.ssao = src.ssao;
+                dst.gtao = src.gtao;
+            }
+        }
+        else
+        {
+            dst.ssao = dst.ssao || src.ssao;
+            dst.gtao = dst.gtao || src.gtao;
+        }
         static constexpr bool PostProcessProfile::*kB[] = {
-            &PostProcessProfile::ssao, &PostProcessProfile::fxaa,
+            &PostProcessProfile::fxaa,
             &PostProcessProfile::taa, &PostProcessProfile::cas_sharpening,
             &PostProcessProfile::ssr, &PostProcessProfile::tonemapping,
             &PostProcessProfile::color_grading, &PostProcessProfile::dof,
@@ -815,7 +836,9 @@ namespace pe
     // from 0 and on->off fades out to 0 (passes pass this to their shaders to avoid the on/off snap).
     static void SeedBlendFactors(PostProcessBlend &b, const PostProcessProfile &p)
     {
-        b.ssao = p.ssao ? 1.0f : 0.0f;
+        const float ao = (p.ssao || p.gtao) ? 1.0f : 0.0f;
+        b.ssao = ao;
+        b.gtao = ao;
         b.fxaa = p.fxaa ? 1.0f : 0.0f;
         b.taa = p.taa ? 1.0f : 0.0f;
         b.cas_sharpening = p.cas_sharpening ? 1.0f : 0.0f;
@@ -832,7 +855,9 @@ namespace pe
     {
         auto L = [t](float &f, bool on)
         { f += ((on ? 1.0f : 0.0f) - f) * t; };
-        L(b.ssao, target.ssao);
+        const bool aoTarget = target.ssao || target.gtao;
+        L(b.ssao, aoTarget);
+        L(b.gtao, aoTarget);
         L(b.fxaa, target.fxaa);
         L(b.taa, target.taa);
         L(b.cas_sharpening, target.cas_sharpening);

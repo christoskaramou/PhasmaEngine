@@ -23,6 +23,7 @@ namespace pe
         GBufferOpaque,
         VoxelHiZ, // temporal voxel occlusion: build voxel-inclusive Hi-Z from post-G-buffer depth
         SSAO,
+        GTAO,
         ForwardPlusLightCulling,
         LightOpaque,
         GlobalIllumination,
@@ -73,6 +74,7 @@ namespace pe
         IRenderPassComponent *gbufferOpaque = nullptr;
         IRenderPassComponent *voxelHiZPyramid = nullptr; // temporal voxel occlusion pyramid
         IRenderPassComponent *ssao = nullptr;
+        IRenderPassComponent *gtao = nullptr;
         IRenderPassComponent *forwardPlusLightCulling = nullptr;
         IRenderPassComponent *lightOpaque = nullptr;
         IRenderPassComponent *globalIllumination = nullptr;

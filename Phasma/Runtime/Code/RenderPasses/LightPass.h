@@ -76,6 +76,7 @@ namespace pe
         std::vector<ImageView *> m_shadowFallbackViews;
         bool m_boundShadowsAvailable = false;
         bool m_boundForwardPlusEnabled = true;
+        std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
     };
@@ -112,6 +113,7 @@ namespace pe
         std::vector<ImageView *> m_shadowFallbackViews;
         bool m_boundShadowsAvailable = false;
         bool m_boundForwardPlusEnabled = true;
+        std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
     };

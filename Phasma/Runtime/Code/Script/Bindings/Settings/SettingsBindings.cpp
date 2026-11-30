@@ -11,6 +11,7 @@ namespace pe
     static const std::unordered_map<std::string_view, bool SceneSettings::*> s_boolSettings = {
         {"shadows", &SceneSettings::shadows},
         {"ssao", &SceneSettings::ssao},
+        {"gtao", &SceneSettings::gtao},
         {"forward_plus", &SceneSettings::forward_plus},
         {"fxaa", &SceneSettings::fxaa},
         {"taa", &SceneSettings::taa},
@@ -60,6 +61,10 @@ namespace pe
         {"ssao_bias", &SceneSettings::ssao_bias},
         {"ssao_intensity", &SceneSettings::ssao_intensity},
         {"ssao_power", &SceneSettings::ssao_power},
+        {"gtao_radius", &SceneSettings::gtao_radius},
+        {"gtao_falloff", &SceneSettings::gtao_falloff},
+        {"gtao_intensity", &SceneSettings::gtao_intensity},
+        {"gtao_power", &SceneSettings::gtao_power},
         {"occlusion_culling_bias", &SceneSettings::occlusion_culling_bias},
         {"lod_bias", &SceneSettings::lod_bias},
         {"gi_probe_spacing", &SceneSettings::gi_probe_spacing},
@@ -110,6 +115,8 @@ namespace pe
         {"openpbr_env_samples", &SceneSettings::openpbr_env_samples},
         {"motion_blur_samples", &SceneSettings::motion_blur_samples},
         {"ssao_samples", &SceneSettings::ssao_samples},
+        {"gtao_slices", &SceneSettings::gtao_slices},
+        {"gtao_steps", &SceneSettings::gtao_steps},
         {"shadow_debug_mode", &SceneSettings::shadow_debug_mode},
     };
 

@@ -117,7 +117,15 @@ namespace pe
         // Effective post-process state: an active volume overrides the scene profile.
         const PostProcessProfile &post = ActivePostProcessProfile();
         const std::pair<const char *, bool> effects[] = {
-            {"ssao", post.ssao}, {"ssr", post.ssr}, {"taa", post.taa}, {"fxaa", post.fxaa}, {"cas_sharpening", post.cas_sharpening}, {"bloom", post.bloom}, {"dof", post.dof}, {"motion_blur", post.motion_blur}};
+            {"ssao", post.ssao},
+            {"gtao", post.gtao},
+            {"ssr", post.ssr},
+            {"taa", post.taa},
+            {"fxaa", post.fxaa},
+            {"cas_sharpening", post.cas_sharpening},
+            {"bloom", post.bloom},
+            {"dof", post.dof},
+            {"motion_blur", post.motion_blur}};
         for (const auto &[key, enabled] : effects)
         {
             writer.Key(key);

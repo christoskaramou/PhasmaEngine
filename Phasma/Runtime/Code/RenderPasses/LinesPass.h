@@ -25,7 +25,7 @@ namespace pe
         void SetScene(Scene *scene) { m_scene = scene; }
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
-            return {m_passInfo.get(), m_spriteOutlinePassInfo.get(), m_additivePassInfo.get()};
+            return {m_passInfo.get(), m_spriteOutlinePassInfo.get(), m_unlitAlphaPassInfo.get(), m_additivePassInfo.get()};
         }
 
     private:
@@ -34,6 +34,7 @@ namespace pe
         Scene *m_scene = nullptr;
         uint64_t m_lastGeometryVersion = ~0ull;
         std::unique_ptr<PassInfo> m_spriteOutlinePassInfo = std::make_unique<PassInfo>();
+        std::unique_ptr<PassInfo> m_unlitAlphaPassInfo = std::make_unique<PassInfo>();
         std::unique_ptr<PassInfo> m_additivePassInfo = std::make_unique<PassInfo>();
     };
 } // namespace pe

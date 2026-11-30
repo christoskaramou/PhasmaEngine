@@ -1070,6 +1070,7 @@ namespace pe
         };
         constexpr Effect effects[] = {
             {"ssao", "SSAO", "disable_ssao", "flatter contact shading in corners and under objects"},
+            {"gtao", "GTAO", "disable_gtao", "flatter contact shading in corners and under objects"},
             {"ssr", "SSR", "disable_ssr", "glossy surfaces lose screen-space reflections"},
             {"taa", "TAA", "disable_taa", "edges alias and shimmer in motion"},
             {"fxaa", "FXAA", "disable_fxaa", "edges lose FXAA smoothing"},
@@ -1078,9 +1079,21 @@ namespace pe
             {"dof", "DOF", "disable_dof", "no depth-of-field blur"},
             {"motion_blur", "MotionBlur", "disable_motion_blur", "no motion blur"},
         };
+        const bool ssaoOn = Member(settings, "ssao").IsTrue();
+        const bool gtaoOn = Member(settings, "gtao").IsTrue();
         for (const Effect &effect : effects)
-            if (Member(settings, effect.key).IsTrue())
-                option(effect.id, std::string("Disable ") + effect.key + ": " + effect.impact + ".", passMs(effect.passPrefix));
+        {
+            if (!Member(settings, effect.key).IsTrue())
+                continue;
+
+            if (gtaoOn && std::strcmp(effect.key, "ssao") == 0)
+                continue;
+
+            const char *impact = (gtaoOn && ssaoOn && std::strcmp(effect.key, "gtao") == 0)
+                                     ? "falls back to SSAO"
+                                     : effect.impact;
+            option(effect.id, std::string("Disable ") + effect.key + ": " + impact + ".", passMs(effect.passPrefix));
+        }
         char line[384];
         if (scale > 0.5)
         {

@@ -350,6 +350,8 @@ namespace pe
             out = RenderType::SpriteOutline;
         else if (type == "additive")
             out = RenderType::Additive;
+        else if (type == "unlit_alpha")
+            out = RenderType::UnlitAlpha;
         else
             return false;
         return true;
@@ -785,6 +787,7 @@ namespace pe
                     case RenderType::Lines: return "lines";
                     case RenderType::SpriteOutline: return "sprite_outline";
                     case RenderType::Additive: return "additive";
+                    case RenderType::UnlitAlpha: return "unlit_alpha";
                     default: return "opaque";
                     }
                 };

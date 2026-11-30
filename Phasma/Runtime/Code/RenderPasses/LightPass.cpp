@@ -521,6 +521,17 @@ namespace pe
 
             return key;
         }
+
+        Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
+        {
+            if (pp.gtao)
+                return renderer.GetRenderTarget("gtao");
+
+            if (pp.ssao)
+                return renderer.GetRenderTarget("ssao");
+
+            return nullptr;
+        }
     } // namespace
 
     void LightOpaquePass::Init()
@@ -532,7 +543,7 @@ namespace pe
         m_albedoRT = rs->GetRenderTarget("albedo");
         m_emissiveRT = rs->GetRenderTarget("emissive");
         m_viewportRT = rs->GetRenderTarget("viewport");
-        m_ssaoRT = rs->GetRenderTarget("ssao");
+        m_ssaoRT = ActiveAmbientOcclusionTarget(*rs, ActivePostProcessProfile());
         m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
         m_transparencyRT = rs->GetRenderTarget("transparency");
 
@@ -618,6 +629,8 @@ namespace pe
         Scene &scene = *GetActiveScene();
         const bool forwardPlusEnabled = Settings::Get<SceneSettings>().forward_plus;
         bool boundForwardPlusResources = true;
+        m_boundAO.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_boundLightStorage.resize(RHII.GetSwapchainImageCount(), nullptr);
         for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
         {
             auto *ibl_brdf_lut = renderer.GetIBL_LUT();
@@ -636,7 +649,7 @@ namespace pe
             DSet->SetImageView(8, m_transparencyRT->GetSRV(), m_transparencyRT->GetSampler());
             DSet->SetImageView(9, ibl_brdf_lut->GetSRV(), ibl_brdf_lut->GetSampler());
             DSet->SetBuffer(10, scene.GetLightStorage(i));
-            m_boundLightStorage.resize(RHII.GetSwapchainImageCount());
+            m_boundAO[i] = ssaoRT;
             m_boundLightStorage[i] = scene.GetLightStorage(i);
             const bool frameBoundForwardPlusResources =
                 SetForwardPlusDescriptors(DSet, i, m_forwardPlusFallbackTileData, m_forwardPlusFallbackLightIndices);
@@ -674,12 +687,27 @@ namespace pe
         const uint32_t frame = RHII.GetFrameIndex();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
-        if (Image *ssaoRT = renderer.GetRenderTarget("ssao");
-            ssaoRT != m_ssaoRT || shadowsAvailable != m_boundShadowsAvailable ||
+        Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
+        m_ssaoRT = aoRT;
+        if (shadowsAvailable != m_boundShadowsAvailable ||
             forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
-            m_ssaoRT = ssaoRT;
             UpdateDescriptorSets();
+        }
+        else
+        {
+            Image *boundAO = aoRT ? aoRT : m_albedoRT;
+            if (boundAO && (frame >= m_boundAO.size() || m_boundAO[frame] != boundAO))
+            {
+                m_boundAO.resize(RHII.GetSwapchainImageCount(), nullptr);
+                auto &sets = m_passInfo->GetDescriptors(frame);
+                if (!sets.empty() && sets[0])
+                {
+                    sets[0]->SetImageView(5, boundAO->GetSRV(), boundAO->GetSampler());
+                    sets[0]->Update();
+                    m_boundAO[frame] = boundAO;
+                }
+            }
         }
 
         Camera *camera = GetActiveScene()->GetActiveCamera();
@@ -690,7 +718,7 @@ namespace pe
 #if defined(PE_ANDROID)
         m_ubo.ssao = 0u; // SSAO stays disabled on Android until the native pass is validated there.
 #else
-        m_ubo.ssao = pp.ssao && m_ssaoRT ? 1u : 0u;
+        m_ubo.ssao = (pp.gtao || pp.ssao) && m_ssaoRT ? 1u : 0u;
 #endif
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
@@ -728,8 +756,8 @@ namespace pe
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
-        if (ActivePostProcessProfile().ssao && m_ssaoRT)
-            builder.Read(m_ssaoRT);
+        if (Image *aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+            builder.Read(aoRT);
         builder.Read(m_transparencyRT);
         ReadProbeLighting(builder);
         if (Image *screenIrradiance = ActiveScreenIrradiance(RHII.GetFrameIndex()))
@@ -824,7 +852,7 @@ namespace pe
         m_albedoRT = rs->GetRenderTarget("albedo");
         m_emissiveRT = rs->GetRenderTarget("emissive");
         m_viewportRT = rs->GetRenderTarget("viewport");
-        m_ssaoRT = rs->GetRenderTarget("ssao");
+        m_ssaoRT = ActiveAmbientOcclusionTarget(*rs, ActivePostProcessProfile());
         m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
         m_transparencyRT = rs->GetRenderTarget("transparency");
 
@@ -909,6 +937,8 @@ namespace pe
 
         const bool forwardPlusEnabled = Settings::Get<SceneSettings>().forward_plus;
         bool boundForwardPlusResources = true;
+        m_boundAO.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_boundLightStorage.resize(RHII.GetSwapchainImageCount(), nullptr);
         for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
         {
             auto &sets = m_passInfo->GetDescriptors(i);
@@ -927,7 +957,7 @@ namespace pe
             auto *ibl_brdf_lut = renderer.GetIBL_LUT();
             DSet->SetImageView(9, ibl_brdf_lut->GetSRV(), ibl_brdf_lut->GetSampler());
             DSet->SetBuffer(10, GetActiveScene()->GetLightStorage(i));
-            m_boundLightStorage.resize(RHII.GetSwapchainImageCount());
+            m_boundAO[i] = ssaoRT;
             m_boundLightStorage[i] = GetActiveScene()->GetLightStorage(i);
             const bool frameBoundForwardPlusResources =
                 SetForwardPlusDescriptors(DSet, i, m_forwardPlusFallbackTileData, m_forwardPlusFallbackLightIndices);
@@ -965,12 +995,27 @@ namespace pe
         const uint32_t frame = RHII.GetFrameIndex();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
-        if (Image *ssaoRT = renderer.GetRenderTarget("ssao");
-            ssaoRT != m_ssaoRT || shadowsAvailable != m_boundShadowsAvailable ||
+        Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
+        m_ssaoRT = aoRT;
+        if (shadowsAvailable != m_boundShadowsAvailable ||
             forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
-            m_ssaoRT = ssaoRT;
             UpdateDescriptorSets();
+        }
+        else
+        {
+            Image *boundAO = aoRT ? aoRT : m_albedoRT;
+            if (boundAO && (frame >= m_boundAO.size() || m_boundAO[frame] != boundAO))
+            {
+                m_boundAO.resize(RHII.GetSwapchainImageCount(), nullptr);
+                auto &sets = m_passInfo->GetDescriptors(frame);
+                if (!sets.empty() && sets[0])
+                {
+                    sets[0]->SetImageView(5, boundAO->GetSRV(), boundAO->GetSampler());
+                    sets[0]->Update();
+                    m_boundAO[frame] = boundAO;
+                }
+            }
         }
 
         Camera *camera = GetActiveScene()->GetActiveCamera();
@@ -981,7 +1026,7 @@ namespace pe
 #if defined(PE_ANDROID)
         m_ubo.ssao = 0u; // SSAO stays disabled on Android until the native pass is validated there.
 #else
-        m_ubo.ssao = pp.ssao && m_ssaoRT ? 1u : 0u;
+        m_ubo.ssao = (pp.gtao || pp.ssao) && m_ssaoRT ? 1u : 0u;
 #endif
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
@@ -1015,8 +1060,8 @@ namespace pe
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
-        if (ActivePostProcessProfile().ssao && m_ssaoRT)
-            builder.Read(m_ssaoRT);
+        if (Image *aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+            builder.Read(aoRT);
         builder.Read(m_transparencyRT);
         ReadProbeLighting(builder);
         ReadForwardPlusTiles(builder);
@@ -1183,12 +1228,12 @@ namespace pe
         SceneRendererHost &renderer = RequireActiveSceneRendererHost();
         Scene *scene = GetActiveScene();
         auto *opaque = GetGlobalComponent<LightOpaquePass>();
-        Image *ssao = renderer.GetRenderTarget("ssao");
+        Image *ao = ActiveAmbientOcclusionTarget(renderer, ActivePostProcessProfile());
         Descriptor *set = info.GetDescriptors(frame)[0];
 
         BindMaterialImage(set, 3, renderer.GetRenderTarget("srm"));
         BindMaterialBuffer(set, 4, scene->GetLightUniform(frame));
-        BindMaterialImage(set, 5, ssao ? ssao : m_albedoRT);
+        BindMaterialImage(set, 5, ao ? ao : m_albedoRT);
         BindMaterialBuffer(set, 7, opaque->m_uniforms[frame]); // PassUBO: the opaque pass's per-frame LightPassUBO
         BindMaterialImage(set, 9, renderer.GetIBL_LUT());
         BindMaterialBuffer(set, 10, scene->GetLightStorage(frame));
@@ -1316,9 +1361,8 @@ namespace pe
         builder.ReadCompute(m_visibility);
         builder.ReadCompute(RequireActiveSceneRendererHost().GetRenderTarget("srm"));
 
-        Image *ssao = RequireActiveSceneRendererHost().GetRenderTarget("ssao");
-        if (ssao && ActivePostProcessProfile().ssao)
-            builder.ReadCompute(ssao);
+        if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+            builder.ReadCompute(ao);
 
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
         if (ShadowsActive(shadows))

@@ -325,7 +325,7 @@ namespace pe
                 ImGui::TableSetColumnIndex(1);
 
                 const char *renderTypeItems[] = {"Opaque", "AlphaCut", "AlphaBlend", "Transmission", "Lines",
-                                                 "SpriteOutline", "Additive"};
+                                                 "SpriteOutline", "Additive", "UnlitAlpha"};
                 int currentRenderType = static_cast<int>(curRenderType) - 1;
                 if (currentRenderType >= 0 && currentRenderType < IM_ARRAYSIZE(renderTypeItems))
                 {

@@ -190,6 +190,7 @@ namespace pe
         Lines = 5,         // line-strip meshes drawn directly by LinesPass
         SpriteOutline = 6, // feathered sprite silhouette triangles drawn directly by LinesPass
         Additive = 7,      // unlit additive-blended effect meshes drawn directly by LinesPass
+        UnlitAlpha = 8,    // unlit alpha-blended decal/effect meshes drawn directly by LinesPass
     };
 
     enum class ReflectionVariableType

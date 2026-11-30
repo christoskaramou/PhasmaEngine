@@ -32,6 +32,20 @@ namespace pe
             ImGui::Unindent(16.0f);
         }
 
+        T(ImGui::Checkbox("GTAO", &pp.gtao));
+        ui::ItemTooltip("Ground Truth Ambient Occlusion (supersedes SSAO when enabled).");
+        if (pp.gtao)
+        {
+            ImGui::Indent(16.0f);
+            T(ImGui::SliderFloat(ui::LabelAbove("Radius##GTAO"), &pp.gtao_radius, 0.05f, 3.0f));
+            T(ImGui::SliderFloat(ui::LabelAbove("Falloff##GTAO"), &pp.gtao_falloff, 0.05f, 0.99f));
+            T(ImGui::SliderFloat(ui::LabelAbove("Intensity##GTAO"), &pp.gtao_intensity, 0.0f, 2.0f));
+            T(ImGui::SliderFloat(ui::LabelAbove("Power##GTAO"), &pp.gtao_power, 0.25f, 4.0f));
+            T(ImGui::SliderInt(ui::LabelAbove("Slices##GTAO"), &pp.gtao_slices, 1, 8));
+            T(ImGui::SliderInt(ui::LabelAbove("Steps##GTAO"), &pp.gtao_steps, 1, 8));
+            ImGui::Unindent(16.0f);
+        }
+
         T(ImGui::Checkbox("SSR", &pp.ssr));
 
         T(ImGui::Checkbox("FXAA", &pp.fxaa));
