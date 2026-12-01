@@ -376,6 +376,42 @@ namespace pe
         }
     }
 
+    // --- Ambient ---
+
+    void AudioSystem::PlayAmbient(const std::string &path, float volume)
+    {
+        if (!m_engine)
+            return;
+
+        StopAmbient();
+
+        std::string fullPath = ResolvePath(path);
+        m_ambientSound = new ma_sound();
+        if (ma_sound_init_from_file(m_engine, fullPath.c_str(), MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_ASYNC, nullptr,
+                                    nullptr, m_ambientSound) != MA_SUCCESS)
+        {
+            PE_WARN("[Audio] Failed to load ambient: %s", fullPath.c_str());
+            delete m_ambientSound;
+            m_ambientSound = nullptr;
+            return;
+        }
+        m_ambientGain = (std::isfinite(volume) && volume >= 0.0f) ? volume : 1.0f;
+        ma_sound_set_looping(m_ambientSound, MA_TRUE);
+        ma_sound_set_volume(m_ambientSound, m_ambientVolume * m_ambientGain);
+        ma_sound_set_spatialization_enabled(m_ambientSound, MA_FALSE);
+        ma_sound_start(m_ambientSound);
+    }
+
+    void AudioSystem::StopAmbient()
+    {
+        if (m_ambientSound)
+        {
+            ma_sound_uninit(m_ambientSound);
+            delete m_ambientSound;
+            m_ambientSound = nullptr;
+        }
+    }
+
     // --- Volume ---
 
     void AudioSystem::SetMasterVolume(float v)
@@ -400,6 +436,8 @@ namespace pe
     void AudioSystem::SetAmbientVolume(float v)
     {
         m_ambientVolume = v;
+        if (m_ambientSound)
+            ma_sound_set_volume(m_ambientSound, m_ambientVolume * m_ambientGain);
     }
 
     void AudioSystem::SetZoneAudio(NodeId *node, const AudioSourceDesc &desc, float gain)
@@ -607,9 +645,10 @@ namespace pe
     void AudioSystem::StopPlayMode()
     {
         m_playMode = false;
-        // Music and one-shots that play's scripts started end with it (the editor's Stop and ESC left a game's
-        // track looping in edit mode).
+        // Music, ambient and one-shots that play's scripts started end with it (the editor's Stop and ESC left a
+        // game's track looping in edit mode).
         StopMusic();
+        StopAmbient();
         for (auto *s : m_fireAndForget)
         {
             ma_sound_uninit(s);

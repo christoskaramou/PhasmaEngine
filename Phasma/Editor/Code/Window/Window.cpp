@@ -150,6 +150,11 @@ namespace pe
             if (sdlEvent.type == SDL_QUIT)
                 EventSystem::PushEvent(EventType::RequestExit);
 
+            if (sdlEvent.type == SDL_CONTROLLERDEVICEADDED)
+                InputState::OnControllerDeviceAdded(sdlEvent.cdevice.which);
+            else if (sdlEvent.type == SDL_CONTROLLERDEVICEREMOVED)
+                InputState::OnControllerDeviceRemoved(sdlEvent.cdevice.which);
+
             ImGui_ImplSDL2_ProcessEvent(&sdlEvent);
             const bool runtimeUiCaptured = runtimeUi && runtimeUi->ProcessEvent(sdlEvent);
 

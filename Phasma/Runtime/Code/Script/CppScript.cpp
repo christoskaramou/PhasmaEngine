@@ -1388,6 +1388,49 @@ namespace pe
                 SetCutaway({vec3(a.x, a.y, a.z), vec3(b.x, b.y, b.z), radiusA, radiusB, feather});
                 return 1; });
         };
+        m_api.playAmbient = [](void *, const char *clip, float volume) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            { return clip && *clip && std::isfinite(volume) && volume >= 0.0f
+                                         ? WithAudio([&](auto &audio)
+                                                     { audio.PlayAmbient(clip, volume); })
+                                         : 0; });
+        };
+        m_api.stopAmbient = [](void *) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            { return WithAudio([](auto &audio)
+                                               { audio.StopAmbient(); }); });
+        };
+        m_api.getGamepad = [](void *, phasma::GamepadState *out) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            {
+                if (!out)
+                    return 0;
+                *out = {};
+                InputState::GamepadSnapshot snap{};
+                if (!InputState::GetGamepad(snap))
+                    return 1;
+                out->connected = snap.connected ? 1u : 0u;
+                out->buttons = snap.buttons;
+                out->lx = snap.lx;
+                out->ly = snap.ly;
+                out->rx = snap.rx;
+                out->ry = snap.ry;
+                out->lt = snap.lt;
+                out->rt = snap.rt;
+                return 1; });
+        };
+        m_api.rumble = [](void *, float lowFreq, float highFreq, int32_t ms) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            {
+                if (!std::isfinite(lowFreq) || !std::isfinite(highFreq) || lowFreq < 0.0f || highFreq < 0.0f ||
+                    ms <= 0)
+                    return 0;
+                return InputState::Rumble(lowFreq, highFreq, ms) ? 1u : 0u; });
+        };
     }
 
     bool CppScriptSystem::HasModule() const

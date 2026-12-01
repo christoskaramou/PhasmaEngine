@@ -38,6 +38,17 @@ namespace pe
                         as->StopMusic();
                 });
 
+                // Ambient
+                audio.set_function("play_ambient", [](const std::string &path, sol::optional<float> volume) {
+                    if (auto *as = GetGlobalSystem<AudioSystem>())
+                        as->PlayAmbient(path, volume.value_or(1.0f));
+                });
+
+                audio.set_function("stop_ambient", []() {
+                    if (auto *as = GetGlobalSystem<AudioSystem>())
+                        as->StopAmbient();
+                });
+
                 // Volume
                 audio.set_function("set_master_volume", [](float v) {
                     if (auto *as = GetGlobalSystem<AudioSystem>())

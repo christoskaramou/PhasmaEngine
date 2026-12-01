@@ -750,6 +750,11 @@ namespace pe
                         InputState::OnFingerMotion(event.tfinger.fingerId, event.tfinger.x, event.tfinger.y,
                                                    event.tfinger.dx, event.tfinger.dy);
 
+                    if (event.type == SDL_CONTROLLERDEVICEADDED)
+                        InputState::OnControllerDeviceAdded(event.cdevice.which);
+                    else if (event.type == SDL_CONTROLLERDEVICEREMOVED)
+                        InputState::OnControllerDeviceRemoved(event.cdevice.which);
+
                     if (IsRuntimeWindowEventFor(event, m_window) &&
                         (IsRuntimeWindowDisplayChangedEvent(event) || IsRuntimeWindowResizeEvent(event)))
                         m_resizePending = true;

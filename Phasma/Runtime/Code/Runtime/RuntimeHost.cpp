@@ -1,6 +1,7 @@
 #include "Runtime/RuntimeHost.h"
 #include "API/RHI.h"
 #include "Base/WindowIcon.h"
+#include "Script/Bindings/Input/InputState.h"
 
 namespace pe
 {
@@ -66,6 +67,7 @@ namespace pe
         if (SDL_Init(initFlags) < 0)
             PE_ERROR("[SDL] %s", SDL_GetError());
         m_initialized = true;
+        InputState::InitGamepads();
 
         const char *driver = SDL_GetCurrentVideoDriver();
         PE_INFO("[SDL] video driver: %s", driver ? driver : "(null)");
@@ -77,7 +79,10 @@ namespace pe
     RuntimeSdlSession::~RuntimeSdlSession()
     {
         if (m_initialized)
+        {
+            InputState::ShutdownGamepads();
             SDL_Quit();
+        }
     }
 
     RuntimeWindow::RuntimeWindow(const RuntimeWindowDesc &desc)

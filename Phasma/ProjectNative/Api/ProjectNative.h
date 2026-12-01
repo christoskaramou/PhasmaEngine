@@ -14,7 +14,7 @@ namespace phasma
     // and ScriptModule layouts are frozen. Modules accept any host ScriptApi with version >= their
     // ScriptAbiVersion and size >= their sizeof(ScriptApi); PhasmaGetScriptModule(hostVersion) returns
     // the module when hostVersion >= its ScriptAbiVersion; hosts accept [ScriptAbiMinVersion, ScriptAbiVersion].
-    inline constexpr uint32_t ScriptAbiVersion = 31;
+    inline constexpr uint32_t ScriptAbiVersion = 33;
     inline constexpr uint32_t ScriptAbiMinVersion = 5; // v4 modules demand an exact host match
     using Node = uint64_t;
     struct Vec3
@@ -212,6 +212,33 @@ namespace phasma
     // JSON text (canonical, NUL-terminated). Return 1 and point *result at the result JSON (*size bytes, valid until the
     // module next runs); return 0 when the call itself failed, *result then optionally holding the error message.
     using ToolHandler = uint32_t (*)(void *user, const char *argsJson, const char **result, uint32_t *size) noexcept;
+
+    // v33: active SDL2 game controller state (frozen layout).
+    enum GamepadButton : uint32_t
+    {
+        GamepadA = 1u << 0,
+        GamepadB = 1u << 1,
+        GamepadX = 1u << 2,
+        GamepadY = 1u << 3,
+        GamepadLB = 1u << 4,
+        GamepadRB = 1u << 5,
+        GamepadBack = 1u << 6,
+        GamepadStart = 1u << 7,
+        GamepadL3 = 1u << 8,
+        GamepadR3 = 1u << 9,
+        GamepadUp = 1u << 10,
+        GamepadDown = 1u << 11,
+        GamepadLeft = 1u << 12,
+        GamepadRight = 1u << 13
+    };
+    struct GamepadState
+    {
+        uint32_t connected = 0;
+        uint32_t buttons = 0; // GamepadButton bitmask
+        float lx = 0.0f, ly = 0.0f; // left stick [-1, 1] (+x right, +y down), radial deadzone applied
+        float rx = 0.0f, ry = 0.0f; // right stick [-1, 1] (+x right, +y down), radial deadzone applied
+        float lt = 0.0f, rt = 0.0f; // triggers [0, 1]
+    };
 
     // Main-thread calls only. Handles are validated; no engine objects cross this ABI.
     struct ScriptApi
@@ -411,6 +438,13 @@ namespace phasma
         // negative value.
         uint32_t (*setCutaway)(void *, Node, uint32_t cutaway) noexcept;
         uint32_t (*setCutawayVolume)(void *, Vec3 a, float radiusA, Vec3 b, float radiusB, float feather) noexcept;
+        // v32: dedicated single looping ambient bed, mirroring playMusic / stopMusic and scaled by the
+        // Ambient bus volume * volume (non-finite or negative volume is rejected).
+        uint32_t (*playAmbient)(void *, const char *clip, float volume) noexcept;
+        uint32_t (*stopAmbient)(void *) noexcept;
+        // v33: active game controller state and dual-motor rumble (low/high in [0, 1], ms in [0, 5000]).
+        uint32_t (*getGamepad)(void *, GamepadState *out) noexcept;
+        uint32_t (*rumble)(void *, float lowFreq, float highFreq, int32_t ms) noexcept;
     };
     struct ScriptDesc
     {
@@ -507,6 +541,16 @@ namespace phasma
         bool PlaySound(const char *clip) const { return m_api.playSound(m_api.context, clip) != 0; }
         bool PlayMusic(const char *clip) const { return m_api.playMusic(m_api.context, clip) != 0; }
         bool StopMusic() const { return m_api.stopMusic(m_api.context) != 0; }
+        bool PlayAmbient(const char *clip, float volume = 1.0f) const
+        {
+            return m_api.playAmbient(m_api.context, clip, volume) != 0;
+        }
+        bool StopAmbient() const { return m_api.stopAmbient(m_api.context) != 0; }
+        bool Gamepad(GamepadState &out) const { return m_api.getGamepad(m_api.context, &out) != 0; }
+        bool Rumble(float lowFreq, float highFreq, int32_t ms) const
+        {
+            return m_api.rumble(m_api.context, lowFreq, highFreq, ms) != 0;
+        }
         bool Burst(const ParticleBurst &burst) const { return m_api.emitBurst(m_api.context, &burst) != 0; }
         bool ReadFile(const char *path, std::string &out) const
         {

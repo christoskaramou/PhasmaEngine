@@ -191,6 +191,16 @@ without the player MCP server (Android). [GameKit.h](Api/GameKit.h) implements t
 for its lifetime from `observe`, `act` and an optional `reset` (see the [game driver](../GameDriver/README.md) and
 [CoinGrid](Sample/CoinGrid.cpp)).
 
+ABI 32 adds `PlayAmbient(clip, volume = 1.0f)` and `StopAmbient()`, matching `PlayMusic` / `StopMusic` for a
+dedicated single looping ambient bed scaled by the Ambient bus volume (`m_ambientVolume * volume`); non-finite or
+negative volume and null/empty clip names return false (matching Lua `audio.play_ambient` / `audio.stop_ambient`).
+
+ABI 33 adds `Gamepad(GamepadState)` and `Rumble(lowFreq, highFreq, ms)` over the active SDL2 `SDL_GameController`
+(matching Lua `input.get_gamepad` / `input.rumble`): `GamepadState` exposes `connected`, 14 `GamepadButton` bits,
+radial-deadzoned sticks (`lx/ly`, `rx/ry` in `[-1, 1]`, `0.15` deadzone), and triggers (`lt/rt` in `[0, 1]`),
+returning false only for a null output pointer; `Rumble` clamps intensities to `[0, 1]` and duration to `[1, 5000]` ms
+(rejecting negative/non-finite intensities or `ms <= 0`). `Vibrate` on desktop also rumbles the active controller.
+
 The ABI is append-only: new `ScriptApi` function pointers go at the end with a
 `ScriptAbiVersion` bump, and the `ScriptDesc` / `ScriptModule` / `UiQuad` / `UiSurface` layouts are
 frozen. A module runs on any same-or-newer host; hosts accept modules from `ScriptAbiMinVersion` (5)

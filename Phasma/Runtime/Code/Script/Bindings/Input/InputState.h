@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 namespace pe::InputState
 {
     struct MouseDelta
@@ -44,4 +46,21 @@ namespace pe::InputState
     MouseDelta GetMousePosition();
     // input.vibrate: a haptic pulse of ms milliseconds (12 when ms <= 0); false where there is no vibrator.
     bool Vibrate(int ms);
+
+    // Gamepad (SDL_GameController).
+    struct GamepadSnapshot
+    {
+        bool connected = false;
+        uint32_t buttons = 0; // bits 0..13 match phasma::GamepadButton
+        float lx = 0.0f, ly = 0.0f;
+        float rx = 0.0f, ry = 0.0f;
+        float lt = 0.0f, rt = 0.0f;
+    };
+
+    void InitGamepads();
+    void ShutdownGamepads();
+    void OnControllerDeviceAdded(int deviceIndex);
+    void OnControllerDeviceRemoved(int instanceId);
+    bool GetGamepad(GamepadSnapshot &out);
+    bool Rumble(float lowFreq, float highFreq, int ms);
 } // namespace pe::InputState

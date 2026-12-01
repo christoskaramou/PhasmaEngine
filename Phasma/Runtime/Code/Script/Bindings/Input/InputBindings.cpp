@@ -88,6 +88,36 @@ namespace pe
             float s_touchDy = 0.0f;
             float s_touchPinch = 0.0f;
             float s_prevPinchDist = 0.0f;
+            SDL_GameController *s_controller = nullptr;
+
+            void TryOpenController(int deviceIndex)
+            {
+                if (s_controller || !SDL_IsGameController(deviceIndex))
+                    return;
+                SDL_GameController *pad = SDL_GameControllerOpen(deviceIndex);
+                if (pad)
+                {
+                    s_controller = pad;
+                    const char *name = SDL_GameControllerName(pad);
+                    PE_INFO("[Input] Gamepad connected: %s", name ? name : "(unknown)");
+                }
+            }
+
+            void ApplyRadialDeadzone(float nx, float ny, float deadzone, float &outX, float &outY)
+            {
+                const float len = std::sqrt(nx * nx + ny * ny);
+                if (len <= deadzone)
+                {
+                    outX = 0.0f;
+                    outY = 0.0f;
+                    return;
+                }
+                const float clampedLen = std::min(len, 1.0f);
+                const float scaled = (clampedLen - deadzone) / (1.0f - deadzone);
+                const float factor = scaled / len;
+                outX = std::clamp(nx * factor, -1.0f, 1.0f);
+                outY = std::clamp(ny * factor, -1.0f, 1.0f);
+            }
 
             int FindFinger(long long id)
             {
@@ -438,9 +468,117 @@ namespace pe
             PlatformVibrate(ms > 0 ? ms : 12);
             return true;
 #else
-            (void)ms;
-            return false;
+            return Rumble(0.45f, 0.75f, ms > 0 ? ms : 12);
 #endif
+        }
+
+        void InitGamepads()
+        {
+            if ((SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER) == 0)
+            {
+                if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
+                {
+                    PE_WARN("[Input] SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) failed: %s", SDL_GetError());
+                    return;
+                }
+            }
+            const int count = SDL_NumJoysticks();
+            for (int i = 0; i < count && !s_controller; ++i)
+                TryOpenController(i);
+        }
+
+        void ShutdownGamepads()
+        {
+            if (s_controller)
+            {
+                SDL_GameControllerClose(s_controller);
+                s_controller = nullptr;
+            }
+        }
+
+        void OnControllerDeviceAdded(int deviceIndex)
+        {
+            TryOpenController(deviceIndex);
+        }
+
+        void OnControllerDeviceRemoved(int instanceId)
+        {
+            if (!s_controller)
+                return;
+            SDL_Joystick *joy = SDL_GameControllerGetJoystick(s_controller);
+            if (!joy || SDL_JoystickInstanceID(joy) != static_cast<SDL_JoystickID>(instanceId))
+                return;
+            const char *name = SDL_GameControllerName(s_controller);
+            PE_INFO("[Input] Gamepad disconnected: %s", name ? name : "(unknown)");
+            SDL_GameControllerClose(s_controller);
+            s_controller = nullptr;
+
+            const int count = SDL_NumJoysticks();
+            for (int i = 0; i < count && !s_controller; ++i)
+                TryOpenController(i);
+        }
+
+        bool GetGamepad(GamepadSnapshot &out)
+        {
+            out = {};
+            if (!s_controller || !SDL_GameControllerGetAttached(s_controller))
+                return false;
+
+            constexpr float kDeadzone = 0.15f;
+            auto normAxis = [](SDL_GameControllerAxis axis) -> float
+            {
+                return std::clamp(static_cast<float>(SDL_GameControllerGetAxis(s_controller, axis)) / 32767.0f,
+                                  -1.0f, 1.0f);
+            };
+            ApplyRadialDeadzone(normAxis(SDL_CONTROLLER_AXIS_LEFTX), normAxis(SDL_CONTROLLER_AXIS_LEFTY),
+                                kDeadzone, out.lx, out.ly);
+            ApplyRadialDeadzone(normAxis(SDL_CONTROLLER_AXIS_RIGHTX), normAxis(SDL_CONTROLLER_AXIS_RIGHTY),
+                                kDeadzone, out.rx, out.ry);
+
+            out.lt = std::clamp(
+                static_cast<float>(SDL_GameControllerGetAxis(s_controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT)) / 32767.0f,
+                0.0f, 1.0f);
+            out.rt = std::clamp(
+                static_cast<float>(SDL_GameControllerGetAxis(s_controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) / 32767.0f,
+                0.0f, 1.0f);
+
+            constexpr std::pair<SDL_GameControllerButton, uint32_t> kButtons[] = {
+                {SDL_CONTROLLER_BUTTON_A, 1u << 0},
+                {SDL_CONTROLLER_BUTTON_B, 1u << 1},
+                {SDL_CONTROLLER_BUTTON_X, 1u << 2},
+                {SDL_CONTROLLER_BUTTON_Y, 1u << 3},
+                {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, 1u << 4},
+                {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, 1u << 5},
+                {SDL_CONTROLLER_BUTTON_BACK, 1u << 6},
+                {SDL_CONTROLLER_BUTTON_START, 1u << 7},
+                {SDL_CONTROLLER_BUTTON_LEFTSTICK, 1u << 8},
+                {SDL_CONTROLLER_BUTTON_RIGHTSTICK, 1u << 9},
+                {SDL_CONTROLLER_BUTTON_DPAD_UP, 1u << 10},
+                {SDL_CONTROLLER_BUTTON_DPAD_DOWN, 1u << 11},
+                {SDL_CONTROLLER_BUTTON_DPAD_LEFT, 1u << 12},
+                {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 1u << 13},
+            };
+            for (const auto &[btn, bit] : kButtons)
+                if (SDL_GameControllerGetButton(s_controller, btn) != 0)
+                    out.buttons |= bit;
+
+            out.connected = true;
+            return true;
+        }
+
+        bool Rumble(float lowFreq, float highFreq, int ms)
+        {
+            if (!s_controller || !SDL_GameControllerGetAttached(s_controller))
+                return false;
+            if (!std::isfinite(lowFreq) || !std::isfinite(highFreq) || lowFreq < 0.0f || highFreq < 0.0f || ms <= 0)
+                return false;
+            const float low = std::clamp(lowFreq, 0.0f, 1.0f);
+            const float high = std::clamp(highFreq, 0.0f, 1.0f);
+            const int clampedMs = std::clamp(ms, 1, 5000);
+            return SDL_GameControllerRumble(s_controller,
+                                            static_cast<Uint16>(low * 65535.0f),
+                                            static_cast<Uint16>(high * 65535.0f),
+                                            static_cast<Uint32>(clampedMs)) == 0;
         }
     } // namespace InputState
 
@@ -581,8 +719,30 @@ namespace pe
                     }
                 });
 
-                // Haptic pulse (Android Vibrator via JNI); no-op on desktop. ms = duration.
-                input.set_function("vibrate", [](int ms) { InputState::Vibrate(ms); }); });
+                // Haptic pulse (Android Vibrator via JNI, or controller rumble on desktop). ms = duration.
+                input.set_function("vibrate", [](int ms) { InputState::Vibrate(ms); });
+
+                // Gamepad (SDL_GameController)
+                input.set_function("get_gamepad", [](sol::this_state ts) -> sol::object {
+                    InputState::GamepadSnapshot gp{};
+                    if (!InputState::GetGamepad(gp))
+                        return sol::nil;
+                    sol::state_view lua(ts);
+                    sol::table t = lua.create_table();
+                    t["connected"] = gp.connected;
+                    t["buttons"] = gp.buttons;
+                    t["lx"] = gp.lx;
+                    t["ly"] = gp.ly;
+                    t["rx"] = gp.rx;
+                    t["ry"] = gp.ry;
+                    t["lt"] = gp.lt;
+                    t["rt"] = gp.rt;
+                    return t;
+                });
+
+                input.set_function("rumble", [](float low, float high, int ms) -> bool {
+                    return InputState::Rumble(low, high, ms);
+                }); });
         }
     } s_inputBindings;
 } // namespace pe

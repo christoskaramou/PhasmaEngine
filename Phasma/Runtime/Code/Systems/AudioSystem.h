@@ -38,6 +38,10 @@ namespace pe
         void PlayMusic(const std::string &path);
         void StopMusic();
 
+        // Ambient bed (single looping track)
+        void PlayAmbient(const std::string &path, float volume = 1.0f);
+        void StopAmbient();
+
         // Volume
         void SetMasterVolume(float v);
         void SetMusicVolume(float v);
@@ -78,6 +82,7 @@ namespace pe
 
         ma_engine *m_engine = nullptr;
         ma_sound *m_musicSound = nullptr;
+        ma_sound *m_ambientSound = nullptr;
 
         std::unordered_map<const NodeId *, size_t> m_nodeToIndex;
         std::vector<AudioNodeState> m_states;
@@ -100,6 +105,7 @@ namespace pe
         float m_musicVolume = 1.0f;
         float m_sfxVolume = 1.0f;
         float m_ambientVolume = 1.0f;
+        float m_ambientGain = 1.0f;
         bool m_playMode = false; // between StartPlayMode and StopPlayMode
     };
 } // namespace pe

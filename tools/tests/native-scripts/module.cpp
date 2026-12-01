@@ -87,7 +87,15 @@ namespace
                 Check(19, world.SetColor(sphere, {0.25f, 0.5f, 0.75f, 1.0f}, {0.5f, 1.0f, 1.5f}) && !world.SetColor(node, {1, 1, 1, 1}, {}) &&
                               !world.SetColor(sphere, {std::nanf(""), 0, 0, 1}, {}));
                 world.StopMusic(); // true or false by build; never throws
-                Check(20, !world.PlaySound("") && !world.PlaySound(nullptr) && !world.PlayMusic(""));
+                world.StopAmbient();
+                phasma::GamepadState gp{};
+                gp.connected = 99u;
+                Check(20, !world.PlaySound("") && !world.PlaySound(nullptr) && !world.PlayMusic("") &&
+                              !world.PlayAmbient("") && !world.PlayAmbient(nullptr) &&
+                              !world.PlayAmbient("a.wav", -1.0f) &&
+                              world.Gamepad(gp) && !api.getGamepad(api.context, nullptr) &&
+                              !world.Rumble(-1.0f, 0.5f, 50) && !world.Rumble(0.5f, std::nanf(""), 50) &&
+                              !world.Rumble(0.5f, 0.5f, 0));
                 char option[8], tiny[2];
                 Check(21, world.LaunchOption("NATIVE_PROBE", option) && std::strcmp(option, "ok") == 0 &&
                               !world.LaunchOption("NATIVE_PROBE", tiny) && !tiny[0] && !world.LaunchOption("native_probe", option) &&
