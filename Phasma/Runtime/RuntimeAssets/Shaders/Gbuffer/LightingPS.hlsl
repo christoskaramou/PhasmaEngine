@@ -1,5 +1,20 @@
 #include "Lighting.hlsl"
 
+float3 OrthoSkyDirection(float2 uv)
+{
+    float2 ndc = UvToNdc(uv);
+
+    float3 orthoCenter = GetPosFromUV(float2(0.5, 0.5), 0.0, cb_invViewProj);
+    float3 orthoRight  = GetPosFromUV(float2(1.0, 0.5), 0.0, cb_invViewProj) - orthoCenter;
+    float3 orthoUp     = GetPosFromUV(float2(0.5, 1.0), 0.0, cb_invViewProj) - orthoCenter;
+    float aspect       = length(orthoRight) / max(length(orthoUp), FLT_EPSILON);
+    float tanHalfFovY  = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
+
+    return normalize(cb_camForward.xyz +
+                     normalize(orthoRight) * ndc.x * aspect * tanHalfFovY +
+                     normalize(orthoUp) * ndc.y * tanHalfFovY);
+}
+
 PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
     PS_OUTPUT_Color output;
@@ -17,26 +32,9 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             discard;
 
         // Skybox
-        float3 samplePos;
-        if (cb_orthographicCamera != 0)
-        {
-            float2 ndc = UvToNdc(input.uv);
-
-            float3 orthoCenter = GetPosFromUV(float2(0.5, 0.5), depth, cb_invViewProj);
-            float3 orthoRight  = GetPosFromUV(float2(1.0, 0.5), depth, cb_invViewProj) - orthoCenter;
-            float3 orthoUp     = GetPosFromUV(float2(0.5, 1.0), depth, cb_invViewProj) - orthoCenter;
-            float aspect       = length(orthoRight) / max(length(orthoUp), FLT_EPSILON);
-            float tanHalfFovY  = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
-
-            samplePos = normalize(cb_camForward.xyz +
-                                  normalize(orthoRight) * ndc.x * aspect * tanHalfFovY +
-                                  normalize(orthoUp) * ndc.y * tanHalfFovY);
-        }
-        else
-        {
-            float3 wolrdPos = GetPosFromUV(input.uv, depth, cb_invViewProj);
-            samplePos       = normalize(wolrdPos - cb_camPos.xyz);
-        }
+        float3 samplePos = cb_orthographicCamera != 0u
+                               ? OrthoSkyDirection(input.uv)
+                               : normalize(GetPosFromUV(input.uv, depth, cb_invViewProj) - cb_camPos.xyz);
         output.color     = float4(Cube.Sample(sampler_Cube, samplePos).xyz, 1.0);
 
         return output;
@@ -60,12 +58,51 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
     // Ambient
     float materialAO = metRough.x;
-    // DepthAt loads the texel on the web: Ssao is r32float there, and filtering that needs an optional WebGPU feature.
-    float occlusion  = (cb_ssao ? DepthAt(Ssao, sampler_Ssao, input.uv) : 1.0) * materialAO;
+    float screenAO = 1.0f;
+    float3 bentNormal = normal;
+    bool hasBentNormal = false;
+
+    if (cb_ssao != 0u)
+    {
+        if ((cb_ssao & 2u) != 0u)
+        {
+            // Packed GTAO is computed from opaque depth/normals; transparent surfaces keep materialAO only.
+            if (pc.passType == 0u)
+            {
+                float4 aoSample = SampleAO(Ssao, sampler_Ssao, input.uv);
+                screenAO = aoSample.a;
+                if ((cb_ssao & 8u) != 0u)
+                {
+                    float3 rawBent = aoSample.rgb * 2.0f - 1.0f;
+                    if (dot(rawBent, rawBent) > 1e-6f)
+                    {
+                        bentNormal = normalize(rawBent);
+                        hasBentNormal = true;
+                    }
+                }
+            }
+        }
+        else
+        {
+            screenAO = SampleAO(Ssao, sampler_Ssao, input.uv).r;
+        }
+    }
+
+    float occlusion = screenAO * materialAO;
+    float3 multiBounceAlbedo = cb_linearColor != 0u ? material.albedo : SrgbToLinear(material.albedo);
+    float3 diffuseOcclusion = (pc.passType == 0u && (cb_ssao & 4u) != 0u)
+                                  ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
+                                  : occlusion.xxx;
+    float3 V = cb_orthographicCamera != 0u
+                   ? normalize(-cb_camForward.xyz)
+                   : normalize(cb_camPos.xyz - wolrdPos);
+    float specOcclusion = (hasBentNormal
+                               ? ComputeBentSpecularOcclusion(reflect(-V, normal), bentNormal, screenAO, material.roughness)
+                               : screenAO) *
+                          materialAO;
     float3 fragColor = 0.0;
 
     // Energy Compensation (Multi-Scattering)
-    float3 V = normalize(cb_camPos.xyz - wolrdPos);
     float NdV = clamp(dot(normal, V), 0.001, 1.0);
     float2 envBRDF = LutIBL.Sample(sampler_LutIBL, float2(NdV, material.roughness)).xy;
     float E_spec = envBRDF.x + envBRDF.y;
@@ -100,22 +137,22 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             if (i == 0)
                 light.color.rgb *= shadowTint;
 
-            fragColor += DirectLight(light, material, wolrdPos, cb_camPos.xyz, normal, occlusion, s, energyCompensation);
+            fragColor += DirectLight(light, material, wolrdPos, V, normal, diffuseOcclusion, s, energyCompensation);
         }
     }
     else
     {
          for (uint i = 0; i < cb_numDirectionalLights; ++i)
-            fragColor += DirectLight(LoadDirectionalLight(i), material, wolrdPos, cb_camPos.xyz, normal, occlusion, 1.0, energyCompensation);
+            fragColor += DirectLight(LoadDirectionalLight(i), material, wolrdPos, V, normal, diffuseOcclusion, 1.0, energyCompensation);
     }
 
     if (cb_forwardPlus == 0u)
     {
         for (uint i = 0; i < cb_numPointLights; ++i)
-            fragColor += ComputePointLight(i, material, wolrdPos, cb_camPos.xyz, normal, occlusion, energyCompensation);
+            fragColor += ComputePointLight(i, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
 
         for (uint j = 0; j < cb_numSpotLights; ++j)
-            fragColor += ComputeSpotLight(j, material, wolrdPos, cb_camPos.xyz, normal, occlusion, energyCompensation);
+            fragColor += ComputeSpotLight(j, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
     }
     else
     {
@@ -126,7 +163,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         if ((forwardPlusTileData.z & 1u) != 0u)
         {
             for (uint i = 0; i < cb_numPointLights; ++i)
-                fragColor += ComputePointLight(i, material, wolrdPos, cb_camPos.xyz, normal, occlusion, energyCompensation);
+                fragColor += ComputePointLight(i, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
         }
         else
         {
@@ -134,16 +171,16 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
                 fragColor += ComputePointLight(ForwardPlusPointLightIndices[forwardPlusListBase + i],
                                                material,
                                                wolrdPos,
-                                               cb_camPos.xyz,
+                                               V,
                                                normal,
-                                               occlusion,
+                                               diffuseOcclusion,
                                                energyCompensation);
         }
 
         if ((forwardPlusTileData.z & 2u) != 0u)
         {
             for (uint j = 0; j < cb_numSpotLights; ++j)
-                fragColor += ComputeSpotLight(j, material, wolrdPos, cb_camPos.xyz, normal, occlusion, energyCompensation);
+                fragColor += ComputeSpotLight(j, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
         }
         else
         {
@@ -151,15 +188,15 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
                 fragColor += ComputeSpotLight(ForwardPlusSpotLightIndices[forwardPlusListBase + j],
                                               material,
                                               wolrdPos,
-                                              cb_camPos.xyz,
+                                              V,
                                               normal,
-                                              occlusion,
+                                              diffuseOcclusion,
                                               energyCompensation);
         }
     }
 
     for (uint k = 0; k < cb_numAreaLights; ++k)
-        fragColor += ComputeAreaLight(k, material, wolrdPos, cb_camPos.xyz, normal, occlusion, energyCompensation);
+        fragColor += ComputeAreaLight(k, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
 
     float4 indirect = ProbeLighting(wolrdPos, normal);
     if (cb_screenProbes != 0 && pc.passType == 0)
@@ -175,7 +212,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     {
         float3 diffuseWeight = max(0.0, 1.0 - (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation) * (1.0 - material.metallic);
         // Screen probe irradiance carries its own short-range AO (ScreenProbeResolve.hlsl), as Lumen's replaces SSAO.
-        const float indirectOcclusion = cb_screenProbes != 0 && pc.passType == 0 ? materialAO : occlusion;
+        const float3 indirectOcclusion = cb_screenProbes != 0 && pc.passType == 0 ? materialAO.xxx : diffuseOcclusion;
         fragColor += indirect.rgb * material.albedo * diffuseWeight * indirectOcclusion * (gi_intensity * indirectWeight / PI);
     }
     // Reflections (ReflectionPass) replace the cubemap specular where they have data: ray-traced and GI-lit, with
@@ -186,14 +223,14 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         float4 reflection = ScreenReflectionsAt(input.uv);
         if (reflection.a > 0.0)
         {
-            fragColor += reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation * occlusion;
+            fragColor += reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation * specOcclusion;
             cubeSpecular = 0.0;
         }
     }
     // Image Based Lighting
     if (cb_IBL)
     {
-        float3 ibl = ImageBasedLighting(material, normal, V, Cube, sampler_Cube, envBRDF, occlusion, 1.0 - indirectWeight, cubeSpecular);
+        float3 ibl = ImageBasedLighting(material, normal, V, Cube, sampler_Cube, envBRDF, diffuseOcclusion, specOcclusion, bentNormal, 1.0 - indirectWeight, cubeSpecular);
         fragColor += ibl * cb_IBL_intensity;
     }
 
@@ -228,7 +265,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     {
         float dist = length(wolrdPos - cb_camPos.xyz);
         float fogAmount = 1.0f - exp(-max(dist - cb_fogStart, 0.0f) * cb_fogDensity);
-        float3 fogColor = Cube.SampleLevel(sampler_Cube, -V, 2.0f).xyz;
+        float3 fogDir = cb_orthographicCamera != 0u ? OrthoSkyDirection(input.uv) : -V;
+        float3 fogColor = Cube.SampleLevel(sampler_Cube, fogDir, 2.0f).xyz;
         output.color.rgb = lerp(output.color.rgb, fogColor, fogAmount);
     }
 

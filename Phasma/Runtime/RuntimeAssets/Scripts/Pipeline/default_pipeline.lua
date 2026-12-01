@@ -59,6 +59,8 @@ exposed {
     gtao_power = 1.5,
     gtao_slices = 3,
     gtao_steps = 3,
+    gtao_multi_bounce = true,
+    gtao_bent_normals = true,
     ssr = false,
 
     -- Post-process (the default profile; post-process zones override it)
@@ -111,7 +113,8 @@ under("shadows", {"shadow_map_size", "num_cascades", "shadow_distance", "shadow_
 under("IBL", {"IBL_intensity"})
 under("global_illumination", {"gi_probe_spacing", "gi_intensity", "gi_hysteresis", "gi_traced_visibility"})
 under("ssao", {"ssao_radius", "ssao_bias", "ssao_intensity", "ssao_power", "ssao_samples"})
-under("gtao", {"gtao_radius", "gtao_falloff", "gtao_intensity", "gtao_power", "gtao_slices", "gtao_steps"})
+under("gtao", {"gtao_radius", "gtao_falloff", "gtao_intensity", "gtao_power", "gtao_slices", "gtao_steps",
+               "gtao_multi_bounce", "gtao_bent_normals"})
 under("taa", {"cas_sharpening"}) -- sharpening runs only after TAA
 under("cas_sharpening", {"cas_sharpness"})
 under("bloom", {"bloom_strength", "bloom_range"})

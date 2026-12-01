@@ -30,13 +30,18 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
 
     // As material pass 2, with the facet from the position's screen derivatives (taken in uniform control flow).
     const float3 facetNormal = cross(ddx(sp.P), ddy(sp.P));
-    PeBendLimbNormalFacet(facetNormal, normalize(cb_camPos.xyz - sp.P), sp);
+    PeBendLimbNormalFacet(facetNormal, pe_view_direction(sp.P), sp);
 
     pe_P = sp.P;
     pe_N = sp.N;
+    pe_shadingN = sp.N;
     pe_pixel = uint2(input.position.xy);
     pe_ssao = 1.0;
+    pe_ssaoDiffuse = float3(1.0, 1.0, 1.0);
+    pe_bentNormal = sp.N;
+    pe_hasBentNormal = false;
     pe_occlusion = 1.0;
+    pe_roughness = 0.5;
 
     const uint offset = pe_constants[input.id].materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;
     const PeSurfaceInputs inputs = pe_material_inputs(pc.shape, pe_materialBytes, offset, sp, sp.nextUv, sp.spriteBlend);

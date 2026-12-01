@@ -104,6 +104,8 @@ namespace pe
         float gtao_power = 1.5f;
         int gtao_slices = 3;
         int gtao_steps = 3;
+        bool gtao_multi_bounce = true;
+        bool gtao_bent_normals = true;
         bool fxaa = false;
         bool taa = true;
         bool cas_sharpening = true;

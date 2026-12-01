@@ -43,6 +43,10 @@ namespace pe
             T(ImGui::SliderFloat(ui::LabelAbove("Power##GTAO"), &pp.gtao_power, 0.25f, 4.0f));
             T(ImGui::SliderInt(ui::LabelAbove("Slices##GTAO"), &pp.gtao_slices, 1, 8));
             T(ImGui::SliderInt(ui::LabelAbove("Steps##GTAO"), &pp.gtao_steps, 1, 8));
+            T(ImGui::Checkbox("Multi-Bounce AO##GTAO", &pp.gtao_multi_bounce));
+            ui::ItemTooltip("Approximate colored inter-reflections using surface albedo (Jimenez et al.).");
+            T(ImGui::Checkbox("Bent Normals##GTAO", &pp.gtao_bent_normals));
+            ui::ItemTooltip("Use unoccluded horizon direction for diffuse IBL and specular occlusion.");
             ImGui::Unindent(16.0f);
         }
 

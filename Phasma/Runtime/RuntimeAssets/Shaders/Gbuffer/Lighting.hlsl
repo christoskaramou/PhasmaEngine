@@ -391,14 +391,25 @@ float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, o
     return shadow;
 }
 
-float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, float3 cameraPos, float3 materialNormal, float occlusion, float shadow, float3 energyCompensation)
+float4 SampleAO(Texture2D tex, SamplerState samp, float2 uv)
+{
+#ifdef PE_WEB_PROFILE
+    uint width, height;
+    tex.GetDimensions(width, height);
+    return tex.Load(int3(clamp(int2(uv * float2(width, height)), int2(0, 0), int2(int(width) - 1, int(height) - 1)), 0));
+#else
+    return tex.SampleLevel(samp, uv, 0);
+#endif
+}
+
+float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float shadow, float3 energyCompensation)
 {
     float roughness = max(material.roughness, 0.04);
 
     // Compute directional light.
     float3 lightDir = RotateVectorByQuat(float3(0, 0, -1), light.rotation); // Ray direction (from light)
     float3 L        = -lightDir;           // To-light vector for PBR
-    float3 V        = normalize(cameraPos - worldPos);
+    // V passed in from LightingPS (projection-aware for perspective and orthographic)
     float3 H        = normalize(V + L);
     float3 N        = materialNormal;
 
@@ -439,7 +450,7 @@ float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, f
     return lighting * light.color.a;
 }
 
-float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, float3 cameraPos, float3 materialNormal, float occlusion, float3 energyCompensation)
+float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
 {
     PointLight light = LoadPointLight(lightIndex);
     float3 lightDirFull = worldPos - light.position.xyz; // position is .xyz
@@ -466,7 +477,7 @@ float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, flo
     float roughness = max(material.roughness, 0.04);
 
     float3 L = lightDir;
-    float3 V = normalize(cameraPos - worldPos);
+    // V passed in from LightingPS (projection-aware for perspective and orthographic)
     float3 H = normalize(V + L);
     float3 N = materialNormal;
 
@@ -508,7 +519,7 @@ float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, flo
     return pointColor * (reflectedLight + diffuseLight);
 }
 
-float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, float3 cameraPos, float3 materialNormal, float occlusion, float3 energyCompensation)
+float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
 {
     SpotLight light = LoadSpotLight(lightIndex);
     float3 lightPos = light.position.xyz; // .xyz
@@ -546,7 +557,7 @@ float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, floa
     spotColor       *= light.color.w; // intensity is .w
 
     float roughness = max(material.roughness, 0.04);
-    float3 V = normalize(cameraPos - worldPos);
+    // V passed in from LightingPS (projection-aware for perspective and orthographic)
     float3 H = normalize(V + L);
     float3 N = materialNormal;
     float NoV = clamp(dot(N, V), 0.001, 1.0);
@@ -583,7 +594,7 @@ float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, floa
     return spotColor * (reflectedLight + diffuseLight);
 }
 
-float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, float3 cameraPos, float3 materialNormal, float occlusion, float3 energyCompensation)
+float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
 {
     AreaLight light = LoadAreaLight(lightIndex);
     float3 lightPos = light.position.xyz;
@@ -616,7 +627,7 @@ float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, floa
         return 0.0;
 
     // 3. Specular Representative Point (Karis)
-    float3 V = normalize(cameraPos - worldPos);
+    // V passed in from LightingPS (projection-aware for perspective and orthographic)
     float3 N = materialNormal;
     float3 R = reflect(-V, N);
 
@@ -755,11 +766,15 @@ float3 ImageBasedLighting(Material material,
                         float3 V,
                         TextureCube cube, SamplerState sampler_cube,
                         float2 envBRDF,
-                        float occlusion, float diffuseWeight = 1.0, float specularWeight = 1.0)
+                        float3 diffuseOcclusion,
+                        float specularOcclusion,
+                        float3 diffuseNormal,
+                        float diffuseWeight = 1.0,
+                        float specularWeight = 1.0)
 {
     return ComputeIBL_Common(
-        normal, V, material.albedo, material.metallic, material.roughness, material.F0, occlusion,
-        cube, sampler_cube, envBRDF, diffuseWeight, specularWeight
+        diffuseNormal, normal, V, material.albedo, material.metallic, material.roughness, material.F0,
+        diffuseOcclusion, specularOcclusion, cube, sampler_cube, envBRDF, diffuseWeight, specularWeight
     );
 }
 

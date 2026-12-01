@@ -9,12 +9,30 @@
 
 static float3 pe_P;      // world position of this lane's sample
 static float3 pe_N;      // interpolated geometric normal (shadow bias, as LightingPS's G-buffer normal)
+static float3 pe_shadingN; // evaluated shading normal (normal-mapped geometry_normal) for traced reflection occlusion
 static uint2 pe_pixel;   // output pixel (GI screen textures)
-static float pe_ssao;    // SSAO, 1 when off
+static float pe_ssao;        // SSAO, 1 when off
+static float3 pe_ssaoDiffuse; // screen AO (possibly colored via multi-bounce), 1 when off
+static float3 pe_bentNormal;  // world-space bent normal, falls back to surface normal
+static bool pe_hasBentNormal;
+static float pe_roughness;
 static float pe_occlusion; // material AO, outside the graph
+
+float3 pe_view_direction(float3 P)
+{
+    return cb_orthographicCamera != 0u
+               ? normalize(-cb_camForward.xyz)
+               : normalize(cb_camPos.xyz - P);
+}
 
 float3 pe_view_position()
 {
+    if (cb_orthographicCamera != 0u)
+    {
+        const float3 V = normalize(-cb_camForward.xyz);
+        return pe_P + V * max(length(pe_P), 1.0);
+    }
+
     return cb_camPos.xyz;
 }
 
@@ -124,12 +142,20 @@ float3 pe_env_irradiance(float3 N)
 #endif
 
     const float indirectWeight = gi_intensity > 0.0 ? indirect.a : 0.0;
-    float3 result = indirect.rgb * (gi_intensity * indirectWeight / PI) * (cb_screenProbes != 0 ? 1.0 : pe_ssao);
+    const float3 probeAO = cb_screenProbes != 0 ? float3(1.0, 1.0, 1.0) : pe_ssaoDiffuse;
+    float3 result = indirect.rgb * (gi_intensity * indirectWeight / PI) * probeAO;
 
     if (cb_IBL != 0)
     {
-        const float3 ibl = pe_envIrradiance.SampleLevel(pe_envSampler, PeIrradianceUv(N), 0).rgb;
-        result += ibl * cb_IBL_intensity * (1.0 - indirectWeight) * pe_ssao;
+        float3 iblNormal = N;
+        if (pe_hasBentNormal && dot(N, pe_shadingN) > 0.0)
+        {
+            const float3 bent = N + (pe_bentNormal - pe_shadingN);
+            if (dot(bent, bent) > 1e-6)
+                iblNormal = normalize(bent);
+        }
+        const float3 ibl = pe_envIrradiance.SampleLevel(pe_envSampler, PeIrradianceUv(iblNormal), 0).rgb;
+        result += ibl * cb_IBL_intensity * (1.0 - indirectWeight) * pe_ssaoDiffuse;
     }
 
     return result * pe_occlusion;
@@ -149,7 +175,11 @@ bool pe_traced_reflection(out float3 radiance)
         const float4 reflection = gi_reflections.Load(int3(texel, 0));
         if (reflection.a > 0.0)
         {
-            radiance = reflection.rgb * pe_ssao * pe_occlusion;
+            const float3 V = pe_view_direction(pe_P);
+            const float specAO = pe_hasBentNormal
+                                     ? ComputeBentSpecularOcclusion(reflect(-V, pe_shadingN), pe_bentNormal, pe_ssao, pe_roughness)
+                                     : pe_ssao;
+            radiance = reflection.rgb * specAO * pe_occlusion;
             return true;
         }
     }
@@ -169,8 +199,11 @@ float3 pe_env_lookup(float3 dir, float lod)
     if (cb_IBL == 0)
         return float3(0.0, 0.0, 0.0);
 
+    const float specAO = pe_hasBentNormal
+                             ? ComputeBentSpecularOcclusion(dir, pe_bentNormal, pe_ssao, pe_roughness)
+                             : pe_ssao;
     return pe_envRadiance.SampleLevel(pe_envSampler, PeLatLongUv(dir), lod).rgb *
-           cb_IBL_intensity * pe_ssao * pe_occlusion;
+           cb_IBL_intensity * specAO * pe_occlusion;
 }
 
 #endif

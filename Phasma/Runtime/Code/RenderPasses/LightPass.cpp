@@ -532,6 +532,30 @@ namespace pe
 
             return nullptr;
         }
+
+        uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT)
+        {
+#if defined(PE_ANDROID)
+            (void)pp;
+            (void)aoRT;
+            return 0u;
+#else
+            if (!aoRT)
+                return 0u;
+
+            if (pp.gtao)
+            {
+                uint32_t flags = 1u | 2u;
+                if (pp.gtao_multi_bounce)
+                    flags |= 4u;
+                if (pp.gtao_bent_normals)
+                    flags |= 8u;
+                return flags;
+            }
+
+            return pp.ssao ? 1u : 0u;
+#endif
+        }
     } // namespace
 
     void LightOpaquePass::Init()
@@ -715,11 +739,7 @@ namespace pe
         m_ubo.invViewProj = camera->GetInvViewProjection();
         m_ubo.camPos = vec4(camera->GetPosition(), 1.0f);
         m_ubo.camForward = vec4(camera->GetFront(), 0.0f);
-#if defined(PE_ANDROID)
-        m_ubo.ssao = 0u; // SSAO stays disabled on Android until the native pass is validated there.
-#else
-        m_ubo.ssao = (pp.gtao || pp.ssao) && m_ssaoRT ? 1u : 0u;
-#endif
+        m_ubo.ssao = EncodeAmbientOcclusionFlags(pp, m_ssaoRT);
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
         // Volume blend: scale IBL by the per-effect factor (0 -> no IBL contribution) so it fades.
@@ -1023,11 +1043,7 @@ namespace pe
         m_ubo.invViewProj = camera->GetInvViewProjection();
         m_ubo.camPos = vec4(camera->GetPosition(), 1.0f);
         m_ubo.camForward = vec4(camera->GetFront(), 0.0f);
-#if defined(PE_ANDROID)
-        m_ubo.ssao = 0u; // SSAO stays disabled on Android until the native pass is validated there.
-#else
-        m_ubo.ssao = (pp.gtao || pp.ssao) && m_ssaoRT ? 1u : 0u;
-#endif
+        m_ubo.ssao = EncodeAmbientOcclusionFlags(pp, m_ssaoRT);
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
         // Volume blend: scale IBL by the per-effect factor (0 -> no IBL contribution) so it fades.
@@ -1231,6 +1247,7 @@ namespace pe
         Image *ao = ActiveAmbientOcclusionTarget(renderer, ActivePostProcessProfile());
         Descriptor *set = info.GetDescriptors(frame)[0];
 
+        BindMaterialImage(set, 2, m_albedoRT);
         BindMaterialImage(set, 3, renderer.GetRenderTarget("srm"));
         BindMaterialBuffer(set, 4, scene->GetLightUniform(frame));
         BindMaterialImage(set, 5, ao ? ao : m_albedoRT);
@@ -1361,7 +1378,11 @@ namespace pe
         builder.ReadCompute(m_visibility);
         builder.ReadCompute(RequireActiveSceneRendererHost().GetRenderTarget("srm"));
 
-        if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+        const auto &pp = ActivePostProcessProfile();
+        if (m_albedoRT && pp.gtao && pp.gtao_multi_bounce)
+            builder.ReadCompute(m_albedoRT);
+
+        if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), pp))
             builder.ReadCompute(ao);
 
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();

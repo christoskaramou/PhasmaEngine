@@ -12,6 +12,8 @@ namespace pe
         {"shadows", &SceneSettings::shadows},
         {"ssao", &SceneSettings::ssao},
         {"gtao", &SceneSettings::gtao},
+        {"gtao_multi_bounce", &SceneSettings::gtao_multi_bounce},
+        {"gtao_bent_normals", &SceneSettings::gtao_bent_normals},
         {"forward_plus", &SceneSettings::forward_plus},
         {"fxaa", &SceneSettings::fxaa},
         {"taa", &SceneSettings::taa},

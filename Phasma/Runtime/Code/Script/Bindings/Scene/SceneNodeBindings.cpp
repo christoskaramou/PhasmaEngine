@@ -221,6 +221,8 @@ namespace pe
                     if (key == "color_grading_mask") { p.color_grading_mask = value.is<std::string>() ? value.as<std::string>() : std::string{}; s->MarkDirty(); return; }
                     static const std::unordered_map<std::string_view, bool PostProcessProfile::*> B = {
                         {"ssao", &PostProcessProfile::ssao}, {"gtao", &PostProcessProfile::gtao},
+                        {"gtao_multi_bounce", &PostProcessProfile::gtao_multi_bounce},
+                        {"gtao_bent_normals", &PostProcessProfile::gtao_bent_normals},
                         {"fxaa", &PostProcessProfile::fxaa},
                         {"taa", &PostProcessProfile::taa}, {"cas_sharpening", &PostProcessProfile::cas_sharpening},
                         {"ssr", &PostProcessProfile::ssr}, {"tonemapping", &PostProcessProfile::tonemapping},

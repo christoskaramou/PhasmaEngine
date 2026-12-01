@@ -185,6 +185,8 @@ namespace pe
             v.AddMember("gtao_power", p.gtao_power, alloc);
             v.AddMember("gtao_slices", p.gtao_slices, alloc);
             v.AddMember("gtao_steps", p.gtao_steps, alloc);
+            v.AddMember("gtao_multi_bounce", p.gtao_multi_bounce, alloc);
+            v.AddMember("gtao_bent_normals", p.gtao_bent_normals, alloc);
             v.AddMember("fxaa", p.fxaa, alloc);
             v.AddMember("taa", p.taa, alloc);
             v.AddMember("cas_sharpening", p.cas_sharpening, alloc);
@@ -238,6 +240,8 @@ namespace pe
             F("gtao_power", p.gtao_power);
             I("gtao_slices", p.gtao_slices);
             I("gtao_steps", p.gtao_steps);
+            B("gtao_multi_bounce", p.gtao_multi_bounce);
+            B("gtao_bent_normals", p.gtao_bent_normals);
             B("fxaa", p.fxaa);
             B("taa", p.taa);
             B("cas_sharpening", p.cas_sharpening);

@@ -801,20 +801,38 @@ namespace pe
         // while on->off stays on through the blend and only cuts off once fully blended (at the end).
         // Exception: when both profiles have AO enabled (SSAO <-> GTAO handoff), switch algorithm at
         // the midpoint (t >= 0.5) so contact shading stays continuous instead of dropping out.
-        const bool dstAO = dst.ssao || dst.gtao;
-        const bool srcAO = src.ssao || src.gtao;
+        const bool dstHadGtao = dst.gtao;
+        const bool srcHasGtao = src.gtao;
+        const bool dstAO = dst.ssao || dstHadGtao;
+        const bool srcAO = src.ssao || srcHasGtao;
         if (dstAO && srcAO)
         {
             if (t >= 0.5f)
             {
                 dst.ssao = src.ssao;
-                dst.gtao = src.gtao;
+                dst.gtao = srcHasGtao;
             }
         }
         else
         {
             dst.ssao = dst.ssao || src.ssao;
-            dst.gtao = dst.gtao || src.gtao;
+            dst.gtao = dstHadGtao || srcHasGtao;
+        }
+        // GTAO sub-options follow the GTAO-enabled side so a default GTAO-off volume cannot turn them on mid-fade;
+        // when both profiles enable GTAO, switch sub-options at the midpoint (t >= 0.5) like the AO algorithm handoff.
+        if (dstHadGtao && !srcHasGtao)
+        {
+            // Keep dst's GTAO sub-options while GTAO fades out.
+        }
+        else if (srcHasGtao && !dstHadGtao)
+        {
+            dst.gtao_multi_bounce = src.gtao_multi_bounce;
+            dst.gtao_bent_normals = src.gtao_bent_normals;
+        }
+        else if (t >= 0.5f)
+        {
+            dst.gtao_multi_bounce = src.gtao_multi_bounce;
+            dst.gtao_bent_normals = src.gtao_bent_normals;
         }
         static constexpr bool PostProcessProfile::*kB[] = {
             &PostProcessProfile::fxaa,
