@@ -150,6 +150,43 @@ namespace pe
                             .stage = PE_SHADER_STAGE_COMPUTE,
                             .defines = std::vector<Define>{}});
         m_cullPassInfo->Update();
+
+        if (!SceneUsesWebProfile())
+        {
+            if (!m_clusterTraversePassInfo)
+                m_clusterTraversePassInfo = std::make_shared<PassInfo>();
+            m_clusterTraversePassInfo->name = "shadow_cluster_bvh_traverse_pipeline";
+            m_clusterTraversePassInfo->pCompShader =
+                Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ClusterBvhTraverseCS.hlsl",
+                                .entryPoint = "mainCS",
+                                .stage = PE_SHADER_STAGE_COMPUTE,
+                                .defines = std::vector<Define>{}});
+            m_clusterTraversePassInfo->Update();
+
+            if (!m_clusterEmitPassInfo)
+                m_clusterEmitPassInfo = std::make_shared<PassInfo>();
+            m_clusterEmitPassInfo->name = "shadow_cluster_emit_pipeline";
+            m_clusterEmitPassInfo->pCompShader =
+                Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ClusterEmitCS.hlsl",
+                                .entryPoint = "mainCS",
+                                .stage = PE_SHADER_STAGE_COMPUTE,
+                                .defines = std::vector<Define>{Define{"SHADOW", "1"}}});
+            m_clusterEmitPassInfo->Update();
+        }
+        else
+        {
+            if (m_clusterTraversePassInfo)
+            {
+                Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
+                m_clusterTraversePassInfo.reset();
+            }
+            if (m_clusterEmitPassInfo)
+            {
+                Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
+                m_clusterEmitPassInfo.reset();
+            }
+        }
+
         if (m_maskEnabled)
             UpdateFallbackPassInfo();
 
@@ -636,7 +673,12 @@ namespace pe
                 if (shadowCull)
                 {
                     const vec4 *planes = gSettings.frustum_culling ? m_cascadePlanes[i].data() : keepAll.data();
-                    m_scene->DispatchShadowCull(cmd, m_cullPassInfo.get(), planes, m_maskEnabled);
+                    m_scene->DispatchShadowCull(cmd,
+                                                m_cullPassInfo.get(),
+                                                planes,
+                                                m_maskEnabled,
+                                                GetCascadeTexelSizeWorld(i),
+                                                {m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()});
                 }
 
                 pushConstants.vp = m_cascades[i];
@@ -665,7 +707,7 @@ namespace pe
                     if (web)
                         m_scene->DrawWebShadowCasters(cmd, false);
                     else if (regularCount > 0)
-                        cmd->DrawIndexedIndirectCount(regularIndirect, 0, counters, 0, regularCount);
+                        cmd->DrawIndexedIndirectCount(regularIndirect, 0, counters, 0, m_scene->GetIndirectCapacity());
 
                     if (webVoxels || (hasVoxels && voxelCount > 0))
                     {
@@ -723,12 +765,11 @@ namespace pe
                     cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
                     const vec3 eye = GetActiveScene()->GetActiveCamera()->GetPosition();
                     hinges->ForEachVisible(m_cascadePlanes[i], eye, [&](uint32_t first, uint32_t count, uint32_t)
-                    {
+                                           {
                         hingeConstants.base = first;
                         cmd->SetConstants(hingeConstants);
                         cmd->PushConstants();
-                        cmd->Draw(HingeField::kNearVertices, count, 0, 0);
-                    });
+                        cmd->Draw(HingeField::kNearVertices, count, 0, 0); });
                     cmd->BindPipeline(passInfo);
                     cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
                 }
@@ -765,7 +806,7 @@ namespace pe
             m_uniforms.size() == RHII.GetSwapchainImageCount())
             return;
         Scene *scene = m_scene;
-        Destroy();
+        DestroyResources();
         Init();
         CreateUniforms(nullptr);
         m_scene = scene;
@@ -812,7 +853,7 @@ namespace pe
         return true;
     }
 
-    void ShadowPass::Destroy()
+    void ShadowPass::DestroyResources()
     {
         m_masks.Clear();
         CommandBuffer::ClearFramebufferCache();
@@ -836,5 +877,20 @@ namespace pe
         m_cascadePlanes.clear();
         m_attachments.clear();
         m_scene = nullptr;
+    }
+
+    void ShadowPass::Destroy()
+    {
+        DestroyResources();
+        if (m_clusterTraversePassInfo)
+        {
+            Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
+            m_clusterTraversePassInfo.reset();
+        }
+        if (m_clusterEmitPassInfo)
+        {
+            Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
+            m_clusterEmitPassInfo.reset();
+        }
     }
 } // namespace pe

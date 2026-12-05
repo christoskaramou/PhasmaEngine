@@ -10,6 +10,7 @@ namespace pe
 {
     static const std::unordered_map<std::string_view, bool SceneSettings::*> s_boolSettings = {
         {"shadows", &SceneSettings::shadows},
+        {"virtual_shadow_maps", &SceneSettings::virtual_shadow_maps},
         {"ssao", &SceneSettings::ssao},
         {"gtao", &SceneSettings::gtao},
         {"gtao_multi_bounce", &SceneSettings::gtao_multi_bounce},
@@ -40,6 +41,7 @@ namespace pe
         {"openpbr", &SceneSettings::openpbr},
         {"openpbr_debug", &SceneSettings::openpbr_debug},
         {"cluster_geometry", &SceneSettings::cluster_geometry},
+        {"cluster_streaming", &SceneSettings::cluster_streaming},
         {"randomize_lights", &SceneSettings::randomize_lights},
         {"physical_point_falloff", &SceneSettings::physical_point_falloff},
         {"use_Disney_PBR", &SceneSettings::use_Disney_PBR},
@@ -120,12 +122,14 @@ namespace pe
         {"gtao_slices", &SceneSettings::gtao_slices},
         {"gtao_steps", &SceneSettings::gtao_steps},
         {"shadow_debug_mode", &SceneSettings::shadow_debug_mode},
+        {"cluster_debug_mode", &SceneSettings::cluster_debug_mode},
     };
 
     static const std::unordered_map<std::string_view, uint32_t SceneSettings::*> s_uint32Settings = {
         {"shadow_map_size", &SceneSettings::shadow_map_size},
         {"num_cascades", &SceneSettings::num_cascades},
         {"lod_count", &SceneSettings::lod_count},
+        {"cluster_page_pool_mb", &SceneSettings::cluster_page_pool_mb},
         {"physics_rate", &SceneSettings::physics_rate},
     };
 
@@ -359,7 +363,15 @@ namespace pe
                         }
                         auto iIt = s_intSettings.find(std::string_view(name));
                         if (iIt != s_intSettings.end())
-                            gs.*(iIt->second) = static_cast<int>(value.as<double>());
+                        {
+                            int intVal = static_cast<int>(value.as<double>());
+                            if (name == "cluster_debug_mode")
+                                intVal = std::clamp(intVal, 0, 5);
+                            else if (name == "shadow_debug_mode")
+                                intVal = std::clamp(intVal, 0, 3);
+
+                            gs.*(iIt->second) = intVal;
+                        }
                     }
                 });
 

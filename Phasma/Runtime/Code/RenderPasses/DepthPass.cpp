@@ -85,11 +85,87 @@ namespace pe
                           write ? PE_COLOR_COMPONENT_RGBA : static_cast<PeColorComponentFlags>(0));
     }
 
+    void UpdateClusterSwPassInfos(bool enableSwRaster,
+                                  std::shared_ptr<PassInfo> &swRasterPassInfo,
+                                  std::shared_ptr<PassInfo> &swResolvePassInfo,
+                                  const std::string &namePrefix)
+    {
+        if (!enableSwRaster)
+        {
+            if (swRasterPassInfo)
+            {
+                CommandBuffer::RetirePipelines(*swRasterPassInfo);
+                swRasterPassInfo->DestroyShaders();
+                swRasterPassInfo.reset();
+            }
+
+            if (swResolvePassInfo)
+            {
+                CommandBuffer::RetirePipelines(*swResolvePassInfo);
+                swResolvePassInfo->DestroyShaders();
+                swResolvePassInfo.reset();
+            }
+
+            return;
+        }
+
+        if (!swRasterPassInfo)
+            swRasterPassInfo = std::make_shared<PassInfo>();
+
+        const std::string swRasterPath = Path::RuntimeAssets + "Shaders/Compute/ClusterSwRasterCS.hlsl";
+        swRasterPassInfo->name = namePrefix + "_ClusterSwRaster_pipeline";
+        swRasterPassInfo->pCompShader = Shader::Create({.sourcePath = swRasterPath,
+                                                        .entryPoint = "mainCS",
+                                                        .stage = PE_SHADER_STAGE_COMPUTE,
+                                                        .defines = std::vector<Define>{}});
+        swRasterPassInfo->Update();
+
+        if (!swResolvePassInfo)
+            swResolvePassInfo = std::make_shared<PassInfo>();
+
+        const std::string swResolvePath = Path::RuntimeAssets + "Shaders/Depth/ClusterSwResolve.hlsl";
+        swResolvePassInfo->name = namePrefix + "_ClusterSwResolve_pipeline";
+        swResolvePassInfo->pVertShader = Shader::Create({.sourcePath = swResolvePath,
+                                                         .entryPoint = "mainVS",
+                                                         .stage = PE_SHADER_STAGE_VERTEX,
+                                                         .defines = std::vector<Define>{}});
+        swResolvePassInfo->pFragShader = Shader::Create({.sourcePath = swResolvePath,
+                                                         .entryPoint = "mainPS",
+                                                         .stage = PE_SHADER_STAGE_FRAGMENT,
+                                                         .defines = std::vector<Define>{}});
+        swResolvePassInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
+        swResolvePassInfo->cullMode = PE_CULL_MODE_NONE;
+        swResolvePassInfo->colorFormats = {PE_FORMAT_R32G32B32A32_UINT};
+        swResolvePassInfo->colorBlendAttachments = {VisibilityBlendState(true)};
+        swResolvePassInfo->depthFormat = RHII.GetDepthFormat();
+        swResolvePassInfo->depthTestEnable = true;
+        swResolvePassInfo->depthWriteEnable = true;
+        swResolvePassInfo->depthCompareOp = PE_COMPARE_OP_GREATER;
+        swResolvePassInfo->Update();
+    }
+
+    void DestroyClusterSwPassInfos(std::shared_ptr<PassInfo> &swRasterPassInfo,
+                                   std::shared_ptr<PassInfo> &swResolvePassInfo)
+    {
+        if (swRasterPassInfo)
+        {
+            Shader::Destroy(swRasterPassInfo->pCompShader);
+            swRasterPassInfo.reset();
+        }
+
+        if (swResolvePassInfo)
+        {
+            Shader::Destroy(swResolvePassInfo->pVertShader);
+            Shader::Destroy(swResolvePassInfo->pFragShader);
+            swResolvePassInfo.reset();
+        }
+    }
+
     void DepthPass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
         m_depthStencil = rs->GetDepthStencilTarget("depthStencil");
-        m_visibility = SceneUsesOpenPBR() ? rs->GetRenderTarget("visibility") : nullptr;
+        m_visibility = SceneUsesVisibilityBuffer() ? rs->GetRenderTarget("visibility") : nullptr;
 
         m_attachments.clear();
         if (m_visibility)
@@ -114,10 +190,15 @@ namespace pe
     void DepthPass::UpdatePassInfo()
     {
         const bool visibility = m_visibility != nullptr;
-        auto configureDepthPass = [visibility](PassInfo &passInfo, const std::string &name, PeCullMode cullMode)
+        m_openpbrActive = SceneUsesOpenPBR();
+        const bool openpbrActive = m_openpbrActive;
+        auto configureDepthPass = [visibility, openpbrActive](PassInfo &passInfo, const std::string &name, PeCullMode cullMode)
         {
-            const std::vector<Define> defines = visibility ? std::vector<Define>{Define{"VISIBILITY", "1"}}
-                                                           : std::vector<Define>{};
+            std::vector<Define> defines;
+            if (visibility)
+                defines.push_back(Define{"VISIBILITY", "1"});
+            if (visibility && openpbrActive)
+                defines.push_back(Define{"OPENPBR_ACTIVE", "1"});
             const std::string fragmentSource = visibility ? "Shaders/Depth/VisibilityPS.hlsl" : "Shaders/Depth/DepthPS.hlsl";
 
             passInfo.name = name;
@@ -148,6 +229,10 @@ namespace pe
         if (!m_passInfoDS)
             m_passInfoDS = std::make_shared<PassInfo>();
         configureDepthPass(*m_passInfoDS, "DepthPrePass_DS_pipeline", PE_CULL_MODE_NONE);
+
+        const bool enableSwRaster = m_visibility && RHII.GetCaps().atomicInt64 && !SceneUsesWebProfile();
+        UpdateClusterSwPassInfos(enableSwRaster, m_swRasterPassInfo, m_swResolvePassInfo, "DepthPass");
+
         m_masks.Rebuild();
     }
 
@@ -239,7 +324,11 @@ namespace pe
             const PushConstants_DepthPass pushConstants = MakeDepthPassConstants(*m_scene, *m_depthStencil);
 
             uint32_t frame = RHII.GetFrameIndex();
-            const uint32_t mesh = m_scene->GetIndirectCapacity();
+            const bool clusterVis = SceneUsesClusterVisBuffer();
+            const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
+            const uint32_t clusterCap = m_scene->GetIndirectCapacity();
+            const uint32_t meshMaxDraws = m_scene->GetMeshIndirectCapacity();
+            const uint32_t opaqueMaxDraws = clusterVis ? meshMaxDraws : clusterCap;
 
             // Two-phase Hi-Z: when occlusion culling is on, the depth prepass draws only set A
             // (objects visible last frame, produced by CullPhase1@180); set B (newly disoccluded)
@@ -252,6 +341,8 @@ namespace pe
             Buffer *alphaCutSS = occlusion ? m_scene->GetOccAlphaCutSSA(frame) : m_scene->GetIndirectAlphaCutSS(frame);
             Buffer *opaqueDS = occlusion ? m_scene->GetOccOpaqueDSA(frame) : m_scene->GetIndirectOpaqueDS(frame);
             Buffer *alphaCutDS = occlusion ? m_scene->GetOccAlphaCutDSA(frame) : m_scene->GetIndirectAlphaCutDS(frame);
+            Buffer *hwClusterSS = occlusion ? m_scene->GetOccClusterHwSSA(frame) : m_scene->GetIndirectClusterHwSS(frame);
+            Buffer *hwClusterDS = occlusion ? m_scene->GetOccClusterHwDSA(frame) : m_scene->GetIndirectClusterHwDS(frame);
 
             m_masks.Prepare(cmd, *m_scene);
 
@@ -264,15 +355,32 @@ namespace pe
             m_scene->BindDrawIdBuffer(cmd);
             cmd->SetConstants(pushConstants);
             cmd->PushConstants();
-            m_scene->DrawBucket(cmd, opaqueSS, counters, 0, mesh);
-            m_scene->DrawBucket(cmd, alphaCutSS, counters, 1, mesh);
+            m_scene->DrawBucket(cmd, opaqueSS, counters, 0, opaqueMaxDraws);
+            m_scene->DrawBucket(cmd, alphaCutSS, counters, 1, meshMaxDraws);
+            if (drawClusterHw)
+                m_scene->DrawBucket(cmd, hwClusterSS, counters, 10, clusterCap);
 
             cmd->BindPipeline(*m_passInfoDS);
-            m_scene->DrawBucket(cmd, opaqueDS, counters, 5, mesh);
-            m_scene->DrawBucket(cmd, alphaCutDS, counters, 6, mesh);
-            m_masks.Draw(cmd, *m_scene, alphaCutSS, counters, 1, mesh, false);
-            m_masks.Draw(cmd, *m_scene, alphaCutDS, counters, 6, mesh, true);
+            m_scene->DrawBucket(cmd, opaqueDS, counters, 5, opaqueMaxDraws);
+            m_scene->DrawBucket(cmd, alphaCutDS, counters, 6, meshMaxDraws);
+            if (drawClusterHw)
+                m_scene->DrawBucket(cmd, hwClusterDS, counters, 11, clusterCap);
+            m_masks.Draw(cmd, *m_scene, alphaCutSS, counters, 1, meshMaxDraws, false);
+            m_masks.Draw(cmd, *m_scene, alphaCutDS, counters, 6, meshMaxDraws, true);
             cmd->EndPass();
+
+            if (m_visibility && m_scene->IsClusterSwRasterActive())
+            {
+                Buffer *swQueue = occlusion ? m_scene->GetClusterSwQueueA(frame) : m_scene->GetClusterSwQueue(frame);
+                m_scene->DispatchClusterSwRaster(cmd,
+                                                 m_swRasterPassInfo.get(),
+                                                 m_swResolvePassInfo.get(),
+                                                 m_depthStencil,
+                                                 m_visibility,
+                                                 swQueue,
+                                                 true,
+                                                 0u);
+            }
         }
 
         m_scene = nullptr;
@@ -285,7 +393,7 @@ namespace pe
         // Depth-only passes need an explicit rebuild when visibility changes the shaders and color formats.
         const std::vector<::PeFormat> wanted = m_visibility ? std::vector<::PeFormat>{PE_FORMAT_R32G32B32A32_UINT}
                                                             : std::vector<::PeFormat>{};
-        if (m_passInfo && m_passInfo->colorFormats != wanted)
+        if (m_passInfo && (m_passInfo->colorFormats != wanted || m_openpbrActive != SceneUsesOpenPBR()))
         {
             for (PassInfo *pi : GetPassInfos())
             {
@@ -308,6 +416,9 @@ namespace pe
     {
         m_masks.Clear();
         m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
+
+        DestroyClusterSwPassInfos(m_swRasterPassInfo, m_swResolvePassInfo);
+
         if (!m_passInfoDS)
             return;
 

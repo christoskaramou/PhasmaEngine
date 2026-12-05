@@ -75,7 +75,11 @@ namespace pe
         Sampler *m_shadowFallbackSampler = nullptr;
         std::vector<ImageView *> m_shadowFallbackViews;
         bool m_boundShadowsAvailable = false;
+        bool m_boundVsmAvailable = false;
+        Image *m_boundVsmAtlas = nullptr;
         bool m_boundForwardPlusEnabled = true;
+        std::vector<Buffer *> m_vsmFallbackUniforms;
+        Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
@@ -112,7 +116,11 @@ namespace pe
         Sampler *m_shadowFallbackSampler = nullptr;
         std::vector<ImageView *> m_shadowFallbackViews;
         bool m_boundShadowsAvailable = false;
+        bool m_boundVsmAvailable = false;
+        Image *m_boundVsmAtlas = nullptr;
         bool m_boundForwardPlusEnabled = true;
+        std::vector<Buffer *> m_vsmFallbackUniforms;
+        Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
@@ -159,6 +167,8 @@ namespace pe
         Image *m_shadowFallbackTexture = nullptr;
         Sampler *m_shadowFallbackSampler = nullptr;
         std::vector<ImageView *> m_shadowFallbackViews;
+        std::vector<Buffer *> m_vsmFallbackUniforms;
+        Buffer *m_vsmFallbackPageTable = nullptr;
     };
 
     // OpenPBR forward pass (Phase 6): MaterialX alpha-blend and transmission meshes, shaded by their generated code

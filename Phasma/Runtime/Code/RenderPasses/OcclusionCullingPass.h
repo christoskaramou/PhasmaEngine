@@ -33,7 +33,19 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
-        std::vector<PassInfo *> GetPassInfos() noexcept override { return {m_passInfo.get()}; }
+        std::vector<PassInfo *> GetPassInfos() noexcept override
+        {
+            std::vector<PassInfo *> passInfos{m_passInfo.get()};
+            if (m_clusterTraversePassInfo)
+                passInfos.push_back(m_clusterTraversePassInfo.get());
+            if (m_clusterEmitPassInfo)
+                passInfos.push_back(m_clusterEmitPassInfo.get());
+
+            if (m_instanceBvhPassInfo)
+                passInfos.push_back(m_instanceBvhPassInfo.get());
+
+            return passInfos;
+        }
 
         void SetScene(Scene *scene) { m_scene = scene; }
 
@@ -42,6 +54,12 @@ namespace pe
 
         Scene *m_scene = nullptr;
         Image *m_pyramid = nullptr;
+        Image *m_prevHiZ = nullptr;
         std::vector<Buffer *> m_occlusionUniforms; // per-frame OcclusionUBO
+        std::vector<Buffer *> m_prevOcclusionUniforms;
+        std::unique_ptr<PassInfo> m_clusterTraversePassInfo;
+        std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
+        std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
+        bool m_prevHiZValid = false;
     };
 } // namespace pe

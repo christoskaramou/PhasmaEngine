@@ -64,17 +64,24 @@ namespace pe
 
         m_projJitter = vec2(0.f, 0.f);
         m_prevProjJitter = vec2(0.f, 0.f);
+        m_committedProjJitter = vec2(0.f, 0.f);
 
         m_view = mat4(1.0f);
         m_previousView = mat4(1.0f);
+        m_committedView = mat4(1.0f);
         m_projection = mat4(1.0f);
         m_previousProjection = mat4(1.0f);
+        m_committedProjection = mat4(1.0f);
         m_projectionNoJitter = mat4(1.0f);
         m_viewProjection = mat4(1.0f);
         m_previousViewProjection = mat4(1.0f);
+        m_committedViewProjection = mat4(1.0f);
         m_invView = mat4(1.0f);
         m_invProjection = mat4(1.0f);
         m_invViewProjection = mat4(1.0f);
+        m_front = m_orientation * WorldFront();
+        m_right = m_orientation * WorldRight();
+        m_up = m_orientation * WorldUp();
     }
 
     void Camera::Destroy()
@@ -102,7 +109,7 @@ namespace pe
 
         m_invViewProjection = m_invView * m_invProjection;
         if (rollPrevious)
-            m_previousViewProjection = m_viewProjection;
+            m_previousViewProjection = m_committedViewProjection;
         m_viewProjection = m_projection * m_view;
 
         // On first update (or if reset), sync previous with current to avoid jump artifacts
@@ -113,27 +120,19 @@ namespace pe
             m_previousProjection = m_projection;
         }
 
+        m_committedView = m_view;
+        m_committedProjection = m_projection;
+        m_committedViewProjection = m_viewProjection;
+        m_committedProjJitter = m_projJitter;
+
         ExtractFrustum();
         m_dirty = false;
+        m_derivedDirty = false;
     }
 
-    float Camera::GetAspect()
+    void Camera::ComputeProjectionNoJitter() const
     {
-        if (s_cameraRuntimeCallbacks.getAspect)
-            return s_cameraRuntimeCallbacks.getAspect();
-
-        return 16.0f / 9.0f;
-    }
-
-    void Camera::UpdateProjection(bool rollPrevious)
-    {
-        if (rollPrevious)
-        {
-            m_prevProjJitter = m_projJitter;
-            m_previousProjection = m_projection;
-        }
-
-        float const aspect = GetAspect();
+        const float aspect = GetAspect();
 
         if (m_projectionMode == CameraProjectionMode::Orthographic)
         {
@@ -149,7 +148,7 @@ namespace pe
             // be skipped against a live ortho() call (the prior #if was dead/misleading).
             if (Settings::Get<SceneSettings>().reverse_depth)
                 std::swap(nearPlane, farPlane);
-            m_projection = ortho(-halfWidth, halfWidth, -halfHeight, halfHeight, nearPlane, farPlane);
+            m_projectionNoJitter = ortho(-halfWidth, halfWidth, -halfHeight, halfHeight, nearPlane, farPlane);
         }
         else
         {
@@ -163,23 +162,71 @@ namespace pe
             // [    0      1/tan     0    0 ]
             // [    0        0       0    n ]
             // [    0        0      -1    0 ]
-            float const tanHalfFovy = tan(Fovy() / 2.0f);
+            const float tanHalfFovy = tan(Fovy() / 2.0f);
 
-            m_projection = mat4(0.0f);
-            m_projection[0][0] = 1.0f / (aspect * tanHalfFovy);
-            m_projection[1][1] = 1.0f / tanHalfFovy;
-            m_projection[2][2] = 0.0f;
-            m_projection[2][3] = 1.0f;
-            m_projection[3][2] = m_nearPlane;
+            m_projectionNoJitter = mat4(0.0f);
+            m_projectionNoJitter[0][0] = 1.0f / (aspect * tanHalfFovy);
+            m_projectionNoJitter[1][1] = 1.0f / tanHalfFovy;
+            m_projectionNoJitter[2][2] = 0.0f;
+            m_projectionNoJitter[2][3] = 1.0f;
+            m_projectionNoJitter[3][2] = m_nearPlane;
         }
+    }
 
-        m_projectionNoJitter = m_projection; // Save the clean projection matrix
+    void Camera::EnsureDerivedCurrent() const
+    {
+        if (!m_derivedDirty)
+            return;
 
-        if (m_projectionMode == CameraProjectionMode::Orthographic)
+        m_front = m_orientation * WorldFront();
+        m_right = m_orientation * WorldRight();
+        m_up = m_orientation * WorldUp();
+
+        m_view = lookAt(m_position, m_position + m_front, m_up);
+        m_invView = inverse(m_view);
+
+        ComputeProjectionNoJitter();
+        if (m_projectionMode != CameraProjectionMode::Orthographic &&
+            ActivePostProcessProfile().taa &&
+            (m_projJitter.x != 0.0f || m_projJitter.y != 0.0f))
         {
-            m_projJitter = vec2(0.0f);
+            const mat4 jitterMat = translate(mat4(1.0f), vec3(m_projJitter.x, m_projJitter.y, 0.f));
+            m_projection = jitterMat * m_projectionNoJitter;
         }
-        else if (ActivePostProcessProfile().taa && s_cameraRuntimeCallbacks.updateProjectionJitter)
+        else
+        {
+            m_projection = m_projectionNoJitter;
+        }
+
+        m_invProjection = inverse(m_projection);
+        m_viewProjection = m_projection * m_view;
+        m_invViewProjection = m_invView * m_invProjection;
+        ExtractFrustum();
+        m_derivedDirty = false;
+    }
+
+    float Camera::GetAspect() const
+    {
+        if (s_cameraRuntimeCallbacks.getAspect)
+            return s_cameraRuntimeCallbacks.getAspect();
+
+        return 16.0f / 9.0f;
+    }
+
+    void Camera::UpdateProjection(bool rollPrevious)
+    {
+        if (rollPrevious)
+        {
+            m_prevProjJitter = m_committedProjJitter;
+            m_previousProjection = m_committedProjection;
+        }
+
+        ComputeProjectionNoJitter();
+        m_projection = m_projectionNoJitter;
+
+        if (m_projectionMode != CameraProjectionMode::Orthographic &&
+            ActivePostProcessProfile().taa &&
+            s_cameraRuntimeCallbacks.updateProjectionJitter)
         {
             vec2 jitter;
             if (s_cameraRuntimeCallbacks.updateProjectionJitter(jitter))
@@ -189,6 +236,14 @@ namespace pe
                 mat4 jitterMat = translate(mat4(1.0f), vec3(m_projJitter.x, m_projJitter.y, 0.f));
                 m_projection = jitterMat * m_projection;
             }
+            else
+            {
+                m_projJitter = vec2(0.0f);
+            }
+        }
+        else
+        {
+            m_projJitter = vec2(0.0f);
         }
 
         m_invProjection = inverse(m_projection);
@@ -197,13 +252,15 @@ namespace pe
     void Camera::UpdateView(bool rollPrevious)
     {
         if (rollPrevious)
-            m_previousView = m_view;
+            m_previousView = m_committedView;
         m_view = lookAt(m_position, m_position + m_front, m_up);
         m_invView = inverse(m_view);
     }
 
     void Camera::Move(CameraDirection direction, float speed)
     {
+        EnsureDerivedCurrent();
+
         if (direction == CameraDirection::FORWARD)
             m_position += m_front * speed;
         if (direction == CameraDirection::BACKWARD)
@@ -214,6 +271,7 @@ namespace pe
             m_position += m_right * speed;
 
         m_dirty = true;
+        m_derivedDirty = true;
     }
 
     void Camera::Rotate(float xoffset, float yoffset)
@@ -226,6 +284,7 @@ namespace pe
 
         m_orientation = quat(m_euler);
         m_dirty = true;
+        m_derivedDirty = true;
     }
 
     vec3 Camera::WorldRight() const
@@ -243,7 +302,7 @@ namespace pe
         return vec3(0.f, 0.f, m_worldOrientation.z);
     }
 
-    void Camera::ExtractFrustum()
+    void Camera::ExtractFrustum() const
     {
         if (Settings::Get<SceneSettings>().freeze_frustum_culling)
             return;
@@ -275,6 +334,8 @@ namespace pe
 
     bool Camera::PointInFrustum(const vec3 &point, float radius) const
     {
+        EnsureDerivedCurrent();
+
         for (const Plane &plane : m_frustum)
         {
             vec3 normal = make_vec3(plane.normal);
@@ -292,6 +353,8 @@ namespace pe
 
     bool Camera::AABBInFrustum(const AABB &aabb) const
     {
+        EnsureDerivedCurrent();
+
         const vec3 &center = aabb.GetCenter();
         const vec3 &size = aabb.GetSize();
 
@@ -310,6 +373,7 @@ namespace pe
 
     bool Camera::BuildWorldRayFromNdc(float ndcX, float ndcY, vec3 &origin, vec3 &dir) const
     {
+        EnsureDerivedCurrent();
         vec4 nearPoint = m_invViewProjection * vec4(ndcX, ndcY, 1.0f, 1.0f);
         if (std::abs(nearPoint.w) < 1e-6f)
             return false;

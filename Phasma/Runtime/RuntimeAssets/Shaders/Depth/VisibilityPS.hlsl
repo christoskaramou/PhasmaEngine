@@ -4,6 +4,8 @@
 #include "../Common/Cutaway.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
 
+static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u;
+
 [[vk::push_constant]] PushConstants_DepthPass pc;
 [[vk::binding(0, 1)]] StructuredBuffer<Mesh_Constants> constants : register(t0, space1);
 [[vk::binding(1, 1)]] SamplerState material_sampler : register(s1, space1);
@@ -29,19 +31,24 @@ uint4 mainPS(PS_INPUT_Position_Uv_ID input) : SV_TARGET0
     const uint e0 = GetAttributeAtVertex(input.visEligible, 0);
     const uint e1 = GetAttributeAtVertex(input.visEligible, 1);
     const uint e2 = GetAttributeAtVertex(input.visEligible, 2);
+#ifdef OPENPBR_ACTIVE
     if (PeUsesGeneratedMask(constants[id]) && (e0 & e1 & e2) != 0u)
         discard;
+#endif
 
-    float4 sampledBase = HasTexture(constants[id].textureMask, TEX_BASE_COLOR_BIT)
-                             ? SampleArray(input.uv, constants[id].meshImageIndex[0])
-                             : float4(1.0f, 1.0f, 1.0f, 1.0f);
-
-    const float spriteBlend = saturate(input.spriteBlend);
-    if (spriteBlend > 0.0f && HasTexture(constants[id].textureMask, TEX_BASE_COLOR_BIT))
-        sampledBase = lerp(sampledBase, SampleArray(input.nextUv, constants[id].meshImageIndex[0]), spriteBlend);
+    const bool needBaseColorAlpha = constants[id].alphaCut > 0.0f ||
+                                    (constants[id].editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u;
+    float alpha = input.alphaFactor;
+    if (needBaseColorAlpha && HasTexture(constants[id].textureMask, TEX_BASE_COLOR_BIT))
+    {
+        float4 sampledBase = SampleArray(input.uv, constants[id].meshImageIndex[0]);
+        const float spriteBlend = saturate(input.spriteBlend);
+        if (spriteBlend > 0.0f)
+            sampledBase = lerp(sampledBase, SampleArray(input.nextUv, constants[id].meshImageIndex[0]), spriteBlend);
+        alpha *= sampledBase.a;
+    }
 
     // Same coverage as GBufferPS and the generated masks: zero alpha never covers, even at cutoff 0.
-    const float alpha = sampledBase.a * input.alphaFactor;
     if (alpha <= 0.0f || alpha < constants[id].alphaCut)
         discard;
 

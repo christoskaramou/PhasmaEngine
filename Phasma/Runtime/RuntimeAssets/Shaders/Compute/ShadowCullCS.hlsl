@@ -1,14 +1,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
-
-struct DrawIndexedIndirectCommand
-{
-    uint indexCount;
-    uint instanceCount;
-    uint firstIndex;
-    int vertexOffset;
-    uint firstInstance;
-};
+#include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
 [[vk::binding(1, 0)]] StructuredBuffer<Mesh_Constants> MeshConstants;
@@ -32,6 +24,22 @@ struct DrawIndexedIndirectCommand
     float lodBias;
     uint skinnedInstancing;
     float4 lodDistances;
+    uint clustersEnabled;
+    float clusterErrorPixels;
+    float clusterProjectionScale;
+    uint clusterOrthographic;
+    uint clusterNodeQueueCapacity;
+    uint clusterLeafQueueCapacity;
+    uint clusterDrawCapacity;
+    uint clusterSwQueueCapacity;
+    uint clusterViewportWidth;
+    uint clusterViewportHeight;
+    uint clusterVisBufferEnabled;
+    uint clusterStreamingEnabled;  // byte 76: 1 when disk-to-VRAM cluster page streaming is active
+    uint clusterPageCount;         // byte 80: number of virtual pages (start offset of nodeFinerResident bits in ClusterPageTable)
+    uint clusterPagePoolIndexBase; // byte 84: uint32 index offset of physical page pool inside GeometryBuffer (m_indexStore.size())
+    uint clusterPad1;              // byte 88
+    uint clusterPad2;              // byte 92
 };
 
 struct PushConstants
@@ -39,26 +47,19 @@ struct PushConstants
     uint maxDrawCount;
     uint arenaSlotBase;
     uint generatedMasks; // the shadow pipeline skips generated-mask casters: list them for the mask replays
-    uint pad0;
+    float shadowClusterProjScale;
     float4 frustumPlanes[6];
     float3 cameraPos;    // for distance-based LOD selection (matches CullingCS)
     float shadowLodBias; // extra coarsening on top of lodBias; <=0 disables LOD (full-res casters)
 };
 [[vk::push_constant]] PushConstants pc;
 
-#ifndef PE_WEB_PROFILE // instance batching is off on the web (spec decision 6)
+#ifndef PE_WEB_PROFILE // instance batching and cluster culling are off on the web (spec decision 6)
+[[vk::binding(20, 0)]] StructuredBuffer<ClusterBvhNode> ClusterBvhNodes;
+[[vk::binding(21, 0)]] RWByteAddressBuffer ClusterWorkQueue;
+
 #include "InstanceBatch.hlsl"
 #endif
-
-float4x4 LoadMatrix(uint byteOffset)
-{
-    float4x4 result;
-    result[0] = asfloat(NodeData.Load4(byteOffset + 0 * 16));
-    result[1] = asfloat(NodeData.Load4(byteOffset + 1 * 16));
-    result[2] = asfloat(NodeData.Load4(byteOffset + 2 * 16));
-    result[3] = asfloat(NodeData.Load4(byteOffset + 3 * 16));
-    return result;
-}
 
 void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
                    out float3 worldMin, out float3 worldMax)
@@ -75,22 +76,6 @@ void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
         worldMin += min(a, b);
         worldMax += max(a, b);
     }
-}
-
-bool AABBInFrustum(float3 aabbMin, float3 aabbMax)
-{
-    for (int i = 0; i < 6; i++)
-    {
-        float3 normal = pc.frustumPlanes[i].xyz;
-        float d = pc.frustumPlanes[i].w;
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 halfSize = (aabbMax - aabbMin) * 0.5;
-        float dist = dot(normal, center) + d;
-        float radius = dot(abs(normal), halfSize);
-        if (dist < -radius)
-            return false;
-    }
-    return true;
 }
 
 #ifndef PE_WEB_PROFILE
@@ -124,14 +109,14 @@ uint WaveAppend(uint counterIndex, bool emit)
     float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
     float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
     float3 aabbMin, aabbMax;
-    TransformAABB(localMin, localMax, LoadMatrix(constants.meshDataOffset), aabbMin, aabbMax);
+    TransformAABB(localMin, localMax, PeLoadMatrix(NodeData, constants.meshDataOffset), aabbMin, aabbMax);
     if (nodeVisibility.y != 0u)
     {
         aabbMin = asfloat(NodeData.Load3(nodeVisibility.y));
         aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
     }
 
-    visible = visible && AABBInFrustum(aabbMin, aabbMax);
+    visible = visible && PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
     if (lodEnabled != 0u && constants.lodMeshEnabled != 0u && constants.lodCount > 1u && pc.shadowLodBias > 0.0)
     {
         float lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, aabbMin, aabbMax)) * lodBias * constants.lodMeshBias *
@@ -171,7 +156,7 @@ uint WaveAppend(uint counterIndex, bool emit)
     float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
     float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
 
-    float4x4 worldMatrix = LoadMatrix(constants.meshDataOffset);
+    float4x4 worldMatrix = PeLoadMatrix(NodeData, constants.meshDataOffset);
     float3 aabbMin, aabbMax;
     TransformAABB(localMin, localMax, worldMatrix, aabbMin, aabbMax);
     uint skinBoundsOffset = nodeVisibility.y;
@@ -181,17 +166,35 @@ uint WaveAppend(uint counterIndex, bool emit)
         aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
     }
 
-    if (!AABBInFrustum(aabbMin, aabbMax))
+    if (!PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
         return;
 
-    // Discrete LOD: override this draw's index range by camera distance, exactly like CullingCS, so
-    // shadow casters shed vertices with distance instead of transforming full-res geometry x4 cascades.
-    // shadowLodBias>1 drops shadow detail sooner than the visible geometry (PCF-blurred silhouettes
-    // tolerate it); shadowLodBias<=0 keeps full-res (baseline / A-B toggle).
-    if (lodEnabled != 0u && constants.lodMeshEnabled != 0u && constants.lodCount > 1u && pc.shadowLodBias > 0.0)
+    const bool isVoxel = idx >= pc.arenaSlotBase;
+    const bool isMask = !isVoxel && (pc.generatedMasks & 1u) != 0u && PeUsesGeneratedMask(constants);
+    const bool isTint = !isVoxel && constants.renderType == 4u; // RenderType::Transmission
+    const bool isClustered = !isVoxel && !isMask && !isTint && constants.renderType == 1u &&
+                             (constants.editorFlags & 272u) == 0u && clustersEnabled != 0u &&
+                             (pc.generatedMasks & 4u) != 0u &&
+                             pc.shadowClusterProjScale > 0.0 && constants.clusterBvhRootCount != 0u;
+
+    // Discrete LOD: override this draw's index range by distance so shadow casters shed vertices
+    // instead of transforming full-res geometry. Cached VSM sets bit 1 to derive a camera-independent
+    // clipmap-level distance from shadowClusterProjScale so cached pages stay silhouette-consistent.
+    if (!isClustered && lodEnabled != 0u && constants.lodMeshEnabled != 0u &&
+        constants.lodCount > 1u && pc.shadowLodBias > 0.0)
     {
-        float lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, aabbMin, aabbMax)) * lodBias * constants.lodMeshBias *
-                        pc.shadowLodBias;
+        float lodDist = 0.0;
+        if ((pc.generatedMasks & 2u) != 0u)
+        {
+            lodDist = (pc.shadowClusterProjScale > 0.0)
+                          ? ((8192.0 * 0.45) / pc.shadowClusterProjScale) * lodBias * constants.lodMeshBias
+                          : 0.0;
+        }
+        else
+        {
+            lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, aabbMin, aabbMax)) * lodBias *
+                      constants.lodMeshBias * pc.shadowLodBias;
+        }
         uint lod = 0u;
         if (lodDist > lodDistances.x) lod = 1u;
         if (lodDist > lodDistances.y) lod = 2u;
@@ -201,14 +204,10 @@ uint WaveAppend(uint counterIndex, bool emit)
         cmd.indexCount = constants.lodIndexCount[lod];
     }
 
-    const bool isVoxel = idx >= pc.arenaSlotBase;
-    const bool isMask = !isVoxel && pc.generatedMasks != 0u && PeUsesGeneratedMask(constants);
-    const bool isTint = !isVoxel && constants.renderType == 4u; // RenderType::Transmission
     const uint bucket = isTint ? 2u : (isMask ? 1u : 0u);
-    const bool batchLeader = BatchInstances(cmd, idx, bucket,
-                                            skinnedInstancing != 0u && skinBoundsOffset != 0u && !isVoxel,
-                                            drawCapacity * 4u, 2u);
-    const bool emitRegular = !isVoxel && !isMask && !isTint && batchLeader;
+    const bool eligible = !isClustered && skinnedInstancing != 0u && skinBoundsOffset != 0u && !isVoxel;
+    const bool batchLeader = BatchInstances(cmd, idx, bucket, eligible, drawCapacity * 4u, 2u);
+    const bool emitRegular = !isVoxel && !isMask && !isTint && !isClustered && batchLeader;
     const bool emitMask = isMask && batchLeader;
     const bool emitTint = isTint && batchLeader;
     const bool emitVoxel = isVoxel;
@@ -229,5 +228,44 @@ uint WaveAppend(uint counterIndex, bool emit)
     slot = WaveAppend(4, emitTint);
     if (emitTint)
         IndirectTintOut[slot] = cmd;
+
+    uint rootCount = isClustered ? constants.clusterBvhRootCount : 0u;
+    uint maxRoots = WaveActiveMax(rootCount);
+    if (maxRoots == 0u)
+        return;
+
+    float scale = isClustered ? PeMatrixMaxScale(worldMatrix) : 1.0;
+    uint leafBase = PE_CLUSTER_PAYLOAD_OFFSET + clusterNodeQueueCapacity * 16u;
+
+    for (uint r = 0u; r < maxRoots; ++r)
+    {
+        bool emitInternal = false;
+        bool emitLeaf = false;
+        uint nodeIdx = 0u;
+
+        if (r < rootCount)
+        {
+            nodeIdx = constants.clusterBvhRootOffset + r;
+            ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
+            float3 nodeMin;
+            float3 nodeMax;
+            if (PeClusterNodePassesLodAndFrustum(node, worldMatrix, scale, pc.cameraPos,
+                                                 pc.shadowClusterProjScale, 1u,
+                                                 clusterErrorPixels, 1u, pc.frustumPlanes,
+                                                 clusterStreamingEnabled == 0u,
+                                                 nodeMin, nodeMax))
+            {
+                bool isLeaf = (node.childCount & PE_CLUSTER_BVH_LEAF_BIT) != 0u;
+                emitLeaf = isLeaf;
+                emitInternal = !isLeaf;
+            }
+        }
+
+        uint2 item = uint2(idx, nodeIdx);
+        PeWaveAppendClusterQueue(ClusterWorkQueue, PE_CLUSTER_QUEUE_A_CTRL, PE_CLUSTER_PAYLOAD_OFFSET,
+                                 clusterNodeQueueCapacity, 64u, 1u, emitInternal, item);
+        PeWaveAppendClusterQueue(ClusterWorkQueue, PE_CLUSTER_LEAF_CTRL, leafBase,
+                                 clusterLeafQueueCapacity, 1u, 2u, emitLeaf, item);
+    }
 }
 #endif

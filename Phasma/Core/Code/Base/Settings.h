@@ -175,10 +175,14 @@ namespace pe
         bool gi_traced_visibility = true; // RT hits test each world probe with a ray: no thin-floor leaks, 8 rays per hit
         bool cluster_geometry = false;
         float cluster_error_pixels = 1.f;
+        bool cluster_streaming = false;
+        uint32_t cluster_page_pool_mb = 32u;
+        int cluster_debug_mode = 0;
         uint32_t lod_count = 4;
         float lod_bias = 1.0f;
         std::array<float, 3> lod_distances{30.0f, 90.0f, 250.0f};
         bool shadows = true;
+        bool virtual_shadow_maps = false;
         uint32_t shadow_map_size = 2048;
         uint32_t num_cascades = 4;
         float shadow_distance = 250.0f;

@@ -87,13 +87,16 @@ namespace pe
     void SceneRendererCore::CreateRenderTargets(bool hasRayTracingGeometry, bool scaleOutput)
     {
         m_colorFormatChanged = m_colorFormatChanged ||
-                               (m_viewportRT && (m_hdr != SceneUsesHDR() || m_openpbr != SceneUsesOpenPBR()));
+                               (m_viewportRT && (m_hdr != SceneUsesHDR() ||
+                                                 m_openpbr != SceneUsesOpenPBR() ||
+                                                 m_visibilityBuffer != SceneUsesVisibilityBuffer()));
 
         if (m_openpbr != SceneUsesOpenPBR())
             SyncOpenPBREnvironment();
 
         m_hdr = SceneUsesHDR();
         m_openpbr = SceneUsesOpenPBR();
+        m_visibilityBuffer = SceneUsesVisibilityBuffer();
 
         const SceneRenderTargets targets =
             CreateDefaultSceneRenderTargets(m_renderTargets, m_depthStencilTargets, hasRayTracingGeometry, scaleOutput);
@@ -129,6 +132,12 @@ namespace pe
         {
             SyncOpenPBREnvironment();
             m_openpbr = SceneUsesOpenPBR();
+            m_colorFormatChanged = true;
+        }
+
+        if (m_visibilityBuffer != SceneUsesVisibilityBuffer())
+        {
+            m_visibilityBuffer = SceneUsesVisibilityBuffer();
             m_colorFormatChanged = true;
         }
 
@@ -830,6 +839,8 @@ namespace pe
             m_scene->UploadDynamicUniforms(cmd);
 
         m_renderGraph.Execute(cmd);
+        if (m_scene)
+            m_scene->CopyClusterPageRequestsReadback(cmd);
         ++m_renderedFrames;
     }
 

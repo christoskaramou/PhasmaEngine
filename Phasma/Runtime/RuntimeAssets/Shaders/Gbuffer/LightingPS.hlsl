@@ -117,15 +117,36 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         float3 shadowTint;
         float shadow = CalculateShadows(wolrdPos, viewDepth, dot(normal, -sunDir), normal, shadowTint);
 
-        if (pc.shadow_debug_mode == 1)
+        uint shadowDebugMode = pc.shadow_debug_mode & 0xFFu;
+        if (shadowDebugMode == 1u)
         {
+#ifndef PE_WEB_PROFILE
+            if (vsmEnabled != 0u)
+            {
+                output.color = float4(VsmDebugColor(wolrdPos, 1u), 1.0f);
+                return output;
+            }
+#endif
             int cascade = SelectShadowCascade(viewDepth);
             output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
             return output;
         }
-        if (pc.shadow_debug_mode == 2)
+        if (shadowDebugMode == 2u)
         {
             output.color = float4(shadow * shadowTint, 1.0f);
+            return output;
+        }
+        if (shadowDebugMode == 3u)
+        {
+#ifndef PE_WEB_PROFILE
+            if (vsmEnabled != 0u)
+            {
+                output.color = float4(VsmDebugColor(wolrdPos, 3u), 1.0f);
+                return output;
+            }
+#endif
+            int cascade = SelectShadowCascade(viewDepth);
+            output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
             return output;
         }
 

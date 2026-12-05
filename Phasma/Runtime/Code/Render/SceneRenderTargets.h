@@ -28,6 +28,10 @@ namespace pe
     // openpbr is on and this platform/GPU runs the MaterialX visibility-buffer path (warns once when it cannot).
     bool SceneUsesOpenPBR();
     bool SceneUsesOpenPBRDebug();
+    // cluster_geometry is on and this desktop GPU supports fragment barycentrics + 7 color attachments.
+    bool SceneUsesClusterVisBuffer();
+    bool SceneUsesVirtualShadowMaps();
+    bool SceneUsesVisibilityBuffer();
     // The device has no bindless textures (WebGPU, or Vulkan under PHASMA_CAPS_PROFILE=webgpu): the web profile's
     // shader variants and per-mesh draws (WebGPU RHI spec decision 6).
     bool SceneUsesWebProfile();

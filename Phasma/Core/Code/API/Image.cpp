@@ -3,6 +3,7 @@
 #include "API/Command.h"
 #include "API/Downsampler/Downsampler.h"
 #include "API/RHI.h"
+#include <atomic>
 #if defined(PE_VULKAN)
 #include "API/Vulkan/VulkanImageImpl.h"
 #endif
@@ -303,6 +304,208 @@ namespace pe
             return true;
         }
 
+        std::atomic<uint64_t> s_imageZeroAlphaVersion{1u};
+
+        uint32_t BytesPerPixelForFormat(::PeFormat format)
+        {
+            switch (format)
+            {
+            case PE_FORMAT_R8_UNORM:
+            case PE_FORMAT_R8_SNORM:
+            case PE_FORMAT_R8_SINT:
+            case PE_FORMAT_R8_UINT:
+                return 1u;
+            case PE_FORMAT_R8G8_UNORM:
+            case PE_FORMAT_R8G8_SNORM:
+            case PE_FORMAT_R8G8_UINT:
+            case PE_FORMAT_R8G8_SINT:
+            case PE_FORMAT_R16_UNORM:
+            case PE_FORMAT_R16_SNORM:
+            case PE_FORMAT_R16_SFLOAT:
+            case PE_FORMAT_R16_SINT:
+            case PE_FORMAT_R16_UINT:
+                return 2u;
+            case PE_FORMAT_R8G8B8A8_UNORM:
+            case PE_FORMAT_R8G8B8A8_SRGB:
+            case PE_FORMAT_R8G8B8A8_SNORM:
+            case PE_FORMAT_R8G8B8A8_UINT:
+            case PE_FORMAT_R8G8B8A8_SINT:
+            case PE_FORMAT_B8G8R8A8_UNORM:
+            case PE_FORMAT_B8G8R8A8_SRGB:
+            case PE_FORMAT_A2B10G10R10_UNORM_PACK32:
+            case PE_FORMAT_A2B10G10R10_UINT_PACK32:
+            case PE_FORMAT_R16G16_UNORM:
+            case PE_FORMAT_R16G16_SNORM:
+            case PE_FORMAT_R16G16_SFLOAT:
+            case PE_FORMAT_R16G16_UINT:
+            case PE_FORMAT_R16G16_SINT:
+            case PE_FORMAT_R32_SFLOAT:
+            case PE_FORMAT_R32_SINT:
+            case PE_FORMAT_R32_UINT:
+            case PE_FORMAT_B10G11R11_UFLOAT_PACK32:
+            case PE_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+                return 4u;
+            case PE_FORMAT_R16G16B16_SFLOAT:
+            case PE_FORMAT_R16G16B16_SINT:
+            case PE_FORMAT_R16G16B16_UINT:
+                return 6u;
+            case PE_FORMAT_R16G16B16A16_UNORM:
+            case PE_FORMAT_R16G16B16A16_SNORM:
+            case PE_FORMAT_R16G16B16A16_SFLOAT:
+            case PE_FORMAT_R16G16B16A16_SINT:
+            case PE_FORMAT_R16G16B16A16_UINT:
+            case PE_FORMAT_R32G32_SFLOAT:
+            case PE_FORMAT_R32G32_SINT:
+            case PE_FORMAT_R32G32_UINT:
+                return 8u;
+            case PE_FORMAT_R32G32B32_SFLOAT:
+            case PE_FORMAT_R32G32B32_SINT:
+            case PE_FORMAT_R32G32B32_UINT:
+                return 12u;
+            case PE_FORMAT_R32G32B32A32_SFLOAT:
+            case PE_FORMAT_R32G32B32A32_SINT:
+            case PE_FORMAT_R32G32B32A32_UINT:
+                return 16u;
+            default:
+                return 0u;
+            }
+        }
+
+        bool DetectZeroAlpha(const void *pixels,
+                             size_t byteSize,
+                             ::PeFormat format,
+                             uint32_t width = 0,
+                             uint32_t height = 0,
+                             bool requireFullAlpha = false)
+        {
+            if (!pixels || byteSize == 0)
+                return true;
+
+            auto checkExpectedBytes = [&](uint32_t bpp, size_t &outPixelCount) -> bool
+            {
+                if (width == 0u || height == 0u)
+                    return false;
+                const uint64_t pixels64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+                if (pixels64 == 0ull || pixels64 > static_cast<uint64_t>(SIZE_MAX) / bpp)
+                    return false;
+                const size_t expectedBytes = static_cast<size_t>(pixels64 * bpp);
+                if (byteSize < expectedBytes)
+                    return false;
+                outPixelCount = static_cast<size_t>(pixels64);
+                return true;
+            };
+
+            switch (format)
+            {
+            case PE_FORMAT_R8G8B8A8_UNORM:
+            case PE_FORMAT_R8G8B8A8_SRGB:
+            case PE_FORMAT_B8G8R8A8_UNORM:
+            case PE_FORMAT_B8G8R8A8_SRGB:
+            {
+                size_t pixelCount = 0;
+                if (!checkExpectedBytes(4u, pixelCount))
+                    return true;
+
+                const auto *bytes = static_cast<const uint8_t *>(pixels);
+                for (size_t p = 0; p < pixelCount; ++p)
+                {
+                    const uint8_t alpha = bytes[p * 4u + 3u];
+                    if (requireFullAlpha ? (alpha < 255u) : (alpha == 0u))
+                        return true;
+                }
+
+                return false;
+            }
+            case PE_FORMAT_R32G32B32A32_SFLOAT:
+            {
+                size_t pixelCount = 0;
+                if (!checkExpectedBytes(16u, pixelCount))
+                    return true;
+
+                const auto *bytes = static_cast<const uint8_t *>(pixels);
+                for (size_t p = 0; p < pixelCount; ++p)
+                {
+                    float alpha = 0.0f;
+                    std::memcpy(&alpha, bytes + p * 16u + 12u, sizeof(float));
+                    if (requireFullAlpha ? !(alpha >= 1.0f) : !(alpha > 0.0f))
+                        return true;
+                }
+
+                return false;
+            }
+            case PE_FORMAT_R16G16B16A16_UNORM:
+            {
+                size_t pixelCount = 0;
+                if (!checkExpectedBytes(8u, pixelCount))
+                    return true;
+
+                const auto *bytes = static_cast<const uint8_t *>(pixels);
+                for (size_t p = 0; p < pixelCount; ++p)
+                {
+                    uint16_t alpha = 0;
+                    std::memcpy(&alpha, bytes + p * 8u + 6u, sizeof(uint16_t));
+                    if (requireFullAlpha ? (alpha < 65535u) : (alpha == 0u))
+                        return true;
+                }
+
+                return false;
+            }
+            case PE_FORMAT_UNDEFINED:
+            case PE_FORMAT_R8_UNORM:
+            case PE_FORMAT_R8_SNORM:
+            case PE_FORMAT_R8_SINT:
+            case PE_FORMAT_R8_UINT:
+            case PE_FORMAT_R16_UNORM:
+            case PE_FORMAT_R16_SNORM:
+            case PE_FORMAT_R16_SFLOAT:
+            case PE_FORMAT_R16_SINT:
+            case PE_FORMAT_R16_UINT:
+            case PE_FORMAT_R32_SFLOAT:
+            case PE_FORMAT_R32_SINT:
+            case PE_FORMAT_R32_UINT:
+            case PE_FORMAT_R8G8_UNORM:
+            case PE_FORMAT_R8G8_SNORM:
+            case PE_FORMAT_R8G8_UINT:
+            case PE_FORMAT_R8G8_SINT:
+            case PE_FORMAT_R16G16_UNORM:
+            case PE_FORMAT_R16G16_SNORM:
+            case PE_FORMAT_R16G16_SFLOAT:
+            case PE_FORMAT_R16G16_UINT:
+            case PE_FORMAT_R16G16_SINT:
+            case PE_FORMAT_R32G32_SFLOAT:
+            case PE_FORMAT_R32G32_SINT:
+            case PE_FORMAT_R32G32_UINT:
+            case PE_FORMAT_R16G16B16_SFLOAT:
+            case PE_FORMAT_R16G16B16_SINT:
+            case PE_FORMAT_R16G16B16_UINT:
+            case PE_FORMAT_R32G32B32_SFLOAT:
+            case PE_FORMAT_R32G32B32_SINT:
+            case PE_FORMAT_R32G32B32_UINT:
+            case PE_FORMAT_B10G11R11_UFLOAT_PACK32:
+            case PE_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+            case PE_FORMAT_D16_UNORM:
+            case PE_FORMAT_D32_SFLOAT:
+            case PE_FORMAT_D24_UNORM_S8_UINT:
+            case PE_FORMAT_D32_SFLOAT_S8_UINT:
+            case PE_FORMAT_S8_UINT:
+            case PE_FORMAT_BC4_UNORM:
+            case PE_FORMAT_BC4_SNORM:
+            case PE_FORMAT_BC5_UNORM:
+            case PE_FORMAT_BC5_SNORM:
+            case PE_FORMAT_BC6H_UFLOAT:
+            case PE_FORMAT_BC6H_SFLOAT:
+            case PE_FORMAT_ETC2_R8G8B8_UNORM:
+            case PE_FORMAT_ETC2_R8G8B8_SRGB:
+            case PE_FORMAT_EAC_R11_UNORM:
+            case PE_FORMAT_EAC_R11_SNORM:
+            case PE_FORMAT_EAC_R11G11_UNORM:
+            case PE_FORMAT_EAC_R11G11_SNORM:
+                return false;
+            default:
+                return true;
+            }
+        }
+
         Image *LoadDdsCompressed(CommandBuffer *cmd, const std::string &path, const std::vector<uint8_t> &fileData)
         {
             DdsInfo dds{};
@@ -363,6 +566,8 @@ namespace pe
             toRead.mipLevels = dds.mipLevels;
             cmd->ImageBarrier(toRead);
 
+            image->SetHasZeroAlpha(
+                DetectZeroAlpha(fileData.data() + dds.dataOffset, dds.dataSize, dds.format, dds.width, dds.height));
             return image;
         }
 
@@ -404,6 +609,20 @@ namespace pe
             barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
             cmd->ImageBarrier(barrier);
 
+            // Box downsampling on non-square or NPOT mip chains can sample out-of-bounds zeros and
+            // round small positive alpha values down to zero in lower mips. Only clear m_hasZeroAlpha
+            // across generated mips when every mip read stays in bounds (square power-of-two) and
+            // every texel has full alpha (or the format carries no alpha channel).
+            const bool isSquarePot = width > 0u && width == height && (width & (width - 1u)) == 0u;
+            const bool scannedAlphaFormat =
+                format == PE_FORMAT_R8G8B8A8_UNORM || format == PE_FORMAT_R8G8B8A8_SRGB ||
+                format == PE_FORMAT_B8G8R8A8_UNORM || format == PE_FORMAT_B8G8R8A8_SRGB ||
+                format == PE_FORMAT_R16G16B16A16_UNORM || format == PE_FORMAT_R32G32B32A32_SFLOAT;
+            const bool hasZeroAlpha =
+                (mipLevels > 1u && !isSquarePot && scannedAlphaFormat)
+                    ? true
+                    : DetectZeroAlpha(data, size, format, width, height, mipLevels > 1u);
+            image->SetHasZeroAlpha(hasZeroAlpha);
             return image;
         }
     } // namespace
@@ -604,14 +823,56 @@ namespace pe
         return min(mips, maxMips);
     }
 
+    void Image::InvalidateZeroAlphaForBarrier(const ImageBarrierInfo &info)
+    {
+        if (!info.image)
+            return;
+
+        const bool isColorAttachmentOptimal =
+            info.layout == PE_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+            !PeFormatHasDepthOrStencil(info.image->GetFormat());
+        const bool writableLayout =
+            info.layout == PE_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+            isColorAttachmentOptimal ||
+            info.layout == PE_IMAGE_LAYOUT_GENERAL ||
+            info.layout == PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        const bool writableAccess =
+            info.accessMask != PE_ACCESS_NONE && !IsReadOnlyAccess(info.accessMask);
+
+        if (writableLayout || writableAccess)
+            info.image->MarkZeroAlphaUnknown();
+    }
+
     void Image::Barrier(CommandBuffer *cmd, const ImageBarrierInfo &info)
     {
+        InvalidateZeroAlphaForBarrier(info);
         Image_Barrier_Backend(cmd, info);
     }
 
     void Image::Barriers(CommandBuffer *cmd, const std::vector<ImageBarrierInfo> &infos)
     {
+        for (const ImageBarrierInfo &info : infos)
+            InvalidateZeroAlphaForBarrier(info);
         Image_Barriers_Backend(cmd, infos);
+    }
+
+    uint64_t Image::GetZeroAlphaVersion()
+    {
+        return s_imageZeroAlphaVersion.load(std::memory_order_acquire);
+    }
+
+    void Image::SetHasZeroAlpha(bool hasZeroAlpha)
+    {
+        if (m_hasZeroAlpha.load(std::memory_order_acquire) == hasZeroAlpha)
+            return;
+
+        if (m_hasZeroAlpha.exchange(hasZeroAlpha, std::memory_order_acq_rel) != hasZeroAlpha)
+            s_imageZeroAlphaVersion.fetch_add(1u, std::memory_order_release);
+    }
+
+    void Image::MarkZeroAlphaUnknown()
+    {
+        SetHasZeroAlpha(true);
     }
 
     void Image::CopyDataToImageStaged(CommandBuffer *cmd,
@@ -621,11 +882,15 @@ namespace pe
                                       uint32_t layerCount,
                                       uint32_t mipLevel)
     {
+        // Only initial texture loaders promote to opaque; any subsequent staged upload invalidates
+        // conservatively so unsubmitted command buffers or partial-mip edits never falsely clear alpha.
+        MarkZeroAlphaUnknown();
         m_impl->CopyDataToImageStaged(cmd, data, size, baseArrayLayer, layerCount, mipLevel);
     }
 
     void Image::CopyImage(CommandBuffer *cmd, Image *src)
     {
+        MarkZeroAlphaUnknown();
         m_impl->CopyImage(cmd, src);
     }
 
@@ -645,6 +910,7 @@ namespace pe
 
     void Image::Blit(CommandBuffer *cmd, Image *src, const ImageBlit &region, PeFilter filter)
     {
+        MarkZeroAlphaUnknown();
         m_impl->Blit(cmd, src, region, filter);
     }
 
@@ -774,8 +1040,16 @@ namespace pe
         samplerInfo.maxLod = static_cast<float>(mipLevels);
         samplerInfo.borderColor = PE_SAMPLER_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
-        // Assuming 4 bytes per pixel for raw load
-        return CreateImageAndUpload(cmd, n, data, width * height * 4, width, height, format, mipLevels, usage, samplerInfo);
+        const uint32_t bpp = BytesPerPixelForFormat(format);
+        PE_ERROR_IF(bpp == 0u, "Image::LoadRawFromMemory: unsupported raw format (%u)", static_cast<uint32_t>(format));
+        const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+        PE_ERROR_IF(pixelCount > static_cast<uint64_t>(SIZE_MAX) / bpp,
+                    "Image::LoadRawFromMemory: upload size overflow (%ux%u, bpp=%u)",
+                    width,
+                    height,
+                    bpp);
+        const size_t uploadBytes = static_cast<size_t>(pixelCount * bpp);
+        return CreateImageAndUpload(cmd, n, data, uploadBytes, width, height, format, mipLevels, usage, samplerInfo);
     }
 
     Image *Image::LoadRGBA8(CommandBuffer *cmd, const std::string &path)

@@ -1178,19 +1178,35 @@ namespace pe
         if (!size)
             return;
 
-        // GPU-native fill: copy `size` bytes from a persistent buffer pre-filled with `data` — no CPU
-        // staging round-trip (alloc + memcpy + deferred free) per call. D3D12 has no vkCmdFillBuffer
-        // equivalent, and the arena/cull fire many small fills per frame, so a copy from a persistent
-        // source is cheaper than the legacy staging path below. Falls back to staging for unsupported
-        // values or fills larger than the source. Byte-for-byte identical to the staging fill (same uint32 pattern).
+        // GPU-native fill: copy `size` bytes in chunks from a persistent GPU buffer pre-filled with
+        // `data` — no CPU staging round-trip (alloc + memcpy + deferred free) per call. D3D12 has no
+        // vkCmdFillBuffer equivalent, and large clears (e.g. 64-bit SW visibility buffer) would
+        // otherwise allocate/upload megabytes per frame. Falls back to staging only for unsupported values.
         Buffer *fillSrc = RHII.GetDx12FillSource(data);
-        if (fillSrc && size <= fillSrc->Size())
+        if (fillSrc && fillSrc->Size() > 0)
         {
+            const size_t chunkMax = fillSrc->Size();
+            ID3D12Resource *dstRes = Dx12BufferImpl::From(buffer)->GetResource();
+            ID3D12Resource *srcRes = Dx12BufferImpl::From(fillSrc)->GetResource();
+
             PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(fillSrc), D3D12_RESOURCE_STATE_COPY_SOURCE);
             PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(buffer), D3D12_RESOURCE_STATE_COPY_DEST);
             FlushBarriers();
-            m_cmdList->CopyBufferRegion(Dx12BufferImpl::From(buffer)->GetResource(), static_cast<UINT64>(offset),
-                                        Dx12BufferImpl::From(fillSrc)->GetResource(), 0, static_cast<UINT64>(size));
+
+            size_t remaining = size;
+            size_t dstOffset = offset;
+            while (remaining > 0)
+            {
+                const size_t chunk = std::min(remaining, chunkMax);
+                m_cmdList->CopyBufferRegion(dstRes,
+                                            static_cast<UINT64>(dstOffset),
+                                            srcRes,
+                                            0,
+                                            static_cast<UINT64>(chunk));
+                dstOffset += chunk;
+                remaining -= chunk;
+            }
+
             BufferTrackInfo &trackInfo = buffer->GetTrackInfo();
             trackInfo.stageMask = PE_STAGE_CLEAR;
             trackInfo.accessMask = PE_ACCESS_TRANSFER_WRITE;

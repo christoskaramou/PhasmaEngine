@@ -874,6 +874,7 @@ namespace pe
             PE_WARN("[ModelAssetCooked] Failed to open: %s", pathStr.c_str());
             return nullptr;
         }
+        const bool fromPack = IsGamePackManagedAsset(file);
         std::vector<uint8_t> blob = in.ReadAllBytes();
 
         ByteReader r{blob.data(), blob.size()};
@@ -1165,16 +1166,32 @@ namespace pe
             for (MeshInfo &mesh : model->m_meshInfos)
             {
                 auto clusters = std::make_shared<ClusterGeometry>();
-                if (!ReadClusterArray(r, clusters->groups) || !ReadClusterArray(r, clusters->clusters) ||
-                    !ReadClusterArray(r, clusters->indices) || !ValidateClusterGeometry(*clusters, mesh.verticesCount) ||
+                if (!ReadClusterArray(r, clusters->groups) || !ReadClusterArray(r, clusters->clusters))
+                {
+                    PE_WARN("[ModelAssetCooked] Invalid cluster hierarchy: %s", pathStr.c_str());
+                    delete model;
+                    return nullptr;
+                }
+
+                const uint64_t indicesPayloadOffset = static_cast<uint64_t>(r.cursor) + sizeof(uint32_t);
+                if (!ReadClusterArray(r, clusters->indices) || !ValidateClusterGeometry(*clusters, mesh.verticesCount) ||
                     ((!clusters->clusters.empty()) && (mesh.skinned || mesh.renderType != RenderType::Opaque)))
                 {
                     PE_WARN("[ModelAssetCooked] Invalid cluster hierarchy: %s", pathStr.c_str());
                     delete model;
                     return nullptr;
                 }
+
                 if (!clusters->clusters.empty())
+                {
+                    if (!fromPack && !file.empty() && !clusters->indices.empty())
+                    {
+                        clusters->diskFile = file;
+                        clusters->indicesFileOffset = indicesPayloadOffset;
+                    }
+
                     mesh.clusters = std::move(clusters);
+                }
             }
         }
 

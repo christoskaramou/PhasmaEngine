@@ -296,6 +296,7 @@ namespace pe
                     m_meshSourceInfos[meshRef] = {};
                 mesh.material = nullptr;
                 mesh.live = false;
+                m_meshSafeEndsDirty = true;
             }
         }
 
@@ -401,6 +402,9 @@ namespace pe
         {
             m_instancesDirty = true;
             m_tlasDirty = true;
+            ++m_transformVersion;
+            ++m_shadowFullInvalidationVersion;
+            m_dirtyShadowBounds.clear();
         }
         m_dirty = true;
     }
@@ -495,6 +499,9 @@ namespace pe
         {
             m_instancesDirty = true;
             m_tlasDirty = true;
+            ++m_transformVersion;
+            ++m_shadowFullInvalidationVersion;
+            m_dirtyShadowBounds.clear();
         }
         m_dirty = true;
         if (GetSkyboxNode())
@@ -536,7 +543,19 @@ namespace pe
 
     void Scene::UpdateRenderVisible(NodeRuntime &rt)
     {
-        rt.gpuData.renderVisible = !rt.hidden && !rt.viewCulled ? 1u : 0u;
+        const uint32_t nextVisible = !rt.hidden && !rt.viewCulled ? 1u : 0u;
+        if (rt.gpuData.renderVisible != nextVisible)
+        {
+            ++m_transformVersion;
+            RecordDirtyShadowBounds(rt.worldAABB);
+            if (NodeOwnsArenaSlots(rt.dataOffset))
+            {
+                ++m_shadowFullInvalidationVersion;
+                m_dirtyShadowBounds.clear();
+            }
+        }
+
+        rt.gpuData.renderVisible = nextVisible;
         rt.dirtyUniforms = 0xFF;
 
         // Rays still reach the node's TLAS instances: WriteRTInstances masks hidden ones out on the next refit.
@@ -1366,13 +1385,24 @@ namespace pe
 
         struct PendingCopy
         {
+            Buffer *dstBuffer;
             const void *data;
             size_t size;
             size_t dstOffset;
         };
         std::vector<PendingCopy> copies;
-        copies.reserve(m_pendingUvUploads.size() * 2);
+        copies.reserve(m_pendingUvUploads.size() * 4);
         size_t stagingBytes = 0;
+        bool wroteMainBuffer = false;
+        bool wroteClusterPosBuffer = false;
+        bool wroteClusterAttrBuffer = false;
+        std::vector<ClusterPositionGPU> packedPositions;
+        std::vector<ClusterAttributeGPU> packedAttributes;
+
+        std::vector<std::pair<uint64_t, uint64_t>> editedVertexRanges;
+        if (!m_clusterPositionStore.empty() && m_clusterPositionBuffer && m_clusterAttributeBuffer)
+            editedVertexRanges.reserve(m_pendingUvUploads.size());
+
         for (int meshIndex : m_pendingUvUploads)
         {
             if (!IsValidMeshIndex(meshIndex))
@@ -1391,40 +1421,161 @@ namespace pe
                 positionUvDstOffset + positionUvBytes > m_buffer->Size())
                 continue;
 
-            copies.push_back({&m_vertexStore[mesh.vertexOffset], vertexBytes, vertexDstOffset});
-            copies.push_back({&m_positionUvStore[mesh.positionsOffset], positionUvBytes, positionUvDstOffset});
+            copies.push_back({m_buffer, &m_vertexStore[mesh.vertexOffset], vertexBytes, vertexDstOffset});
+            copies.push_back({m_buffer, &m_positionUvStore[mesh.positionsOffset], positionUvBytes, positionUvDstOffset});
             stagingBytes += vertexBytes + positionUvBytes;
+            wroteMainBuffer = true;
+
+            if (!m_clusterPositionStore.empty() && m_clusterPositionBuffer && m_clusterAttributeBuffer)
+                editedVertexRanges.push_back({mesh.vertexOffset, static_cast<uint64_t>(mesh.vertexOffset) + mesh.vertexCount});
+        }
+
+        // Refresh every distinct packed cluster stream whose source vertex range overlaps any edited
+        // mesh (covers both the edited mesh and sibling meshes sharing source vertices with distinct
+        // index slices / packed cluster streams).
+        if (!editedVertexRanges.empty())
+        {
+            std::unordered_set<uint32_t> refreshedClusterStreams;
+            for (const Mesh &other : m_meshes)
+            {
+                if (!other.live || other.clusterVertexOffset == 0xFFFFFFFFu || other.vertexCount == 0u)
+                    continue;
+                if (other.vertexOffset + other.vertexCount > m_vertexStore.size() ||
+                    static_cast<size_t>(other.clusterVertexOffset) + other.vertexCount > m_clusterPositionStore.size() ||
+                    static_cast<size_t>(other.clusterVertexOffset) + other.vertexCount > m_clusterAttributeStore.size())
+                {
+                    continue;
+                }
+
+                const uint64_t otherBegin = other.vertexOffset;
+                const uint64_t otherEnd = otherBegin + other.vertexCount;
+                bool overlapsEdit = false;
+                for (const auto &[editBegin, editEnd] : editedVertexRanges)
+                {
+                    if (otherBegin < editEnd && editBegin < otherEnd)
+                    {
+                        overlapsEdit = true;
+                        break;
+                    }
+                }
+                if (!overlapsEdit || !refreshedClusterStreams.insert(other.clusterVertexOffset).second)
+                    continue;
+
+                const float aabbMin[3] = {other.boundingBox.min.x, other.boundingBox.min.y, other.boundingBox.min.z};
+                const float aabbMax[3] = {other.boundingBox.max.x, other.boundingBox.max.y, other.boundingBox.max.z};
+                PackClusterVertices({&m_vertexStore[other.vertexOffset], other.vertexCount},
+                                    aabbMin,
+                                    aabbMax,
+                                    packedPositions,
+                                    packedAttributes);
+
+                std::copy(packedPositions.begin(),
+                          packedPositions.end(),
+                          m_clusterPositionStore.begin() + other.clusterVertexOffset);
+                std::copy(packedAttributes.begin(),
+                          packedAttributes.end(),
+                          m_clusterAttributeStore.begin() + other.clusterVertexOffset);
+
+                const size_t clusterPosBytes = other.vertexCount * sizeof(ClusterPositionGPU);
+                const size_t clusterAttrBytes = other.vertexCount * sizeof(ClusterAttributeGPU);
+                const size_t clusterPosOff = static_cast<size_t>(other.clusterVertexOffset) * sizeof(ClusterPositionGPU);
+                const size_t clusterAttrOff = static_cast<size_t>(other.clusterVertexOffset) * sizeof(ClusterAttributeGPU);
+
+                if (clusterPosOff + clusterPosBytes <= m_clusterPositionBuffer->Size())
+                {
+                    copies.push_back({m_clusterPositionBuffer,
+                                      &m_clusterPositionStore[other.clusterVertexOffset],
+                                      clusterPosBytes,
+                                      clusterPosOff});
+                    stagingBytes += clusterPosBytes;
+                    wroteClusterPosBuffer = true;
+                }
+                if (clusterAttrOff + clusterAttrBytes <= m_clusterAttributeBuffer->Size())
+                {
+                    copies.push_back({m_clusterAttributeBuffer,
+                                      &m_clusterAttributeStore[other.clusterVertexOffset],
+                                      clusterAttrBytes,
+                                      clusterAttrOff});
+                    stagingBytes += clusterAttrBytes;
+                    wroteClusterAttrBuffer = true;
+                }
+            }
         }
 
         if (!copies.empty())
         {
             PE_PROFILE_SCOPE("UV Mesh Uploads");
             PE_PROFILE_COUNTER("UV Mesh Upload Count", m_pendingUvUploads.size());
+
+            auto preCopyBarrier = [&](Buffer *buf, PeBarrierSync defaultStages, PeAccessFlags defaultAccess)
+            {
+                BufferTrackInfo &track = buf->GetTrackInfo();
+                if (track.stageMask == PE_STAGE_NONE)
+                {
+                    track.stageMask = defaultStages;
+                    track.accessMask = defaultAccess;
+                }
+                BufferBarrierInfo pre{};
+                pre.buffer = buf;
+                pre.stageMask = PE_STAGE_TRANSFER;
+                pre.accessMask = PE_ACCESS_TRANSFER_WRITE;
+                pre.offset = 0;
+                pre.size = buf->Size();
+                cmd->BufferBarrier(pre);
+            };
+
+            PeBarrierSync mainReadStages = PE_STAGE_VERTEX_INPUT;
+            PeAccessFlags mainReadAccess = PE_ACCESS_VERTEX_ATTRIBUTE_READ;
+            if (SceneUsesVisibilityBuffer())
+            {
+                mainReadStages |= PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+                mainReadAccess |= PE_ACCESS_SHADER_READ;
+            }
+
+            if (wroteMainBuffer)
+                preCopyBarrier(m_buffer, mainReadStages, mainReadAccess);
+            if (wroteClusterPosBuffer)
+                preCopyBarrier(m_clusterPositionBuffer,
+                               PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER,
+                               PE_ACCESS_SHADER_READ);
+            if (wroteClusterAttrBuffer)
+                preCopyBarrier(m_clusterAttributeBuffer,
+                               PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER,
+                               PE_ACCESS_SHADER_READ);
+
             StagingAllocation staging = RHII.GetStagingManager()->Allocate(stagingBytes);
             size_t srcOffset = 0;
             for (const PendingCopy &copy : copies)
             {
                 std::memcpy(static_cast<uint8_t *>(staging.data) + srcOffset, copy.data, copy.size);
-                cmd->CopyBuffer(staging.buffer, m_buffer, copy.size, srcOffset, copy.dstOffset);
+                cmd->CopyBuffer(staging.buffer, copy.dstBuffer, copy.size, srcOffset, copy.dstOffset);
                 srcOffset += copy.size;
             }
             staging.buffer->Flush(stagingBytes, 0);
             cmd->AddAfterWaitCallback([staging = std::move(staging)]()
                                       { RHII.GetStagingManager()->SetUnused(staging); });
 
-            BufferBarrierInfo barrier{};
-            barrier.buffer = m_buffer;
-            barrier.stageMask = PE_STAGE_VERTEX_INPUT;
-            barrier.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ;
-            if (SceneUsesOpenPBR())
+            auto postCopyBarrier = [&](Buffer *buf, PeBarrierSync readStages, PeAccessFlags readAccess)
             {
-                barrier.stageMask |= PE_STAGE_COMPUTE_SHADER;
-                barrier.accessMask |= PE_ACCESS_SHADER_READ;
-            }
+                BufferBarrierInfo barrier{};
+                barrier.buffer = buf;
+                barrier.stageMask = readStages;
+                barrier.accessMask = readAccess;
+                barrier.offset = 0;
+                barrier.size = buf->Size();
+                cmd->BufferBarrier(barrier);
+            };
 
-            barrier.offset = 0;
-            barrier.size = m_buffer->Size();
-            cmd->BufferBarrier(barrier);
+            if (wroteMainBuffer)
+                postCopyBarrier(m_buffer, mainReadStages, mainReadAccess);
+            if (wroteClusterPosBuffer)
+                postCopyBarrier(m_clusterPositionBuffer,
+                                PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER,
+                                PE_ACCESS_SHADER_READ);
+            if (wroteClusterAttrBuffer)
+                postCopyBarrier(m_clusterAttributeBuffer,
+                                PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER,
+                                PE_ACCESS_SHADER_READ);
         }
         m_pendingUvUploads.clear();
     }
@@ -1483,6 +1634,7 @@ namespace pe
 
     int Scene::AddMesh(Mesh &&mesh)
     {
+        m_meshSafeEndsDirty = true;
         for (int index = 0; index < static_cast<int>(m_meshes.size()); ++index)
         {
             if (m_meshes[index].live)
@@ -1546,17 +1698,23 @@ namespace pe
 
         NodeId *parent = m_nodeComponentCache[idx].hierarchy->parent;
         const mat4 &localMatrix = m_nodeComponentCache[idx].transform->localMatrix;
-        const mat4 prevWorld = rt.gpuData.worldMatrix;
+        const bool wasWorldInitialized = rt.worldMatrixInitialized;
         if (parent)
             rt.gpuData.worldMatrix = m_nodeRuntime[parent->index].gpuData.worldMatrix * localMatrix;
         else
             rt.gpuData.worldMatrix = localMatrix;
+        rt.worldMatrixInitialized = true;
 
         // On first compute, seed previousWorldMatrix so shaders see zero motion on spawn
-        if (prevWorld == mat4(1.f) && rt.gpuData.previousWorldMatrix == mat4(1.f))
+        if (!wasWorldInitialized && rt.gpuData.previousWorldMatrix == mat4(1.f))
             rt.gpuData.previousWorldMatrix = rt.gpuData.worldMatrix;
 
         // Update world AABB from the same root-corrected joint matrices uploaded to the vertex shaders.
+        const AABB prevAabb = rt.worldAABB;
+        const bool hadPrevAabb = wasWorldInitialized &&
+                                 prevAabb.min.x <= prevAabb.max.x &&
+                                 prevAabb.min.y <= prevAabb.max.y &&
+                                 prevAabb.min.z <= prevAabb.max.z;
         const auto &refs = m_nodeComponentCache[idx].meshRefs->meshRefs;
         const Skeleton *skeleton = rt.jointMatrices.empty() ? nullptr : &GetSkeletonForNode(node);
         const bool posed = skeleton && skeleton->bones.size() == rt.jointMatrices.size();
@@ -1598,6 +1756,22 @@ namespace pe
         {
             rt.skinBoundsGpu[0] = vec4(rt.worldAABB.min, 0.f);
             rt.skinBoundsGpu[1] = vec4(rt.worldAABB.max, 0.f);
+            ++m_transformVersion;
+            if (hadPrevAabb)
+                RecordDirtyShadowBounds(prevAabb);
+            RecordDirtyShadowBounds(rt.worldAABB);
+        }
+        else if (hadPrevAabb)
+        {
+            rt.worldAABB = SkinnedBounds::Empty();
+            ++m_transformVersion;
+            RecordDirtyShadowBounds(prevAabb);
+        }
+
+        if (NodeOwnsArenaSlots(rt.dataOffset))
+        {
+            ++m_shadowFullInvalidationVersion;
+            m_dirtyShadowBounds.clear();
         }
         rt.dirty = false;
 
@@ -1616,6 +1790,7 @@ namespace pe
         if (!m_nodesDirty)
             return;
         s_skinPoses.clear(); // a walk that threw last time must not leave its queue behind
+        const size_t movedBegin = m_nodesMoved.size();
 
         // Update from the shallowest dirty ancestor in each dirty subtree.
         // A node is an entry point if it is dirty and its parent is either absent (root)
@@ -1652,8 +1827,60 @@ namespace pe
                 rt.worldAABB.max = max(rt.worldAABB.max, posed[i].max);
                 rt.skinBoundsGpu[0] = vec4(rt.worldAABB.min, 0.f);
                 rt.skinBoundsGpu[1] = vec4(rt.worldAABB.max, 0.f);
+                RecordDirtyShadowBounds(rt.worldAABB);
             }
             s_skinPoses.clear();
+        }
+
+        if (!m_instanceBvh.IsEmpty() && m_nodesMoved.size() > movedBegin)
+        {
+            for (size_t mi = movedBegin; mi < m_nodesMoved.size(); ++mi)
+            {
+                NodeId *node = m_nodesMoved[mi];
+                if (!IsNodeAlive(node))
+                    continue;
+
+                const uint32_t nodeIdx = node->index;
+                const NodeRuntime &rt = m_nodeRuntime[nodeIdx];
+                const auto &refs = m_nodeComponentCache[nodeIdx].meshRefs->meshRefs;
+                for (size_t refSlot = 0; refSlot < refs.size() && refSlot < rt.meshRefIndirect.size(); ++refSlot)
+                {
+                    const uint32_t indirectSlot = rt.meshRefIndirect[refSlot];
+                    if (indirectSlot == UINT32_MAX)
+                        continue;
+
+                    const int meshIdx = refs[refSlot];
+                    if (!IsValidMeshIndex(meshIdx))
+                        continue;
+
+                    const Mesh &mesh = m_meshes[meshIdx];
+                    const bool useSkinBounds = mesh.skinned &&
+                                               rt.gpuData.skinBoundsOffset != 0u &&
+                                               rt.worldAABB.min.x <= rt.worldAABB.max.x;
+                    AABB worldAabb{};
+                    if (useSkinBounds)
+                    {
+                        worldAabb = rt.worldAABB;
+                    }
+                    else
+                    {
+                        const vec3 &bMin = mesh.boundingBox.min;
+                        const vec3 &bMax = mesh.boundingBox.max;
+                        worldAabb = {vec3(FLT_MAX), vec3(-FLT_MAX)};
+                        for (int corner = 0; corner < 8; ++corner)
+                        {
+                            const vec3 p(
+                                (corner & 1) ? bMax.x : bMin.x,
+                                (corner & 2) ? bMax.y : bMin.y,
+                                (corner & 4) ? bMax.z : bMin.z);
+                            const vec3 wp = vec3(rt.gpuData.worldMatrix * vec4(p, 1.0f));
+                            worldAabb.min = min(worldAabb.min, wp);
+                            worldAabb.max = max(worldAabb.max, wp);
+                        }
+                    }
+                    m_instanceBvh.RefitInstance(indirectSlot, worldAabb.min, worldAabb.max);
+                }
+            }
         }
 
         m_nodesDirty = false;

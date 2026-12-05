@@ -756,8 +756,18 @@ namespace pe
 
         if (renderable)
         {
-            PE_PROFILE_SCOPE("Update Systems");
-            UpdateGlobalSystems();
+            {
+                PE_PROFILE_SCOPE("Update Systems");
+                UpdateGlobalSystems();
+            }
+            {
+                PE_PROFILE_SCOPE("Late Script Mutation Catch-Up");
+                rendererSystem->LateCatchUpForScriptMutations();
+            }
+            {
+                PE_PROFILE_SCOPE("Update GUI");
+                rendererSystem->UpdateGui();
+            }
         }
 
         if (runtimeUiFrameOpen)
@@ -768,8 +778,9 @@ namespace pe
 
         if (renderable)
         {
-            PE_PROFILE_SCOPE("Late Script Mutation Catch-Up");
+            PE_PROFILE_SCOPE("Late GUI Mutation Catch-Up");
             rendererSystem->LateCatchUpForScriptMutations();
+            rendererSystem->RefreshGuiPassEnabled();
         }
 
         // Get ImGui render data ready

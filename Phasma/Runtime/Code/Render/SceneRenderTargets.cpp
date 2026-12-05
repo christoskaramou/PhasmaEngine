@@ -4,6 +4,9 @@
 #include "API/RHI.h"
 #include "API/Sampler.h"
 #include "API/Swapchain.h"
+#include "Scene/HingeField.h"
+#include "Scene/Scene.h"
+#include "Scene/SceneAccess.h"
 #include "gtc/color_space.hpp"
 
 namespace pe
@@ -83,6 +86,51 @@ namespace pe
     bool SceneUsesOpenPBRDebug()
     {
         return SceneUsesOpenPBR() && Settings::Get<SceneSettings>().openpbr_debug;
+    }
+
+    bool SceneUsesClusterVisBuffer()
+    {
+#if defined(PE_ANDROID)
+        return false;
+#else
+        if (SceneUsesWebProfile() || !Settings::Get<SceneSettings>().cluster_geometry)
+            return false;
+
+        const auto &f = RHII.GetGpuFeatureSupport();
+        return f.fragmentBarycentric && RHII.GetGpuLimits().maxColorAttachments >= 7;
+#endif
+    }
+
+    bool SceneUsesVirtualShadowMaps()
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+        const bool fixedShadows = gs.shadow_fixed_bounds && gs.shadow_bounds_radius > 0.0f;
+        if (!gs.shadows ||
+            !gs.virtual_shadow_maps ||
+            !gs.reverse_depth ||
+            fixedShadows ||
+            SceneUsesWebProfile() ||
+            SceneUsesOpenPBR())
+        {
+            return false;
+        }
+
+        // ponytail: VSM marks pages from opaque reverse-Z depth and draws regular + cluster + voxel
+        // depth casters. Scenes using forward depth, fixed shadow bounds, shadow-casting hinge fields,
+        // or transparent/transmission receivers retain ShadowPass.
+        Scene *activeScene = GetActiveScene();
+        const HingeField *hinges = activeScene ? activeScene->GetHingeField() : nullptr;
+        const bool hasHingeShadows = hinges && hinges->Ready() && hinges->CastsShadows();
+        const bool hasTransparentReceivers =
+            activeScene && (activeScene->HasAlphaBlendMeshes() ||
+                            activeScene->HasTransmissionMeshes() ||
+                            activeScene->HasTransparentArenaVoxels());
+        return !hasHingeShadows && !hasTransparentReceivers;
+    }
+
+    bool SceneUsesVisibilityBuffer()
+    {
+        return SceneUsesOpenPBR() || SceneUsesClusterVisBuffer();
     }
 
     bool SceneUsesWebProfile()
@@ -267,8 +315,16 @@ namespace pe
 
         auto &gSettings = Settings::Get<SceneSettings>();
 
-        const uint32_t width = GetScaledRenderWidth(useRenderTargetScale);
-        const uint32_t height = GetScaledRenderHeight(useRenderTargetScale);
+        uint32_t width = GetScaledRenderWidth(useRenderTargetScale);
+        uint32_t height = GetScaledRenderHeight(useRenderTargetScale);
+        if (useRenderTargetScale)
+        {
+            if (Image *ref = GetSceneRenderTarget(renderTargets, "viewport"))
+            {
+                width = ref->GetWidth();
+                height = ref->GetHeight();
+            }
+        }
 
         ImageDesc desc{};
         desc.format = format;
@@ -318,9 +374,23 @@ namespace pe
 
         auto &gSettings = Settings::Get<SceneSettings>();
 
+        uint32_t width = GetScaledRenderWidth(useRenderTargetScale);
+        uint32_t height = GetScaledRenderHeight(useRenderTargetScale);
+        if (useRenderTargetScale)
+        {
+            Image *ref = GetSceneRenderTarget(depthStencilTargets, "viewport");
+            if (!ref)
+                ref = GetSceneRenderTarget(depthStencilTargets, "depthStencil");
+            if (ref)
+            {
+                width = ref->GetWidth();
+                height = ref->GetHeight();
+            }
+        }
+
         ImageDesc desc{};
-        desc.width = GetScaledRenderWidth(useRenderTargetScale);
-        desc.height = GetScaledRenderHeight(useRenderTargetScale);
+        desc.width = width;
+        desc.height = height;
         desc.usage = usage | PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED |
                      PE_IMAGE_USAGE_TRANSFER_DST;
         desc.format = format;
@@ -459,11 +529,10 @@ namespace pe
                                 Color::Black,
                                 false);
 
-        if (SceneUsesOpenPBR())
-        {
+        if (SceneUsesVisibilityBuffer())
             CreateSceneRenderTarget(renderTargets, "visibility", PE_FORMAT_R32G32B32A32_UINT);
+        if (SceneUsesOpenPBR())
             CreateTransparentDepthTarget(renderTargets);
-        }
         if (SceneUsesOpenPBRDebug())
             CreateSceneRenderTarget(renderTargets, "visibility_debug", PE_FORMAT_R8G8B8A8_UNORM, PE_IMAGE_USAGE_TRANSFER_SRC);
 
@@ -478,12 +547,14 @@ namespace pe
         const ::PeFormat normalFormat = SceneNormalRTFormat();
         Image *normal = GetSceneRenderTarget(renderTargets, "normal");
         Image *visibility = GetSceneRenderTarget(renderTargets, "visibility");
+        Image *transparentDepth = GetSceneRenderTarget(renderTargets, "transparentDepth");
         Image *visibilityDebug = GetSceneRenderTarget(renderTargets, "visibility_debug");
         const bool velocityChanged = needVelocity ? !velocity || velocity->GetFormat() != velocityFormat : velocity != nullptr;
         const bool normalChanged = !normal || normal->GetFormat() != normalFormat;
-        const bool visibilityChanged = SceneUsesOpenPBR() != (visibility != nullptr);
+        const bool visibilityChanged = SceneUsesVisibilityBuffer() != (visibility != nullptr);
+        const bool transparentDepthChanged = SceneUsesOpenPBR() != (transparentDepth != nullptr);
         const bool visibilityDebugChanged = SceneUsesOpenPBRDebug() != (visibilityDebug != nullptr);
-        if (!velocityChanged && !normalChanged && !visibilityChanged && !visibilityDebugChanged)
+        if (!velocityChanged && !normalChanged && !visibilityChanged && !transparentDepthChanged && !visibilityDebugChanged)
             return false;
 
         RHII.WaitDeviceIdle();
@@ -506,14 +577,20 @@ namespace pe
         if (visibilityChanged)
         {
             if (visibility)
-            {
                 DestroySceneRenderTarget(renderTargets, "visibility");
+            else
+                CreateSceneRenderTarget(renderTargets, "visibility", PE_FORMAT_R32G32B32A32_UINT);
+        }
+
+        if (transparentDepthChanged)
+        {
+            if (transparentDepth)
+            {
                 DestroySceneRenderTarget(renderTargets, "transparentDepth");
                 DestroySceneRenderTarget(renderTargets, "opaqueDepth");
             }
             else
             {
-                CreateSceneRenderTarget(renderTargets, "visibility", PE_FORMAT_R32G32B32A32_UINT);
                 CreateTransparentDepthTarget(renderTargets);
             }
         }

@@ -308,12 +308,16 @@ namespace pe
             }
             settings.AddMember("cluster_geometry", s.cluster_geometry, allocator);
             settings.AddMember("cluster_error_pixels", s.cluster_error_pixels, allocator);
+            settings.AddMember("cluster_streaming", s.cluster_streaming, allocator);
+            settings.AddMember("cluster_page_pool_mb", s.cluster_page_pool_mb, allocator);
+            settings.AddMember("cluster_debug_mode", s.cluster_debug_mode, allocator);
             settings.AddMember("global_illumination", s.global_illumination, allocator);
             settings.AddMember("gi_probe_spacing", s.gi_probe_spacing, allocator);
             settings.AddMember("gi_intensity", s.gi_intensity, allocator);
             settings.AddMember("gi_hysteresis", s.gi_hysteresis, allocator);
             settings.AddMember("gi_traced_visibility", s.gi_traced_visibility, allocator);
             settings.AddMember("shadows", s.shadows, allocator);
+            settings.AddMember("virtual_shadow_maps", s.virtual_shadow_maps, allocator);
             settings.AddMember("shadow_map_size", s.shadow_map_size, allocator);
             settings.AddMember("num_cascades", s.num_cascades, allocator);
             settings.AddMember("shadow_distance", s.shadow_distance, allocator);
@@ -574,6 +578,17 @@ namespace pe
             gSettings.cluster_geometry = settings.HasMember("cluster_geometry") && settings["cluster_geometry"].IsBool() &&
                                          settings["cluster_geometry"].GetBool();
             gSettings.cluster_error_pixels = readFiniteFloat("cluster_error_pixels", 1.f, 0.1f, 64.f);
+            gSettings.cluster_streaming = settings.HasMember("cluster_streaming") &&
+                                          settings["cluster_streaming"].IsBool() &&
+                                          settings["cluster_streaming"].GetBool();
+            gSettings.cluster_page_pool_mb =
+                settings.HasMember("cluster_page_pool_mb") && settings["cluster_page_pool_mb"].IsUint()
+                    ? std::clamp(settings["cluster_page_pool_mb"].GetUint(), 1u, 1024u)
+                    : 32u;
+            if (settings.HasMember("cluster_debug_mode") && settings["cluster_debug_mode"].IsInt())
+                gSettings.cluster_debug_mode = std::clamp(settings["cluster_debug_mode"].GetInt(), 0, 5);
+            else
+                gSettings.cluster_debug_mode = 0;
             if (settings.HasMember("lod_count"))
                 gSettings.lod_count = settings["lod_count"].GetUint();
             if (settings.HasMember("lod_bias"))
@@ -587,6 +602,9 @@ namespace pe
             }
             if (settings.HasMember("shadows"))
                 gSettings.shadows = settings["shadows"].GetBool();
+            gSettings.virtual_shadow_maps = settings.HasMember("virtual_shadow_maps") &&
+                                            settings["virtual_shadow_maps"].IsBool() &&
+                                            settings["virtual_shadow_maps"].GetBool();
             if (settings.HasMember("shadow_map_size"))
                 gSettings.shadow_map_size = settings["shadow_map_size"].GetUint();
             if (settings.HasMember("num_cascades"))
@@ -605,8 +623,8 @@ namespace pe
             if (settings.HasMember("shadow_filter_radius"))
                 gSettings.shadow_filter_radius = settings["shadow_filter_radius"].GetFloat();
             gSettings.sun_angular_diameter = readFiniteFloat("sun_angular_diameter", 0.53f, 0.f, 30.f);
-            if (settings.HasMember("shadow_debug_mode"))
-                gSettings.shadow_debug_mode = settings["shadow_debug_mode"].GetInt();
+            if (settings.HasMember("shadow_debug_mode") && settings["shadow_debug_mode"].IsInt())
+                gSettings.shadow_debug_mode = std::clamp(settings["shadow_debug_mode"].GetInt(), 0, 3);
             if (settings.HasMember("forward_plus"))
                 gSettings.forward_plus = settings["forward_plus"].GetBool();
             if (settings.HasMember("normal_format") && settings["normal_format"].IsString())
@@ -3119,6 +3137,9 @@ namespace pe
         m_nodeRuntime.clear();
         m_nodesMoved.clear();
         m_nodesDirty = false;
+        ++m_transformVersion;
+        ++m_shadowFullInvalidationVersion;
+        m_dirtyShadowBounds.clear();
 
         m_meshes.clear();
         m_meshRuntimes.clear();
@@ -3130,7 +3151,16 @@ namespace pe
         m_indexStore.clear();
         m_clusterStore.clear();
         m_clusterIndexStore.clear();
+        m_clusterBvhStore.clear();
+        m_clusterBvhMaxDepth = 0;
+        m_clusterPageRefStore.clear();
+        m_pendingPinnedPageUploads.clear();
+        m_clusterPageRequestsRecorded.clear();
+        m_lastClusterStreamFrame = UINT64_MAX;
+        if (m_clusterStreaming)
+            m_clusterStreaming->Reset();
         m_generatedClusters.clear();
+        m_invalidatedClusterRanges.clear();
         m_imageStore.clear();
         m_samplerStore.clear();
 
@@ -3329,6 +3359,9 @@ namespace pe
         m_nodeRuntime.clear();
         m_nodesMoved.clear();
         m_nodesDirty = false;
+        ++m_transformVersion;
+        ++m_shadowFullInvalidationVersion;
+        m_dirtyShadowBounds.clear();
 
         m_meshes.clear();
         m_meshRuntimes.clear();
@@ -3340,7 +3373,16 @@ namespace pe
         m_indexStore.clear();
         m_clusterStore.clear();
         m_clusterIndexStore.clear();
+        m_clusterBvhStore.clear();
+        m_clusterBvhMaxDepth = 0;
+        m_clusterPageRefStore.clear();
+        m_pendingPinnedPageUploads.clear();
+        m_clusterPageRequestsRecorded.clear();
+        m_lastClusterStreamFrame = UINT64_MAX;
+        if (m_clusterStreaming)
+            m_clusterStreaming->Reset();
         m_generatedClusters.clear();
+        m_invalidatedClusterRanges.clear();
         m_imageStore.clear();
         m_samplerStore.clear();
 
@@ -4023,6 +4065,9 @@ namespace pe
         }
 
         UpdateCameras(false);
+        ++m_transformVersion;
+        ++m_shadowFullInvalidationVersion;
+        m_dirtyShadowBounds.clear();
         UpdateNodeMatrices();
         UpdateLights();
         ClearDirty();
@@ -5176,6 +5221,9 @@ namespace pe
                 m_nodeRuntime.clear();
                 m_nodesMoved.clear();
                 m_nodesDirty = false;
+                ++m_transformVersion;
+                ++m_shadowFullInvalidationVersion;
+                m_dirtyShadowBounds.clear();
 
                 m_meshes.clear();
                 m_meshRuntimes.clear();
@@ -5187,7 +5235,16 @@ namespace pe
                 m_indexStore.clear();
                 m_clusterStore.clear();
                 m_clusterIndexStore.clear();
+                m_clusterBvhStore.clear();
+                m_clusterBvhMaxDepth = 0;
+                m_clusterPageRefStore.clear();
+                m_pendingPinnedPageUploads.clear();
+                m_clusterPageRequestsRecorded.clear();
+                m_lastClusterStreamFrame = UINT64_MAX;
+                if (m_clusterStreaming)
+                    m_clusterStreaming->Reset();
                 m_generatedClusters.clear();
+                m_invalidatedClusterRanges.clear();
                 m_imageStore.clear();
                 m_samplerStore.clear();
 
@@ -5742,6 +5799,9 @@ namespace pe
         }
 
         UpdateCameras(false);
+        ++m_transformVersion;
+        ++m_shadowFullInvalidationVersion;
+        m_dirtyShadowBounds.clear();
         UpdateNodeMatrices();
         UpdateLights();
 

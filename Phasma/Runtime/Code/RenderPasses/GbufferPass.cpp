@@ -36,12 +36,12 @@ namespace pe
         static_assert(offsetof(PushConstants_HingeField, farLod) == 44 && offsetof(PushConstants_HingeField, nearDistance) == 48);
 
         void ApplyGBufferSurface(PassInfo &pi, const PassVariant &surface, bool writeVelocity, bool visibilityAttachment,
-                                 bool writeVisibility)
+                                 bool writeVisibility, bool openpbrActive = false)
         {
             pi.Apply(surface);
 
             const bool visibilityVariant = visibilityAttachment && writeVisibility;
-            const bool deformationVariant = visibilityAttachment && !writeVisibility;
+            const bool deformationVariant = openpbrActive && visibilityAttachment && !writeVisibility;
             if (deformationVariant && !surface.vertexShader.empty() && pi.pVertShader)
             {
                 ShaderDesc desc{};
@@ -159,7 +159,7 @@ namespace pe
         m_viewportRT = rs->GetRenderTarget("viewport");
         m_transparencyRT = rs->GetRenderTarget("transparency");
         m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
-        m_visibilityRT = SceneUsesOpenPBR() ? rs->GetRenderTarget("visibility") : nullptr;
+        m_visibilityRT = SceneUsesVisibilityBuffer() ? rs->GetRenderTarget("visibility") : nullptr;
 
         BuildGBufferAttachments(m_attachments,
                                 m_normalRT,
@@ -191,6 +191,7 @@ namespace pe
             m_passAsset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + "PassInfo/standard_pbr.pass");
 
         const bool writeVelocity = m_velocityRT != nullptr;
+        m_openpbrActive = SceneUsesOpenPBR();
         std::vector<::PeFormat> colorformats = BuildGBufferColorFormats(
             m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, m_visibilityRT);
 
@@ -200,7 +201,7 @@ namespace pe
         PE_ERROR_IF(!surface, "standard_pbr.pass missing 'surface' variant");
 
         m_passInfo->name = "gbuffer_opaque_pipeline";
-        ApplyGBufferSurface(*m_passInfo, *surface, writeVelocity, m_visibilityRT != nullptr, false);
+        ApplyGBufferSurface(*m_passInfo, *surface, writeVelocity, m_visibilityRT != nullptr, false, m_openpbrActive);
         m_passInfo->colorFormats = colorformats;
         m_passInfo->depthFormat = depthFormat;
         m_passInfo->Update();
@@ -210,7 +211,7 @@ namespace pe
         m_passInfoDS->name = "gbuffer_opaque_ds_pipeline";
         try
         {
-            ApplyGBufferSurface(*m_passInfoDS, *surface, writeVelocity, m_visibilityRT != nullptr, false);
+            ApplyGBufferSurface(*m_passInfoDS, *surface, writeVelocity, m_visibilityRT != nullptr, false, m_openpbrActive);
             m_passInfoDS->cullMode = PE_CULL_MODE_NONE;
             m_passInfoDS->colorFormats = colorformats;
             m_passInfoDS->depthFormat = depthFormat;
@@ -455,7 +456,9 @@ namespace pe
             pushConstants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
 
             uint32_t frame = RHII.GetFrameIndex();
-            const uint32_t mesh = m_scene->GetIndirectCapacity();
+            const uint32_t opaqueMaxDraws = SceneUsesClusterVisBuffer() ? m_scene->GetMeshIndirectCapacity()
+                                                                        : m_scene->GetIndirectCapacity();
+            const uint32_t meshMaxDraws = m_scene->GetMeshIndirectCapacity();
 
             // Two-phase Hi-Z: when occlusion culling is on, draw set A (CullPhase1@180) then set B
             // (CullPhase2@260). Their depth was written by DepthPass@200 (A) and DepthLatePass@270
@@ -487,26 +490,26 @@ namespace pe
             cmd->PushConstants();
             if (occlusion)
             {
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSA(frame), 0, m_scene->GetOccCountersA(frame), 0 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSA(frame), 0, m_scene->GetOccCountersA(frame), 1 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSB(frame), 0, m_scene->GetOccCountersB(frame), 0 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSB(frame), 0, m_scene->GetOccCountersB(frame), 1 * sizeof(uint32_t), mesh);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSA(frame), 0, m_scene->GetOccCountersA(frame), 0 * sizeof(uint32_t), opaqueMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSA(frame), 0, m_scene->GetOccCountersA(frame), 1 * sizeof(uint32_t), meshMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSB(frame), 0, m_scene->GetOccCountersB(frame), 0 * sizeof(uint32_t), opaqueMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSB(frame), 0, m_scene->GetOccCountersB(frame), 1 * sizeof(uint32_t), meshMaxDraws);
 
                 cmd->BindPipeline(*m_passInfoDS);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSA(frame), 0, m_scene->GetOccCountersA(frame), 5 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSA(frame), 0, m_scene->GetOccCountersA(frame), 6 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSB(frame), 0, m_scene->GetOccCountersB(frame), 5 * sizeof(uint32_t), mesh);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSB(frame), 0, m_scene->GetOccCountersB(frame), 6 * sizeof(uint32_t), mesh);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSA(frame), 0, m_scene->GetOccCountersA(frame), 5 * sizeof(uint32_t), opaqueMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSA(frame), 0, m_scene->GetOccCountersA(frame), 6 * sizeof(uint32_t), meshMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSB(frame), 0, m_scene->GetOccCountersB(frame), 5 * sizeof(uint32_t), opaqueMaxDraws);
+                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSB(frame), 0, m_scene->GetOccCountersB(frame), 6 * sizeof(uint32_t), meshMaxDraws);
             }
             else
             {
                 Buffer *counters = m_scene->GetCullingCountersBuffer(frame);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueSS(frame), counters, 0, mesh);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutSS(frame), counters, 1, mesh);
+                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueSS(frame), counters, 0, opaqueMaxDraws);
+                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutSS(frame), counters, 1, meshMaxDraws);
 
                 cmd->BindPipeline(*m_passInfoDS);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueDS(frame), counters, 5, mesh);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutDS(frame), counters, 6, mesh);
+                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueDS(frame), counters, 5, opaqueMaxDraws);
+                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutDS(frame), counters, 6, meshMaxDraws);
             }
 
             if (voxelDrawReady)
@@ -523,7 +526,7 @@ namespace pe
                                                   0,
                                                   m_scene->GetCullingCountersBuffer(frame),
                                                   7 * sizeof(uint32_t),
-                                                  mesh);
+                                                  meshMaxDraws);
                 }
                 else
                 {
@@ -549,7 +552,7 @@ namespace pe
                                               0,
                                               m_scene->GetCullingCountersBuffer(frame),
                                               8 * sizeof(uint32_t),
-                                              mesh);
+                                              meshMaxDraws);
             }
 
             HingeField *hinges = m_scene->GetHingeField();
@@ -594,7 +597,10 @@ namespace pe
         Init();
         const std::vector<::PeFormat> colorFormats = BuildGBufferColorFormats(
             m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, m_visibilityRT);
-        if (m_passInfo && m_passInfo->colorFormats == colorFormats && m_passInfo->depthFormat == RHII.GetDepthFormat())
+        if (m_passInfo &&
+            m_passInfo->colorFormats == colorFormats &&
+            m_passInfo->depthFormat == RHII.GetDepthFormat() &&
+            m_openpbrActive == SceneUsesOpenPBR())
             return;
 
         for (PassInfo *pi : GetPassInfos())

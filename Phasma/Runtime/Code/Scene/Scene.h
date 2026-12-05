@@ -1,5 +1,7 @@
 #pragma once
 #include "Scene/ClusterGeometry.h"
+#include "Scene/ClusterStreaming.h"
+#include "Scene/InstanceBvh.h"
 
 #include "Animation/AnimationTypes.h"
 #include "API/Vertex.h"
@@ -22,6 +24,7 @@ namespace pe
     class Material;
     class MaterialInstance;
     class ModelAsset;
+    class PassInfo;
     class Sampler;
     struct Mesh_Constants;
     struct SceneSerializationHelper;
@@ -104,6 +107,13 @@ namespace pe
     };
 
     class ParticleManager;
+
+    struct ClusterCullPipelines
+    {
+        PassInfo *traverse = nullptr;
+        PassInfo *emit = nullptr;
+        PassInfo *instanceBvhCull = nullptr;
+    };
 
     class Scene
     {
@@ -295,6 +305,14 @@ namespace pe
         }
         void UpdateNodeMatrices();
         void MarkNodeDirty(NodeId *node);
+        uint64_t GetTransformVersion() const { return m_transformVersion; }
+        uint64_t GetShadowFullInvalidationVersion() const { return m_shadowFullInvalidationVersion; }
+        std::vector<AABB> ConsumeDirtyShadowBounds()
+        {
+            std::vector<AABB> bounds;
+            bounds.swap(m_dirtyShadowBounds);
+            return bounds;
+        }
         int AddMesh(Mesh &&mesh);
 
         // Incremental geometry arena (Task 7, productized from Spike 0A). Lets a voxel world stream
@@ -344,6 +362,7 @@ namespace pe
         size_t GetArenaIdxCapacity() const { return m_arenaIdxCapacity; }
         uint32_t GetArenaSlotBase() const { return m_arenaSlotBase; }
         bool HasArenaVoxels() const { return m_meshCount > m_arenaSlotBase && !m_arenaSlots.empty(); }
+        bool HasTransparentArenaVoxels() const { return m_arenaTransparentCount > 0u; }
         // One per live transparent (water) arena slot. firstInstance = slot (the voxel VS reads it for the
         // identity-host transform + section-origin AABB), drawn UNCULLED in the transparent GBuffer pass.
         struct VoxelTransparentDraw
@@ -372,11 +391,15 @@ namespace pe
         // indexCount / boundingBox / lod tables; this stages the first vertexCopyCount vertices (both
         // vertex streams), indexCopyCount indices and the 8 AABB corners to the GPU via `cmd` (the
         // caller's frame command buffer — queue order lands the copies before this frame's draws, and
-        // frames already in flight keep reading the old bytes, so content never tears). Vulkan reads
-        // Mesh_Constants host-mapped, so an in-flight cull may see a half-written struct for one
-        // frame — transient cull wobble at worst, same acceptance as the arena path.
+        // frames already in flight keep reading the old bytes, so content never tears). On Vulkan and
+        // DX12, GetMeshConstants() returns the GPU-only m_meshConstantsDevice mirror, so Mesh_Constants
+        // updates are likewise staged via `cmd` with pre/post barriers (CPU shadow stays in sync);
+        // WebGPU has no device mirror and writes host-mapped Mesh_Constants directly.
         bool UpdateStreamedMesh(NodeId *node, uint32_t refSlot, int meshIndex,
                                 uint32_t vertexCopyCount, uint32_t indexCopyCount, CommandBuffer *cmd);
+        // Recomputes a node's aggregate worldAABB across its live non-skinned mesh references
+        // (called once per batch after streaming multiple tiles on a shared host node).
+        void RefreshNodeWorldAabb(NodeId *node);
 
 #ifdef PE_DEBUG
         void ValidateNodeId(const NodeId *node) const
@@ -447,12 +470,22 @@ namespace pe
         {
             return SceneNodeHandle(node, m_generation, node ? node->revision : 0);
         }
-        bool IsGeometryDirty() const { return m_geometryDirty || m_clustersEnabled != Settings::Get<SceneSettings>().cluster_geometry; }
-        void SetGeometryDirty() { m_geometryDirty = true; }
+        bool IsGeometryDirty() const;
+        void SetGeometryDirty()
+        {
+            m_geometryDirty = true;
+            m_meshSafeEndsDirty = true;
+            ++m_transformVersion;
+            ++m_shadowFullInvalidationVersion;
+            m_dirtyShadowBounds.clear();
+        }
         void SetInstancesDirty()
         {
             m_instancesDirty = true;
             m_tlasDirty = true;
+            ++m_transformVersion;
+            ++m_shadowFullInvalidationVersion;
+            m_dirtyShadowBounds.clear();
         }
         bool HasDirtyCameras() const;
         bool HasPendingRenderUpdate() const;
@@ -472,7 +505,8 @@ namespace pe
         void UploadDynamicUniforms(CommandBuffer *cmd);
 
         void DispatchCulling(CommandBuffer *cmd, PassInfo *passInfo, PassInfo *sortPassInfo,
-                             Image *hiZPyramid = nullptr, Buffer *occlusionData = nullptr);
+                             Image *hiZPyramid = nullptr, Buffer *occlusionData = nullptr,
+                             const ClusterCullPipelines &clusterPipelines = {});
 
         // Two-phase temporal Hi-Z occlusion cull (opaque-only). Phase1: emit last-frame-visible
         // opaque draws -> set A. Phase2: test all vs this-frame Hi-Z, rewrite m_visibility, emit
@@ -483,11 +517,24 @@ namespace pe
             Phase2
         };
         void DispatchCullingPhase(CommandBuffer *cmd, PassInfo *passInfo, CullPhase phase,
-                                  Image *hiZPyramid = nullptr, Buffer *occlusionData = nullptr);
+                                  Image *hiZPyramid = nullptr, Buffer *occlusionData = nullptr,
+                                  const ClusterCullPipelines &clusterPipelines = {},
+                                  Image *prevHiZPyramid = nullptr, Buffer *prevOcclusionData = nullptr);
         // Per-cascade light-frustum cull for ShadowPass: compacts m_indirectAll into shadow-only
         // regular + voxel indirect buffers (not the camera frustum / Hi-Z buckets). generatedMasks moves
         // generated-mask casters to their own list (counter 3) for the shadow mask replays.
-        void DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks);
+        void DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks,
+                                float texelSizeWorld = 0.0f,
+                                const ClusterCullPipelines &clusterPipelines = {},
+                                bool cameraIndependentLod = false);
+        void DispatchClusterSwRaster(CommandBuffer *cmd,
+                                     PassInfo *swRasterPassInfo,
+                                     PassInfo *swResolvePassInfo,
+                                     Image *depthStencil,
+                                     Image *visibility,
+                                     Buffer *swQueue,
+                                     bool clearSwVis = true,
+                                     uint32_t phaseBit = 0u);
         // Refill this frame's LOD params UBO from SceneSettings and return it (bound at CullingCS binding 16).
         Buffer *UpdateLodUniforms(uint32_t frame);
         Buffer *GetBuffer() { return m_buffer; }
@@ -525,6 +572,18 @@ namespace pe
         uint32_t GetOpenPBRSkinningJobCount() const { return m_openpbrSkinningJobCount; }
         uint32_t GetOpenPBRSkinningJobsOffset() const { return m_openpbrSkinningJobsOffset; }
         Buffer *GetClusterBuffer() const { return m_clusterBuffer; }
+        Buffer *GetClusterBvhBuffer() const { return m_clusterBvhBuffer; }
+        Buffer *GetClusterPositionBuffer() const { return m_clusterPositionBuffer; }
+        Buffer *GetClusterAttributeBuffer() const { return m_clusterAttributeBuffer; }
+        Buffer *GetClusterSwVisBuffer() const { return m_clusterSwVisBuffer; }
+        Buffer *EnsureClusterSwVisBuffer(uint32_t width, uint32_t height);
+        Buffer *GetClusterPageTableBuffer() const { return m_clusterPageTableBuffer; }
+        Buffer *GetClusterPageRefsBuffer() const { return m_clusterPageRefsBuffer; }
+        void CopyClusterPageRequestsReadback(CommandBuffer *cmd);
+        bool IsClusterStreamingActive() const { return m_clusterStreaming && m_clusterStreaming->IsActive(); }
+        uint32_t GetClusterPagePoolIndexBase() const { return m_uploadedOrdinaryIndexCount; }
+        uint32_t GetClusterPageCount() const { return m_clusterStreaming ? m_clusterStreaming->GetPageCount() : 0u; }
+        ClusterStreamingStats GetClusterStreamingStats() const;
         void BindDrawIdBuffer(CommandBuffer *cmd) const;
         // Draws one cull bucket, named by its counter (0/1 opaque/alpha-cut single-sided, 2 alpha-blend,
         // 3 transmission, 5/6 opaque/alpha-cut double-sided): the compacted list through the count buffer, or under
@@ -540,13 +599,15 @@ namespace pe
         Buffer *GetIndirectAlphaCutSS(uint32_t frame) const { return m_indirectAlphaCutSS[frame]; }
         Buffer *GetIndirectOpaqueDS(uint32_t frame) const { return m_indirectOpaqueDS[frame]; }
         Buffer *GetIndirectAlphaCutDS(uint32_t frame) const { return m_indirectAlphaCutDS[frame]; }
+        Buffer *GetIndirectClusterHwSS(uint32_t frame) const { return m_indirectClusterHwSS[frame]; }
+        Buffer *GetIndirectClusterHwDS(uint32_t frame) const { return m_indirectClusterHwDS[frame]; }
         Buffer *GetIndirectAlphaBlend(uint32_t frame) const { return m_indirectAlphaBlend[frame]; }
         Buffer *GetIndirectTransmission(uint32_t frame) const { return m_indirectTransmission[frame]; }
         Buffer *GetIndirectSelected(uint32_t frame) const { return m_indirectSelected[frame]; }
         bool HasSelectedRenderableMeshes() const;
-        // Push the per-mesh "selected" editorFlags bit into meshConstants in place, so selection
-        // changes reach the GPU selected-indirect bucket without a full geometry rebuild.
-        void UpdateMeshSelectionFlags();
+        // Push the per-mesh "selected" and texture zero-alpha editorFlags bits into meshConstants
+        // in place without a full geometry rebuild.
+        void UpdateMeshSelectionFlags(bool forceRepublish = false);
         Buffer *GetIndirectVoxels(uint32_t frame) const { return m_indirectVoxels[frame]; }
         Buffer *GetIndirectTerrain(uint32_t frame) const { return m_indirectTerrain[frame]; }
         Buffer *GetShadowIndirectRegular(uint32_t frame) const { return m_shadowIndirectRegular[frame]; }
@@ -567,6 +628,16 @@ namespace pe
         Buffer *GetOccAlphaCutSSB(uint32_t frame) const { return m_occAlphaCutSSB[frame]; }
         Buffer *GetOccOpaqueDSB(uint32_t frame) const { return m_occOpaqueDSB[frame]; }
         Buffer *GetOccAlphaCutDSB(uint32_t frame) const { return m_occAlphaCutDSB[frame]; }
+        Buffer *GetOccClusterHwSSA(uint32_t frame) const { return m_occClusterHwSSA[frame]; }
+        Buffer *GetOccClusterHwDSA(uint32_t frame) const { return m_occClusterHwDSA[frame]; }
+        Buffer *GetOccClusterHwSSB(uint32_t frame) const { return m_occClusterHwSSB[frame]; }
+        Buffer *GetOccClusterHwDSB(uint32_t frame) const { return m_occClusterHwDSB[frame]; }
+        Buffer *GetClusterSwQueue(uint32_t frame) const { return m_clusterSwQueue[frame]; }
+        Buffer *GetClusterSwQueueA(uint32_t frame) const { return m_clusterSwQueueA[frame]; }
+        Buffer *GetClusterSwQueueB(uint32_t frame) const { return m_clusterSwQueueB[frame]; }
+        uint32_t GetClusterSwQueueCapacity() const { return m_clusterSwQueueCapacity; }
+        bool HasClusterGeometry() const { return !m_clusterBvhStore.empty(); }
+        bool IsClusterSwRasterActive() const { return IsClusterSwRasterAvailable(); }
         Buffer *GetVisibilityBuffer() const { return m_visibility; }
         bool HasTransparentMeshes() const { return m_hasTransparentMeshes; }
         bool HasAlphaBlendMeshes() const { return m_hasAlphaBlendMeshes; }
@@ -628,6 +699,7 @@ namespace pe
         bool HasTerrain() const { return m_terrainSplatView != nullptr && m_terrainLayerViews[0] != nullptr; }
         uint32_t GetMeshCount() const { return m_meshCount; }
         uint32_t GetIndirectCapacity() const { return m_indirectCapacity; }
+        uint32_t GetMeshIndirectCapacity() const { return m_meshIndirectCapacity; }
         Buffer *GetMeshConstants();
         Buffer *GetMaterialTable() { return m_materialTable; }
         Buffer *GetMaterialByteBuffer() { return m_materialByteBuffer; }
@@ -839,9 +911,50 @@ namespace pe
         void CreateMaterialTable();
         void CreateDrawInstanceBuffers();
         void CreateMeshConstants(CommandBuffer *cmd);
+        void EnsureStreamedMeshSafeEnds();
         // One mesh's Mesh_Constants, derived from the current Mesh/material/node state. Shared by the
         // full rebuild (CreateMeshConstants) and the in-place streamed update (UpdateStreamedMesh).
         Mesh_Constants ComputeMeshConstants(uint32_t nodeIndex, int meshIndex) const;
+        struct PushConstants_ClusterCull
+        {
+            uint32_t enableFrustumCulling = 0;
+            uint32_t pingPong = 0;
+            float clusterErrorPixels = 1.0f;
+            float clusterProjectionScale = 1.0f;
+            float cameraPositionX = 0.0f;
+            float cameraPositionY = 0.0f;
+            float cameraPositionZ = 0.0f;
+            uint32_t clusterOrthographic = 0;
+            alignas(16) vec4 frustumPlanes[6]{};
+        };
+        static_assert(sizeof(PushConstants_ClusterCull) == 128, "PushConstants_ClusterCull must match shader push constants");
+
+        bool IsClusterTraversalActive(uint32_t frame, const ClusterCullPipelines &clusterPipelines) const;
+        bool IsClusterSwRasterAvailable() const;
+        void PrepareClusterWorkQueue(CommandBuffer *cmd, uint32_t frame);
+        void PrepareClusterSwQueue(CommandBuffer *cmd, Buffer *swQueue);
+        void ProcessClusterStreaming(CommandBuffer *cmd);
+        PushConstants_ClusterCull MakeCameraClusterPushConstants(const Camera *camera,
+                                                                 uint32_t enableFrustumCulling,
+                                                                 const vec4 frustumPlanes[6]) const;
+        bool DispatchInstanceBvhCull(CommandBuffer *cmd,
+                                     uint32_t frame,
+                                     PassInfo *instanceBvhPassInfo,
+                                     const vec4 frustumPlanes[6],
+                                     bool enableFrustumCulling);
+        void DispatchClusterBvhTraversal(CommandBuffer *cmd,
+                                         uint32_t frame,
+                                         const ClusterCullPipelines &clusterPipelines,
+                                         Buffer *counters,
+                                         Buffer *indirectOut0,
+                                         Buffer *indirectOut1,
+                                         Buffer *lodUbo,
+                                         Image *hiZPyramid,
+                                         Buffer *occlusionData,
+                                         const PushConstants_ClusterCull &basePushConstants,
+                                         Buffer *swQueue = nullptr,
+                                         Image *prevHiZPyramid = nullptr,
+                                         Buffer *prevOcclusionData = nullptr);
         void RebuildRasterInstances(CommandBuffer *cmd); // rebuild instance data without geometry buffer; cmd may be null (GPU work deferred)
         bool RtBuildsWanted() const;                     // RT caps present and render_mode uses ray tracing
 
@@ -893,6 +1006,8 @@ namespace pe
         std::vector<Buffer *> m_indirectAlphaCutSS;
         std::vector<Buffer *> m_indirectOpaqueDS;
         std::vector<Buffer *> m_indirectAlphaCutDS;
+        std::vector<Buffer *> m_indirectClusterHwSS;
+        std::vector<Buffer *> m_indirectClusterHwDS;
         std::vector<Buffer *> m_indirectAlphaBlend;
         std::vector<Buffer *> m_indirectTransmission;
         std::vector<Buffer *> m_indirectSelected;
@@ -931,7 +1046,20 @@ namespace pe
             float clusterErrorPixels = 1.f;
             float projectionScale = 1.f;
             uint32_t orthographic = 0;
+            uint32_t clusterNodeQueueCapacity = 0;
+            uint32_t clusterLeafQueueCapacity = 0;
+            uint32_t clusterDrawCapacity = 0;
+            uint32_t clusterSwQueueCapacity = 0;
+            uint32_t clusterViewportWidth = 0;
+            uint32_t clusterViewportHeight = 0;
+            uint32_t clusterVisBufferEnabled = 0;
+            uint32_t clusterStreamingEnabled = 0;
+            uint32_t clusterPageCount = 0;
+            uint32_t clusterPagePoolIndexBase = 0;
+            uint32_t clusterPad1 = 0;
+            uint32_t clusterPad2 = 0;
         };
+        static_assert(sizeof(LodUBOData) == 96, "LodUBOData must match shader cbuffer layout");
         std::vector<Buffer *> m_lodUniforms;
 
         // Two-phase Hi-Z occlusion (opaque-only). Per-frame A/B indirect sets + per-set counters
@@ -947,6 +1075,10 @@ namespace pe
         std::vector<Buffer *> m_occAlphaCutSSB;
         std::vector<Buffer *> m_occOpaqueDSB;
         std::vector<Buffer *> m_occAlphaCutDSB;
+        std::vector<Buffer *> m_occClusterHwSSA;
+        std::vector<Buffer *> m_occClusterHwDSA;
+        std::vector<Buffer *> m_occClusterHwSSB;
+        std::vector<Buffer *> m_occClusterHwDSB;
         Buffer *m_visibility = nullptr;
 
         size_t m_verticesOffset = 0;
@@ -955,6 +1087,7 @@ namespace pe
         size_t m_aabbIndicesOffset = 0;
         uint32_t m_meshCount = 0;
         uint32_t m_indirectCapacity = 1;
+        uint32_t m_meshIndirectCapacity = 1;
         bool m_hasTransparentMeshes = false;
         bool m_hasAlphaBlendMeshes = false;
 
@@ -976,6 +1109,7 @@ namespace pe
         uint32_t m_alphaBlendMeshCount = 0;
         uint32_t m_transmissionMeshCount = 0;
         uint32_t m_indicesCount = 0;
+        uint32_t m_uploadedOrdinaryIndexCount = 0;
         uint32_t m_verticesCount = 0;
         uint32_t m_positionsCount = 0;
         uint32_t m_aabbVerticesCount = 0;
@@ -999,8 +1133,19 @@ namespace pe
             size_t idxBytes = 0;
             uint32_t vertexCount = 0;
             bool transparent = false; // alpha-blended (water): drawn by the transparent GBuffer pass
+            AABB localBounds{};
+            uint32_t dataOffset = UINT32_MAX;
         };
         std::vector<ArenaSlot> m_arenaSlots;
+        std::unordered_map<uint32_t, uint32_t> m_arenaSlotCountByOwner;      // live arena slot count keyed by node dataOffset
+        std::unordered_map<uint32_t, uint32_t> m_arenaOwnerNodeByDataOffset; // cached node index keyed by arena owner dataOffset
+        uint32_t m_arenaTransparentCount = 0u;
+        const mat4 *FindArenaOwnerWorldMatrix(uint32_t dataOffset);
+        bool NodeOwnsArenaSlots(uint32_t dataOffset) const
+        {
+            return !m_arenaSlotCountByOwner.empty() &&
+                   m_arenaSlotCountByOwner.find(dataOffset) != m_arenaSlotCountByOwner.end();
+        }
         uint32_t m_arenaSlotBase = 0;           // first arena scene-slot (== m_meshCount when capacity reserved)
         std::vector<uint32_t> m_arenaFreeSlots; // tombstoned slots awaiting reuse (refilled after retire delay)
 
@@ -1033,6 +1178,7 @@ namespace pe
         // XOR set-signature of the currently selected meshes last published to m_meshConstantsDevice.
         // UpdateMeshSelectionFlags re-copies the DX12 mirror only when this changes (~0ull = force).
         uint64_t m_meshSelectionMirrorSignature = ~0ull;
+        uint64_t m_imageZeroAlphaVersion = 0u;
         // The last UpdateMeshSelectionFlags pass found nothing selected: with nothing selected since, the
         // per-mesh flags are already right and the pass is skipped (a geometry rebuild clears it).
         bool m_meshSelectionClean = false;
@@ -1110,17 +1256,82 @@ namespace pe
         std::vector<uint32_t> m_indexStore;
         std::vector<GeometryClusterGPU> m_clusterStore;
         std::vector<uint32_t> m_clusterIndexStore;
+        std::vector<ClusterBvhNodeGPU> m_clusterBvhStore;
+        std::vector<ClusterPositionGPU> m_clusterPositionStore;
+        std::vector<ClusterAttributeGPU> m_clusterAttributeStore;
         // Generated hierarchies by {vertexOffset, vertexCount, indexOffset, indexCount}: the geometry stores are
         // append-only until the scene is cleared, so a range always holds the same geometry.
         std::map<std::array<uint32_t, 4>, std::shared_ptr<const ClusterGeometry>> m_generatedClusters;
         bool m_clustersEnabled = false;
         Buffer *m_clusterBuffer = nullptr;
+        Buffer *m_clusterBvhBuffer = nullptr;
+        Buffer *m_clusterPositionBuffer = nullptr;
+        Buffer *m_clusterAttributeBuffer = nullptr;
+        InstanceBvh m_instanceBvh;
+        Buffer *m_instanceBvhNodesBuffer = nullptr;
+        Buffer *m_instanceBvhOrderBuffer = nullptr;
+        std::vector<Buffer *> m_visibleInstances;
+        std::vector<Buffer *> m_visibleDispatchArgs;
+        bool m_pendingInstanceBvhUpload = false;
+        static constexpr uint32_t kInstanceBvhMinInstances = 128u;
+        std::vector<Buffer *> m_clusterWorkQueue;
+        std::vector<Buffer *> m_clusterIndirectArgs;
+        std::vector<Buffer *> m_clusterSwQueue;
+        std::vector<Buffer *> m_clusterSwQueueA;
+        std::vector<Buffer *> m_clusterSwQueueB;
+        std::vector<Buffer *> m_clusterSwIndirectArgs;
+        Buffer *m_clusterSwVisBuffer = nullptr;
+        uint32_t m_clusterBvhMaxDepth = 0;
+        uint32_t m_clusterNodeQueueCapacity = 0;
+        uint32_t m_clusterLeafQueueCapacity = 0;
+        uint32_t m_clusterSwQueueCapacity = 0;
+        std::unique_ptr<ClusterStreamingManager> m_clusterStreaming;
+        std::vector<ClusterPageRefGPU> m_clusterPageRefStore;
+        std::unordered_map<uint32_t, ClusterMeshPageRange> m_clusterRootPageRanges;
+        std::vector<uint32_t> m_prevClusterPageResidency;
+        std::vector<AABB> m_slotPublishedBounds;
+        std::vector<uint32_t> m_meshInstanceCounts;
+        std::vector<uint64_t> m_meshSafeVEnd;
+        std::vector<uint64_t> m_meshSafeIEnd;
+        bool m_meshSafeEndsDirty = true;
+        std::vector<std::array<uint64_t, 4>> m_invalidatedClusterRanges;
+        std::vector<ClusterPageUpload> m_pendingPinnedPageUploads;
+        Buffer *m_clusterPageTableBuffer = nullptr;
+        Buffer *m_clusterPageRefsBuffer = nullptr;
+        std::vector<Buffer *> m_clusterPageRequests;
+        std::vector<Buffer *> m_clusterPageRequestsReadback;
+        std::vector<bool> m_clusterPageRequestsRecorded;
+        bool m_clusterPageRequestsDirty = false;
+        bool m_clusterStreamingEnabled = false;
+        uint32_t m_clusterPagePoolMb = 32u;
+        uint64_t m_lastClusterStreamFrame = UINT64_MAX;
         std::vector<ResourceHandle<Image>> m_imageStore;
         std::vector<std::shared_ptr<Sampler>> m_ownedOpenpbrSamplers;
         std::vector<Sampler *> m_openpbrSamplers;
         std::vector<Sampler *> m_samplerStore;
 
+        static constexpr uint32_t kMaxDirtyShadowBounds = 1024u;
+
+        void RecordDirtyShadowBounds(const AABB &aabb)
+        {
+            if (aabb.min.x > aabb.max.x || aabb.min.y > aabb.max.y || aabb.min.z > aabb.max.z)
+                return;
+
+            if (m_dirtyShadowBounds.size() >= kMaxDirtyShadowBounds)
+            {
+                AABB &tail = m_dirtyShadowBounds.back();
+                tail.min = glm::min(tail.min, aabb.min);
+                tail.max = glm::max(tail.max, aabb.max);
+                return;
+            }
+
+            m_dirtyShadowBounds.push_back(aabb);
+        }
+
         bool m_nodesDirty = false;
+        uint64_t m_transformVersion = 0;
+        uint64_t m_shadowFullInvalidationVersion = 0;
+        std::vector<AABB> m_dirtyShadowBounds;
         std::vector<NodeId *> m_nodesMoved;
         uint32_t m_motionRollFrame = UINT32_MAX;  // Frame the previousWorldMatrix roll last ran on
         uint32_t m_timeAdvanceFrame = UINT32_MAX; // Frame Scene::Update last advanced time on (late catch-up repeats it)

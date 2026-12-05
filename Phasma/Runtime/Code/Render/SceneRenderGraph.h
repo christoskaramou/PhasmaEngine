@@ -57,6 +57,8 @@ namespace pe
         OpenPBRSkinning,
         OpenPBRForward, // openpbr: MaterialX alpha-blend and transmission meshes (forward pass)
         ProbeGizmos,    // editor: GI and screen probes as lit spheres (draw_gi_probes, draw_screen_probes)
+        ClusterVisResolve,
+        VirtualShadowMap,
         Count
     };
 
@@ -72,10 +74,12 @@ namespace pe
         IRenderPassComponent *occlusionCulling = nullptr; // two-phase Hi-Z: phase-2 cull
         IRenderPassComponent *depthLate = nullptr;
         IRenderPassComponent *gbufferOpaque = nullptr;
+        IRenderPassComponent *clusterVisResolve = nullptr;
         IRenderPassComponent *voxelHiZPyramid = nullptr; // temporal voxel occlusion pyramid
         IRenderPassComponent *ssao = nullptr;
         IRenderPassComponent *gtao = nullptr;
         IRenderPassComponent *forwardPlusLightCulling = nullptr;
+        IRenderPassComponent *virtualShadowMap = nullptr;
         IRenderPassComponent *lightOpaque = nullptr;
         IRenderPassComponent *globalIllumination = nullptr;
         IRenderPassComponent *screenProbes = nullptr;

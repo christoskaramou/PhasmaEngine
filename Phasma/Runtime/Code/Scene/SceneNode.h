@@ -78,6 +78,11 @@ namespace pe
         uint32_t lodCount = 1;
         uint32_t clusterOffset = 0;
         uint32_t clusterCount = 0;
+        uint32_t clusterBvhRootOffset = 0;
+        uint32_t clusterBvhRootCount = 0;
+        uint32_t clusterVertexOffset = 0xFFFFFFFFu;
+        uint32_t clusterGroupCount = 0;
+        uint32_t clusterBvhNodeCount = 0;
         // Per-mesh LOD controls (authored in the Mesh Component panel; gated by the global Scene Settings
         // Mesh LOD master switch). lodEnabled=false makes this mesh always full detail. lodShift is added to
         // the distance-picked level (0 = automatic, 1+ forces that many levels coarser, clamped to lodCount-1).
@@ -118,6 +123,7 @@ namespace pe
         std::vector<int> rtInstanceIndices;    // parallel to meshRefs
         AABB worldAABB;
         NodeGpuData gpuData;
+        bool worldMatrixInitialized = false;
         bool dirty = false;
         bool gpuPending = false;
         bool hasUniformData = false; // cached: node has at least one drawable mesh

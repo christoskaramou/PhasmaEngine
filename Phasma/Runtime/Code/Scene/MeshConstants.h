@@ -28,7 +28,9 @@ namespace pe
         uint32_t lodShift;       // per-mesh additive LOD level offset (see Mesh::lodShift)
         uint32_t lodMeshEnabled; // 0 = this mesh ignores LOD (always full detail)
         float lodMeshBias;       // per-mesh camera-distance multiplier (see Mesh::lodBias)
-        uint32_t clusterOffset;
-        uint32_t clusterCount;
+        uint32_t clusterBvhRootOffset;
+        uint32_t clusterBvhRootCount;
+        int32_t clusterVertexDelta;
     };
+    static_assert(sizeof(Mesh_Constants) == 136);
 } // namespace pe

@@ -80,6 +80,7 @@ namespace pe
         uint64_t m_lastGeometryVersion = 0;
         ImageView *m_lastVoxelAtlasView = nullptr;
         ImageView *m_lastTerrainSplatView = nullptr;
+        bool m_openpbrActive = false;
     };
 
     class GbufferTransparentPass : public IRenderPassComponent

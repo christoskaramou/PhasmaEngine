@@ -13,7 +13,20 @@ bool PeShadedPixel(uint2 pixel, uint2 size, out uint4 vis)
         return false;
 
     vis = pe_visibility[pixel];
-    return vis.x != 0u && PeMatchesModule(pe_materialBytes, pe_constants[vis.x - 1u], pc.module_index);
+    if (vis.x == 0u)
+        return false;
+
+    const Mesh_Constants mc = pe_constants[vis.x - 1u];
+    const bool clusterDebugOverlay = (pc.shadow_debug_mode & 0x100u) != 0u;
+    if (clusterDebugOverlay &&
+        mc.clusterBvhRootCount != 0u &&
+        mc.renderType == 1u &&
+        (mc.editorFlags & 20u) == 0u)
+    {
+        return false;
+    }
+
+    return PeMatchesModule(pe_materialBytes, mc, pc.module_index);
 }
 
 // The surface point at `at`'s centre on the pixel's own triangle, with the per-pixel state the generated code reads.
@@ -118,7 +131,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     if (!PeBinTile(pe_bins, pc.bins_count, pc.bins_tiles, group.y * PE_BIN_ROW_TILES + group.x, tile))
         return;
 
-    if (pc.shadow_debug_mode != 0u) // shadow debug views stay LightingPS's
+    if ((pc.shadow_debug_mode & 0xFFu) != 0u) // shadow debug views stay LightingPS's
         return;
 
     uint2 size;

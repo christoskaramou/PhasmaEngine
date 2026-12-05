@@ -64,6 +64,7 @@ namespace pe
         static void RefreshWindowTitle();
         void Draw();
         void DrawPlatformWindows();
+        void UpdateGui();
         void LateCatchUpForScriptMutations();
 
         Scene &GetScene() override { return m_scene; }
@@ -105,6 +106,7 @@ namespace pe
         void WaitAllFramesCommands();
         void BuildRenderGraph();
         void UpdateRenderGraphPassStates();
+        void RefreshGuiPassEnabled();
 
         void ResetTAAHistory();
         std::string GetScreenshotSavedPath()

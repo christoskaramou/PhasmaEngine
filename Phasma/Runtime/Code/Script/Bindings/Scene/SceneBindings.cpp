@@ -9,6 +9,8 @@
 #include "Script/ScriptRuntimeHooks.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/ScenePerception.h"
+#include "RenderPasses/VirtualShadowMapPass.h"
+#include "ECS/Context.h"
 
 namespace pe
 {
@@ -472,6 +474,39 @@ namespace pe
                     else if (type == "area") lt = LightType::Area;
                     else { PE_WARN("remove_light: unknown type '%s'", type.c_str()); return; }
                     sc->RemoveLight(lt, index);
+                });
+
+                scene.set_function("get_cluster_streaming_stats", [](sol::this_state s) {
+                    sol::state_view lua(s);
+                    sol::table tbl = lua.create_table();
+                    Scene *sc = GetActiveScene();
+                    const ClusterStreamingStats stats = sc ? sc->GetClusterStreamingStats() : ClusterStreamingStats{};
+                    tbl["enabled"] = stats.enabled;
+                    tbl["total_pages"] = stats.totalPages;
+                    tbl["pinned_pages"] = stats.pinnedPages;
+                    tbl["resident_pages"] = stats.residentPages;
+                    tbl["pool_pages"] = stats.poolPages;
+                    tbl["pending_io"] = stats.pendingIo;
+                    tbl["uploads_total"] = stats.uploadsTotal;
+                    tbl["evictions_total"] = stats.evictionsTotal;
+                    tbl["disk_reads_total"] = stats.diskReadsTotal;
+                    tbl["memory_reads_total"] = stats.memoryReadsTotal;
+                    return tbl;
+                });
+
+                scene.set_function("get_vsm_stats", [](sol::this_state s) {
+                    sol::state_view lua(s);
+                    sol::table tbl = lua.create_table();
+                    const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>();
+                    const VsmStats stats = vsm ? vsm->GetStats() : VsmStats{};
+                    tbl["enabled"] = stats.enabled;
+                    tbl["physical_pages"] = stats.physicalPages;
+                    tbl["allocated_pages"] = stats.allocatedPages;
+                    tbl["dirty_pages_last_frame"] = stats.dirtyPagesLastFrame;
+                    tbl["cached_hits_last_frame"] = stats.cachedHitsLastFrame;
+                    tbl["total_page_renders"] = stats.totalPageRenders;
+                    tbl["invalidations"] = stats.invalidations;
+                    return tbl;
                 });
 
                 // Keep legacy global functions for backwards compatibility

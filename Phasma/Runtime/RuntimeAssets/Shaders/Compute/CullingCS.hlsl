@@ -1,13 +1,5 @@
 #include "../Common/Structures.hlsl"
-
-struct DrawIndexedIndirectCommand
-{
-    uint indexCount;
-    uint instanceCount;
-    uint firstIndex;
-    int vertexOffset;
-    uint firstInstance;
-};
+#include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
 [[vk::binding(1, 0)]] StructuredBuffer<Mesh_Constants> MeshConstants;
@@ -38,7 +30,7 @@ struct PushConstants
     float cameraPositionX;
     float cameraPositionY;
     float cameraPositionZ;
-    uint enableVoxelOcclusion; // VOXEL_HIZ: 1 when a voxel Hi-Z pyramid (binding 13/14) is bound
+    uint cullFlags; // bit 0: VOXEL_HIZ pyramid (binding 13/14) bound; bit 1: cluster BVH traversal active
     float4 frustumPlanes[6];
 };
 [[vk::push_constant]] PushConstants pc;
@@ -56,33 +48,28 @@ struct PushConstants
     float clusterErrorPixels;
     float clusterProjectionScale;
     uint clusterOrthographic;
+    uint clusterNodeQueueCapacity;
+    uint clusterLeafQueueCapacity;
+    uint clusterDrawCapacity;
+    uint clusterSwQueueCapacity;
+    uint clusterViewportWidth;
+    uint clusterViewportHeight;
+    uint clusterVisBufferEnabled;
+    uint clusterStreamingEnabled;  // byte 76: 1 when disk-to-VRAM cluster page streaming is active
+    uint clusterPageCount;         // byte 80: number of virtual pages (start offset of nodeFinerResident bits in ClusterPageTable)
+    uint clusterPagePoolIndexBase; // byte 84: uint32 index offset of physical page pool inside GeometryBuffer (m_indexStore.size())
+    uint clusterPad1;              // byte 88
+    uint clusterPad2;              // byte 92
 };
 
 #ifndef PE_WEB_PROFILE // cluster geometry and instance batching are off on the web (spec decision 6)
-struct GeometryCluster
-{
-    float4 bounds;
-    float4 coarserBounds;
-    float4 finerBounds;
-    float coarserError;
-    float finerError;
-    uint firstIndex;
-    uint indexCount;
-};
-[[vk::binding(20, 0)]] StructuredBuffer<GeometryCluster> GeometryClusters;
+[[vk::binding(20, 0)]] StructuredBuffer<ClusterBvhNode> ClusterBvhNodes;
+[[vk::binding(21, 0)]] RWByteAddressBuffer ClusterWorkQueue;
+[[vk::binding(22, 0)]] StructuredBuffer<uint> VisibleInstances;
+[[vk::binding(23, 0)]] ByteAddressBuffer VisibleDispatchArgs;
 
 #include "InstanceBatch.hlsl"
 #endif
-
-float4x4 LoadMatrix(uint byteOffset)
-{
-    float4x4 result;
-    result[0] = asfloat(NodeData.Load4(byteOffset + 0 * 16));
-    result[1] = asfloat(NodeData.Load4(byteOffset + 1 * 16));
-    result[2] = asfloat(NodeData.Load4(byteOffset + 2 * 16));
-    result[3] = asfloat(NodeData.Load4(byteOffset + 3 * 16));
-    return result;
-}
 
 void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
                    out float3 worldMin, out float3 worldMax)
@@ -101,28 +88,10 @@ void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
     }
 }
 
-bool AABBInFrustum(float3 aabbMin, float3 aabbMax)
-{
-    for (int i = 0; i < 6; i++)
-    {
-        float3 normal = pc.frustumPlanes[i].xyz;
-        float d = pc.frustumPlanes[i].w;
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 halfSize = (aabbMax - aabbMin) * 0.5;
-        float dist = dot(normal, center) + d;
-        float radius = dot(abs(normal), halfSize);
-        if (dist < -radius)
-            return false;
-    }
-    return true;
-}
-
 #if defined(HIZ_OCCLUSION) || defined(VOXEL_HIZ)
 // Hi-Z occlusion test. Used by the OcclusionCullingPass (HIZ_OCCLUSION, regular opaque phase 2) and
 // the frustum CullingPass voxel emit (VOXEL_HIZ, tests voxel chunks against last frame's voxel-
-// inclusive Hi-Z). Reverse-Z: device z near = 1, far = 0,
-// so the pyramid stores the per-tile MINIMUM (farthest of the nearest surfaces) and an
-// object is occluded when even its nearest corner is behind that minimum.
+// inclusive Hi-Z).
 [[vk::binding(13, 0)]] Texture2D<float> HiZPyramid;
 [[vk::binding(14, 0)]] cbuffer OcclusionUBO
 {
@@ -132,71 +101,6 @@ bool AABBInFrustum(float3 aabbMin, float3 aabbMax)
     uint occMipCount;
     float occBias;
 };
-
-bool AABBOccluded(float3 aabbMin, float3 aabbMax)
-{
-    float3 corners[8] = {
-        float3(aabbMin.x, aabbMin.y, aabbMin.z), float3(aabbMax.x, aabbMin.y, aabbMin.z),
-        float3(aabbMin.x, aabbMax.y, aabbMin.z), float3(aabbMax.x, aabbMax.y, aabbMin.z),
-        float3(aabbMin.x, aabbMin.y, aabbMax.z), float3(aabbMax.x, aabbMin.y, aabbMax.z),
-        float3(aabbMin.x, aabbMax.y, aabbMax.z), float3(aabbMax.x, aabbMax.y, aabbMax.z)};
-
-    float2 ndcMin = float2(1e30, 1e30);
-    float2 ndcMax = float2(-1e30, -1e30);
-    float nearestZ = 0.0; // reverse-Z: nearest corner = max device depth
-
-    [unroll] for (int i = 0; i < 8; ++i)
-    {
-        float4 clip = mul(float4(corners[i], 1.0), occViewProj); // row-vector convention (v*M), matches engine shaders
-        if (clip.w <= 0.0)
-            return false; // crosses/behind the near plane -> conservatively keep visible
-        float3 ndc = clip.xyz / clip.w;
-        ndcMin = min(ndcMin, ndc.xy);
-        ndcMax = max(ndcMax, ndc.xy);
-        nearestZ = max(nearestZ, ndc.z);
-    }
-
-    // Conservative edge rule: if the footprint leaves the viewport on any side, a clamped
-    // Hi-Z rect would not faithfully bound the on-screen region (and an object straddling
-    // the border may still be visible), so keep it rather than risk a false occlusion at
-    // the screen edge. This also covers off-screen objects when frustum culling is disabled.
-    if (ndcMin.x < -1.0 || ndcMin.y < -1.0 || ndcMax.x > 1.0 || ndcMax.y > 1.0)
-        return false;
-
-    // NDC [-1,1] -> [0,1]. Both axes use ndc*0.5+0.5: every main raster pass renders with a
-    // positive-height viewport (Vulkan) / inverted-viewport-height (DX12), so window.y =
-    // (ndc.y*0.5+0.5)*H, the exact mapping the depth buffer (and thus the pyramid) was built
-    // with. saturate is now only a numerical-safety clamp (the edge rule kept us in-bounds).
-    float2 uvMin = saturate(ndcMin * 0.5 + 0.5);
-    float2 uvMax = saturate(ndcMax * 0.5 + 0.5);
-    float2 pxMin = uvMin * float2(occPyrWidth, occPyrHeight);
-    float2 pxMax = uvMax * float2(occPyrWidth, occPyrHeight);
-
-    float rectW = max(1.0, pxMax.x - pxMin.x);
-    float rectH = max(1.0, pxMax.y - pxMin.y);
-    // ceil (not floor): pick the coarser mip so the footprint always collapses to <=2x2 texels
-    // at this level. With floor, a footprint spanning 3 tiles leaves a middle tile unsampled by
-    // the four corner taps, which can read a farther depth than reality and falsely occlude a
-    // visible object. ceil keeps the four corners covering the whole footprint (conservative).
-    int mip = (int)clamp(ceil(log2(max(rectW, rectH))), 0.0, (float)(occMipCount - 1));
-
-    uint mipW = max(1u, occPyrWidth >> mip);
-    uint mipH = max(1u, occPyrHeight >> mip);
-    int2 c0 = int2(clamp(int(pxMin.x) >> mip, 0, int(mipW) - 1), clamp(int(pxMin.y) >> mip, 0, int(mipH) - 1));
-    int2 c1 = int2(clamp(int(pxMax.x) >> mip, 0, int(mipW) - 1), clamp(int(pxMax.y) >> mip, 0, int(mipH) - 1));
-
-    float tileDepth = HiZPyramid.Load(int3(c0.x, c0.y, mip));
-    tileDepth = min(tileDepth, HiZPyramid.Load(int3(c1.x, c0.y, mip)));
-    tileDepth = min(tileDepth, HiZPyramid.Load(int3(c0.x, c1.y, mip)));
-    tileDepth = min(tileDepth, HiZPyramid.Load(int3(c1.x, c1.y, mip)));
-
-    // RELATIVE slack, not absolute: occBias is a fraction of the occluder depth, so the only thing
-    // it protects is geometry at (or within occBias of) the occluder's own depth — coplanar/touching
-    // surfaces that the coarse min-reduced tile could otherwise quantize to "behind" and falsely cull.
-    // Reverse-Z device depths are tiny under an infinite-far projection (~1e-4), so an absolute slack
-    // is scene-scale dependent and easily swamps the whole depth; a fraction stays correct at any scale.
-    return nearestZ <= tileDepth * (1.0 - occBias);
-}
 #endif
 
 #if defined(PHASE1) || defined(PHASE2)
@@ -210,7 +114,7 @@ bool AABBOccluded(float3 aabbMin, float3 aabbMax)
 // Emit a passing OPAQUE draw into the phase output set (descriptor binds set A or B + its
 // counter). Transparents/selected are never occlusion-culled — the frustum Culling pass owns
 // those — so the phase variants only handle renderType 1/2 (opaque / alpha-cut, SS + DS).
-void EmitOpaque(DrawIndexedIndirectCommand cmd, uint type, bool doubleSided, bool skinned)
+void EmitOpaque(DrawIndexedIndirectCommand cmd, uint type, bool doubleSided, bool skinned, bool emitDraw)
 {
     uint bucket = (type == 2u ? 1u : 0u) + (doubleSided ? 5u : 0u);
 #if defined(PHASE1)
@@ -218,11 +122,11 @@ void EmitOpaque(DrawIndexedIndirectCommand cmd, uint type, bool doubleSided, boo
 #else
     uint instanceBase = drawCapacity * 3u;
 #endif
-    bool emit = BatchInstances(cmd, cmd.firstInstance, bucket,
-                               skinnedInstancing != 0u && skinned && (type == 1u || type == 2u),
-                               instanceBase, 9u);
-    if (!emit)
+    bool eligible = emitDraw && skinnedInstancing != 0u && skinned && (type == 1u || type == 2u);
+    bool emit = BatchInstances(cmd, cmd.firstInstance, bucket, eligible, instanceBase, 9u);
+    if (!emitDraw || !emit)
         return;
+
     uint offset = 0;
     if (type == 1)
     {
@@ -273,7 +177,7 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
     float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
     float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
     float3 aabbMin, aabbMax;
-    TransformAABB(localMin, localMax, LoadMatrix(constants.meshDataOffset), aabbMin, aabbMax);
+    TransformAABB(localMin, localMax, PeLoadMatrix(NodeData, constants.meshDataOffset), aabbMin, aabbMax);
     if (nodeVisibility.y != 0u)
     {
         aabbMin = asfloat(NodeData.Load3(nodeVisibility.y));
@@ -281,7 +185,7 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
     }
 
     if (pc.enableFrustumCulling != 0u)
-        visible = visible && AABBInFrustum(aabbMin, aabbMax);
+        visible = visible && PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
 
     SelectLod(cmd, constants, aabbMin, aabbMax);
     cmd.instanceCount = visible ? cmd.instanceCount : 0u;
@@ -309,57 +213,70 @@ uint WaveAppend(uint counterIndex, bool emit)
 }
 #endif
 
-float ClusterProjectedError(float4 bounds, float error, float4x4 world, float scale)
+void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_Constants constants, float4x4 worldMatrix)
 {
-    float3 center = mul(float4(bounds.xyz, 1), world).xyz;
-    float radius = bounds.w * scale;
-    float3 camera = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
-    float distanceToSphere = clusterOrthographic != 0u ? 1.0 : max(distance(center, camera) - radius, 0.01);
-    return error * scale * clusterProjectionScale / distanceToSphere;
-}
+    uint rootCount = emitClusterRoots ? constants.clusterBvhRootCount : 0u;
+    uint maxRoots = WaveActiveMax(rootCount);
+    if (maxRoots == 0u)
+        return;
 
-groupshared uint ClusterGroupVisible;
+    float scale = emitClusterRoots ? PeMatrixMaxScale(worldMatrix) : 1.0;
+    float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
+    uint leafBase = PE_CLUSTER_PAYLOAD_OFFSET + clusterNodeQueueCapacity * 16u;
 
-void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants constants, float4x4 world, uint lane)
-{
-    // Gershgorin bounds on A*A^T cover shear and stay exact for orthogonal basis vectors.
-    float3 a = world[0].xyz, b = world[1].xyz, c = world[2].xyz;
-    float ab = abs(dot(a, b)), ac = abs(dot(a, c)), bc = abs(dot(b, c));
-    float scale = sqrt(max(dot(a, a) + ab + ac, max(dot(b, b) + ab + bc, dot(c, c) + ac + bc)));
-    for (uint i = lane; i < constants.clusterCount; i += 64)
+    for (uint r = 0u; r < maxRoots; ++r)
     {
-        GeometryCluster cluster = GeometryClusters[constants.clusterOffset + i];
-        if (ClusterProjectedError(cluster.coarserBounds, cluster.coarserError, world, scale) <= clusterErrorPixels ||
-            ClusterProjectedError(cluster.finerBounds, cluster.finerError, world, scale) > clusterErrorPixels)
-            continue;
-        float3 center = mul(float4(cluster.bounds.xyz, 1), world).xyz;
-        float radius = cluster.bounds.w * scale;
-        if (pc.enableFrustumCulling != 0u && !AABBInFrustum(center - radius, center + radius))
-            continue;
+        bool emitInternal = false;
+        bool emitLeaf = false;
+        uint nodeIdx = 0u;
+
+        if (r < rootCount)
+        {
+            nodeIdx = constants.clusterBvhRootOffset + r;
+            ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
+            float3 nodeMin;
+            float3 nodeMax;
+            bool pass = PeClusterNodePassesLodAndFrustum(node, worldMatrix, scale, camPos,
+                                                         clusterProjectionScale, clusterOrthographic,
+                                                         clusterErrorPixels, pc.enableFrustumCulling,
+                                                         pc.frustumPlanes, clusterStreamingEnabled == 0u,
+                                                         nodeMin, nodeMax);
 #if defined(HIZ_OCCLUSION) || defined(PHASE2)
-        if (AABBOccluded(center - radius, center + radius))
-            continue;
+            if (pass && PeAABBOccluded(nodeMin, nodeMax, HiZPyramid,
+                                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+            {
+                pass = false;
+            }
 #endif
-        draw.firstIndex = cluster.firstIndex;
-        draw.indexCount = cluster.indexCount;
-        uint slot;
-        if ((constants.editorFlags & 2u) != 0u)
-        {
-            InterlockedAdd(Counters[5], 1u, slot);
-            IndirectOpaqueDS[slot] = draw;
+            if (pass)
+            {
+                bool isLeaf = (node.childCount & PE_CLUSTER_BVH_LEAF_BIT) != 0u;
+                emitLeaf = isLeaf;
+                emitInternal = !isLeaf;
+            }
         }
-        else
-        {
-            InterlockedAdd(Counters[0], 1u, slot);
-            IndirectOpaqueSS[slot] = draw;
-        }
+
+        uint2 item = uint2(packedInstanceIdx, nodeIdx);
+        PeWaveAppendClusterQueue(ClusterWorkQueue, PE_CLUSTER_QUEUE_A_CTRL, PE_CLUSTER_PAYLOAD_OFFSET,
+                                 clusterNodeQueueCapacity, 64u, 1u, emitInternal, item);
+        PeWaveAppendClusterQueue(ClusterWorkQueue, PE_CLUSTER_LEAF_CTRL, leafBase,
+                                 clusterLeafQueueCapacity, 1u, 2u, emitLeaf, item);
     }
 }
 
 [numthreads(64, 1, 1)] void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    uint groupIndex = group.x + group.y * 65535u;
-    uint idx = clustersEnabled != 0u ? groupIndex : groupIndex * 64u + thread.x;
+    uint tid = (group.x + group.y * 65535u) * 64u + thread.x;
+    uint idx = tid;
+    if ((pc.cullFlags & 4u) != 0u)
+    {
+        uint visibleCount = VisibleDispatchArgs.Load(0u);
+        if (tid >= visibleCount)
+            return;
+
+        idx = VisibleInstances[tid];
+    }
+
     if (idx >= pc.maxDrawCount)
         return;
 
@@ -369,8 +286,6 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
         return;
 
     Mesh_Constants constants = MeshConstants[idx];
-    if (clustersEnabled != 0u && thread.x != 0u && (constants.clusterCount == 0u || constants.renderType != 1u || (constants.editorFlags & 20u) != 0u))
-        return;
 
     bool isVoxel = (constants.editorFlags & 4u) != 0u;
     // bit3 = transparent (water) voxel: still a voxel (skips the standard-pbr two-phase buckets) but kept
@@ -379,6 +294,9 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
     // bit4 = terrain: like voxels, drawn by a dedicated pipeline from its own bucket (frustum-only,
     // not the standard-pbr two-phase Hi-Z buckets).
     bool isTerrain = (constants.editorFlags & 16u) != 0u;
+    bool isClustered = (pc.cullFlags & 2u) != 0u && clustersEnabled != 0u &&
+                       constants.clusterBvhRootCount != 0u && constants.renderType == 1u &&
+                       !isVoxel && !isTerrain;
 
     // Per-instance render-visible flag (NodeGpuData byte offset 128, after the two matrices).
     // Cleared by node:set_visible(false) to cull this draw cheaply — no instance/TLAS rebuild.
@@ -389,7 +307,7 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
     float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
     float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
 
-    float4x4 worldMatrix = LoadMatrix(constants.meshDataOffset);
+    float4x4 worldMatrix = PeLoadMatrix(NodeData, constants.meshDataOffset);
     float3 aabbMin, aabbMax;
     TransformAABB(localMin, localMax, worldMatrix, aabbMin, aabbMax);
     // Skinned instances publish their current world bounds in the same per-frame buffer as the pose.
@@ -400,88 +318,54 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
         aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
     }
 
-    if (clustersEnabled != 0u && constants.clusterCount != 0u && constants.renderType == 1u && !isVoxel && !isTerrain)
-    {
-        if (pc.enableFrustumCulling != 0u && !AABBInFrustum(aabbMin, aabbMax))
-            return;
-#if defined(PHASE1)
-        if (Visibility[idx] == 0u)
-            return;
-#elif defined(PHASE2)
-        if (thread.x == 0u)
-        {
-            uint wasVisible = Visibility[idx];
-            bool visibleNow = !AABBOccluded(aabbMin, aabbMax);
-            Visibility[idx] = visibleNow ? 1u : 0u;
-            ClusterGroupVisible = visibleNow && wasVisible == 0u ? 1u : 0u;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (ClusterGroupVisible == 0u)
-            return;
-#elif defined(HIZ_OCCLUSION)
-        if (AABBOccluded(aabbMin, aabbMax))
-            return;
-#endif
-        cmd.firstInstance = idx;
-        EmitGeometryClusters(cmd, constants, worldMatrix, thread.x);
-#if !defined(PHASE1) && !defined(PHASE2)
-        if (thread.x == 0u && (constants.editorFlags & 1u) != 0u)
-        {
-            uint selectedSlot;
-            InterlockedAdd(Counters[4], 1u, selectedSlot);
-            IndirectSelectedOut[selectedSlot] = cmd;
-        }
-#endif
-        return;
-    }
-
-    // Discrete LOD: applies to every variant (frustum, occlusion, phase1/2) since they all emit `cmd`.
-    SelectLod(cmd, constants, aabbMin, aabbMax);
-
 #if defined(PHASE1)
     if (isVoxel || isTerrain)
         return; // voxels/terrain use their frustum-only buckets, not the standard-pbr Hi-Z buckets.
     // Two-phase Hi-Z, phase 1: draw last-frame-visible opaque objects only (set A).
-    if (pc.enableFrustumCulling)
-    {
-        if (!AABBInFrustum(aabbMin, aabbMax))
-            return;
-    }
+    if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
+        return;
     if (Visibility[idx] == 0u)
         return;
+
     cmd.firstInstance = idx;
-    EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2) != 0, skinBoundsOffset != 0u);
+    if (!isClustered)
+        SelectLod(cmd, constants, aabbMin, aabbMax);
+    EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2u) != 0u, skinBoundsOffset != 0u, !isClustered);
+    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix);
 #elif defined(PHASE2)
     if (isVoxel || isTerrain)
         return; // voxels/terrain use their frustum-only buckets, not the standard-pbr Hi-Z buckets.
     // Two-phase Hi-Z, phase 2: test every frustum-visible object against THIS frame's Hi-Z,
     // rewrite its visibility flag, and emit only the newly-disoccluded opaque objects (set B).
-    if (pc.enableFrustumCulling)
-    {
-        if (!AABBInFrustum(aabbMin, aabbMax))
-            return;
-    }
+    if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
+        return;
+
     uint wasVisible = Visibility[idx];
-    bool visibleNow = !AABBOccluded(aabbMin, aabbMax);
+    bool visibleNow = !PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                                      occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias);
     Visibility[idx] = visibleNow ? 1u : 0u;
-    if (visibleNow && wasVisible == 0u)
-    {
-        cmd.firstInstance = idx;
-        EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2) != 0, skinBoundsOffset != 0u);
-    }
+    bool newlyVisible = visibleNow && wasVisible == 0u;
+
+    cmd.firstInstance = idx;
+    if (!isClustered)
+        SelectLod(cmd, constants, aabbMin, aabbMax);
+    EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2u) != 0u,
+               skinBoundsOffset != 0u, newlyVisible && !isClustered);
+    uint packedInstanceIdx = idx | (wasVisible != 0u ? 0x80000000u : 0u);
+    EnqueueClusterBvhRoots(visibleNow && isClustered, packedInstanceIdx, constants, worldMatrix);
 #else
-    if (pc.enableFrustumCulling)
-    {
-        if (!AABBInFrustum(aabbMin, aabbMax))
-            return;
-    }
+    if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
+        return;
 
 #ifdef HIZ_OCCLUSION
-    if (AABBOccluded(aabbMin, aabbMax))
+    if (PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
         return;
 #endif
 
     cmd.firstInstance = idx;
+    if (!isClustered)
+        SelectLod(cmd, constants, aabbMin, aabbMax);
 
     uint type = constants.renderType;
     bool doubleSided = (constants.editorFlags & 2) != 0;
@@ -493,11 +377,15 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
 #ifdef VOXEL_HIZ
     // Temporal Hi-Z: cull voxel chunks occluded in last frame's voxel-inclusive depth pyramid.
     // Only voxels are tested here (regular opaque occlusion is owned by the two-phase passes).
-    if (emitVoxel && pc.enableVoxelOcclusion != 0u && AABBOccluded(aabbMin, aabbMax))
+    if (emitVoxel && (pc.cullFlags & 1u) != 0u &&
+        PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+    {
         emitVoxel = false;
+    }
 #endif
-    bool emitOpaqueSS = !isVoxel && !isTerrain && (type == 1) && !doubleSided;
-    bool emitOpaqueDS = !isVoxel && !isTerrain && (type == 1) && doubleSided;
+    bool emitOpaqueSS = !isClustered && !isVoxel && !isTerrain && (type == 1) && !doubleSided;
+    bool emitOpaqueDS = !isClustered && !isVoxel && !isTerrain && (type == 1) && doubleSided;
     bool emitAlphaCutSS = !isVoxel && !isTerrain && (type == 2) && !doubleSided;
     bool emitAlphaCutDS = !isVoxel && !isTerrain && (type == 2) && doubleSided;
     bool emitAlphaBlend = !isVoxel && !isTerrain && (type == 3);
@@ -564,6 +452,8 @@ void EmitGeometryClusters(DrawIndexedIndirectCommand draw, Mesh_Constants consta
     slot = WaveAppend(8, emitTerrain);
     if (emitTerrain)
         IndirectTerrainOut[slot] = cmd;
+
+    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix);
 #endif
 }
 #endif

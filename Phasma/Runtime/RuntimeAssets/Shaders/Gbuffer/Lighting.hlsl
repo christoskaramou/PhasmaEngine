@@ -8,6 +8,9 @@
 #define GI_LIGHTING 1
 #include "../GlobalIllumination/ProbeVolume.hlsl"
 #include "Material.hlsl"
+#ifndef PE_WEB_PROFILE
+#include "../Shadows/VsmCommon.hlsl"
+#endif
 
 #ifndef FORWARD_PLUS_TILE_SIZE
 #define FORWARD_PLUS_TILE_SIZE 16
@@ -89,6 +92,21 @@ TexSamplerDecl(9, 0, LutIBL)
 [[vk::binding(1, 1)]] Texture2D Shadow[SHADOWMAP_CASCADES * 2]; // depth maps, then ShadowPass's tint maps
 #endif
 [[vk::binding(2, 1)]] SamplerComparisonState sampler_Shadow;
+#ifndef PE_WEB_PROFILE
+[[vk::binding(11, 1)]] cbuffer vsm_buffer
+{
+    uint vsmEnabled;
+    uint vsmScreenWidth;
+    uint vsmScreenHeight;
+    float vsmMarkMarginTexels;
+    float4 vsmCameraPos;
+    float4x4 vsmInvViewProj;
+    float4 vsmLevelParams[VSM_CLIPMAP_COUNT];
+    float4x4 vsmViewProj[VSM_CLIPMAP_COUNT];
+};
+[[vk::binding(12, 1)]] StructuredBuffer<uint> VsmPageTable;
+[[vk::binding(13, 1)]] Texture2D VsmPhysicalAtlas;
+#endif
 
  // Set 2
  CubeSamplerDecl(0, 2, Cube)
@@ -345,6 +363,156 @@ float SampleShadowMap(int i, float zBias, float3 worldPos, float3 normal, float 
 #endif
 }
 
+#ifndef PE_WEB_PROFILE
+float VsmSampleTexelCmp(uint level, float2 vTexel, float cmpDepth)
+{
+    float2 clamped = clamp(vTexel,
+                           float2(0.0f, 0.0f),
+                           float2(float(VSM_VIRTUAL_SIZE) - 1e-3f, float(VSM_VIRTUAL_SIZE) - 1e-3f));
+    uint2 texelInt = uint2(floor(clamped));
+    uint2 page = texelInt / VSM_PAGE_SIZE;
+    uint entry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + page.y * VSM_PAGES_PER_AXIS + page.x];
+    if (!VsmPageIsValid(entry))
+        return -1.0f;
+
+    float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
+                         float2(0.5f, 0.5f),
+                         float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
+    uint physX = VsmPagePhysX(entry);
+    uint physY = VsmPagePhysY(entry);
+    float2 atlasUV = (float2(physX * VSM_PAGE_SIZE, physY * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
+    return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
+}
+
+float CalculateVirtualShadows(float3 worldPos, float depth, float NdL, float3 normal)
+{
+    if (depth >= pc.shadow_distance)
+        return 1.0f;
+
+    float safeNdL = saturate(NdL);
+    float normalBiasScale = lerp(0.35f, 2.5f, 1.0f - safeNdL);
+    float filterRadius = max(pc.shadow_filter_radius, 0.0f);
+    uint startLevel = VsmSelectClipmapLevel(worldPos, vsmCameraPos.xyz, vsmLevelParams);
+
+    for (uint level = startLevel; level < VSM_CLIPMAP_COUNT; ++level)
+    {
+        float3 biasedPos = worldPos + normal * pc.shadow_normal_bias * normalBiasScale * vsmLevelParams[level].x;
+        float3 proj = VsmProjectToVirtualUV(biasedPos, vsmViewProj[level]);
+
+        if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
+            continue;
+
+        float2 centerTexelF = proj.xy * float(VSM_VIRTUAL_SIZE);
+        uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
+                                        int2(0, 0),
+                                        int2(int(VSM_VIRTUAL_SIZE) - 1, int(VSM_VIRTUAL_SIZE) - 1)));
+        uint2 centerPage = centerTexel / VSM_PAGE_SIZE;
+        uint centerEntry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + centerPage.y * VSM_PAGES_PER_AXIS + centerPage.x];
+        if (!VsmPageIsValid(centerEntry))
+            continue;
+
+        float zBias = clamp((1.0f / float(VSM_VIRTUAL_SIZE)) * tan(acos(safeNdL)),
+                            0.0f,
+                            2.0f / float(VSM_VIRTUAL_SIZE));
+        if (filterRadius <= 0.0f)
+        {
+            float tap = VsmSampleTexelCmp(level, centerTexelF, proj.z + zBias);
+            return tap >= 0.0f ? tap : 1.0f;
+        }
+
+        float sum = 0.0f;
+        float validCount = 0.0f;
+
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+            {
+                float tap = VsmSampleTexelCmp(level,
+                                              centerTexelF + float2(float(dx), float(dy)) * filterRadius,
+                                              proj.z + zBias);
+                if (tap >= 0.0f)
+                {
+                    sum += tap;
+                    validCount += 1.0f;
+                }
+            }
+        }
+
+        return sum / max(validCount, 1.0f);
+    }
+
+    return 1.0f;
+}
+
+float3 VsmDebugLevelColor(uint level)
+{
+    if (level == 0u)
+        return float3(0.95f, 0.18f, 0.15f);
+    if (level == 1u)
+        return float3(0.98f, 0.55f, 0.12f);
+    if (level == 2u)
+        return float3(0.95f, 0.88f, 0.15f);
+    if (level == 3u)
+        return float3(0.18f, 0.85f, 0.25f);
+    if (level == 4u)
+        return float3(0.15f, 0.78f, 0.95f);
+    return float3(0.22f, 0.38f, 0.98f);
+}
+
+float3 VsmDebugHashColor(uint h)
+{
+    h = (h ^ 61u) ^ (h >> 16u);
+    h *= 9u;
+    h = h ^ (h >> 4u);
+    h *= 0x27d4eb2du;
+    h = h ^ (h >> 15u);
+    float hue = float(h & 0xFFFFu) / 65536.0f;
+    float3 p = abs(frac(hue + float3(1.0f, 2.0f / 3.0f, 1.0f / 3.0f)) * 6.0f - 3.0f);
+    return lerp(float3(1.0f, 1.0f, 1.0f), saturate(p - 1.0f), 0.85f) * 0.92f;
+}
+
+float3 VsmDebugColor(float3 worldPos, uint debugMode)
+{
+    uint startLevel = VsmSelectClipmapLevel(worldPos, vsmCameraPos.xyz, vsmLevelParams);
+
+    for (uint level = startLevel; level < VSM_CLIPMAP_COUNT; ++level)
+    {
+        float3 proj = VsmProjectToVirtualUV(worldPos, vsmViewProj[level]);
+        if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
+            continue;
+
+        int2 texel = clamp(int2(floor(proj.xy * float(VSM_VIRTUAL_SIZE))),
+                           int2(0, 0),
+                           int2(int(VSM_VIRTUAL_SIZE) - 1, int(VSM_VIRTUAL_SIZE) - 1));
+        uint2 page = uint2(texel) / VSM_PAGE_SIZE;
+        uint entry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + page.y * VSM_PAGES_PER_AXIS + page.x];
+        if (!VsmPageIsValid(entry))
+            continue;
+
+        float2 localTexel = fmod(proj.xy * float(VSM_VIRTUAL_SIZE), float(VSM_PAGE_SIZE));
+        bool isBorder = localTexel.x < 1.5f ||
+                        localTexel.x > float(VSM_PAGE_SIZE) - 1.5f ||
+                        localTexel.y < 1.5f ||
+                        localTexel.y > float(VSM_PAGE_SIZE) - 1.5f;
+
+        if (debugMode == 1u)
+        {
+            float3 col = VsmDebugLevelColor(level);
+            return isBorder ? col * 0.25f : col;
+        }
+
+        uint physSlot = VsmPagePhysY(entry) * VSM_ATLAS_PAGES_PER_AXIS + VsmPagePhysX(entry);
+        float3 col = VsmDebugHashColor(physSlot);
+        if (level > startLevel)
+            col = lerp(col, float3(1.0f, 0.25f, 0.08f), 0.5f);
+
+        return isBorder ? col * 0.2f : col;
+    }
+
+    return (debugMode == 1u) ? float3(0.08f, 0.08f, 0.08f) : float3(1.0f, 0.0f, 0.85f);
+}
+#endif
+
 // The first directional light's visibility from the depth maps; tint is the light's colour through Transmission casters.
 float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, out float3 tint)
 {
@@ -353,29 +521,38 @@ float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, o
 
     if (cb_shadows)
     {
-        float safeNdL = saturate(NdL);
-        float zBias = clamp(SHADOWMAP_TEXEL_SIZE * tan(acos(safeNdL)), 0, SHADOWMAP_TEXEL_SIZE * 2.0f);
-        float normalBiasScale = lerp(0.35f, 2.5f, 1.0f - safeNdL);
-
-        for (int i = 0; i < SHADOWMAP_CASCADES; i++)
+#ifndef PE_WEB_PROFILE
+        if (vsmEnabled != 0u)
         {
-            if (depth < pc.max_cascade_dist[i])
+            shadow = CalculateVirtualShadows(worldPos, depth, NdL, normal);
+        }
+        else
+#endif
+        {
+            float safeNdL = saturate(NdL);
+            float zBias = clamp(SHADOWMAP_TEXEL_SIZE * tan(acos(safeNdL)), 0, SHADOWMAP_TEXEL_SIZE * 2.0f);
+            float normalBiasScale = lerp(0.35f, 2.5f, 1.0f - safeNdL);
+
+            for (int i = 0; i < SHADOWMAP_CASCADES; i++)
             {
-                // Blend between cascades
-                float dist      = pc.max_cascade_dist[i] - depth;
-				float blendDist = 1.0;
-                shadow          = SampleShadowMap(i, zBias, worldPos, normal, normalBiasScale, tint);
-
-                if (i < SHADOWMAP_CASCADES - 1 && dist < blendDist)
+                if (depth < pc.max_cascade_dist[i])
                 {
-                    float3 nextTint;
-                    const float next = SampleShadowMap(i + 1, zBias, worldPos, normal, normalBiasScale, nextTint);
-                    const float t = 1.0 - dist / blendDist;
-                    shadow = lerp(shadow, next, t);
-                    tint = lerp(tint, nextTint, t);
-                }
+                    // Blend between cascades
+                    float dist      = pc.max_cascade_dist[i] - depth;
+                    float blendDist = 1.0;
+                    shadow          = SampleShadowMap(i, zBias, worldPos, normal, normalBiasScale, tint);
 
-                break;
+                    if (i < SHADOWMAP_CASCADES - 1 && dist < blendDist)
+                    {
+                        float3 nextTint;
+                        const float next = SampleShadowMap(i + 1, zBias, worldPos, normal, normalBiasScale, nextTint);
+                        const float t = 1.0 - dist / blendDist;
+                        shadow = lerp(shadow, next, t);
+                        tint = lerp(tint, nextTint, t);
+                    }
+
+                    break;
+                }
             }
         }
 

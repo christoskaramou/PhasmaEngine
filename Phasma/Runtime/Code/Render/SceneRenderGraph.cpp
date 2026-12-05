@@ -9,6 +9,7 @@
 #include "Render/ScriptRenderPasses.h"
 #include "RenderPasses/AabbsPass.h"
 #include "RenderPasses/BloomPass.h"
+#include "RenderPasses/ClusterVisResolvePass.h"
 #include "RenderPasses/CullPhase1Pass.h"
 #include "RenderPasses/CullingPass.h"
 #include "RenderPasses/ColorGradingPass.h"
@@ -42,9 +43,11 @@
 #include "RenderPasses/TAAPass.h"
 #include "RenderPasses/TonemapPass.h"
 #include "RenderPasses/UpsamplePass.h"
+#include "RenderPasses/VirtualShadowMapPass.h"
 #include "RenderPasses/VisibilityDebugPass.h"
 #include "RenderPasses/MaterialThinPass.h"
 #include "RenderPasses/OpenPBRSkinningPass.h"
+#include "Scene/HingeField.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Scene/OpenPBRMaterial.h"
@@ -71,6 +74,7 @@ namespace pe
             {SceneRenderGraphPassId::OcclusionCulling, 260, "CullPhase2", &SceneRenderGraphPassComponents::occlusionCulling},
             {SceneRenderGraphPassId::DepthLate, 270, "DepthLate", &SceneRenderGraphPassComponents::depthLate},
             {SceneRenderGraphPassId::GBufferOpaque, 300, "GBufferOpaque", &SceneRenderGraphPassComponents::gbufferOpaque},
+            {SceneRenderGraphPassId::ClusterVisResolve, 303, "ClusterVisResolve", &SceneRenderGraphPassComponents::clusterVisResolve},
             {SceneRenderGraphPassId::VoxelHiZ, 310, "VoxelHiZ", &SceneRenderGraphPassComponents::voxelHiZPyramid},
             {SceneRenderGraphPassId::SSAO, 400, "SSAO", &SceneRenderGraphPassComponents::ssao},
             {SceneRenderGraphPassId::GTAO, 400, "GTAO", &SceneRenderGraphPassComponents::gtao},
@@ -78,6 +82,8 @@ namespace pe
             {SceneRenderGraphPassId::MaterialThin, 307, "MaterialThin", &SceneRenderGraphPassComponents::materialThin},
             {SceneRenderGraphPassId::ForwardPlusLightCulling, 450, "ForwardPlusLightCulling",
              &SceneRenderGraphPassComponents::forwardPlusLightCulling},
+            {SceneRenderGraphPassId::VirtualShadowMap, 450, "VirtualShadowMap",
+             &SceneRenderGraphPassComponents::virtualShadowMap},
             {SceneRenderGraphPassId::LightOpaque, 500, "LightOpaque", &SceneRenderGraphPassComponents::lightOpaque},
             {SceneRenderGraphPassId::MaterialShade, 510, "MaterialShade", &SceneRenderGraphPassComponents::materialShade},
             {SceneRenderGraphPassId::GlobalIllumination, 460, "GlobalIllumination", &SceneRenderGraphPassComponents::globalIllumination},
@@ -216,6 +222,8 @@ namespace pe
                 return isPassEnabled(SceneRenderGraphPassId::DepthLate);
             if (component == components.gbufferOpaque)
                 return isPassEnabled(SceneRenderGraphPassId::GBufferOpaque);
+            if (component == components.clusterVisResolve)
+                return isPassEnabled(SceneRenderGraphPassId::ClusterVisResolve);
             if (component == components.gbufferTransparent)
                 return isPassEnabled(SceneRenderGraphPassId::GBufferTransparent);
             if (component == components.ssao)
@@ -224,6 +232,8 @@ namespace pe
                 return isPassEnabled(SceneRenderGraphPassId::GTAO);
             if (component == components.forwardPlusLightCulling)
                 return isPassEnabled(SceneRenderGraphPassId::ForwardPlusLightCulling);
+            if (component == components.virtualShadowMap)
+                return isPassEnabled(SceneRenderGraphPassId::VirtualShadowMap);
             if (component == components.lightOpaque)
                 return isPassEnabled(SceneRenderGraphPassId::LightOpaque);
             if (component == components.lightTransparent)
@@ -411,10 +421,12 @@ namespace pe
         CreateSceneRenderGraphPassComponent<OcclusionCullingPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<DepthLatePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<GbufferOpaquePass>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<ClusterVisResolvePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<GbufferTransparentPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<SSAOPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<GTAOPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<ForwardPlusLightCullingPass>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<VirtualShadowMapPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<LightOpaquePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<LightTransparentPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<LinesPass>(renderPassComponents);
@@ -607,9 +619,11 @@ namespace pe
         scenePasses.occlusionCulling = GetGlobalComponent<OcclusionCullingPass>();
         scenePasses.depthLate = GetGlobalComponent<DepthLatePass>();
         scenePasses.gbufferOpaque = GetGlobalComponent<GbufferOpaquePass>();
+        scenePasses.clusterVisResolve = GetGlobalComponent<ClusterVisResolvePass>();
         scenePasses.ssao = GetGlobalComponent<SSAOPass>();
         scenePasses.gtao = GetGlobalComponent<GTAOPass>();
         scenePasses.forwardPlusLightCulling = GetGlobalComponent<ForwardPlusLightCullingPass>();
+        scenePasses.virtualShadowMap = GetGlobalComponent<VirtualShadowMapPass>();
         scenePasses.lightOpaque = GetGlobalComponent<LightOpaquePass>();
         scenePasses.gbufferTransparent = GetGlobalComponent<GbufferTransparentPass>();
         scenePasses.lightTransparent = GetGlobalComponent<LightTransparentPass>();
@@ -691,6 +705,8 @@ namespace pe
         const bool needDepth = renderRaster || needVelocity || pp.dof || pp.motion_blur || editorOverlays;
         const bool needGBuffer = renderRaster || needVelocity || renderSSR || renderSSAO || renderGTAO;
 
+        const bool useVsm = SceneUsesVirtualShadowMaps() && settingsActive;
+
         if (UsesDx12RenderOrchestration())
         {
             const bool dx12RayTracing = renderRayTracing;
@@ -703,7 +719,10 @@ namespace pe
 
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Culling, true);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Shadow, settingsActive && gs.shadows && dx12RenderRaster);
+            SetPassEnabled(passEnabled,
+                           SceneRenderGraphPassId::Shadow,
+                           settingsActive && gs.shadows && dx12RenderRaster && !useVsm);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VirtualShadowMap, useVsm && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && dx12NeedDepth);
@@ -713,6 +732,8 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, dx12NeedGBuffer);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
+                           SceneUsesClusterVisBuffer() && dx12NeedGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && dx12NeedGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && !gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
@@ -763,7 +784,10 @@ namespace pe
         }
 
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Culling, true);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Shadow, settingsActive && gs.shadows && renderRaster);
+        SetPassEnabled(passEnabled,
+                       SceneRenderGraphPassId::Shadow,
+                       settingsActive && gs.shadows && renderRaster && !useVsm);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VirtualShadowMap, useVsm && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && needDepth);
@@ -772,6 +796,8 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
+                       SceneUsesClusterVisBuffer() && needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, renderSSAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
@@ -865,11 +891,13 @@ namespace pe
     {
         SetPassScene<CullingPass>(components.culling, scene);
         SetPassScene<ShadowPass>(components.shadow, scene);
+        SetPassScene<VirtualShadowMapPass>(components.virtualShadowMap, scene);
         SetPassScene<CullPhase1Pass>(components.cullPhase1, scene);
         SetPassScene<DepthPass>(components.depth, scene);
         SetPassScene<OcclusionCullingPass>(components.occlusionCulling, scene);
         SetPassScene<DepthLatePass>(components.depthLate, scene);
         SetPassScene<GbufferOpaquePass>(components.gbufferOpaque, scene);
+        SetPassScene<ClusterVisResolvePass>(components.clusterVisResolve, scene);
         SetPassScene<VoxelHiZPyramidPass>(components.voxelHiZPyramid, scene);
         SetPassScene<GbufferTransparentPass>(components.gbufferTransparent, scene);
         SetPassScene<GlobalIlluminationPass>(components.globalIllumination, scene);

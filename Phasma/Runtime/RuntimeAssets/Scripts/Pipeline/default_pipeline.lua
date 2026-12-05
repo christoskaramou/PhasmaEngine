@@ -12,6 +12,9 @@ exposed {
     skinned_instancing = false,
     cluster_geometry = false,
     cluster_error_pixels = 1.0,
+    cluster_streaming = false,
+    cluster_page_pool_mb = 32,
+    cluster_debug_mode = 0,
     lod_enabled = true,
     lod_count = 4,
     lod_bias = 1.0,
@@ -21,6 +24,7 @@ exposed {
 
     -- Shadows
     shadows = true,
+    virtual_shadow_maps = false,
     shadow_map_size = 2048,
     num_cascades = 4,
     shadow_distance = 250.0,
@@ -105,11 +109,11 @@ local function under(switch, names)
     exposed_when(when)
 end
 under("occlusion_culling", {"occlusion_culling_bias"})
-under("cluster_geometry", {"cluster_error_pixels"})
+under("cluster_geometry", {"cluster_error_pixels", "cluster_streaming", "cluster_page_pool_mb", "cluster_debug_mode"})
 under("lod_enabled", {"lod_count", "lod_bias", "lod_distance_1", "lod_distance_2", "lod_distance_3"})
-under("shadows", {"shadow_map_size", "num_cascades", "shadow_distance", "shadow_cascade_lambda", "shadow_normal_bias",
-                  "shadow_fade_fraction", "shadow_filter_radius", "sun_angular_diameter", "shadow_lod_bias",
-                  "shadow_debug_mode", "depth_bias_constant", "depth_bias_clamp", "depth_bias_slope"})
+under("shadows", {"virtual_shadow_maps", "shadow_map_size", "num_cascades", "shadow_distance", "shadow_cascade_lambda",
+                  "shadow_normal_bias", "shadow_fade_fraction", "shadow_filter_radius", "sun_angular_diameter",
+                  "shadow_lod_bias", "shadow_debug_mode", "depth_bias_constant", "depth_bias_clamp", "depth_bias_slope"})
 under("IBL", {"IBL_intensity"})
 under("global_illumination", {"gi_probe_spacing", "gi_intensity", "gi_hysteresis", "gi_traced_visibility"})
 under("ssao", {"ssao_radius", "ssao_bias", "ssao_intensity", "ssao_power", "ssao_samples"})

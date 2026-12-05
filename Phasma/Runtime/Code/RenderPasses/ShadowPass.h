@@ -68,6 +68,10 @@ namespace pe
                 passInfos.push_back(m_hingePassInfo.get());
             if (m_cullPassInfo)
                 passInfos.push_back(m_cullPassInfo.get());
+            if (m_clusterTraversePassInfo)
+                passInfos.push_back(m_clusterTraversePassInfo.get());
+            if (m_clusterEmitPassInfo)
+                passInfos.push_back(m_clusterEmitPassInfo.get());
             if (m_fallbackPassInfo)
                 passInfos.push_back(m_fallbackPassInfo.get());
             if (m_tintPassInfo)
@@ -83,6 +87,7 @@ namespace pe
         friend class LightTransparentPass;
 
         void CalculateCascades(Camera *camera);
+        void DestroyResources();
         void UpdateFallbackPassInfo();
         void UpdateTintPassInfo();
         void DrawTints(CommandBuffer *cmd, uint32_t cascade, const PushConstants_Shadows &pc, bool shadowCull,
@@ -109,6 +114,8 @@ namespace pe
         std::shared_ptr<PassInfo> m_voxelPassInfo; // packed-voxel shadow caster pipeline
         std::shared_ptr<PassInfo> m_hingePassInfo; // the hinge field's boxes (no vertex buffer)
         std::shared_ptr<PassInfo> m_cullPassInfo;  // per-cascade light-frustum compact
+        std::shared_ptr<PassInfo> m_clusterTraversePassInfo;
+        std::shared_ptr<PassInfo> m_clusterEmitPassInfo;
         std::shared_ptr<PassInfo> m_fallbackPassInfo;
         std::shared_ptr<PassInfo> m_tintPassInfo; // Transmission casters into m_tints
 

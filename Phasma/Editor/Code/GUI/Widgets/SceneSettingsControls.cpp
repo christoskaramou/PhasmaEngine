@@ -21,7 +21,9 @@ namespace pe
             return c;
         };
 
-        if (ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen))
+        const bool renderingOpen = ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen);
+        ui::ItemTooltip("Internal render resolution scale and swapchain present mode.");
+        if (renderingOpen)
         {
             static float rtScale = gSettings.render_scale;
             static float lastCommittedScale = gSettings.render_scale;
@@ -67,7 +69,9 @@ namespace pe
             ui::ItemTooltip("Swapchain present mode from scene settings (FIFO, mailbox, immediate, …).");
         }
 
-        if (ImGui::CollapsingHeader("Atmosphere"))
+        const bool atmosphereOpen = ImGui::CollapsingHeader("Atmosphere");
+        ui::ItemTooltip("Distance haze and atmospheric blending settings.");
+        if (atmosphereOpen)
         {
             Track(ImGui::Checkbox("Distance Haze", &gSettings.fog));
             ui::ItemTooltip("Exponential fog toward the skybox color past the start distance. Softens the horizon "
@@ -83,7 +87,9 @@ namespace pe
             }
         }
 
-        if (ImGui::CollapsingHeader("Debug & Overlays"))
+        const bool debugOpen = ImGui::CollapsingHeader("Debug & Overlays");
+        ui::ItemTooltip("Viewport diagnostic overlays, frozen culling inspection, and selection outline style.");
+        if (debugOpen)
         {
             Track(ImGui::Checkbox("Freeze Culling Camera", &gSettings.freeze_frustum_culling));
             ui::ItemTooltip("Freeze the culling camera to inspect culling behavior.");
@@ -123,7 +129,9 @@ namespace pe
             }
         }
 
-        if (ImGui::CollapsingHeader("Simulation & Physics"))
+        const bool simOpen = ImGui::CollapsingHeader("Simulation & Physics");
+        ui::ItemTooltip("Simulation time scale, fixed 3D physics tick rate, and layer collision matrix.");
+        if (simOpen)
         {
             Track(ImGui::DragFloat(ui::LabelAbove("Time Scale"), &gSettings.time_scale, 0.05f, 0.2f));
             ui::ItemTooltip("Scale simulation time used by editor-updated systems.");
@@ -250,9 +258,11 @@ namespace pe
             Track(ImGui::DragFloat(ui::LabelAbove("Max Climb"), &gSettings.nav_agent_climb, 0.01f, 0.0f, 5.0f, "%.2f m"));
             ui::ItemTooltip("Steps up to this height are walkable.");
             Track(ImGui::DragFloat(ui::LabelAbove("Max Slope"), &gSettings.nav_agent_slope, 0.5f, 0.0f, 89.0f, "%.0f deg"));
+            ui::ItemTooltip("Maximum walkable surface incline in degrees; steeper slopes are excluded from the NavMesh.");
             Track(ImGui::DragFloat(ui::LabelAbove("Cell Size"), &gSettings.nav_cell_size, 0.005f, 0.05f, 2.0f, "%.3f m"));
             ui::ItemTooltip("Horizontal voxel size: smaller follows edges more closely and bakes slower.");
             Track(ImGui::DragFloat(ui::LabelAbove("Cell Height"), &gSettings.nav_cell_height, 0.005f, 0.02f, 1.0f, "%.3f m"));
+            ui::ItemTooltip("Vertical voxel height: smaller captures fine step heights and slopes more accurately at higher bake cost.");
             static std::string s_navStatus;
             if (ImGui::Button("Bake"))
             {
@@ -274,6 +284,7 @@ namespace pe
             ImGui::SameLine();
             ImGui::TextUnformatted(s_navStatus.c_str());
             ImGui::Checkbox("Show NavMesh", &GUIState::s_useNavMeshGizmos);
+            ui::ItemTooltip("Draw the baked navigation mesh polygons as a viewport overlay.");
         }
 
         return changed;

@@ -177,7 +177,7 @@ struct Mesh_Constants
     uint materialId;
     int meshImageIndex[5];
     uint materialByteOffset;
-    uint editorFlags; // 128: MaterialX alpha-blend/transmission mesh (PE_EDITOR_FLAG_MATERIALX_FORWARD); 256: no shadow; 512: cutaway
+    uint editorFlags; // 128: MaterialX alpha-blend/transmission mesh (PE_EDITOR_FLAG_MATERIALX_FORWARD); 256: no shadow; 512: cutaway; 1024: base-color has zero alpha; 2048: quantized cluster vertices
     uint renderType;
     float aabbMinX;
     float aabbMinY;
@@ -192,8 +192,9 @@ struct Mesh_Constants
     uint lodShift;       // per-mesh additive LOD level offset (see Mesh::lodShift)
     uint lodMeshEnabled; // 0 = this mesh ignores LOD (always full detail)
     float lodMeshBias;   // per-mesh camera-distance multiplier (see Mesh::lodBias)
-    uint clusterOffset;
-    uint clusterCount;
+    uint clusterBvhRootOffset;
+    uint clusterBvhRootCount;
+    int clusterVertexDelta;
 };
 
 struct MaterialGpuData

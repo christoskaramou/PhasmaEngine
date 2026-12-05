@@ -543,6 +543,16 @@ namespace pe
         m_caps.bufferDeviceAddress = true;
         PE_INFO("[DX12] Feature level minimum=12_0, shader model minimum=6.6, start-instance input=per-instance vertex");
 
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
+        const HRESULT opts1Hr = m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1));
+        D3D12_FEATURE_DATA_D3D12_OPTIONS11 opts11{};
+        const HRESULT opts11Hr = m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &opts11, sizeof(opts11));
+        m_caps.atomicInt64 = SUCCEEDED(opts1Hr) &&
+                             (opts1.Int64ShaderOps != FALSE) &&
+                             SUCCEEDED(opts11Hr) &&
+                             (opts11.AtomicInt64OnDescriptorHeapResourceSupported != FALSE);
+        PE_INFO("[DX12] 64-bit buffer atomics: %s", m_caps.atomicInt64 ? "enabled" : "disabled");
+
         D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
         m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5));
         m_rayTracingTier = opts5.RaytracingTier;

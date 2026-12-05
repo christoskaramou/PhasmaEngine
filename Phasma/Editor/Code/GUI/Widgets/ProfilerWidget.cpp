@@ -5,7 +5,12 @@
 #include "GUI/GUI.h"
 #include "GUI/Helpers.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/VirtualShadowMapPass.h"
+#include "Scene/Scene.h"
+#include "Scene/SceneAccess.h"
 #include "Systems/RendererSystem.h"
+
+#include <cstring>
 
 namespace pe
 {
@@ -161,6 +166,57 @@ namespace pe
         return ds;
     }
 
+    static void DrawPassTelemetryTooltip(const std::string &passName, bool hasThumbs)
+    {
+        const bool isVsmPass = passName.find("VirtualShadowMap") != std::string::npos ||
+                               passName.find("VSM_Level") != std::string::npos;
+        const bool isClusterPass = passName.find("ClusterVisResolve") != std::string::npos ||
+                                   passName.find("ClusterSwResolve") != std::string::npos ||
+                                   passName.find("Culling") != std::string::npos;
+        if (!isVsmPass && !isClusterPass)
+            return;
+
+        if (isVsmPass)
+        {
+            if (VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>())
+            {
+                const VsmStats &stats = vsm->GetStats();
+                if (stats.enabled)
+                {
+                    if (!hasThumbs)
+                        ImGui::Separator();
+
+                    ImGui::Text("Pages: %u / %u allocated  |  Dirty: %u  |  Hits: %u  |  Inv: %llu",
+                                stats.allocatedPages,
+                                stats.physicalPages,
+                                stats.dirtyPagesLastFrame,
+                                stats.cachedHitsLastFrame,
+                                static_cast<unsigned long long>(stats.invalidations));
+                }
+            }
+        }
+
+        if (isClusterPass)
+        {
+            if (Scene *scene = GetActiveScene())
+            {
+                const ClusterStreamingStats stats = scene->GetClusterStreamingStats();
+                if (stats.enabled)
+                {
+                    if (!hasThumbs)
+                        ImGui::Separator();
+
+                    ImGui::Text("Streaming: %u / %u pages resident (pinned %u, pool %u, disk %llu)",
+                                stats.residentPages,
+                                stats.totalPages,
+                                stats.pinnedPages,
+                                stats.poolPages,
+                                static_cast<unsigned long long>(stats.diskReadsTotal));
+                }
+            }
+        }
+    }
+
     void ProfilerWidget::DrawPassImageTooltip(const std::string &passName)
     {
         struct PassMapping
@@ -175,6 +231,8 @@ namespace pe
         static const PassMapping kTable[] = {
             {"GbufferOpaque", {"normal", "albedo", "srm", "emissive", "velocity", "viewport", "transparency", nullptr}, {"depthStencil", nullptr}},
             {"GbufferTransparent", {"normal", "albedo", "srm", "emissive", "velocity", "viewport", "transparency", nullptr}, {"depthStencil", nullptr}},
+            {"ClusterVisResolve", {"albedo", "normal", "srm", "emissive", "velocity", nullptr}, {nullptr}},
+            {"ClusterSwResolve", {nullptr}, {"depthStencil", nullptr}},
             {"DepthPass", {nullptr}, {"depthStencil", nullptr}},
             {"LightOpaque", {"viewport", nullptr}, {nullptr}},
             {"LightTransparent", {"viewport", nullptr}, {nullptr}},
@@ -194,6 +252,8 @@ namespace pe
             {"ParticlePass", {"viewport", nullptr}, {nullptr}},
             {"AabbsPass", {"viewport", nullptr}, {nullptr}},
             {"RayTracing", {"viewport", nullptr}, {nullptr}},
+            {"VirtualShadowMap", {nullptr}, {"VsmPhysicalAtlas", nullptr}},
+            {"VSM_Level", {nullptr}, {"VsmPhysicalAtlas", nullptr}},
             {"ShadowPass", {nullptr}, {"depthStencil", nullptr}},
             {"Cascade", {nullptr}, {"depthStencil", nullptr}},
         };
@@ -208,11 +268,17 @@ namespace pe
             }
         }
         if (!match || (!match->colorRTs[0] && !match->depthRTs[0]))
+        {
+            DrawPassTelemetryTooltip(passName, false);
             return;
+        }
 
         RendererSystem *rs = GetGlobalSystem<RendererSystem>();
         if (!rs)
+        {
+            DrawPassTelemetryTooltip(passName, false);
             return;
+        }
 
         // A destroyed target (resize, a released pass) leaves its Image* in the cache, and a new target can
         // land at the same address. Frames in flight may still draw the dropped textures, so they are freed
@@ -274,7 +340,16 @@ namespace pe
 
         for (int k = 0; k < 3 && match->depthRTs[k]; ++k)
         {
-            Image *image = rs->GetDepthStencilTarget(match->depthRTs[k]);
+            Image *image = nullptr;
+            if (std::strcmp(match->depthRTs[k], "VsmPhysicalAtlas") == 0)
+            {
+                VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
+                image = vsm ? vsm->GetPhysicalAtlas() : nullptr;
+            }
+            else
+            {
+                image = rs->GetDepthStencilTarget(match->depthRTs[k]);
+            }
             if (!image)
                 continue;
             float aspect = image->GetHeight() > 0 ? image->GetWidth_f() / image->GetHeight_f() : 1.f;
@@ -282,7 +357,10 @@ namespace pe
         }
 
         if (thumbs.empty())
+        {
+            DrawPassTelemetryTooltip(passName, false);
             return;
+        }
 
         ImGui::Separator();
 
@@ -326,6 +404,8 @@ namespace pe
             ImGui::TextDisabled("%s", thumbs[k].name);
             ImGui::EndGroup();
         }
+
+        DrawPassTelemetryTooltip(passName, true);
     }
 
     // ─── CPU timing table ────────────────────────────────────────────────────────

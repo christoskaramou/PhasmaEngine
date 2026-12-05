@@ -7,6 +7,7 @@
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/SceneRuntimeHooks.h"
 #include "Render/SceneRenderTargets.h"
+#include "Render/SceneRendererHost.h"
 #include "Render/SceneSky.h"
 #include "Script/ScriptRuntimeHooks.h"
 #include "Camera/Camera.h"
@@ -209,6 +210,8 @@ namespace pe
         m_particleManager = new ParticleManager();
         m_particleManager->Init(); // disable until it is done
 
+        m_clusterStreaming = std::make_unique<ClusterStreamingManager>();
+
         InitLightBuffers();
     }
 
@@ -224,11 +227,10 @@ namespace pe
 
     Buffer *Scene::GetMeshConstants()
     {
-        // DX12: read from the GPU-cached DEFAULT mirror (populated once per geometry rebuild) instead
-        // of the CPU-written GPU_UPLOAD buffer — uncached GPU_UPLOAD reads dominate the cull pass.
-        // Falls back to m_meshConstants on Vulkan (BAR is already cached) or before the mirror exists.
-        return (RHII.GetApi() == PE_GRAPHICS_API_DX12 && m_meshConstantsDevice) ? m_meshConstantsDevice
-                                                                                : m_meshConstants;
+        // Both DX12 and Vulkan read from the GPU-only device mirror (populated via ordered staged
+        // GPU copies from the CPU-side m_meshConstants shadow, eliminating CPU-map vs async GPU-copy
+        // races and uncached PCIe reads). Falls back to m_meshConstants on WebGPU or before creation.
+        return m_meshConstantsDevice ? m_meshConstantsDevice : m_meshConstants;
     }
 
     Scene::~Scene()
@@ -257,6 +259,8 @@ namespace pe
 
         DestroyBuffers();
         DestroyLightBuffers();
+
+        m_clusterStreaming.reset();
 
         delete m_hingeField;
         m_hingeField = nullptr;
@@ -661,8 +665,16 @@ namespace pe
         }
 
         UpdateGeometry();
-        if (Settings::Get<SceneSettings>().selection_outline)
-            UpdateMeshSelectionFlags();
+        const uint64_t alphaVersion = Image::GetZeroAlphaVersion();
+        const bool alphaChanged = alphaVersion != m_imageZeroAlphaVersion;
+        if (alphaChanged)
+        {
+            m_imageZeroAlphaVersion = alphaVersion;
+            m_meshSelectionClean = false;
+            m_meshSelectionMirrorSignature = ~0ull;
+        }
+        if (Settings::Get<SceneSettings>().selection_outline || alphaChanged)
+            UpdateMeshSelectionFlags(alphaChanged);
         UpdateLights();
         if (m_particleManager && advanceTime)
             m_particleManager->Update();
@@ -678,7 +690,9 @@ namespace pe
     bool Scene::HasPendingRenderUpdate() const
     {
         const bool rtDirty = RtBuildsWanted() && (m_blasDirty || m_tlasDirty);
-        return m_nodesDirty || IsGeometryDirty() || m_instancesDirty || m_materialDirty || m_texturesDirty || rtDirty;
+        const bool alphaDirty = Image::GetZeroAlphaVersion() != m_imageZeroAlphaVersion;
+        return m_nodesDirty || IsGeometryDirty() || m_instancesDirty || m_materialDirty ||
+               m_texturesDirty || rtDirty || alphaDirty;
     }
 
     bool Scene::HasDirtyCameras() const
@@ -1370,22 +1384,59 @@ namespace pe
     {
         if (m_lodUniforms.empty() || frame >= m_lodUniforms.size())
             return nullptr;
+
         const auto &s = Settings::Get<SceneSettings>();
         LodUBOData ubo{};
         ubo.enabled = s.lod_enabled ? 1u : 0u;
-        ubo.drawCapacity = m_indirectCapacity;
+        ubo.drawCapacity = m_meshIndirectCapacity;
         ubo.skinnedInstancing = s.skinned_instancing ? 1u : 0u;
-        ubo.clustersEnabled = s.cluster_geometry ? 1u : 0u;
-        ubo.clusterErrorPixels = std::isfinite(s.cluster_error_pixels) ? std::clamp(s.cluster_error_pixels, 0.1f, 64.f) : 1.f;
+        ubo.clustersEnabled =
+            (!SceneUsesWebProfile() && s.cluster_geometry && !m_clusterBvhStore.empty() && m_clusterNodeQueueCapacity > 0)
+                ? 1u
+                : 0u;
+        ubo.clusterErrorPixels = std::isfinite(s.cluster_error_pixels)
+                                     ? std::clamp(s.cluster_error_pixels, 0.1f, 64.f)
+                                     : 1.f;
         if (const Camera *camera = GetActiveCamera())
         {
-            ubo.projectionScale = std::abs(camera->GetProjectionNoJitter()[1][1]) * RHII.GetHeightf() * s.render_scale * 0.5f;
+            ubo.projectionScale =
+                std::abs(camera->GetProjectionNoJitter()[1][1]) * RHII.GetHeightf() * s.render_scale * 0.5f;
             ubo.orthographic = camera->IsOrthographic() ? 1u : 0u;
         }
         ubo.bias = s.lod_bias > 0.0f ? s.lod_bias : 1.0f;
         ubo.distances[0] = s.lod_distances[0];
         ubo.distances[1] = s.lod_distances[1];
         ubo.distances[2] = s.lod_distances[2];
+        ubo.clusterNodeQueueCapacity = m_clusterNodeQueueCapacity;
+        const auto getClusterTargetExtent = [&]() -> std::pair<uint32_t, uint32_t>
+        {
+            if (SceneRendererHost *host = GetActiveSceneRendererHost())
+            {
+                if (Image *depth = host->GetDepthStencilTarget("depthStencil"))
+                {
+                    if (depth->GetWidth() > 0u && depth->GetHeight() > 0u)
+                        return {depth->GetWidth(), depth->GetHeight()};
+                }
+            }
+            return {
+                std::max(1u, static_cast<uint32_t>(RHII.GetWidthf() * s.render_scale)),
+                std::max(1u, static_cast<uint32_t>(RHII.GetHeightf() * s.render_scale)),
+            };
+        };
+        const auto [clusterW, clusterH] = getClusterTargetExtent();
+
+        ubo.clusterLeafQueueCapacity = m_clusterLeafQueueCapacity;
+        ubo.clusterDrawCapacity = m_indirectCapacity;
+        ubo.clusterSwQueueCapacity = IsClusterSwRasterAvailable() ? m_clusterSwQueueCapacity : 0u;
+        ubo.clusterViewportWidth = clusterW;
+        ubo.clusterViewportHeight = clusterH;
+        ubo.clusterVisBufferEnabled = SceneUsesClusterVisBuffer() ? 1u : 0u;
+        ubo.clusterStreamingEnabled = (m_clusterStreaming && m_clusterStreaming->IsActive()) ? 1u : 0u;
+        ubo.clusterPageCount = ubo.clusterStreamingEnabled ? m_clusterStreaming->GetPageCount() : 0u;
+        ubo.clusterPagePoolIndexBase = GetClusterPagePoolIndexBase();
+        ubo.clusterPad1 = 0u;
+        ubo.clusterPad2 = 0u;
+
         BufferRange range{};
         range.data = &ubo;
         range.size = sizeof(ubo);
@@ -1394,14 +1445,661 @@ namespace pe
         return m_lodUniforms[frame];
     }
 
+    static bool ClusterSwVisBufferFits(uint32_t width, uint32_t height)
+    {
+        const uint64_t pixelCount =
+            static_cast<uint64_t>(std::max(1u, width)) * static_cast<uint64_t>(std::max(1u, height));
+        if (pixelCount > UINT64_MAX / sizeof(uint64_t))
+            return false;
+
+        const uint64_t requiredBytes = pixelCount * sizeof(uint64_t);
+        const uint64_t maxBytes = RHII.GetMaxStorageBufferSize();
+        if (requiredBytes > maxBytes)
+            return false;
+
+        return RHII.AlignStorage(static_cast<size_t>(requiredBytes)) <= maxBytes;
+    }
+
+    bool Scene::IsClusterSwRasterAvailable() const
+    {
+        const auto &s = Settings::Get<SceneSettings>();
+        if (!SceneUsesClusterVisBuffer() ||
+            !RHII.GetCaps().atomicInt64 ||
+            !s.reverse_depth ||
+            m_clusterBvhStore.empty() ||
+            m_clusterSwQueueCapacity == 0u)
+        {
+            return false;
+        }
+
+        uint32_t targetW = std::max(1u, static_cast<uint32_t>(RHII.GetWidthf() * s.render_scale));
+        uint32_t targetH = std::max(1u, static_cast<uint32_t>(RHII.GetHeightf() * s.render_scale));
+        if (SceneRendererHost *host = GetActiveSceneRendererHost())
+        {
+            if (Image *depth = host->GetDepthStencilTarget("depthStencil"))
+            {
+                if (depth->GetWidth() > 0u && depth->GetHeight() > 0u)
+                {
+                    targetW = depth->GetWidth();
+                    targetH = depth->GetHeight();
+                }
+            }
+        }
+        return ClusterSwVisBufferFits(targetW, targetH);
+    }
+
+    Buffer *Scene::EnsureClusterSwVisBuffer(uint32_t width, uint32_t height)
+    {
+        if (!ClusterSwVisBufferFits(width, height))
+            return nullptr;
+
+        const uint64_t pixelCount =
+            static_cast<uint64_t>(std::max(1u, width)) * static_cast<uint64_t>(std::max(1u, height));
+        const size_t requiredBytes = static_cast<size_t>(pixelCount * sizeof(uint64_t));
+        const size_t alignedBytes = RHII.AlignStorage(requiredBytes);
+        if (m_clusterSwVisBuffer && m_clusterSwVisBuffer->Size() == alignedBytes)
+            return m_clusterSwVisBuffer;
+
+        if (m_clusterSwVisBuffer)
+            RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
+                                    { Buffer::Destroy(b); });
+
+        m_clusterSwVisBuffer = Buffer::Create({
+            .size = requiredBytes,
+            .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
+            .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY_DEDICATED,
+            .name = "cluster_sw_vis_buffer",
+        });
+        return m_clusterSwVisBuffer;
+    }
+
+    bool Scene::IsClusterTraversalActive(uint32_t frame, const ClusterCullPipelines &clusterPipelines) const
+    {
+        return !SceneUsesWebProfile() &&
+               Settings::Get<SceneSettings>().cluster_geometry &&
+               !m_clusterBvhStore.empty() &&
+               m_clusterNodeQueueCapacity > 0 &&
+               clusterPipelines.traverse &&
+               clusterPipelines.emit &&
+               clusterPipelines.traverse->pCompShader &&
+               clusterPipelines.emit->pCompShader &&
+               frame < m_clusterWorkQueue.size() &&
+               frame < m_clusterIndirectArgs.size() &&
+               m_clusterWorkQueue[frame] &&
+               m_clusterIndirectArgs[frame] &&
+               m_clusterBvhBuffer;
+    }
+
+    void Scene::PrepareClusterWorkQueue(CommandBuffer *cmd, uint32_t frame)
+    {
+        Buffer *workQueue = m_clusterWorkQueue[frame];
+
+        BufferBarrierInfo barrier{};
+        barrier.buffer = workQueue;
+        barrier.stageMask = PE_STAGE_CLEAR;
+        barrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        barrier.offset = 0;
+        barrier.size = workQueue->Size();
+        cmd->BufferBarrier(barrier);
+
+        cmd->FillBuffer(workQueue, 0, 64, 0);
+    }
+
+    void Scene::PrepareClusterSwQueue(CommandBuffer *cmd, Buffer *swQueue)
+    {
+        BufferBarrierInfo barrier{};
+        barrier.buffer = swQueue;
+        barrier.stageMask = PE_STAGE_CLEAR;
+        barrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        barrier.offset = 0;
+        barrier.size = swQueue->Size();
+        cmd->BufferBarrier(barrier);
+
+        cmd->FillBuffer(swQueue, 0, 16, 0);
+    }
+
+    Scene::PushConstants_ClusterCull Scene::MakeCameraClusterPushConstants(const Camera *camera,
+                                                                           uint32_t enableFrustumCulling,
+                                                                           const vec4 frustumPlanes[6]) const
+    {
+        const auto &settings = Settings::Get<SceneSettings>();
+        PushConstants_ClusterCull pc{};
+        pc.enableFrustumCulling = enableFrustumCulling;
+        pc.clusterErrorPixels = std::isfinite(settings.cluster_error_pixels)
+                                    ? std::clamp(settings.cluster_error_pixels, 0.1f, 64.f)
+                                    : 1.f;
+        pc.clusterProjectionScale =
+            camera
+                ? std::abs(camera->GetProjectionNoJitter()[1][1]) * RHII.GetHeightf() * settings.render_scale * 0.5f
+                : 1.0f;
+        if (camera)
+        {
+            const vec3 camPos = camera->GetPosition();
+            pc.cameraPositionX = camPos.x;
+            pc.cameraPositionY = camPos.y;
+            pc.cameraPositionZ = camPos.z;
+            pc.clusterOrthographic = camera->IsOrthographic() ? 1u : 0u;
+        }
+        for (int i = 0; i < 6; ++i)
+            pc.frustumPlanes[i] = frustumPlanes[i];
+        return pc;
+    }
+
+    bool Scene::DispatchInstanceBvhCull(CommandBuffer *cmd,
+                                        uint32_t frame,
+                                        PassInfo *instanceBvhPassInfo,
+                                        const vec4 frustumPlanes[6],
+                                        bool enableFrustumCulling)
+    {
+        if (!cmd || !instanceBvhPassInfo || !instanceBvhPassInfo->pCompShader)
+            return false;
+
+        if (m_instanceBvh.IsEmpty() || HasArenaVoxels() || m_meshCount == 0u)
+            return false;
+
+        if (!m_instanceBvhNodesBuffer || !m_instanceBvhOrderBuffer || !enableFrustumCulling)
+            return false;
+
+        if (frame >= m_visibleInstances.size() || !m_visibleInstances[frame] ||
+            frame >= m_visibleDispatchArgs.size() || !m_visibleDispatchArgs[frame])
+        {
+            return false;
+        }
+
+        Buffer *visibleInstances = m_visibleInstances[frame];
+        Buffer *visibleDispatchArgs = m_visibleDispatchArgs[frame];
+
+        auto makeBufferBarrier = [](Buffer *buffer,
+                                    PeBarrierSync stageMask,
+                                    PeBarrierAccess accessMask,
+                                    uint64_t size)
+        {
+            BufferBarrierInfo barrier{};
+            barrier.buffer = buffer;
+            barrier.stageMask = stageMask;
+            barrier.accessMask = accessMask;
+            barrier.size = size;
+            barrier.offset = 0;
+            return barrier;
+        };
+
+        cmd->BufferBarrier(makeBufferBarrier(visibleDispatchArgs,
+                                             PE_STAGE_CLEAR,
+                                             PE_ACCESS_TRANSFER_WRITE,
+                                             visibleDispatchArgs->Size()));
+        cmd->FillBuffer(visibleDispatchArgs, 0, 16, 0);
+
+        const PeBarrierAccess rw = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
+        cmd->BufferBarriers({
+            makeBufferBarrier(visibleDispatchArgs, PE_STAGE_COMPUTE_SHADER, rw, visibleDispatchArgs->Size()),
+            makeBufferBarrier(visibleInstances, PE_STAGE_COMPUTE_SHADER, rw, visibleInstances->Size()),
+            makeBufferBarrier(m_instanceBvhNodesBuffer, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, m_instanceBvhNodesBuffer->Size()),
+            makeBufferBarrier(m_instanceBvhOrderBuffer, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, m_instanceBvhOrderBuffer->Size()),
+        });
+
+        const auto &sets = instanceBvhPassInfo->GetDescriptors(frame);
+        Descriptor *set = sets[0];
+        set->SetBuffer(0, m_instanceBvhNodesBuffer);
+        set->SetBuffer(1, m_instanceBvhOrderBuffer);
+        set->SetBuffer(2, visibleInstances);
+        set->SetBuffer(3, visibleDispatchArgs);
+        set->Update();
+
+        struct PushConstants_InstanceBvhCull
+        {
+            uint32_t nodeCount = 0u;
+            uint32_t maxVisibleInstances = 0u;
+            uint32_t enableFrustumCulling = 0u;
+            uint32_t enableHiZ = 0u;
+            alignas(16) vec4 frustumPlanes[6]{};
+        } bvhPc{};
+        static_assert(sizeof(PushConstants_InstanceBvhCull) == 112,
+                      "PushConstants_InstanceBvhCull must match InstanceBvhCullCS.hlsl");
+
+        bvhPc.nodeCount = m_instanceBvh.GetNodeCount();
+        bvhPc.maxVisibleInstances = m_meshIndirectCapacity;
+        bvhPc.enableFrustumCulling = 1u;
+        bvhPc.enableHiZ = 0u;
+        for (int i = 0; i < 6; ++i)
+            bvhPc.frustumPlanes[i] = frustumPlanes[i];
+
+        cmd->BindPipeline(*instanceBvhPassInfo);
+        cmd->BindDescriptors(1, &set);
+        cmd->SetConstants(bvhPc);
+        cmd->PushConstants();
+        cmd->Dispatch(64, 1, 1);
+
+        auto recordComputeWrite = [](Buffer *buffer)
+        {
+            BufferTrackInfo &ti = buffer->GetTrackInfo();
+            ti.stageMask = PE_STAGE_COMPUTE_SHADER;
+            ti.accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
+        };
+        recordComputeWrite(visibleInstances);
+        recordComputeWrite(visibleDispatchArgs);
+
+        cmd->BufferBarriers({
+            makeBufferBarrier(visibleDispatchArgs,
+                              PE_STAGE_DRAW_INDIRECT | PE_STAGE_COMPUTE_SHADER,
+                              PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ,
+                              visibleDispatchArgs->Size()),
+            makeBufferBarrier(visibleInstances,
+                              PE_STAGE_COMPUTE_SHADER,
+                              PE_ACCESS_SHADER_READ,
+                              visibleInstances->Size()),
+        });
+
+        return true;
+    }
+
+    void Scene::DispatchClusterBvhTraversal(CommandBuffer *cmd,
+                                            uint32_t frame,
+                                            const ClusterCullPipelines &clusterPipelines,
+                                            Buffer *counters,
+                                            Buffer *indirectOut0,
+                                            Buffer *indirectOut1,
+                                            Buffer *lodUbo,
+                                            Image *hiZPyramid,
+                                            Buffer *occlusionData,
+                                            const PushConstants_ClusterCull &basePushConstants,
+                                            Buffer *swQueue,
+                                            Image *prevHiZPyramid,
+                                            Buffer *prevOcclusionData)
+    {
+        Buffer *workQueue = m_clusterWorkQueue[frame];
+        Buffer *indirectArgs = m_clusterIndirectArgs[frame];
+        const uint64_t workQueueSize = workQueue->Size();
+        const uint64_t indirectArgsSize = indirectArgs->Size();
+
+        auto makeBufferBarrier = [](Buffer *buffer,
+                                    PeBarrierSync stageMask,
+                                    PeBarrierAccess accessMask,
+                                    uint64_t size)
+        {
+            BufferBarrierInfo barrier{};
+            barrier.buffer = buffer;
+            barrier.stageMask = stageMask;
+            barrier.accessMask = accessMask;
+            barrier.size = size;
+            barrier.offset = 0;
+            return barrier;
+        };
+
+        auto recordComputeWrite = [](Buffer *buffer)
+        {
+            BufferTrackInfo &ti = buffer->GetTrackInfo();
+            ti.stageMask = PE_STAGE_COMPUTE_SHADER;
+            ti.accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
+        };
+
+        // 1) Record Pass 0's compute write to workQueue.
+        recordComputeWrite(workQueue);
+
+        // 2) Breadth-first BVH level traversal.
+        if (m_clusterBvhMaxDepth > 0)
+        {
+            const auto &traverseSets = clusterPipelines.traverse->GetDescriptors(frame);
+            Descriptor *traverseSet = traverseSets[0];
+            traverseSet->SetBuffer(0, GetMeshConstants());
+            traverseSet->SetBuffer(1, GetUniforms(frame));
+            traverseSet->SetBuffer(2, m_clusterBvhBuffer);
+            traverseSet->SetBuffer(3, workQueue);
+            traverseSet->SetBuffer(4, lodUbo);
+            if (hiZPyramid && traverseSet->HasBinding(5))
+                traverseSet->SetImageView(5, hiZPyramid->GetSRV());
+            if (occlusionData && traverseSet->HasBinding(6))
+                traverseSet->SetBuffer(6, occlusionData);
+            if (m_clusterPageTableBuffer && traverseSet->HasBinding(7))
+                traverseSet->SetBuffer(7, m_clusterPageTableBuffer);
+            traverseSet->Update();
+
+            PushConstants_ClusterCull traversePc = basePushConstants;
+            const uint32_t maxPasses = m_clusterBvhMaxDepth;
+            for (uint32_t level = 0; level < maxPasses; ++level)
+            {
+                const uint32_t pingPong = level & 1u;
+                const uint32_t srcCtrlOffset = pingPong ? 16u : 0u;
+                const uint32_t srcArgsOffset = srcCtrlOffset + 4u;
+
+                cmd->BufferBarriers({
+                    makeBufferBarrier(workQueue, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ, workQueueSize),
+                    makeBufferBarrier(indirectArgs, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE, indirectArgsSize),
+                });
+
+                cmd->CopyBuffer(workQueue, indirectArgs, 12, srcArgsOffset, 0);
+
+                cmd->BufferBarriers({
+                    makeBufferBarrier(indirectArgs,
+                                      PE_STAGE_DRAW_INDIRECT,
+                                      PE_ACCESS_INDIRECT_COMMAND_READ,
+                                      indirectArgsSize),
+                    makeBufferBarrier(workQueue,
+                                      PE_STAGE_COMPUTE_SHADER,
+                                      PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
+                                      workQueueSize),
+                });
+
+                cmd->BindPipeline(*clusterPipelines.traverse);
+                cmd->BindDescriptors(1, &traverseSet);
+                traversePc.pingPong = pingPong;
+                cmd->SetConstants(traversePc);
+                cmd->PushConstants();
+                cmd->DispatchIndirect(indirectArgs, 0);
+
+                recordComputeWrite(workQueue);
+
+                if (level + 1u < maxPasses)
+                {
+                    // Synchronize the full workQueue before FillBuffer updates trackInfo on Vulkan.
+                    cmd->BufferBarrier(makeBufferBarrier(workQueue,
+                                                         PE_STAGE_CLEAR,
+                                                         PE_ACCESS_TRANSFER_WRITE,
+                                                         workQueueSize));
+                    cmd->FillBuffer(workQueue, srcCtrlOffset, 16, 0);
+                }
+            }
+        }
+
+        // 3) Leaf cluster selection and indirect draw emission.
+        cmd->BufferBarriers({
+            makeBufferBarrier(workQueue, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ, workQueueSize),
+            makeBufferBarrier(indirectArgs, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE, indirectArgsSize),
+        });
+
+        cmd->CopyBuffer(workQueue, indirectArgs, 12, 36, 0);
+
+        const PeBarrierAccess rw = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
+        std::vector<BufferBarrierInfo> emitBarriers;
+        emitBarriers.reserve(5 + (indirectOut1 ? 1 : 0));
+        emitBarriers.push_back(makeBufferBarrier(indirectArgs,
+                                                 PE_STAGE_DRAW_INDIRECT,
+                                                 PE_ACCESS_INDIRECT_COMMAND_READ,
+                                                 indirectArgsSize));
+        emitBarriers.push_back(makeBufferBarrier(workQueue, PE_STAGE_COMPUTE_SHADER, rw, workQueueSize));
+        emitBarriers.push_back(makeBufferBarrier(counters, PE_STAGE_COMPUTE_SHADER, rw, counters->Size()));
+        emitBarriers.push_back(makeBufferBarrier(indirectOut0, PE_STAGE_COMPUTE_SHADER, rw, indirectOut0->Size()));
+        if (indirectOut1)
+            emitBarriers.push_back(makeBufferBarrier(indirectOut1, PE_STAGE_COMPUTE_SHADER, rw, indirectOut1->Size()));
+        if (swQueue)
+            emitBarriers.push_back(makeBufferBarrier(swQueue, PE_STAGE_COMPUTE_SHADER, rw, swQueue->Size()));
+        cmd->BufferBarriers(emitBarriers);
+
+        const auto &emitSets = clusterPipelines.emit->GetDescriptors(frame);
+        Descriptor *emitSet = emitSets[0];
+        emitSet->SetBuffer(0, m_indirectAll);
+        emitSet->SetBuffer(1, GetMeshConstants());
+        emitSet->SetBuffer(2, GetUniforms(frame));
+        emitSet->SetBuffer(3, m_clusterBvhBuffer);
+        emitSet->SetBuffer(4, m_clusterBuffer);
+        emitSet->SetBuffer(5, workQueue);
+        emitSet->SetBuffer(6, lodUbo);
+        emitSet->SetBuffer(7, counters);
+        emitSet->SetBuffer(8, indirectOut0);
+        if (indirectOut1 && emitSet->HasBinding(9))
+            emitSet->SetBuffer(9, indirectOut1);
+        if (hiZPyramid && emitSet->HasBinding(10))
+            emitSet->SetImageView(10, hiZPyramid->GetSRV());
+        if (occlusionData && emitSet->HasBinding(11))
+            emitSet->SetBuffer(11, occlusionData);
+        if (swQueue && emitSet->HasBinding(12))
+            emitSet->SetBuffer(12, swQueue);
+        if (m_clusterPageTableBuffer && emitSet->HasBinding(13))
+            emitSet->SetBuffer(13, m_clusterPageTableBuffer);
+        if (m_clusterPageRefsBuffer && emitSet->HasBinding(14))
+            emitSet->SetBuffer(14, m_clusterPageRefsBuffer);
+        if (frame < m_clusterPageRequests.size() && m_clusterPageRequests[frame] && emitSet->HasBinding(15))
+            emitSet->SetBuffer(15, m_clusterPageRequests[frame]);
+        if (prevHiZPyramid && emitSet->HasBinding(16))
+            emitSet->SetImageView(16, prevHiZPyramid->GetSRV());
+        if (prevOcclusionData && emitSet->HasBinding(17))
+            emitSet->SetBuffer(17, prevOcclusionData);
+        emitSet->Update();
+
+        cmd->BindPipeline(*clusterPipelines.emit);
+        cmd->BindDescriptors(1, &emitSet);
+
+        PushConstants_ClusterCull emitPc = basePushConstants;
+        emitPc.pingPong = 0u;
+        cmd->SetConstants(emitPc);
+        cmd->PushConstants();
+        cmd->DispatchIndirect(indirectArgs, 0);
+
+        recordComputeWrite(counters);
+        recordComputeWrite(indirectOut0);
+        if (indirectOut1)
+            recordComputeWrite(indirectOut1);
+        if (swQueue)
+            recordComputeWrite(swQueue);
+        recordComputeWrite(workQueue);
+
+        if (m_clusterStreaming && m_clusterStreaming->IsActive() &&
+            frame < m_clusterPageRequests.size() && m_clusterPageRequests[frame])
+        {
+            recordComputeWrite(m_clusterPageRequests[frame]);
+            m_clusterPageRequestsDirty = true;
+        }
+    }
+
+    void Scene::CopyClusterPageRequestsReadback(CommandBuffer *cmd)
+    {
+        if (!cmd || !m_clusterPageRequestsDirty || !m_clusterStreaming || !m_clusterStreaming->IsActive())
+            return;
+
+        m_clusterPageRequestsDirty = false;
+        const uint32_t frame = RHII.GetFrameIndex();
+        if (frame >= m_clusterPageRequests.size() || !m_clusterPageRequests[frame] ||
+            frame >= m_clusterPageRequestsReadback.size() || !m_clusterPageRequestsReadback[frame])
+        {
+            return;
+        }
+
+        Buffer *reqBuf = m_clusterPageRequests[frame];
+        Buffer *readbackBuf = m_clusterPageRequestsReadback[frame];
+        const uint64_t copySize = std::min(reqBuf->Size(), readbackBuf->Size());
+
+        BufferBarrierInfo srcRead{};
+        srcRead.buffer = reqBuf;
+        srcRead.stageMask = PE_STAGE_TRANSFER;
+        srcRead.accessMask = PE_ACCESS_TRANSFER_READ;
+        srcRead.size = reqBuf->Size();
+        cmd->BufferBarrier(srcRead);
+
+        cmd->CopyBuffer(reqBuf, readbackBuf, copySize, 0, 0);
+
+        readbackBuf->GetTrackInfo().stageMask = PE_STAGE_TRANSFER;
+        readbackBuf->GetTrackInfo().accessMask = PE_ACCESS_TRANSFER_WRITE;
+        BufferBarrierInfo hostRead{};
+        hostRead.buffer = readbackBuf;
+        hostRead.stageMask = PE_STAGE_HOST;
+        hostRead.accessMask = PE_ACCESS_MEMORY_READ;
+        hostRead.size = copySize;
+        hostRead.queueFamilyIndex = readbackBuf->GetTrackInfo().queueFamilyIndex;
+        cmd->BufferBarrier(hostRead);
+
+        BufferBarrierInfo reqResume{};
+        reqResume.buffer = reqBuf;
+        reqResume.stageMask = PE_STAGE_COMPUTE_SHADER;
+        reqResume.accessMask = PE_ACCESS_SHADER_STORAGE_READ | PE_ACCESS_SHADER_STORAGE_WRITE;
+        reqResume.size = reqBuf->Size();
+        cmd->BufferBarrier(reqResume);
+
+        if (frame < m_clusterPageRequestsRecorded.size())
+            m_clusterPageRequestsRecorded[frame] = true;
+    }
+
+    void Scene::DispatchClusterSwRaster(CommandBuffer *cmd,
+                                        PassInfo *swRasterPassInfo,
+                                        PassInfo *swResolvePassInfo,
+                                        Image *depthStencil,
+                                        Image *visibility,
+                                        Buffer *swQueue,
+                                        bool clearSwVis,
+                                        uint32_t phaseBit)
+    {
+        if (!cmd || !IsClusterSwRasterActive() || !swRasterPassInfo || !swResolvePassInfo ||
+            !swQueue || !depthStencil || !visibility || !m_buffer)
+        {
+            return;
+        }
+
+        if (!swRasterPassInfo->pCompShader || !swResolvePassInfo->pFragShader)
+            return;
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        if (frame >= m_clusterSwIndirectArgs.size() || !m_clusterSwIndirectArgs[frame])
+            return;
+
+        const uint32_t width = depthStencil->GetWidth();
+        const uint32_t height = depthStencil->GetHeight();
+        if (width == 0 || height == 0)
+            return;
+
+        Buffer *prevSwVisBuffer = m_clusterSwVisBuffer;
+        Buffer *swVisBuffer = EnsureClusterSwVisBuffer(width, height);
+        if (!swVisBuffer)
+            return;
+        const bool swVisRecreated = swVisBuffer != prevSwVisBuffer;
+        const size_t swVisBytes = swVisBuffer->Size();
+        Buffer *indirectArgs = m_clusterSwIndirectArgs[frame];
+        const uint64_t swQueueSize = swQueue->Size();
+        const uint64_t indirectArgsSize = indirectArgs->Size();
+
+        auto makeBufferBarrier = [](Buffer *buffer,
+                                    PeBarrierSync stageMask,
+                                    PeBarrierAccess accessMask,
+                                    uint64_t size)
+        {
+            BufferBarrierInfo barrier{};
+            barrier.buffer = buffer;
+            barrier.stageMask = stageMask;
+            barrier.accessMask = accessMask;
+            barrier.size = size;
+            barrier.offset = 0;
+            return barrier;
+        };
+
+        // Step A: clear the 64-bit software visibility buffer (if requested or freshly allocated) and barrier for compute UAV access.
+        if (clearSwVis || swVisRecreated)
+            cmd->FillBuffer(swVisBuffer, 0, swVisBytes, 0);
+
+        cmd->BufferBarrier(makeBufferBarrier(swVisBuffer,
+                                             PE_STAGE_COMPUTE_SHADER,
+                                             PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
+                                             swVisBytes));
+
+        // Step B: copy indirect dispatch args from swQueue[1..3] (byte offset 4) and transition buffers.
+        cmd->BufferBarriers({
+            makeBufferBarrier(swQueue, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ, swQueueSize),
+            makeBufferBarrier(indirectArgs, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE, indirectArgsSize),
+        });
+        cmd->CopyBuffer(swQueue, indirectArgs, 12, 4, 0);
+        std::vector<BufferBarrierInfo> swBarriers;
+        swBarriers.reserve(4);
+        swBarriers.push_back(makeBufferBarrier(indirectArgs, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, indirectArgsSize));
+        swBarriers.push_back(makeBufferBarrier(swQueue, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, swQueueSize));
+        swBarriers.push_back(makeBufferBarrier(m_buffer, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, m_buffer->Size()));
+        if (m_clusterPositionBuffer)
+            swBarriers.push_back(makeBufferBarrier(m_clusterPositionBuffer, PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, m_clusterPositionBuffer->Size()));
+        cmd->BufferBarriers(swBarriers);
+
+        // Step C: software rasterize micro-triangles into the 64-bit visbuffer.
+        const auto &rasterSets = swRasterPassInfo->GetDescriptors(frame);
+        Descriptor *rasterSet = rasterSets[0];
+        rasterSet->SetBuffer(0, m_buffer);
+        rasterSet->SetBuffer(1, GetUniforms(frame));
+        rasterSet->SetBuffer(2, GetMeshConstants());
+        rasterSet->SetBuffer(3, swQueue);
+        rasterSet->SetBuffer(4, swVisBuffer);
+        if (rasterSet->HasBinding(5))
+            rasterSet->SetBuffer(5, m_clusterPositionBuffer ? m_clusterPositionBuffer : m_buffer);
+        rasterSet->Update();
+
+        struct SwRasterPushConstants
+        {
+            uint32_t positionsOffset;
+            uint32_t width;
+            uint32_t height;
+            uint32_t queueCapacity;
+            uint32_t phaseBit;
+        } rasterPc{
+            static_cast<uint32_t>(m_positionsOffset),
+            width,
+            height,
+            m_clusterSwQueueCapacity,
+            phaseBit,
+        };
+        static_assert(sizeof(SwRasterPushConstants) == 20);
+
+        cmd->BindPipeline(*swRasterPassInfo);
+        cmd->BindDescriptors(1, &rasterSet);
+        cmd->SetConstants(rasterPc);
+        cmd->PushConstants();
+        cmd->DispatchIndirect(indirectArgs, 0);
+
+        {
+            BufferTrackInfo &ti = swVisBuffer->GetTrackInfo();
+            ti.stageMask = PE_STAGE_COMPUTE_SHADER;
+            ti.accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
+        }
+
+        // Step D: transition visbuffer, swQueue, and geometry buffer for fullscreen fragment resolve.
+        cmd->BufferBarriers({
+            makeBufferBarrier(swVisBuffer, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, swVisBytes),
+            makeBufferBarrier(swQueue, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, swQueueSize),
+            makeBufferBarrier(m_buffer, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, m_buffer->Size()),
+        });
+
+        // Step E: resolve winning SW visbuffer pixels into visibility + depthStencil.
+        const auto &resolveSets = swResolvePassInfo->GetDescriptors(frame);
+        Descriptor *resolveSet = resolveSets[0];
+        resolveSet->SetBuffer(0, m_buffer);
+        resolveSet->SetBuffer(1, swQueue);
+        resolveSet->SetBuffer(2, swVisBuffer);
+        resolveSet->Update();
+
+        Attachment attachments[2]{};
+        attachments[0].image = visibility;
+        attachments[0].loadOp = PE_LOAD_OP_LOAD;
+        attachments[0].storeOp = PE_STORE_OP_STORE;
+        attachments[1].image = depthStencil;
+        attachments[1].loadOp = PE_LOAD_OP_LOAD;
+        attachments[1].storeOp = PE_STORE_OP_STORE;
+
+        struct SwResolvePushConstants
+        {
+            uint32_t width;
+            uint32_t height;
+            uint32_t queueCapacity;
+            uint32_t phaseBit;
+        } resolvePc{
+            width,
+            height,
+            m_clusterSwQueueCapacity,
+            phaseBit,
+        };
+        static_assert(sizeof(SwResolvePushConstants) == 16);
+
+        cmd->BeginPass(2, attachments, "ClusterSwResolve");
+        cmd->SetViewport(0.0f, 0.0f, depthStencil->GetWidth_f(), depthStencil->GetHeight_f());
+        cmd->SetScissor(0, 0, width, height);
+        cmd->BindPipeline(*swResolvePassInfo);
+        cmd->SetConstants(resolvePc);
+        cmd->PushConstants();
+        cmd->Draw(3, 1, 0, 0);
+        cmd->EndPass();
+    }
+
     void Scene::DispatchCulling(CommandBuffer *cmd, PassInfo *passInfo, PassInfo *sortPassInfo,
-                                Image *hiZPyramid, Buffer *occlusionData)
+                                Image *hiZPyramid, Buffer *occlusionData,
+                                const ClusterCullPipelines &clusterPipelines)
     {
         uint32_t frame = RHII.GetFrameIndex();
         const bool hasAlphaBlendMeshes = m_hasAlphaBlendMeshes;
         const bool hasTransmissionMeshes = m_hasTransmissionMeshes;
         const bool hasTransparentMeshes = hasAlphaBlendMeshes || hasTransmissionMeshes;
         const bool needsIndirectCountFallback = !RHII.GetCaps().indirectCount;
+        const bool clusterActive = !Settings::Get<SceneSettings>().occlusion_culling &&
+                                   IsClusterTraversalActive(frame, clusterPipelines);
 
         auto nextPow2 = [](uint32_t value)
         {
@@ -1412,6 +2110,12 @@ namespace pe
         };
 
         uint64_t indirectSize = static_cast<uint64_t>(m_indirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        uint64_t meshIndirectSize = static_cast<uint64_t>(m_meshIndirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        const bool clusterVisBuffer = SceneUsesClusterVisBuffer();
+        const uint64_t opaqueSize = clusterVisBuffer ? meshIndirectSize : indirectSize;
+        Buffer *hwSS = clusterVisBuffer ? m_indirectClusterHwSS[frame] : m_indirectOpaqueSS[frame];
+        Buffer *hwDS = clusterVisBuffer ? m_indirectClusterHwDS[frame] : m_indirectOpaqueDS[frame];
+        Buffer *swQueue = (frame < m_clusterSwQueue.size()) ? m_clusterSwQueue[frame] : nullptr;
         uint32_t alphaBlendSortCapacity = nextPow2(m_alphaBlendMeshCount ? m_alphaBlendMeshCount : 1u);
         uint32_t transmissionSortCapacity = nextPow2(m_transmissionMeshCount ? m_transmissionMeshCount : 1u);
         uint64_t indirectAllSize = m_indirectAll ? static_cast<uint64_t>(m_indirectAll->Size()) : 0ull;
@@ -1419,25 +2123,35 @@ namespace pe
         uint64_t alphaBlendSortKeySize = static_cast<uint64_t>(alphaBlendSortCapacity) * sizeof(float);
         uint64_t transmissionIndirectSize = static_cast<uint64_t>(transmissionSortCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
         uint64_t transmissionSortKeySize = static_cast<uint64_t>(transmissionSortCapacity) * sizeof(float);
-        uint64_t alphaBlendIndirectAccessSize = needsIndirectCountFallback ? indirectSize : alphaBlendIndirectSize;
-        uint64_t transmissionIndirectAccessSize = needsIndirectCountFallback ? indirectSize : transmissionIndirectSize;
+        uint64_t alphaBlendIndirectAccessSize = needsIndirectCountFallback ? meshIndirectSize : alphaBlendIndirectSize;
+        uint64_t transmissionIndirectAccessSize = needsIndirectCountFallback ? meshIndirectSize : transmissionIndirectSize;
         PE_PROFILE_COUNTER("Culling AlphaBlend Mesh Count", m_alphaBlendMeshCount);
         PE_PROFILE_COUNTER("Culling Transmission Mesh Count", m_transmissionMeshCount);
         PE_PROFILE_COUNTER("Culling AlphaBlend Sort Capacity", alphaBlendSortCapacity);
         PE_PROFILE_COUNTER("Culling Transmission Sort Capacity", transmissionSortCapacity);
 
+        const uint64_t countersSize = 12 * sizeof(uint32_t);
         {
             PE_PROFILE_SCOPE("Culling Fill Buffers");
-            cmd->FillBuffer(m_cullingCountersBuffers[frame], 0, 10 * sizeof(uint32_t), 0);
+            cmd->FillBuffer(m_cullingCountersBuffers[frame], 0, countersSize, 0);
+            if (clusterActive)
+                PrepareClusterWorkQueue(cmd, frame);
+            if (swQueue)
+                PrepareClusterSwQueue(cmd, swQueue);
             if (needsIndirectCountFallback)
             {
-                cmd->FillBuffer(m_indirectOpaqueSS[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectAlphaCutSS[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectOpaqueDS[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectAlphaCutDS[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectSelected[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectVoxels[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_indirectTerrain[frame], 0, indirectSize, 0);
+                cmd->FillBuffer(m_indirectOpaqueSS[frame], 0, opaqueSize, 0);
+                cmd->FillBuffer(m_indirectAlphaCutSS[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_indirectOpaqueDS[frame], 0, opaqueSize, 0);
+                cmd->FillBuffer(m_indirectAlphaCutDS[frame], 0, meshIndirectSize, 0);
+                if (clusterVisBuffer && clusterActive)
+                {
+                    cmd->FillBuffer(hwSS, 0, indirectSize, 0);
+                    cmd->FillBuffer(hwDS, 0, indirectSize, 0);
+                }
+                cmd->FillBuffer(m_indirectSelected[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_indirectVoxels[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_indirectTerrain[frame], 0, meshIndirectSize, 0);
             }
             if (hasAlphaBlendMeshes)
             {
@@ -1465,11 +2179,10 @@ namespace pe
             return barrier;
         };
 
-        const uint64_t countersSize = 10 * sizeof(uint32_t);
         {
             PE_PROFILE_SCOPE("Culling Compute Access Barriers");
             std::vector<BufferBarrierInfo> computeAccessBarriers;
-            computeAccessBarriers.reserve(hasTransparentMeshes ? 12 : 8);
+            computeAccessBarriers.reserve(hasTransparentMeshes ? 15 : 11);
             if (m_indirectAll && indirectAllSize > 0)
             {
                 computeAccessBarriers.push_back(makeBufferBarrier(m_indirectAll,
@@ -1488,31 +2201,45 @@ namespace pe
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectOpaqueSS[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              opaqueSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectAlphaCutSS[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              meshIndirectSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectOpaqueDS[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              opaqueSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectAlphaCutDS[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              meshIndirectSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectSelected[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              meshIndirectSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectVoxels[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              meshIndirectSize));
             computeAccessBarriers.push_back(makeBufferBarrier(m_indirectTerrain[frame],
                                                               PE_STAGE_COMPUTE_SHADER,
                                                               PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
-                                                              indirectSize));
+                                                              meshIndirectSize));
+            if (clusterActive)
+            {
+                computeAccessBarriers.push_back(makeBufferBarrier(m_clusterWorkQueue[frame],
+                                                                  PE_STAGE_COMPUTE_SHADER,
+                                                                  PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
+                                                                  m_clusterWorkQueue[frame]->Size()));
+                if (swQueue)
+                {
+                    computeAccessBarriers.push_back(makeBufferBarrier(swQueue,
+                                                                      PE_STAGE_COMPUTE_SHADER,
+                                                                      PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE,
+                                                                      swQueue->Size()));
+                }
+            }
             if (hasAlphaBlendMeshes)
             {
                 computeAccessBarriers.push_back(makeBufferBarrier(m_indirectAlphaBlend[frame],
@@ -1538,11 +2265,29 @@ namespace pe
             cmd->BufferBarriers(computeAccessBarriers);
         }
 
+        Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0];
+        const auto &settings = Settings::Get<SceneSettings>();
+        const bool frustumCulling = settings.frustum_culling && camera;
+        vec4 frustumPlanes[6]{};
+        if (camera)
+        {
+            const auto &planes = camera->GetFrustumPlanes();
+            for (int i = 0; i < 6; i++)
+                frustumPlanes[i] = vec4(planes[i].normal[0], planes[i].normal[1], planes[i].normal[2], planes[i].d);
+        }
+
+        const bool useInstanceBvh = DispatchInstanceBvhCull(cmd,
+                                                            frame,
+                                                            clusterPipelines.instanceBvhCull,
+                                                            frustumPlanes,
+                                                            frustumCulling);
+
         {
             PE_PROFILE_SCOPE("Culling Bind Pipeline");
             cmd->BindPipeline(*passInfo);
         }
 
+        Buffer *lodUbo = UpdateLodUniforms(frame);
         Descriptor *set = nullptr;
         {
             PE_PROFILE_SCOPE("Culling Descriptor Update");
@@ -1564,7 +2309,14 @@ namespace pe
                 set->SetBuffer(10, m_sortKeysAlphaBlend[frame]);
                 set->SetBuffer(11, m_sortKeysTransmission[frame]);
                 set->SetBuffer(19, m_drawInstanceIds[frame]);
-                set->SetBuffer(20, m_clusterBuffer);
+                if (set->HasBinding(20))
+                    set->SetBuffer(20, m_clusterBvhBuffer);
+                if (set->HasBinding(21) && frame < m_clusterWorkQueue.size() && m_clusterWorkQueue[frame])
+                    set->SetBuffer(21, m_clusterWorkQueue[frame]);
+                if (set->HasBinding(22))
+                    set->SetBuffer(22, (frame < m_visibleInstances.size() && m_visibleInstances[frame]) ? m_visibleInstances[frame] : m_indirectAll);
+                if (set->HasBinding(23))
+                    set->SetBuffer(23, (frame < m_visibleDispatchArgs.size() && m_visibleDispatchArgs[frame]) ? m_visibleDispatchArgs[frame] : m_indirectAll);
             }
 
             if (set->HasBinding(17))
@@ -1579,7 +2331,7 @@ namespace pe
                 set->SetBuffer(14, occlusionData);
             }
             // LOD params (binding 16, present in every cull variant). Picks per-mesh LOD by camera distance.
-            if (Buffer *lodUbo = UpdateLodUniforms(frame); lodUbo && set->HasBinding(16))
+            if (lodUbo && set->HasBinding(16))
                 set->SetBuffer(16, lodUbo);
             set->Update();
         }
@@ -1596,7 +2348,7 @@ namespace pe
             float cameraPositionX;
             float cameraPositionY;
             float cameraPositionZ;
-            uint32_t enableVoxelOcclusion; // VOXEL_HIZ: 1 when a voxel Hi-Z pyramid is bound (13/14)
+            uint32_t cullFlags; // bit 0: VOXEL_HIZ pyramid bound (13/14); bit 1: cluster BVH traversal active; bit 2: instance BVH visible list
             alignas(16) vec4 frustumPlanes[6];
         } constants{};
         static_assert(offsetof(PushConstants, frustumPlanes) == 32, "PushConstants frustum planes must match std430 layout");
@@ -1605,22 +2357,21 @@ namespace pe
             PE_PROFILE_SCOPE("Culling Build Constants");
             constants.maxDrawCount = m_meshCount;
 
-            Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0];
-            bool frustumCulling = Settings::Get<SceneSettings>().frustum_culling && camera;
             constants.enableFrustumCulling = frustumCulling ? 1u : 0u;
-            // VOXEL_HIZ (frustum CullingPass only): occlusion-test the voxel emit when a voxel-inclusive
-            // Hi-Z pyramid + its matching (previous-frame) view-proj UBO were supplied. Ignored by the
-            // PHASE1/2 shader variants (the field is just a renamed pad there).
-            constants.enableVoxelOcclusion = (hiZPyramid && occlusionData) ? 1u : 0u;
+            // bit 0 (VOXEL_HIZ): occlusion-test voxel emits against last frame's voxel pyramid.
+            // bit 1: enable cluster BVH root enqueue only when this dispatch also runs traversal.
+            // bit 2: read compacted frustum-visible slots from VisibleInstances.
+            constants.cullFlags = ((hiZPyramid && occlusionData) ? 1u : 0u) |
+                                  (clusterActive ? 2u : 0u) |
+                                  (useInstanceBvh ? 4u : 0u);
             if (camera)
             {
                 vec3 camPos = camera->GetPosition();
                 constants.cameraPositionX = camPos.x;
                 constants.cameraPositionY = camPos.y;
                 constants.cameraPositionZ = camPos.z;
-                const auto &planes = camera->GetFrustumPlanes();
                 for (int i = 0; i < 6; i++)
-                    constants.frustumPlanes[i] = vec4(planes[i].normal[0], planes[i].normal[1], planes[i].normal[2], planes[i].d);
+                    constants.frustumPlanes[i] = frustumPlanes[i];
             }
         }
 
@@ -1630,10 +2381,17 @@ namespace pe
             cmd->PushConstants();
         }
 
-        uint32_t groupCount = Settings::Get<SceneSettings>().cluster_geometry ? m_meshCount : (m_meshCount + 63) / 64;
         {
             PE_PROFILE_SCOPE("Culling Dispatch");
-            cmd->Dispatch(std::min(groupCount, 65535u), (groupCount + 65534u) / 65535u, 1);
+            if (useInstanceBvh)
+            {
+                cmd->DispatchIndirect(m_visibleDispatchArgs[frame], 4);
+            }
+            else
+            {
+                uint32_t groupCount = (m_meshCount + 63) / 64;
+                cmd->Dispatch(std::min(groupCount, 65535u), (groupCount + 65534u) / 65535u, 1);
+            }
         }
 
         // Record the compute writes so subsequent Buffer::Barrier calls emit
@@ -1668,6 +2426,25 @@ namespace pe
                 recordComputeWrite(m_indirectTransmission[frame]);
                 recordComputeWrite(m_sortKeysTransmission[frame]);
             }
+        }
+
+        if (clusterActive)
+        {
+            const PushConstants_ClusterCull clusterPc = MakeCameraClusterPushConstants(
+                camera,
+                constants.enableFrustumCulling,
+                constants.frustumPlanes);
+            DispatchClusterBvhTraversal(cmd,
+                                        frame,
+                                        clusterPipelines,
+                                        m_cullingCountersBuffers[frame],
+                                        hwSS,
+                                        hwDS,
+                                        lodUbo,
+                                        nullptr,
+                                        nullptr,
+                                        clusterPc,
+                                        swQueue);
         }
 
         auto makeComputeBarrier = [&](Buffer *buffer, uint64_t size)
@@ -1785,29 +2562,30 @@ namespace pe
         {
             PE_PROFILE_SCOPE("Culling Final Indirect Barriers");
             std::vector<BufferBarrierInfo> indirectBarriers;
-            indirectBarriers.reserve(hasTransparentMeshes ? 9 : 7);
-            auto addIndirectBarrier = [&](Buffer *buffer)
+            indirectBarriers.reserve((hasTransparentMeshes ? 9 : 7) + ((clusterVisBuffer && clusterActive) ? 2 : 0));
+            auto addIndirectBarrier = [&](Buffer *buffer, uint64_t size)
             {
                 indirectBarriers.push_back(makeBufferBarrier(buffer,
                                                              PE_STAGE_DRAW_INDIRECT,
                                                              PE_ACCESS_INDIRECT_COMMAND_READ,
-                                                             static_cast<uint64_t>(m_indirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE));
+                                                             size));
             };
-            addIndirectBarrier(m_indirectOpaqueSS[frame]);
-            addIndirectBarrier(m_indirectAlphaCutSS[frame]);
-            addIndirectBarrier(m_indirectOpaqueDS[frame]);
-            addIndirectBarrier(m_indirectAlphaCutDS[frame]);
+            addIndirectBarrier(m_indirectOpaqueSS[frame], opaqueSize);
+            addIndirectBarrier(m_indirectAlphaCutSS[frame], meshIndirectSize);
+            addIndirectBarrier(m_indirectOpaqueDS[frame], opaqueSize);
+            addIndirectBarrier(m_indirectAlphaCutDS[frame], meshIndirectSize);
+            if (clusterVisBuffer && clusterActive)
+            {
+                addIndirectBarrier(hwSS, indirectSize);
+                addIndirectBarrier(hwDS, indirectSize);
+            }
             if (hasAlphaBlendMeshes)
-            {
-                addIndirectBarrier(m_indirectAlphaBlend[frame]);
-            }
+                addIndirectBarrier(m_indirectAlphaBlend[frame], meshIndirectSize);
             if (hasTransmissionMeshes)
-            {
-                addIndirectBarrier(m_indirectTransmission[frame]);
-            }
-            addIndirectBarrier(m_indirectSelected[frame]);
-            addIndirectBarrier(m_indirectVoxels[frame]);
-            addIndirectBarrier(m_indirectTerrain[frame]);
+                addIndirectBarrier(m_indirectTransmission[frame], meshIndirectSize);
+            addIndirectBarrier(m_indirectSelected[frame], meshIndirectSize);
+            addIndirectBarrier(m_indirectVoxels[frame], meshIndirectSize);
+            addIndirectBarrier(m_indirectTerrain[frame], meshIndirectSize);
             indirectBarriers.push_back(makeBufferBarrier(m_cullingCountersBuffers[frame],
                                                          PE_STAGE_DRAW_INDIRECT,
                                                          PE_ACCESS_INDIRECT_COMMAND_READ,
@@ -1954,15 +2732,21 @@ namespace pe
     }
 
     void Scene::DispatchCullingPhase(CommandBuffer *cmd, PassInfo *passInfo, CullPhase phase,
-                                     Image *hiZPyramid, Buffer *occlusionData)
+                                     Image *hiZPyramid, Buffer *occlusionData,
+                                     const ClusterCullPipelines &clusterPipelines,
+                                     Image *prevHiZPyramid, Buffer *prevOcclusionData)
     {
         const uint32_t frame = RHII.GetFrameIndex();
         const bool phase1 = (phase == CullPhase::Phase1);
         const bool needsIndirectCountFallback = !RHII.GetCaps().indirectCount;
+        const bool clusterActive = IsClusterTraversalActive(frame, clusterPipelines);
         const uint64_t indirectSize = static_cast<uint64_t>(m_indirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        const uint64_t meshIndirectSize = static_cast<uint64_t>(m_meshIndirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        const bool clusterVisBuffer = SceneUsesClusterVisBuffer();
+        const uint64_t opaqueSize = clusterVisBuffer ? meshIndirectSize : indirectSize;
         const uint64_t indirectAllSize = m_indirectAll ? static_cast<uint64_t>(m_indirectAll->Size()) : 0ull;
-        const uint64_t countersSize = 10 * sizeof(uint32_t);
-        const uint64_t visibilitySize = static_cast<uint64_t>(m_indirectCapacity) * sizeof(uint32_t);
+        const uint64_t countersSize = 12 * sizeof(uint32_t);
+        const uint64_t visibilitySize = static_cast<uint64_t>(m_meshIndirectCapacity) * sizeof(uint32_t);
 
         // Output set: phase 1 -> A (last-frame-visible), phase 2 -> B (newly-disoccluded). Opaque only.
         Buffer *counters = phase1 ? m_occCountersA[frame] : m_occCountersB[frame];
@@ -1970,6 +2754,11 @@ namespace pe
         Buffer *alphaCutSS = phase1 ? m_occAlphaCutSSA[frame] : m_occAlphaCutSSB[frame];
         Buffer *opaqueDS = phase1 ? m_occOpaqueDSA[frame] : m_occOpaqueDSB[frame];
         Buffer *alphaCutDS = phase1 ? m_occAlphaCutDSA[frame] : m_occAlphaCutDSB[frame];
+        Buffer *hwSS = clusterVisBuffer ? (phase1 ? m_occClusterHwSSA[frame] : m_occClusterHwSSB[frame]) : opaqueSS;
+        Buffer *hwDS = clusterVisBuffer ? (phase1 ? m_occClusterHwDSA[frame] : m_occClusterHwDSB[frame]) : opaqueDS;
+        Buffer *swQueue = phase1
+                              ? ((frame < m_clusterSwQueueA.size()) ? m_clusterSwQueueA[frame] : nullptr)
+                              : ((frame < m_clusterSwQueueB.size()) ? m_clusterSwQueueB[frame] : nullptr);
 
         auto makeBufferBarrier = [](Buffer *buffer, PeBarrierSync stageMask, PeBarrierAccess accessMask, uint64_t size)
         {
@@ -1985,12 +2774,21 @@ namespace pe
         {
             PE_PROFILE_SCOPE("OccCull Fill Buffers");
             cmd->FillBuffer(counters, 0, countersSize, 0);
+            if (clusterActive)
+                PrepareClusterWorkQueue(cmd, frame);
+            if (swQueue)
+                PrepareClusterSwQueue(cmd, swQueue);
             if (needsIndirectCountFallback)
             {
-                cmd->FillBuffer(opaqueSS, 0, indirectSize, 0);
-                cmd->FillBuffer(alphaCutSS, 0, indirectSize, 0);
-                cmd->FillBuffer(opaqueDS, 0, indirectSize, 0);
-                cmd->FillBuffer(alphaCutDS, 0, indirectSize, 0);
+                cmd->FillBuffer(opaqueSS, 0, opaqueSize, 0);
+                cmd->FillBuffer(alphaCutSS, 0, meshIndirectSize, 0);
+                cmd->FillBuffer(opaqueDS, 0, opaqueSize, 0);
+                cmd->FillBuffer(alphaCutDS, 0, meshIndirectSize, 0);
+                if (clusterVisBuffer && clusterActive)
+                {
+                    cmd->FillBuffer(hwSS, 0, indirectSize, 0);
+                    cmd->FillBuffer(hwDS, 0, indirectSize, 0);
+                }
             }
         }
 
@@ -1998,7 +2796,7 @@ namespace pe
             PE_PROFILE_SCOPE("OccCull Compute Access Barriers");
             const PeBarrierAccess rw = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
             std::vector<BufferBarrierInfo> barriers;
-            barriers.reserve(7);
+            barriers.reserve(10);
             if (m_indirectAll && indirectAllSize > 0)
             {
                 barriers.push_back(makeBufferBarrier(m_indirectAll,
@@ -2008,19 +2806,43 @@ namespace pe
             }
             barriers.push_back(makeBufferBarrier(m_drawInstanceIds[frame], PE_STAGE_COMPUTE_SHADER, rw, m_drawInstanceIds[frame]->Size()));
             barriers.push_back(makeBufferBarrier(counters, PE_STAGE_COMPUTE_SHADER, rw, countersSize));
-            barriers.push_back(makeBufferBarrier(opaqueSS, PE_STAGE_COMPUTE_SHADER, rw, indirectSize));
-            barriers.push_back(makeBufferBarrier(alphaCutSS, PE_STAGE_COMPUTE_SHADER, rw, indirectSize));
-            barriers.push_back(makeBufferBarrier(opaqueDS, PE_STAGE_COMPUTE_SHADER, rw, indirectSize));
-            barriers.push_back(makeBufferBarrier(alphaCutDS, PE_STAGE_COMPUTE_SHADER, rw, indirectSize));
+            barriers.push_back(makeBufferBarrier(opaqueSS, PE_STAGE_COMPUTE_SHADER, rw, opaqueSize));
+            barriers.push_back(makeBufferBarrier(alphaCutSS, PE_STAGE_COMPUTE_SHADER, rw, meshIndirectSize));
+            barriers.push_back(makeBufferBarrier(opaqueDS, PE_STAGE_COMPUTE_SHADER, rw, opaqueSize));
+            barriers.push_back(makeBufferBarrier(alphaCutDS, PE_STAGE_COMPUTE_SHADER, rw, meshIndirectSize));
             barriers.push_back(makeBufferBarrier(m_visibility, PE_STAGE_COMPUTE_SHADER, rw, visibilitySize));
+            if (clusterActive)
+            {
+                barriers.push_back(makeBufferBarrier(m_clusterWorkQueue[frame], PE_STAGE_COMPUTE_SHADER, rw, m_clusterWorkQueue[frame]->Size()));
+                if (swQueue)
+                    barriers.push_back(makeBufferBarrier(swQueue, PE_STAGE_COMPUTE_SHADER, rw, swQueue->Size()));
+            }
             cmd->BufferBarriers(barriers);
         }
+
+        Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0];
+        const auto &settings = Settings::Get<SceneSettings>();
+        const bool frustumCulling = settings.frustum_culling && camera;
+        vec4 frustumPlanes[6]{};
+        if (camera)
+        {
+            const auto &planes = camera->GetFrustumPlanes();
+            for (int i = 0; i < 6; i++)
+                frustumPlanes[i] = vec4(planes[i].normal[0], planes[i].normal[1], planes[i].normal[2], planes[i].d);
+        }
+
+        const bool useInstanceBvh = DispatchInstanceBvhCull(cmd,
+                                                            frame,
+                                                            clusterPipelines.instanceBvhCull,
+                                                            frustumPlanes,
+                                                            frustumCulling);
 
         {
             PE_PROFILE_SCOPE("OccCull Bind Pipeline");
             cmd->BindPipeline(*passInfo);
         }
 
+        Buffer *lodUbo = UpdateLodUniforms(frame);
         Descriptor *set = nullptr;
         {
             PE_PROFILE_SCOPE("OccCull Descriptor Update");
@@ -2037,7 +2859,11 @@ namespace pe
                     set->SetBuffer(b, buf);
             };
             bind(0, m_indirectAll);
-            bind(20, m_clusterBuffer);
+            bind(20, m_clusterBvhBuffer);
+            if (frame < m_clusterWorkQueue.size() && m_clusterWorkQueue[frame])
+                bind(21, m_clusterWorkQueue[frame]);
+            bind(22, (frame < m_visibleInstances.size() && m_visibleInstances[frame]) ? m_visibleInstances[frame] : m_indirectAll);
+            bind(23, (frame < m_visibleDispatchArgs.size() && m_visibleDispatchArgs[frame]) ? m_visibleDispatchArgs[frame] : m_indirectAll);
             bind(1, GetMeshConstants());
             bind(2, counters);
             bind(3, opaqueSS);
@@ -2058,7 +2884,7 @@ namespace pe
                 bind(14, occlusionData);
             }
             bind(15, m_visibility);
-            bind(16, UpdateLodUniforms(frame)); // LOD params (present in every cull variant)
+            bind(16, lodUbo); // LOD params (present in every cull variant)
             set->Update();
         }
 
@@ -2074,29 +2900,27 @@ namespace pe
             float cameraPositionX;
             float cameraPositionY;
             float cameraPositionZ;
-            uint32_t enableVoxelOcclusion; // VOXEL_HIZ: 1 when a voxel Hi-Z pyramid is bound (13/14)
+            uint32_t cullFlags; // bit 0: VOXEL_HIZ (unused in PHASE1/2); bit 1: cluster BVH traversal active; bit 2: instance BVH visible list
             alignas(16) vec4 frustumPlanes[6];
         } constants{};
         static_assert(sizeof(PushConstants) == 128, "PushConstants must match CullingCS.hlsl");
         {
             PE_PROFILE_SCOPE("OccCull Build Constants");
             constants.maxDrawCount = m_meshCount;
-            Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0];
-            bool frustumCulling = Settings::Get<SceneSettings>().frustum_culling && camera;
             constants.enableFrustumCulling = frustumCulling ? 1u : 0u;
-            // VOXEL_HIZ (frustum CullingPass only): occlusion-test the voxel emit when a voxel-inclusive
-            // Hi-Z pyramid + its matching (previous-frame) view-proj UBO were supplied. Ignored by the
-            // PHASE1/2 shader variants (the field is just a renamed pad there).
-            constants.enableVoxelOcclusion = (hiZPyramid && occlusionData) ? 1u : 0u;
+            // bit 0 unused by PHASE1/2; bit 1 gates cluster BVH root enqueue on this dispatch's pipelines;
+            // bit 2 reads compacted frustum-visible slots from VisibleInstances.
+            constants.cullFlags = ((hiZPyramid && occlusionData) ? 1u : 0u) |
+                                  (clusterActive ? 2u : 0u) |
+                                  (useInstanceBvh ? 4u : 0u);
             if (camera)
             {
                 vec3 camPos = camera->GetPosition();
                 constants.cameraPositionX = camPos.x;
                 constants.cameraPositionY = camPos.y;
                 constants.cameraPositionZ = camPos.z;
-                const auto &planes = camera->GetFrustumPlanes();
                 for (int i = 0; i < 6; i++)
-                    constants.frustumPlanes[i] = vec4(planes[i].normal[0], planes[i].normal[1], planes[i].normal[2], planes[i].d);
+                    constants.frustumPlanes[i] = frustumPlanes[i];
             }
         }
 
@@ -2108,8 +2932,15 @@ namespace pe
 
         {
             PE_PROFILE_SCOPE("OccCull Dispatch");
-            const uint32_t groups = Settings::Get<SceneSettings>().cluster_geometry ? m_meshCount : (m_meshCount + 63) / 64;
-            cmd->Dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1);
+            if (useInstanceBvh)
+            {
+                cmd->DispatchIndirect(m_visibleDispatchArgs[frame], 4);
+            }
+            else
+            {
+                const uint32_t groups = (m_meshCount + 63) / 64;
+                cmd->Dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1);
+            }
         }
 
         {
@@ -2130,35 +2961,69 @@ namespace pe
                 recordComputeWrite(m_visibility);
         }
 
+        if (clusterActive)
+        {
+            const PushConstants_ClusterCull clusterPc = MakeCameraClusterPushConstants(
+                camera,
+                constants.enableFrustumCulling,
+                constants.frustumPlanes);
+            DispatchClusterBvhTraversal(cmd,
+                                        frame,
+                                        clusterPipelines,
+                                        counters,
+                                        hwSS,
+                                        hwDS,
+                                        lodUbo,
+                                        hiZPyramid,
+                                        occlusionData,
+                                        clusterPc,
+                                        swQueue,
+                                        phase1 ? nullptr : prevHiZPyramid,
+                                        phase1 ? nullptr : prevOcclusionData);
+        }
+
         {
             PE_PROFILE_SCOPE("OccCull Final Indirect Barriers");
             std::vector<BufferBarrierInfo> barriers;
-            barriers.reserve(6);
+            barriers.reserve((clusterVisBuffer && clusterActive) ? 8 : 6);
             barriers.push_back(makeBufferBarrier(m_drawInstanceIds[frame],
                                                  PE_STAGE_VERTEX_INPUT,
                                                  PE_ACCESS_VERTEX_ATTRIBUTE_READ,
                                                  m_drawInstanceIds[frame]->Size()));
-            auto addDrawBarrier = [&](Buffer *b)
+            auto addDrawBarrier = [&](Buffer *b, uint64_t size)
             {
-                barriers.push_back(makeBufferBarrier(b, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, indirectSize));
+                barriers.push_back(makeBufferBarrier(b, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, size));
             };
-            addDrawBarrier(opaqueSS);
-            addDrawBarrier(alphaCutSS);
-            addDrawBarrier(opaqueDS);
-            addDrawBarrier(alphaCutDS);
+            addDrawBarrier(opaqueSS, opaqueSize);
+            addDrawBarrier(alphaCutSS, meshIndirectSize);
+            addDrawBarrier(opaqueDS, opaqueSize);
+            addDrawBarrier(alphaCutDS, meshIndirectSize);
+            if (clusterVisBuffer && clusterActive)
+            {
+                addDrawBarrier(hwSS, indirectSize);
+                addDrawBarrier(hwDS, indirectSize);
+            }
             barriers.push_back(makeBufferBarrier(counters, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, countersSize));
             cmd->BufferBarriers(barriers);
         }
     }
 
-    void Scene::DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks)
+    void Scene::DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks,
+                                   float texelSizeWorld, const ClusterCullPipelines &clusterPipelines,
+                                   bool cameraIndependentLod)
     {
         if (!passInfo || !m_indirectAll || m_meshCount == 0)
             return;
 
         const uint32_t frame = RHII.GetFrameIndex();
         const bool needsIndirectCountFallback = !RHII.GetCaps().indirectCount;
+        const auto &settings = Settings::Get<SceneSettings>();
+        const float shadowLodBias = settings.shadow_lod_bias;
+        const bool clusterActive = IsClusterTraversalActive(frame, clusterPipelines) &&
+                                   texelSizeWorld > 0.f &&
+                                   shadowLodBias > 0.f;
         const uint64_t indirectSize = static_cast<uint64_t>(m_indirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        const uint64_t meshIndirectSize = static_cast<uint64_t>(m_meshIndirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
         const uint64_t indirectAllSize = static_cast<uint64_t>(m_indirectAll->Size());
         const uint64_t countersSize = 5 * sizeof(uint32_t); // ShadowCullCS's Counters
 
@@ -2176,19 +3041,21 @@ namespace pe
         {
             PE_PROFILE_SCOPE("ShadowCull Fill Buffers");
             cmd->FillBuffer(m_shadowCullCounters[frame], 0, countersSize, 0);
+            if (clusterActive)
+                PrepareClusterWorkQueue(cmd, frame);
             if (needsIndirectCountFallback)
             {
                 cmd->FillBuffer(m_shadowIndirectRegular[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_shadowIndirectVoxels[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_shadowIndirectMask[frame], 0, indirectSize, 0);
-                cmd->FillBuffer(m_shadowIndirectTint[frame], 0, indirectSize, 0);
+                cmd->FillBuffer(m_shadowIndirectVoxels[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_shadowIndirectMask[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_shadowIndirectTint[frame], 0, meshIndirectSize, 0);
             }
         }
 
         {
             PE_PROFILE_SCOPE("ShadowCull Compute Access Barriers");
             std::vector<BufferBarrierInfo> barriers;
-            barriers.reserve(6);
+            barriers.reserve(8);
             if (indirectAllSize > 0)
             {
                 barriers.push_back(makeBufferBarrier(m_indirectAll,
@@ -2206,11 +3073,14 @@ namespace pe
             barriers.push_back(makeBufferBarrier(m_shadowIndirectVoxels[frame], PE_STAGE_COMPUTE_SHADER, rw, m_shadowIndirectVoxels[frame]->Size()));
             barriers.push_back(makeBufferBarrier(m_shadowIndirectMask[frame], PE_STAGE_COMPUTE_SHADER, rw, m_shadowIndirectMask[frame]->Size()));
             barriers.push_back(makeBufferBarrier(m_shadowIndirectTint[frame], PE_STAGE_COMPUTE_SHADER, rw, m_shadowIndirectTint[frame]->Size()));
+            if (clusterActive)
+                barriers.push_back(makeBufferBarrier(m_clusterWorkQueue[frame], PE_STAGE_COMPUTE_SHADER, rw, m_clusterWorkQueue[frame]->Size()));
             cmd->BufferBarriers(barriers);
         }
 
         cmd->BindPipeline(*passInfo);
 
+        Buffer *lodUbo = UpdateLodUniforms(frame);
         Descriptor *set = nullptr;
         {
             PE_PROFILE_SCOPE("ShadowCull Descriptor Update");
@@ -2231,20 +3101,29 @@ namespace pe
             set->SetBuffer(12, GetUniforms(frame));
             if (set->HasBinding(19)) // instance batching, off on the web
                 set->SetBuffer(19, m_drawInstanceIds[frame]);
+            if (set->HasBinding(20))
+                set->SetBuffer(20, m_clusterBvhBuffer);
+            if (set->HasBinding(21) && frame < m_clusterWorkQueue.size() && m_clusterWorkQueue[frame])
+                set->SetBuffer(21, m_clusterWorkQueue[frame]);
             // LOD params (binding 16) so shadow casters pick the same distance-based LOD as the main pass.
-            if (Buffer *lodUbo = UpdateLodUniforms(frame); lodUbo && set->HasBinding(16))
+            if (lodUbo && set->HasBinding(16))
                 set->SetBuffer(16, lodUbo);
             set->Update();
         }
 
         cmd->BindDescriptors(1, &set);
 
+        const float shadowClusterProjScale =
+            ((clusterActive || cameraIndependentLod) && texelSizeWorld > 0.f && shadowLodBias > 0.f)
+                ? (1.f / (texelSizeWorld * shadowLodBias))
+                : 0.f;
+
         struct PushConstants
         {
             uint32_t maxDrawCount;
             uint32_t arenaSlotBase;
             uint32_t generatedMasks;
-            uint32_t pad0;
+            float shadowClusterProjScale;
             alignas(16) vec4 planes[6];
             float cameraPos[3];
             float shadowLodBias;
@@ -2253,17 +3132,21 @@ namespace pe
         constants.maxDrawCount = m_meshCount;
         // No arena: m_arenaSlotBase stays 0 — treat all draws as regular (idx >= meshCount is never true).
         constants.arenaSlotBase = HasArenaVoxels() ? m_arenaSlotBase : m_meshCount;
-        constants.generatedMasks = generatedMasks ? 1u : 0u;
+        constants.generatedMasks = (generatedMasks ? 1u : 0u) |
+                                   (cameraIndependentLod ? 2u : 0u) |
+                                   (clusterActive ? 4u : 0u);
+        constants.shadowClusterProjScale = shadowClusterProjScale;
         for (int i = 0; i < 6; ++i)
             constants.planes[i] = frustumPlanes[i];
-        if (Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0])
+        Camera *camera = m_cameras.empty() ? nullptr : m_cameras[0];
+        if (camera)
         {
             vec3 camPos = camera->GetPosition();
             constants.cameraPos[0] = camPos.x;
             constants.cameraPos[1] = camPos.y;
             constants.cameraPos[2] = camPos.z;
         }
-        constants.shadowLodBias = Settings::Get<SceneSettings>().shadow_lod_bias;
+        constants.shadowLodBias = shadowLodBias;
 
         cmd->SetConstants(constants);
         cmd->PushConstants();
@@ -2283,6 +3166,33 @@ namespace pe
             recordComputeWrite(m_shadowIndirectVoxels[frame]);
             recordComputeWrite(m_shadowIndirectMask[frame]);
             recordComputeWrite(m_shadowIndirectTint[frame]);
+        }
+
+        if (clusterActive)
+        {
+            PushConstants_ClusterCull clusterPc{};
+            clusterPc.enableFrustumCulling = 1u;
+            clusterPc.clusterErrorPixels = std::isfinite(settings.cluster_error_pixels)
+                                               ? std::clamp(settings.cluster_error_pixels, 0.1f, 64.f)
+                                               : 1.f;
+            clusterPc.clusterProjectionScale = shadowClusterProjScale;
+            clusterPc.cameraPositionX = constants.cameraPos[0];
+            clusterPc.cameraPositionY = constants.cameraPos[1];
+            clusterPc.cameraPositionZ = constants.cameraPos[2];
+            clusterPc.clusterOrthographic = 1u;
+            for (int i = 0; i < 6; ++i)
+                clusterPc.frustumPlanes[i] = frustumPlanes[i];
+
+            DispatchClusterBvhTraversal(cmd,
+                                        frame,
+                                        clusterPipelines,
+                                        m_shadowCullCounters[frame],
+                                        m_shadowIndirectRegular[frame],
+                                        nullptr,
+                                        lodUbo,
+                                        nullptr,
+                                        nullptr,
+                                        clusterPc);
         }
 
         {
@@ -2370,43 +3280,140 @@ namespace pe
         return m_nodeRuntime[node->index].dataOffset;
     }
 
+    ClusterStreamingStats Scene::GetClusterStreamingStats() const
+    {
+        if (m_clusterStreaming)
+            return m_clusterStreaming->GetStats();
+        return {};
+    }
+
+    bool Scene::IsGeometryDirty() const
+    {
+        const auto &s = Settings::Get<SceneSettings>();
+        const bool wantClusters = s.cluster_geometry && !SceneUsesWebProfile();
+        const uint32_t clampedPoolMb = std::clamp(s.cluster_page_pool_mb, 1u, 1024u);
+        const bool wantStreaming = wantClusters && s.cluster_streaming;
+        return m_geometryDirty ||
+               m_clustersEnabled != wantClusters ||
+               m_clusterStreamingEnabled != wantStreaming ||
+               (wantStreaming && m_clusterPagePoolMb != clampedPoolMb);
+    }
+
     void Scene::UpdateClusterGeometry()
     {
-        const bool enabled = Settings::Get<SceneSettings>().cluster_geometry;
+        const auto &settings = Settings::Get<SceneSettings>();
+        const bool enabled = settings.cluster_geometry && !SceneUsesWebProfile();
+        const bool streaming = enabled && settings.cluster_streaming;
         m_clustersEnabled = enabled;
+        m_clusterStreamingEnabled = streaming;
+        m_clusterPagePoolMb = std::clamp(settings.cluster_page_pool_mb, 1u, 1024u);
+
+        if (m_clusterStreaming)
+            m_clusterStreaming->Reset();
+        m_clusterPageRefStore.clear();
+        m_pendingPinnedPageUploads.clear();
+        m_clusterPageRequestsRecorded.clear();
+        m_clusterPageRequestsDirty = false;
+        m_lastClusterStreamFrame = UINT64_MAX;
+
         // Rebuilt on every full geometry upload, so deleted meshes drop out and meshes sharing a geometry range
         // (instances) share one uploaded hierarchy.
         m_clusterStore.clear();
         m_clusterIndexStore.clear();
+        m_clusterBvhStore.clear();
+        m_clusterPositionStore.clear();
+        m_clusterAttributeStore.clear();
+        m_clusterRootPageRanges.clear();
+        m_prevClusterPageResidency.clear();
+        m_clusterBvhMaxDepth = 0;
         for (Mesh &mesh : m_meshes)
-            mesh.clusterOffset = mesh.clusterCount = 0;
+        {
+            mesh.clusterOffset = 0;
+            mesh.clusterCount = 0;
+            mesh.clusterBvhRootOffset = 0;
+            mesh.clusterBvhRootCount = 0;
+            mesh.clusterVertexOffset = 0xFFFFFFFFu;
+            mesh.clusterGroupCount = 0;
+            mesh.clusterBvhNodeCount = 0;
+        }
         if (!enabled)
         {
             m_clusterStore.shrink_to_fit();
             m_clusterIndexStore.shrink_to_fit();
+            m_clusterBvhStore.shrink_to_fit();
+            m_clusterPositionStore.shrink_to_fit();
+            m_clusterAttributeStore.shrink_to_fit();
+            m_clusterPageRefStore.shrink_to_fit();
             m_generatedClusters.clear();
+            if (m_clusterSwVisBuffer)
+            {
+                RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
+                                        { Buffer::Destroy(b); });
+                m_clusterSwVisBuffer = nullptr;
+            }
             return;
         }
         PE_PROFILE_SCOPE("Cluster Geometry");
         decltype(m_generatedClusters) generatedInUse;
-        std::map<std::array<uint32_t, 4>, std::pair<uint32_t, uint32_t>> uploaded;
+        struct UploadedClusterRange
+        {
+            uint32_t clusterOffset;
+            uint32_t clusterCount;
+            uint32_t bvhRootOffset;
+            uint32_t bvhRootCount;
+            uint32_t clusterVertexOffset;
+            uint32_t groupCount;
+            uint32_t bvhNodeCount;
+        };
+        std::map<std::array<uint32_t, 4>, UploadedClusterRange> uploaded;
+        std::vector<ClusterPositionGPU> packedPositions;
+        std::vector<ClusterAttributeGPU> packedAttributes;
         for (size_t i = 0; i < m_meshes.size(); ++i)
         {
             Mesh &mesh = m_meshes[i];
-            if (mesh.skinned || mesh.renderType != RenderType::Opaque || !mesh.indexCount)
+            if (!mesh.live ||
+                mesh.skinned ||
+                mesh.renderType != RenderType::Opaque ||
+                (mesh.material && mesh.material->terrain) ||
+                !mesh.indexCount)
+            {
                 continue;
+            }
             if (mesh.vertexOffset > m_vertexStore.size() || mesh.vertexCount > m_vertexStore.size() - mesh.vertexOffset ||
                 mesh.indexOffset > m_indexStore.size() || mesh.indexCount > m_indexStore.size() - mesh.indexOffset)
                 continue;
             const std::array<uint32_t, 4> range{mesh.vertexOffset, mesh.vertexCount, mesh.indexOffset, mesh.indexCount};
             if (auto shared = uploaded.find(range); shared != uploaded.end())
             {
-                mesh.clusterOffset = shared->second.first;
-                mesh.clusterCount = shared->second.second;
+                mesh.clusterOffset = shared->second.clusterOffset;
+                mesh.clusterCount = shared->second.clusterCount;
+                mesh.clusterBvhRootOffset = shared->second.bvhRootOffset;
+                mesh.clusterBvhRootCount = shared->second.bvhRootCount;
+                mesh.clusterVertexOffset = shared->second.clusterVertexOffset;
+                mesh.clusterGroupCount = shared->second.groupCount;
+                mesh.clusterBvhNodeCount = shared->second.bvhNodeCount;
                 continue;
             }
             const ClusterGeometry *geometry = nullptr;
-            if (i < m_meshSourceInfos.size())
+            bool bakedClustersValid = true;
+            if (!m_invalidatedClusterRanges.empty())
+            {
+                const uint64_t v0 = mesh.vertexOffset;
+                const uint64_t v1 = v0 + mesh.vertexCount;
+                const uint64_t i0 = mesh.indexOffset;
+                const uint64_t i1 = i0 + mesh.indexCount;
+                for (const auto &inv : m_invalidatedClusterRanges)
+                {
+                    const bool vHit = v0 < v1 && inv[0] < inv[1] && v0 < inv[1] && inv[0] < v1;
+                    const bool iHit = i0 < i1 && inv[2] < inv[3] && i0 < inv[3] && inv[2] < i1;
+                    if (vHit || iHit)
+                    {
+                        bakedClustersValid = false;
+                        break;
+                    }
+                }
+            }
+            if (bakedClustersValid && i < m_meshSourceInfos.size())
             {
                 const auto &source = m_meshSourceInfos[i];
                 if (source.sourceIndex >= 0 && source.sourceIndex < static_cast<int>(m_sources.size()))
@@ -2431,34 +3438,176 @@ namespace pe
                                              {m_indexStore.data() + mesh.indexOffset, mesh.indexCount}));
                 geometry = cached.get();
             }
-            // ponytail: resident clusters; add page streaming when the mesh set exceeds VRAM.
-            PE_ERROR_IF(m_clusterIndexStore.size() + geometry->indices.size() > UINT32_MAX ||
-                            m_clusterStore.size() + geometry->clusters.size() > UINT32_MAX,
+
+            const ClusterBvhBuildResult bvh = BuildClusterBvh(*geometry);
+
+            PE_ERROR_IF((!streaming && m_clusterIndexStore.size() + geometry->indices.size() > UINT32_MAX) ||
+                            m_clusterStore.size() + bvh.clusterOrder.size() > UINT32_MAX ||
+                            m_clusterBvhStore.size() + bvh.nodes.size() > UINT32_MAX ||
+                            m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX,
                         "Cluster geometry capacity overflow");
-            const uint32_t indexBase = static_cast<uint32_t>(m_clusterIndexStore.size());
-            mesh.clusterOffset = static_cast<uint32_t>(m_clusterStore.size());
-            mesh.clusterCount = static_cast<uint32_t>(geometry->clusters.size());
-            uploaded[range] = {mesh.clusterOffset, mesh.clusterCount};
-            m_clusterIndexStore.insert(m_clusterIndexStore.end(), geometry->indices.begin(), geometry->indices.end());
-            for (const GeometryCluster &cluster : geometry->clusters)
+
+            const uint32_t clusterBase = static_cast<uint32_t>(m_clusterStore.size());
+            const uint32_t nodeBase = static_cast<uint32_t>(m_clusterBvhStore.size());
+            const uint32_t basePosIndex = static_cast<uint32_t>(m_clusterPositionStore.size());
+
+            const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
+            const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
+            PackClusterVertices({m_vertexStore.data() + mesh.vertexOffset, mesh.vertexCount},
+                                aabbMin,
+                                aabbMax,
+                                packedPositions,
+                                packedAttributes);
+            m_clusterPositionStore.insert(m_clusterPositionStore.end(), packedPositions.begin(), packedPositions.end());
+            m_clusterAttributeStore.insert(m_clusterAttributeStore.end(), packedAttributes.begin(), packedAttributes.end());
+
+            mesh.clusterOffset = clusterBase;
+            mesh.clusterCount = static_cast<uint32_t>(bvh.clusterOrder.size());
+            mesh.clusterBvhRootOffset = bvh.rootCount > 0 ? nodeBase : 0u;
+            mesh.clusterBvhRootCount = bvh.rootCount;
+            mesh.clusterVertexOffset = basePosIndex;
+            mesh.clusterGroupCount = static_cast<uint32_t>(geometry->groups.size());
+            mesh.clusterBvhNodeCount = static_cast<uint32_t>(bvh.nodes.size());
+
+            if (streaming)
             {
-                const ClusterGroup &coarser = geometry->groups[cluster.group];
-                const ClusterGroup finer = cluster.refinedGroup >= 0 ? geometry->groups[cluster.refinedGroup] : ClusterGroup{};
-                m_clusterStore.push_back({{cluster.center[0], cluster.center[1], cluster.center[2], cluster.radius},
-                                          {coarser.center[0], coarser.center[1], coarser.center[2], coarser.radius},
-                                          {finer.center[0], finer.center[1], finer.center[2], finer.radius},
-                                          coarser.error,
-                                          finer.error,
-                                          indexBase + cluster.indexOffset,
-                                          cluster.indexCount});
+                if (!m_clusterStreaming)
+                    m_clusterStreaming = std::make_unique<ClusterStreamingManager>();
+                const ClusterMeshPageRange pageRange = m_clusterStreaming->RegisterMesh(*geometry,
+                                                                                        bvh,
+                                                                                        clusterBase,
+                                                                                        nodeBase,
+                                                                                        m_clusterStore,
+                                                                                        m_clusterPageRefStore);
+                if (mesh.clusterBvhRootCount > 0u && pageRange.pageCount > 0u)
+                    m_clusterRootPageRanges[mesh.clusterBvhRootOffset] = pageRange;
             }
+            else
+            {
+                const uint32_t indexBase = static_cast<uint32_t>(m_clusterIndexStore.size());
+                m_clusterIndexStore.insert(m_clusterIndexStore.end(), geometry->indices.begin(), geometry->indices.end());
+
+                for (const uint32_t clusterIdx : bvh.clusterOrder)
+                {
+                    const GeometryCluster &cluster = geometry->clusters[clusterIdx];
+                    const ClusterGroup &coarser = geometry->groups[cluster.group];
+                    const ClusterGroup finer = cluster.refinedGroup >= 0 ? geometry->groups[cluster.refinedGroup] : ClusterGroup{};
+                    m_clusterStore.push_back({{cluster.center[0], cluster.center[1], cluster.center[2], cluster.radius},
+                                              {coarser.center[0], coarser.center[1], coarser.center[2], coarser.radius},
+                                              {finer.center[0], finer.center[1], finer.center[2], finer.radius},
+                                              coarser.error,
+                                              finer.error,
+                                              indexBase + cluster.indexOffset,
+                                              cluster.indexCount});
+                }
+            }
+
+            uploaded[range] = {mesh.clusterOffset,
+                               mesh.clusterCount,
+                               mesh.clusterBvhRootOffset,
+                               mesh.clusterBvhRootCount,
+                               mesh.clusterVertexOffset,
+                               mesh.clusterGroupCount,
+                               mesh.clusterBvhNodeCount};
+
+            for (ClusterBvhNodeGPU node : bvh.nodes)
+            {
+                if (node.childCount & kClusterBvhLeafBit)
+                    node.childOffset += clusterBase;
+                else
+                    node.childOffset += nodeBase;
+                m_clusterBvhStore.push_back(node);
+            }
+
+            m_clusterBvhMaxDepth = std::max(m_clusterBvhMaxDepth, bvh.maxDepth);
         }
         m_generatedClusters = std::move(generatedInUse);
+
+        const auto clearAllClustersForFallback = [&]()
+        {
+            for (Mesh &mesh : m_meshes)
+            {
+                mesh.clusterOffset = 0u;
+                mesh.clusterCount = 0u;
+                mesh.clusterBvhRootOffset = 0u;
+                mesh.clusterBvhRootCount = 0u;
+                mesh.clusterVertexOffset = 0xFFFFFFFFu;
+                mesh.clusterGroupCount = 0u;
+                mesh.clusterBvhNodeCount = 0u;
+            }
+            m_clusterStore.clear();
+            m_clusterIndexStore.clear();
+            m_clusterBvhStore.clear();
+            m_clusterPositionStore.clear();
+            m_clusterAttributeStore.clear();
+            m_clusterPageRefStore.clear();
+            m_clusterRootPageRanges.clear();
+            m_prevClusterPageResidency.clear();
+            m_pendingPinnedPageUploads.clear();
+            m_clusterBvhMaxDepth = 0u;
+            if (m_clusterStreaming)
+                m_clusterStreaming->Reset();
+        };
+
+        // Compute remaining storage-buffer byte budget after ordinary geometry and alignment so
+        // cluster index pools never push the combined geometry buffer over GetMaxStorageBufferSize().
+        const uint64_t ordinaryGeomBytes =
+            static_cast<uint64_t>(m_indexStore.size()) * sizeof(uint32_t) +
+            static_cast<uint64_t>(s_aabbIndices.size()) * sizeof(uint32_t) +
+            static_cast<uint64_t>(m_vertexStore.size()) * sizeof(Vertex) +
+            static_cast<uint64_t>(m_positionUvStore.size()) * sizeof(PositionUvVertex) +
+            static_cast<uint64_t>(m_aabbVertexStore.size()) * sizeof(AabbVertex);
+        const uint64_t maxStorageBytes = RHII.GetMaxStorageBufferSize();
+        const uint64_t storageAlign = std::max<uint64_t>(1u, RHII.AlignStorage(1u));
+        const uint64_t maxAlignedStorageBytes = (maxStorageBytes / storageAlign) * storageAlign;
+        const uint64_t remainingByteBudget =
+            (ordinaryGeomBytes < maxAlignedStorageBytes) ? (maxAlignedStorageBytes - ordinaryGeomBytes) : 0ull;
+        const uint64_t remainingIndexSlots =
+            (m_indexStore.size() < UINT32_MAX) ? (static_cast<uint64_t>(UINT32_MAX) - m_indexStore.size()) : 0ull;
+        const uint64_t maxClusterIndexBytes =
+            std::min(remainingByteBudget, remainingIndexSlots * sizeof(uint32_t));
+
+        if (streaming && m_clusterStreaming && !m_clusterBvhStore.empty())
+        {
+            m_clusterIndexStore.clear();
+            m_clusterIndexStore.shrink_to_fit();
+            m_pendingPinnedPageUploads =
+                m_clusterStreaming->FinalizeAndPinRoots(m_clusterPagePoolMb,
+                                                        maxClusterIndexBytes,
+                                                        RHII.GetSwapchainImageCount(),
+                                                        m_clusterBvhStore,
+                                                        m_clusterPageRefStore);
+            if (!m_clusterStreaming->IsActive())
+            {
+                clearAllClustersForFallback();
+            }
+            else
+            {
+                const std::vector<uint32_t> &initTable = m_clusterStreaming->GetGpuPageTable();
+                const uint32_t initPageCount = m_clusterStreaming->GetPageCount();
+                if (initTable.size() >= initPageCount)
+                    m_prevClusterPageResidency.assign(initTable.begin(), initTable.begin() + initPageCount);
+                m_clusterPageRequestsRecorded.assign(RHII.GetSwapchainImageCount(), false);
+            }
+        }
+        else if (!streaming && !m_clusterIndexStore.empty())
+        {
+            const uint64_t neededClusterIndexBytes =
+                static_cast<uint64_t>(m_clusterIndexStore.size()) * sizeof(uint32_t);
+            if (neededClusterIndexBytes > maxClusterIndexBytes)
+            {
+                PE_WARN("[ClusterGeometry] Cluster index data (%llu B) exceeds remaining storage buffer headroom "
+                        "(%llu B); falling back to ordinary mesh draws",
+                        static_cast<unsigned long long>(neededClusterIndexBytes),
+                        static_cast<unsigned long long>(maxClusterIndexBytes));
+                clearAllClustersForFallback();
+            }
+        }
     }
 
     void Scene::FlushPendingGpuWork()
     {
-        if (m_clustersEnabled != Settings::Get<SceneSettings>().cluster_geometry)
+        if (IsGeometryDirty())
             m_geometryDirty = true;
         if (!RHII.GetCaps().rayTracing)
         {

@@ -317,7 +317,11 @@ namespace pe
     {
         const auto &gSettings = Settings::Get<SceneSettings>();
         ShadowPass *shadows = GetGlobalComponent<ShadowPass>();
-        const bool live = shadows && gSettings.shadows && SceneSettingsActive() && shadows->HasLiveResources();
+        const bool live = shadows &&
+                          gSettings.shadows &&
+                          !SceneUsesVirtualShadowMaps() &&
+                          SceneSettingsActive() &&
+                          shadows->HasLiveResources();
         if (!live || gSettings.render_mode == RenderMode::RayTracing)
             return {};
 

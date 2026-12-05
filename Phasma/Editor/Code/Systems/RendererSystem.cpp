@@ -125,10 +125,10 @@ namespace pe
             BuildRenderGraph();
         }
 
-        {
-            PE_PROFILE_SCOPE("GUI");
-            m_gui.Update();
-        }
+        // Drain MCP/tool main-thread actions early so scripts and Scene::Update see them this frame.
+        // GUI widgets (including SceneView gizmos) run in UpdateGui() AFTER scripts and camera
+        // catch-up so world-space overlays project with the current frame's camera matrices.
+        m_gui.PumpMainThreadActions();
         ApplyPendingRenderScaleResize();
 
         // Flush any deferred GPU work (primitive batching, async load completion)
@@ -155,6 +155,15 @@ namespace pe
             PE_PROFILE_SCOPE("Render Pass Updates");
             m_sceneRenderer.UpdateRenderPassComponents();
         }
+    }
+
+    void RendererSystem::UpdateGui()
+    {
+        {
+            PE_PROFILE_SCOPE("GUI");
+            m_gui.Update();
+        }
+        RefreshGuiPassEnabled();
     }
 
     void RendererSystem::LateCatchUpForScriptMutations()
@@ -196,6 +205,11 @@ namespace pe
     {
         const bool hasRTGeom = SupportsRayTracingPass() && m_scene.GetTLAS() != nullptr;
         m_sceneRenderer.UpdateRenderGraphPassStates(hasRTGeom);
+        RefreshGuiPassEnabled();
+    }
+
+    void RendererSystem::RefreshGuiPassEnabled()
+    {
         m_guiPassEnabled = m_gui.Render() || HasRuntimeUiPass();
     }
 

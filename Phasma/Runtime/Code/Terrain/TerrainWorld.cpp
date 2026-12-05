@@ -1504,6 +1504,7 @@ namespace pe::terrain
             m_scene->UpdateStreamedMesh(m_hostNode, tile.refSlot, tile.meshIndex, tile.liveVerts,
                                         tile.liveIndices, cmd);
         }
+        m_scene->RefreshNodeWorldAabb(m_hostNode);
         cmd->End();
         q->Submit(1, &cmd, nullptr, nullptr);
         m_submittedCmds.push_back(cmd);

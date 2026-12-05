@@ -176,6 +176,7 @@ namespace pe
             bool meshShaders = false;
             bool pushDescriptor = false;
             bool maintenance5 = false;
+            bool atomicInt64 = false;
             uint32_t loaderApiVersion = 0;
             uint32_t instanceApiVersion = 0;
             uint32_t deviceApiVersion = 0;

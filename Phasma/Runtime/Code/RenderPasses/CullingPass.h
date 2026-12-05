@@ -22,7 +22,19 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
-        std::vector<PassInfo *> GetPassInfos() noexcept override { return {m_passInfo.get(), m_sortPassInfo.get()}; }
+        std::vector<PassInfo *> GetPassInfos() noexcept override
+        {
+            std::vector<PassInfo *> passInfos{m_passInfo.get(), m_sortPassInfo.get()};
+            if (m_clusterTraversePassInfo)
+                passInfos.push_back(m_clusterTraversePassInfo.get());
+            if (m_clusterEmitPassInfo)
+                passInfos.push_back(m_clusterEmitPassInfo.get());
+
+            if (m_instanceBvhPassInfo)
+                passInfos.push_back(m_instanceBvhPassInfo.get());
+
+            return passInfos;
+        }
 
         void SetScene(Scene *scene) { m_scene = scene; }
 
@@ -34,6 +46,9 @@ namespace pe
 
         Scene *m_scene = nullptr;
         std::unique_ptr<PassInfo> m_sortPassInfo = std::make_unique<PassInfo>();
+        std::unique_ptr<PassInfo> m_clusterTraversePassInfo;
+        std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
+        std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
 
         // Temporal voxel occlusion: last frame's voxel-inclusive Hi-Z (built by VoxelHiZPyramidPass)
         // + a UBO carrying the PREVIOUS frame's view-proj (the camera that produced that depth, so the

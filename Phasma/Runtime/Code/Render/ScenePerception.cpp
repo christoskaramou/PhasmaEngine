@@ -51,6 +51,7 @@ namespace pe
             bool reverseDepth = false;
             bool visibility = false; // idPI is the OpenPBR prepass variant that matches the visibility target
             std::unique_ptr<PassInfo> idPI;
+            std::unique_ptr<PassInfo> visMergePI;
             std::unique_ptr<PassInfo> clearPI;
             std::unique_ptr<PassInfo> reducePI;
         };
@@ -133,11 +134,11 @@ namespace pe
             track.size = size;
         }
 
-        // The OpenPBR prepass's visibility target while that renderer is active, null otherwise.
+        // The prepass's visibility target while a visibility-buffer path is active, null otherwise.
         Image *GetVisibilityTarget()
         {
             SceneRendererHost *host = GetActiveSceneRendererHost();
-            return SceneUsesOpenPBR() && host ? host->GetRenderTarget("visibility") : nullptr;
+            return SceneUsesVisibilityBuffer() && host ? host->GetRenderTarget("visibility") : nullptr;
         }
 
         std::unique_ptr<PassInfo> CreateObjectIdPassInfo(::PeFormat depthFormat, bool reverseDepth, bool visibility)
@@ -163,6 +164,29 @@ namespace pe
             passInfo->depthTestEnable = true;
             passInfo->depthWriteEnable = false;
             passInfo->depthCompareOp = reverseDepth ? PE_COMPARE_OP_GREATER_OR_EQUAL : PE_COMPARE_OP_LESS_OR_EQUAL;
+            passInfo->Update();
+            return passInfo;
+        }
+
+        std::unique_ptr<PassInfo> CreateObjectIdVisMergePassInfo()
+        {
+            const std::string shaderPath = Path::RuntimeAssets + "Shaders/Perception/ObjectIdVisMerge.hlsl";
+            auto passInfo = std::make_unique<PassInfo>();
+            passInfo->name = "ObjectIdVisMerge_pipeline";
+            passInfo->pVertShader = Shader::Create({.sourcePath = shaderPath,
+                                                    .entryPoint = "mainVS",
+                                                    .stage = PE_SHADER_STAGE_VERTEX,
+                                                    .defines = std::vector<Define>{}});
+            passInfo->pFragShader = Shader::Create({.sourcePath = shaderPath,
+                                                    .entryPoint = "mainPS",
+                                                    .stage = PE_SHADER_STAGE_FRAGMENT,
+                                                    .defines = std::vector<Define>{}});
+            passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
+            passInfo->cullMode = PE_CULL_MODE_NONE;
+            passInfo->colorBlendAttachments = {BlendState::Default};
+            passInfo->colorFormats = {PE_FORMAT_R32G32_UINT};
+            passInfo->depthTestEnable = false;
+            passInfo->depthWriteEnable = false;
             passInfo->Update();
             return passInfo;
         }
@@ -242,6 +266,8 @@ namespace pe
                 cache.reverseDepth = reverseDepth;
                 cache.visibility = visibility;
             }
+            if (visibility && !cache.visMergePI)
+                cache.visMergePI = CreateObjectIdVisMergePassInfo();
             if (!cache.clearPI)
                 cache.clearPI = CreateObjectIdComputePassInfo("ObjectIdClear_pipeline",
                                                               Path::RuntimeAssets + "Shaders/Perception/ObjectIdClearCS.hlsl",
@@ -256,7 +282,7 @@ namespace pe
 
         // Bind set0 (scene uniforms + mesh constants) and set1 (constants + sampler) for the id pass exactly like the
         // depth prepass; set2 is the RHI's shared scene texture table. Returns false if the descriptor layout is wrong.
-        bool BindObjectIdDescriptors(ObjectIdDecodeCache &cache, Scene &scene, uint32_t frame, Image *visibility)
+        bool BindObjectIdDescriptors(ObjectIdDecodeCache &cache, Scene &scene, uint32_t frame, Image *depth, Image *visibility)
         {
             const auto &idSets = cache.idPI->GetDescriptors(frame);
             if (idSets.size() < 2)
@@ -276,6 +302,19 @@ namespace pe
             idSetTextures->SetBuffer(0, scene.GetMeshConstants());
             idSetTextures->SetSampler(1, scene.GetDefaultSampler());
             idSetTextures->Update();
+
+            if (visibility && cache.visMergePI)
+            {
+                const auto &visSets = cache.visMergePI->GetDescriptors(frame);
+                if (visSets.empty() || !visSets[0])
+                    return false;
+
+                Descriptor *visSet = visSets[0];
+                visSet->SetImageView(0, visibility->GetSRV());
+                visSet->SetImageView(1, depth->GetSRV());
+                visSet->Update();
+            }
+
             return true;
         }
 
@@ -316,11 +355,35 @@ namespace pe
             // The depth prepass's buckets; DrawBucket draws per slot with material sets under the web profile.
             Buffer *counters = scene.GetCullingCountersBuffer(frame);
             const uint32_t capacity = scene.GetIndirectCapacity();
-            scene.DrawBucket(cmd, scene.GetIndirectOpaqueSS(frame), counters, 0, capacity);
-            scene.DrawBucket(cmd, scene.GetIndirectAlphaCutSS(frame), counters, 1, capacity);
-            scene.DrawBucket(cmd, scene.GetIndirectOpaqueDS(frame), counters, 5, capacity);
-            scene.DrawBucket(cmd, scene.GetIndirectAlphaCutDS(frame), counters, 6, capacity);
+            const uint32_t meshCapacity = scene.GetMeshIndirectCapacity();
+            const uint32_t opaqueCapacity = SceneUsesClusterVisBuffer() ? meshCapacity : capacity;
+            scene.DrawBucket(cmd, scene.GetIndirectOpaqueSS(frame), counters, 0, opaqueCapacity);
+            scene.DrawBucket(cmd, scene.GetIndirectAlphaCutSS(frame), counters, 1, meshCapacity);
+            scene.DrawBucket(cmd, scene.GetIndirectOpaqueDS(frame), counters, 5, opaqueCapacity);
+            scene.DrawBucket(cmd, scene.GetIndirectAlphaCutDS(frame), counters, 6, meshCapacity);
             cmd->EndPass();
+
+            if (visibility != nullptr && cache.visMergePI)
+            {
+                ImageBarrierInfo depthRead{};
+                depthRead.image = depth;
+                depthRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                depthRead.stageFlags = PE_STAGE_FRAGMENT_SHADER;
+                depthRead.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+                cmd->ImageBarrier(depthRead);
+
+                Attachment mergeAttachment{};
+                mergeAttachment.image = cache.idTarget;
+                mergeAttachment.loadOp = PE_LOAD_OP_LOAD;
+                mergeAttachment.storeOp = PE_STORE_OP_STORE;
+
+                cmd->BeginPass(1, &mergeAttachment, "ObjectIdVisMergePass");
+                cmd->SetViewport(0.0f, 0.0f, depth->GetWidth_f(), depth->GetHeight_f());
+                cmd->SetScissor(0, 0, depth->GetWidth(), depth->GetHeight());
+                cmd->BindPipeline(*cache.visMergePI);
+                cmd->Draw(3, 1, 0, 0);
+                cmd->EndPass();
+            }
         }
 
         bool HaveSceneDrawBuffers(Scene &scene, uint32_t frame)
@@ -387,7 +450,7 @@ namespace pe
             out.error = "scene draw buffers not available";
             return out;
         }
-        if (!BindObjectIdDescriptors(cache, scene, frame, visibility))
+        if (!BindObjectIdDescriptors(cache, scene, frame, depth, visibility))
         {
             out.error = "object-id descriptor layout missing expected sets";
             return out;
@@ -583,7 +646,7 @@ namespace pe
 
         if (haveDraws)
         {
-            if (!BindObjectIdDescriptors(cache, scene, frame, visibility))
+            if (!BindObjectIdDescriptors(cache, scene, frame, depth, visibility))
             {
                 out.error = "object-id descriptor layout missing expected sets";
                 return out;

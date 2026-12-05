@@ -133,11 +133,18 @@ namespace pe
 
     void CommandBuffer::BlitImage(Image *src, Image *dst, const ImageBlit &region, PeFilter filter)
     {
+        if (dst)
+            dst->MarkZeroAlphaUnknown();
         m_impl->BlitImage(src, dst, region, filter);
     }
 
     void CommandBuffer::ClearColors(std::vector<Image *> images)
     {
+        for (Image *img : images)
+        {
+            if (img)
+                img->MarkZeroAlphaUnknown();
+        }
         m_impl->ClearColors(std::move(images));
     }
 
@@ -233,6 +240,15 @@ namespace pe
         PE_PROFILE_COUNTER("Cmd BeginPass Calls", 1);
         PE_PROFILE_COUNTER("Cmd BeginPass Attachments", count);
         PE_PROFILE_SCOPE("Cmd BeginPass");
+        if (attachments)
+        {
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                Image *img = attachments[i].image;
+                if (img && !PeFormatHasDepthOrStencil(img->GetFormat()))
+                    img->MarkZeroAlphaUnknown();
+            }
+        }
         m_impl->BeginPass(count, attachments, name, skipDynamicPass);
     }
 
@@ -517,6 +533,11 @@ namespace pe
         PE_PROFILE_COUNTER("Cmd ImageBarrier Calls", 1);
         PE_PROFILE_COUNTER("Cmd ImageBarrier Items", 1);
         PE_PROFILE_SCOPE("Cmd ImageBarrier");
+
+        // VulkanCommandBufferImpl::ImageBarrier routes through Image::Barrier, which already invalidates.
+        if (RHII.GetApi() != PE_GRAPHICS_API_VULKAN)
+            Image::InvalidateZeroAlphaForBarrier(info);
+
         m_impl->ImageBarrier(NormalizeImageBarrierForBackend(info));
     }
 
@@ -525,6 +546,14 @@ namespace pe
         PE_PROFILE_COUNTER("Cmd ImageBarriers Calls", 1);
         PE_PROFILE_COUNTER("Cmd ImageBarrier Items", infos.size());
         PE_PROFILE_SCOPE("Cmd ImageBarriers");
+
+        // VulkanCommandBufferImpl::ImageBarriers routes through Image::Barriers, which already invalidates.
+        if (RHII.GetApi() != PE_GRAPHICS_API_VULKAN)
+        {
+            for (const ImageBarrierInfo &info : infos)
+                Image::InvalidateZeroAlphaForBarrier(info);
+        }
+
         if (RHII.GetApi() != PE_GRAPHICS_API_DX12 && !RHII.UsesDozenVulkan())
         {
             m_impl->ImageBarriers(infos);
@@ -596,6 +625,12 @@ namespace pe
                                  PeBarrierAccess srcAccess, PeBarrierAccess dstAccess)
     {
         PE_ERROR_IF(!m_event, "CommandBuffer::SetEvent: events are not implemented for this backend");
+        ImageBarrierInfo dstBarrier{};
+        dstBarrier.image = image;
+        dstBarrier.layout = dstLayout;
+        dstBarrier.stageFlags = dstStage;
+        dstBarrier.accessMask = dstAccess;
+        Image::InvalidateZeroAlphaForBarrier(dstBarrier);
         m_impl->SetEvent(m_event, image, srcLayout, dstLayout, srcStage, dstStage, srcAccess, dstAccess);
     }
 

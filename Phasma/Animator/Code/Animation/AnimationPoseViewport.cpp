@@ -2274,7 +2274,7 @@ namespace pe
             for (int b = i, guard = 0; b >= 0 && guard < boneCount; b = skeleton.bones[b].parentIndex, guard++)
             {
                 subtreeMass[b] += masses[i];
-                subtreeFoot[b] |= foot;
+                subtreeFoot[b] |= static_cast<char>(foot);
             }
         }
         if (!subtreeFoot[carrier])

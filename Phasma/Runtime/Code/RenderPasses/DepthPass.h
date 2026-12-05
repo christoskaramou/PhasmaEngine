@@ -65,6 +65,10 @@ namespace pe
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
             if (m_passInfoDS)
                 passInfos.push_back(m_passInfoDS.get());
+            if (m_swRasterPassInfo)
+                passInfos.push_back(m_swRasterPassInfo.get());
+            if (m_swResolvePassInfo)
+                passInfos.push_back(m_swResolvePassInfo.get());
             m_masks.AppendPassInfos(passInfos);
             return passInfos;
         }
@@ -84,13 +88,24 @@ namespace pe
     private:
         OpenPBRMask m_masks;
         std::shared_ptr<PassInfo> m_passInfoDS;
+        std::shared_ptr<PassInfo> m_swRasterPassInfo;
+        std::shared_ptr<PassInfo> m_swResolvePassInfo;
 
         Image *m_depthStencil;
         Image *m_visibility = nullptr;
         Scene *m_scene = nullptr;
         uint64_t m_lastGeometryVersion = 0;
+        bool m_openpbrActive = false;
     };
 
     // Integer visibility attachments overwrite; write=false preserves the prepass payload in the G-buffer.
     BlendState VisibilityBlendState(bool write);
+
+    void UpdateClusterSwPassInfos(bool enableSwRaster,
+                                  std::shared_ptr<PassInfo> &swRasterPassInfo,
+                                  std::shared_ptr<PassInfo> &swResolvePassInfo,
+                                  const std::string &namePrefix);
+
+    void DestroyClusterSwPassInfos(std::shared_ptr<PassInfo> &swRasterPassInfo,
+                                   std::shared_ptr<PassInfo> &swResolvePassInfo);
 } // namespace pe

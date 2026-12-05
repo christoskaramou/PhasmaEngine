@@ -96,7 +96,8 @@ namespace pe
         allocationCreateInfo.usage = VMA_MEMORY_USAGE_AUTO;
         allocationCreateInfo.flags = vmaFlags;
 
-        if (desc.usage & VulkanDescriptorHeapUsage)
+        if ((desc.usage & VulkanDescriptorHeapUsage) ||
+            desc.memoryUsage == PE_MEMORY_USAGE_GPU_TO_CPU_PERSISTENT)
             allocationCreateInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
         VkBuffer vkBuffer = {};

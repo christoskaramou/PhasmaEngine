@@ -181,9 +181,9 @@ namespace pe
         {
             if (scalar == "bool")
                 return StructMemberBaseType::Boolean;
-            if (scalar == "int")
+            if (scalar == "int" || scalar == "int64_t")
                 return StructMemberBaseType::Int;
-            if (scalar == "uint")
+            if (scalar == "uint" || scalar == "uint64_t")
                 return StructMemberBaseType::UInt;
             if (scalar == "float")
                 return StructMemberBaseType::Float;
@@ -196,7 +196,7 @@ namespace pe
 
         HlslTypeInfo ResolveBuiltinHlslTypeInfo(const std::string &typeName)
         {
-            static const std::regex typeRegex(R"(^(bool|int|uint|float|half|double)([1-4])?(?:x([1-4]))?$)");
+            static const std::regex typeRegex(R"(^(bool|int64_t|uint64_t|int|uint|float|half|double)([1-4])?(?:x([1-4]))?$)");
             std::smatch match;
             if (!std::regex_match(typeName, match, typeRegex))
                 return {};
@@ -205,8 +205,8 @@ namespace pe
             uint32_t componentSize = sizeof(uint32_t);
             if (scalar == "half")
                 componentSize = sizeof(uint16_t);
-            else if (scalar == "double")
-                componentSize = sizeof(double);
+            else if (scalar == "double" || scalar == "int64_t" || scalar == "uint64_t")
+                componentSize = sizeof(uint64_t);
 
             HlslTypeInfo info{};
             info.baseType = GetStructMemberBaseType(scalar);

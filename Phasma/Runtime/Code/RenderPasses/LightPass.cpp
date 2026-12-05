@@ -26,6 +26,7 @@
 #include "Scene/OpenPBRMaterial.h"
 #include "ShadowPass.h"
 #include "Skybox/Skybox.h"
+#include "VirtualShadowMapPass.h"
 
 namespace pe
 {
@@ -327,10 +328,81 @@ namespace pe
             }
         }
 
-        // The Shadow pass's own condition: with the scene settings inactive it renders no shadow maps.
         bool ShadowsActive(const ShadowPass &shadows)
         {
-            return Settings::Get<SceneSettings>().shadows && SceneSettingsActive() && shadows.HasLiveResources();
+            return !SceneUsesVirtualShadowMaps() &&
+                   Settings::Get<SceneSettings>().shadows &&
+                   SceneSettingsActive() &&
+                   shadows.HasLiveResources();
+        }
+
+        bool VirtualShadowsActive(const VirtualShadowMapPass *vsm)
+        {
+            return vsm &&
+                   SceneUsesVirtualShadowMaps() &&
+                   SceneSettingsActive() &&
+                   vsm->HasLiveResources();
+        }
+
+        void DestroyVsmFallbackResources(std::vector<Buffer *> &uniforms, Buffer *&pageTable)
+        {
+            for (Buffer *&uniform : uniforms)
+                Buffer::Destroy(uniform);
+            uniforms.clear();
+
+            Buffer::Destroy(pageTable);
+        }
+
+        void EnsureVsmFallbackResources(std::vector<Buffer *> &uniforms,
+                                        Buffer *&pageTable,
+                                        const std::string &namePrefix)
+        {
+            const uint32_t frameCount = RHII.GetSwapchainImageCount();
+            if (uniforms.size() != frameCount)
+            {
+                for (Buffer *&uniform : uniforms)
+                    Buffer::Destroy(uniform);
+                uniforms.resize(frameCount, nullptr);
+
+                for (uint32_t i = 0; i < frameCount; ++i)
+                {
+                    uniforms[i] = Buffer::Create({
+                        .size = RHII.AlignUniform(sizeof(VsmUniforms)),
+                        .usage = PE_BUFFER_USAGE_UNIFORM_BUFFER,
+                        .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
+                        .name = namePrefix + "_VsmFallbackUniform_" + std::to_string(i),
+                    });
+                    uniforms[i]->Map();
+                    uniforms[i]->Zero();
+                    uniforms[i]->Flush();
+                    uniforms[i]->Unmap();
+                }
+            }
+
+            if (!pageTable)
+                pageTable = CreateZeroedStorageBuffer(sizeof(uint32_t), namePrefix + "_VsmFallbackPageTable");
+        }
+
+        void BindVsmDescriptors(Descriptor *set,
+                                uint32_t frame,
+                                const VirtualShadowMapPass *vsm,
+                                bool useVsm,
+                                const std::vector<Buffer *> &fallbackUniforms,
+                                Buffer *fallbackPageTable,
+                                Image *fallbackAtlas)
+        {
+            if (!set->HasBinding(11))
+                return;
+
+            Buffer *vsmUniform = (useVsm && vsm) ? vsm->GetUniform(frame) : fallbackUniforms[frame];
+            Buffer *vsmPageTable = (useVsm && vsm) ? vsm->GetPageTableBuffer() : fallbackPageTable;
+            Image *vsmAtlas = (useVsm && vsm) ? vsm->GetPhysicalAtlas() : fallbackAtlas;
+
+            set->SetBuffer(11, vsmUniform);
+            if (set->HasBinding(12))
+                set->SetBuffer(12, vsmPageTable);
+            if (set->HasBinding(13) && vsmAtlas)
+                set->SetImageView(13, vsmAtlas->GetSRV());
         }
 
         // PushConstants_Lighting::shadow_tint: ShadowPass draws the tint maps when the scene has Transmission meshes.
@@ -510,7 +582,10 @@ namespace pe
             cmd->SetConstantAt(17, fixedShadows ? 0.0f : gSettings.shadow_distance * shadowFade);
             cmd->SetConstantAt(18, gSettings.shadow_normal_bias);
             cmd->SetConstantAt(19, gSettings.shadow_filter_radius);
-            cmd->SetConstantAt(20, static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 2)));
+            const uint32_t shadowDebugAndFlags =
+                static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 3)) |
+                ((SceneUsesClusterVisBuffer() && gSettings.cluster_debug_mode > 0) ? 0x100u : 0u);
+            cmd->SetConstantAt(20, shadowDebugAndFlags);
         }
 
         std::string DefinesKey(const std::vector<Define> &defines)
@@ -582,6 +657,7 @@ namespace pe
                                            m_shadowFallbackSampler,
                                            m_shadowFallbackViews,
                                            "LightOpaque");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "LightOpaque");
         EnsureForwardPlusFallbackResources(m_forwardPlusFallbackTileData,
                                            m_forwardPlusFallbackLightIndices,
                                            "LightOpaque");
@@ -635,12 +711,15 @@ namespace pe
             return;
 
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+        const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool useShadowResources = ShadowsActive(shadows);
+        const bool useVsmResources = VirtualShadowsActive(vsm);
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
                                            m_shadowFallbackSampler,
                                            m_shadowFallbackViews,
                                            "LightOpaque");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "LightOpaque");
         EnsureForwardPlusFallbackResources(m_forwardPlusFallbackTileData,
                                            m_forwardPlusFallbackLightIndices,
                                            "LightOpaque");
@@ -688,6 +767,13 @@ namespace pe
                 DSetShadows->SetBuffer(0, shadowUniform);
                 BindShadowViews(DSetShadows, shadowViews);
                 DSetShadows->SetSampler(2, shadowSampler);
+                BindVsmDescriptors(DSetShadows,
+                                   i,
+                                   vsm,
+                                   useVsmResources,
+                                   m_vsmFallbackUniforms,
+                                   m_vsmFallbackPageTable,
+                                   m_shadowFallbackTexture);
                 DSetShadows->Update();
             }
 
@@ -697,6 +783,8 @@ namespace pe
         }
 
         m_boundShadowsAvailable = useShadowResources;
+        m_boundVsmAvailable = useVsmResources;
+        m_boundVsmAtlas = useVsmResources ? vsm->GetPhysicalAtlas() : nullptr;
         m_boundForwardPlusEnabled = forwardPlusEnabled && boundForwardPlusResources;
     }
 
@@ -706,15 +794,20 @@ namespace pe
         const auto &pp = ActivePostProcessProfile();
         SceneRendererHost &renderer = RequireActiveSceneRendererHost();
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+        const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool shadowsAvailable = ShadowsActive(shadows);
+        const bool vsmAvailable = VirtualShadowsActive(vsm);
+        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : nullptr;
         const bool forwardPlusEnabled = gSettings.forward_plus;
         const uint32_t frame = RHII.GetFrameIndex();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
         Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
         m_ssaoRT = aoRT;
-        if (shadowsAvailable != m_boundShadowsAvailable ||
-            forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
+        const bool shadowBindingsChanged = shadowsAvailable != m_boundShadowsAvailable ||
+                                           vsmAvailable != m_boundVsmAvailable ||
+                                           vsmAtlas != m_boundVsmAtlas;
+        if (shadowBindingsChanged || forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
             UpdateDescriptorSets();
         }
@@ -744,7 +837,7 @@ namespace pe
         m_ubo.IBL = pp.IBL;
         // Volume blend: scale IBL by the per-effect factor (0 -> no IBL contribution) so it fades.
         m_ubo.IBL_intensity = pp.IBL_intensity * std::clamp(ActivePostProcessBlend().IBL, 0.0f, 1.0f);
-        m_ubo.shadows = shadowsAvailable ? 1u : 0u;
+        m_ubo.shadows = (shadowsAvailable || vsmAvailable) ? 1u : 0u;
         m_ubo.use_Disney_PBR = gSettings.use_Disney_PBR;
         m_ubo.orthographicCamera = camera->IsOrthographic() ? 1u : 0u;
         m_ubo.skyboxTanHalfFovY = tan(camera->Fovy() * 0.5f);
@@ -790,6 +883,12 @@ namespace pe
         {
             for (auto *tex : shadows.GetTextures())
                 builder.Read(tex);
+        }
+
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        {
+            builder.Read(vsm->GetPhysicalAtlas());
+            builder.ReadBuffer(vsm->GetPageTableBuffer());
         }
     }
 
@@ -860,6 +959,7 @@ namespace pe
                                             m_shadowFallbackTexture,
                                             m_shadowFallbackSampler,
                                             m_shadowFallbackViews);
+        DestroyVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable);
         DestroyForwardPlusFallbackResources(m_forwardPlusFallbackTileData, m_forwardPlusFallbackLightIndices);
     }
 
@@ -887,6 +987,7 @@ namespace pe
                                            m_shadowFallbackSampler,
                                            m_shadowFallbackViews,
                                            "LightTransparent");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "LightTransparent");
         EnsureForwardPlusFallbackResources(m_forwardPlusFallbackTileData,
                                            m_forwardPlusFallbackLightIndices,
                                            "LightTransparent");
@@ -940,12 +1041,15 @@ namespace pe
             return;
 
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+        const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool useShadowResources = ShadowsActive(shadows);
+        const bool useVsmResources = VirtualShadowsActive(vsm);
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
                                            m_shadowFallbackSampler,
                                            m_shadowFallbackViews,
                                            "LightTransparent");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "LightTransparent");
         EnsureForwardPlusFallbackResources(m_forwardPlusFallbackTileData,
                                            m_forwardPlusFallbackLightIndices,
                                            "LightTransparent");
@@ -992,6 +1096,13 @@ namespace pe
                 DSetShadows->SetBuffer(0, shadowUniform);
                 BindShadowViews(DSetShadows, shadowViews);
                 DSetShadows->SetSampler(2, shadowSampler);
+                BindVsmDescriptors(DSetShadows,
+                                   i,
+                                   vsm,
+                                   useVsmResources,
+                                   m_vsmFallbackUniforms,
+                                   m_vsmFallbackPageTable,
+                                   m_shadowFallbackTexture);
                 DSetShadows->Update();
             }
 
@@ -1001,6 +1112,8 @@ namespace pe
         }
 
         m_boundShadowsAvailable = useShadowResources;
+        m_boundVsmAvailable = useVsmResources;
+        m_boundVsmAtlas = useVsmResources ? vsm->GetPhysicalAtlas() : nullptr;
         m_boundForwardPlusEnabled = forwardPlusEnabled && boundForwardPlusResources;
     }
 
@@ -1010,15 +1123,20 @@ namespace pe
         const auto &pp = ActivePostProcessProfile();
         SceneRendererHost &renderer = RequireActiveSceneRendererHost();
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+        const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool shadowsAvailable = ShadowsActive(shadows);
+        const bool vsmAvailable = VirtualShadowsActive(vsm);
+        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : nullptr;
         const bool forwardPlusEnabled = gSettings.forward_plus;
         const uint32_t frame = RHII.GetFrameIndex();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
         Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
         m_ssaoRT = aoRT;
-        if (shadowsAvailable != m_boundShadowsAvailable ||
-            forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
+        const bool shadowBindingsChanged = shadowsAvailable != m_boundShadowsAvailable ||
+                                           vsmAvailable != m_boundVsmAvailable ||
+                                           vsmAtlas != m_boundVsmAtlas;
+        if (shadowBindingsChanged || forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
             UpdateDescriptorSets();
         }
@@ -1048,7 +1166,7 @@ namespace pe
         m_ubo.IBL = pp.IBL;
         // Volume blend: scale IBL by the per-effect factor (0 -> no IBL contribution) so it fades.
         m_ubo.IBL_intensity = pp.IBL_intensity * std::clamp(ActivePostProcessBlend().IBL, 0.0f, 1.0f);
-        m_ubo.shadows = shadowsAvailable ? 1u : 0u;
+        m_ubo.shadows = (shadowsAvailable || vsmAvailable) ? 1u : 0u;
         m_ubo.use_Disney_PBR = gSettings.use_Disney_PBR;
         m_ubo.orthographicCamera = camera->IsOrthographic() ? 1u : 0u;
         m_ubo.skyboxTanHalfFovY = tan(camera->Fovy() * 0.5f);
@@ -1087,6 +1205,12 @@ namespace pe
             for (auto *tex : shadows.GetTextures())
                 builder.Read(tex);
         }
+
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        {
+            builder.Read(vsm->GetPhysicalAtlas());
+            builder.ReadBuffer(vsm->GetPageTableBuffer());
+        }
     }
 
     void LightTransparentPass::ExecutePass(CommandBuffer *cmd)
@@ -1120,7 +1244,7 @@ namespace pe
         cmd->SetConstantAt(17, fixedShadows ? 0.0f : gSettings.shadow_distance * shadowFade);
         cmd->SetConstantAt(18, gSettings.shadow_normal_bias);
         cmd->SetConstantAt(19, gSettings.shadow_filter_radius);
-        cmd->SetConstantAt(20, static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 2)));
+        cmd->SetConstantAt(20, static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 3)));
 
         cmd->BeginPass(1, m_attachments.data(), "LightTransparentPass");
         cmd->BindPipeline(*m_passInfo);
@@ -1146,6 +1270,7 @@ namespace pe
                                             m_shadowFallbackTexture,
                                             m_shadowFallbackSampler,
                                             m_shadowFallbackViews);
+        DestroyVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable);
         DestroyForwardPlusFallbackResources(m_forwardPlusFallbackTileData, m_forwardPlusFallbackLightIndices);
     }
 
@@ -1285,6 +1410,14 @@ namespace pe
             if (set->HasBinding(2))
                 set->SetSampler(2, useShadows ? shadows.GetSampler() : m_shadowFallbackSampler);
 
+            BindVsmDescriptors(set,
+                               frame,
+                               nullptr,
+                               false,
+                               m_vsmFallbackUniforms,
+                               m_vsmFallbackPageTable,
+                               m_shadowFallbackTexture);
+
             set->Update();
         }
 
@@ -1328,6 +1461,7 @@ namespace pe
                                            m_shadowFallbackSampler,
                                            m_shadowFallbackViews,
                                            "MaterialShade");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "MaterialShade");
 
         auto *opaque = GetGlobalComponent<LightOpaquePass>();
         Scene *scene = GetActiveScene();
@@ -1482,6 +1616,7 @@ namespace pe
                                             m_shadowFallbackTexture,
                                             m_shadowFallbackSampler,
                                             m_shadowFallbackViews);
+        DestroyVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable);
 
         m_moduleGeneration++;
         m_modulePassInfos.clear();

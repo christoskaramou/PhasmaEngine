@@ -35,6 +35,10 @@ namespace pe
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
             if (m_passInfoDS)
                 passInfos.push_back(m_passInfoDS.get());
+            if (m_swRasterPassInfo)
+                passInfos.push_back(m_swRasterPassInfo.get());
+            if (m_swResolvePassInfo)
+                passInfos.push_back(m_swResolvePassInfo.get());
             m_masks.AppendPassInfos(passInfos);
             return passInfos;
         }
@@ -53,10 +57,13 @@ namespace pe
     private:
         OpenPBRMask m_masks;
         std::shared_ptr<PassInfo> m_passInfoDS;
+        std::shared_ptr<PassInfo> m_swRasterPassInfo;
+        std::shared_ptr<PassInfo> m_swResolvePassInfo;
 
         Image *m_depthStencil = nullptr;
         Image *m_visibility = nullptr;
         Scene *m_scene = nullptr;
         uint64_t m_lastGeometryVersion = 0;
+        bool m_openpbrActive = false;
     };
 } // namespace pe

@@ -7,6 +7,7 @@
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
 #include "Camera/Camera.h"
+#include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
@@ -77,6 +78,68 @@ namespace pe
                 Shader::Destroy(m_sortPassInfo->pCompShader);
             m_sortPassInfo->pCompShader = oldSortComp;
             throw;
+        }
+
+        auto updateComputePass = [](std::unique_ptr<PassInfo> &info,
+                                    const char *name,
+                                    const std::string &shaderPath,
+                                    const std::vector<Define> &defines)
+        {
+            if (!info)
+                info = std::make_unique<PassInfo>();
+            Shader *oldShader = info->pCompShader;
+            info->name = name;
+            try
+            {
+                info->pCompShader = Shader::Create({.sourcePath = shaderPath,
+                                                    .entryPoint = "mainCS",
+                                                    .stage = PE_SHADER_STAGE_COMPUTE,
+                                                    .defines = defines});
+                info->Update();
+            }
+            catch (...)
+            {
+                if (info->pCompShader != oldShader)
+                    Shader::Destroy(info->pCompShader);
+                info->pCompShader = oldShader;
+                throw;
+            }
+        };
+
+        if (!SceneUsesWebProfile())
+        {
+            updateComputePass(m_clusterTraversePassInfo,
+                              "ClusterBvhTraverse_pipeline",
+                              Path::RuntimeAssets + "Shaders/Compute/ClusterBvhTraverseCS.hlsl",
+                              {});
+            updateComputePass(m_clusterEmitPassInfo,
+                              "ClusterEmit_pipeline",
+                              Path::RuntimeAssets + "Shaders/Compute/ClusterEmitCS.hlsl",
+                              {});
+            updateComputePass(m_instanceBvhPassInfo,
+                              "CullingInstanceBvh_pipeline",
+                              Path::RuntimeAssets + "Shaders/Compute/InstanceBvhCullCS.hlsl",
+                              {});
+        }
+        else
+        {
+            if (m_clusterTraversePassInfo)
+            {
+                Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
+                m_clusterTraversePassInfo.reset();
+            }
+
+            if (m_clusterEmitPassInfo)
+            {
+                Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
+                m_clusterEmitPassInfo.reset();
+            }
+
+            if (m_instanceBvhPassInfo)
+            {
+                Shader::Destroy(m_instanceBvhPassInfo->pCompShader);
+                m_instanceBvhPassInfo.reset();
+            }
         }
     }
 
@@ -151,9 +214,14 @@ namespace pe
 
         const uint32_t frame = RHII.GetFrameIndex();
         const bool voxelOcc = VoxelOcclusionActive();
-        m_scene->DispatchCulling(cmd, m_passInfo.get(), m_sortPassInfo.get(),
+        m_scene->DispatchCulling(cmd,
+                                 m_passInfo.get(),
+                                 m_sortPassInfo.get(),
                                  voxelOcc ? m_voxelHiZ : nullptr,
-                                 voxelOcc ? m_occlusionUniforms[frame] : nullptr);
+                                 voxelOcc ? m_occlusionUniforms[frame] : nullptr,
+                                 {m_clusterTraversePassInfo.get(),
+                                  m_clusterEmitPassInfo.get(),
+                                  m_instanceBvhPassInfo.get()});
 
         cmd->EndDebugRegion();
     }
@@ -168,8 +236,27 @@ namespace pe
     void CullingPass::Destroy()
     {
         Shader::Destroy(m_passInfo->pCompShader);
-        Shader::Destroy(m_sortPassInfo->pCompShader);
-        m_sortPassInfo.reset();
+        if (m_sortPassInfo)
+        {
+            Shader::Destroy(m_sortPassInfo->pCompShader);
+            m_sortPassInfo.reset();
+        }
+        if (m_clusterTraversePassInfo)
+        {
+            Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
+            m_clusterTraversePassInfo.reset();
+        }
+        if (m_clusterEmitPassInfo)
+        {
+            Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
+            m_clusterEmitPassInfo.reset();
+        }
+
+        if (m_instanceBvhPassInfo)
+        {
+            Shader::Destroy(m_instanceBvhPassInfo->pCompShader);
+            m_instanceBvhPassInfo.reset();
+        }
         for (Buffer *b : m_occlusionUniforms)
             Buffer::Destroy(b);
         m_occlusionUniforms.clear();

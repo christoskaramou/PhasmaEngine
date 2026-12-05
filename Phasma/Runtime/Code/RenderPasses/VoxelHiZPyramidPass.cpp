@@ -150,9 +150,15 @@ namespace pe
 
     void VoxelHiZPyramidPass::ExecutePass(CommandBuffer *cmd)
     {
-        // Only voxels need this pyramid; skip the build (and its bandwidth) when none are live.
-        if (!m_pyramid || !m_depth || !m_copySet || !m_scene || !m_scene->HasArenaVoxels())
+        // Voxels and two-phase per-cluster Hi-Z occlusion both consume this full-frame depth pyramid;
+        // skip the build (and its bandwidth) when neither is active.
+        const bool needClusterPrevHiZ = Settings::Get<SceneSettings>().cluster_geometry &&
+                                        m_scene && m_scene->GetClusterBvhBuffer() != nullptr;
+        if (!m_pyramid || !m_depth || !m_copySet || !m_scene ||
+            (!m_scene->HasArenaVoxels() && !needClusterPrevHiZ))
+        {
             return;
+        }
 
         const uint32_t mips = m_pyramid->GetMipLevels();
         const uint32_t baseW = m_pyramid->GetWidth();

@@ -615,6 +615,7 @@ namespace pe
         caps.indirectCount = false;
         caps.meshShaders = false;
         caps.pushDescriptor = false;
+        caps.atomicInt64 = false;
         caps.maxPushConstantsBytes = std::min(caps.maxPushConstantsBytes, 128u);
         features.fragmentBarycentric = false; // the legacy material path, as on WebGPU
         features.computeDerivativeQuads = false;
@@ -1999,6 +2000,7 @@ namespace pe
         m_caps.meshShaders = false;
         m_caps.pushDescriptor = false;
         m_caps.indirectCount = false;
+        m_caps.atomicInt64 = false;
         vk->m_presentWait = false;
         vk->m_presentWait2 = false;
 #if defined(PE_ANDROID)
@@ -2187,6 +2189,9 @@ namespace pe
         m_caps.sync2 = vulkan13Available && static_cast<bool>(deviceFeatures13.synchronization2);
         m_caps.dynamicRendering = vulkan13Available && static_cast<bool>(deviceFeatures13.dynamicRendering);
         m_caps.indirectCount = vulkan12Available && static_cast<bool>(deviceFeatures12.drawIndirectCount);
+        m_caps.atomicInt64 = vulkan12Available &&
+                             static_cast<bool>(deviceFeatures2.features.shaderInt64) &&
+                             static_cast<bool>(deviceFeatures12.shaderBufferInt64Atomics);
         m_caps.descriptorUpdateAfterBind =
             vulkan13Available &&
             static_cast<bool>(deviceFeatures12.descriptorBindingSampledImageUpdateAfterBind) &&
@@ -2263,6 +2268,7 @@ namespace pe
         deviceFeatures13.synchronization2 = m_caps.sync2 ? VK_TRUE : VK_FALSE;
         deviceFeatures13.dynamicRendering = m_caps.dynamicRendering ? VK_TRUE : VK_FALSE;
         deviceFeatures12.drawIndirectCount = m_caps.indirectCount ? VK_TRUE : VK_FALSE;
+        deviceFeatures12.shaderBufferInt64Atomics = m_caps.atomicInt64 ? VK_TRUE : VK_FALSE;
         deviceFeatures14.pushDescriptor = vulkan14Available && m_caps.pushDescriptor ? VK_TRUE : VK_FALSE;
 
         deviceFeatures12.pNext = &deviceFeatures11;
@@ -2330,7 +2336,7 @@ namespace pe
         }
         deviceFeatures2.pNext = deviceFeatureChain;
 
-        PE_INFO("[Vulkan] Effective caps: bufferDeviceAddress=%u, sync2=%u, copyCommands2=%u, dynamicRendering=%u, extendedDynamicState=%u, descriptorUpdateAfterBind=%u, indirectCount=%u, maintenance5=%u",
+        PE_INFO("[Vulkan] Effective caps: bufferDeviceAddress=%u, sync2=%u, copyCommands2=%u, dynamicRendering=%u, extendedDynamicState=%u, descriptorUpdateAfterBind=%u, indirectCount=%u, maintenance5=%u, atomicInt64=%u",
                 m_caps.bufferDeviceAddress ? 1u : 0u,
                 m_caps.sync2 ? 1u : 0u,
                 m_caps.copyCommands2 ? 1u : 0u,
@@ -2338,7 +2344,8 @@ namespace pe
                 m_caps.extendedDynamicState ? 1u : 0u,
                 m_caps.descriptorUpdateAfterBind ? 1u : 0u,
                 m_caps.indirectCount ? 1u : 0u,
-                m_caps.maintenance5 ? 1u : 0u);
+                m_caps.maintenance5 ? 1u : 0u,
+                m_caps.atomicInt64 ? 1u : 0u);
 
         vk::DeviceCreateInfo deviceCreateInfo{};
         deviceCreateInfo.queueCreateInfoCount = 1;

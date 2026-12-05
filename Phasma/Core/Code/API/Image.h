@@ -3,6 +3,7 @@
 #include "API/ImageView.h"
 #include "API/RHITypes.h"
 #include "API/Sampler.h"
+#include <atomic>
 
 namespace pe
 {
@@ -108,6 +109,11 @@ namespace pe
         ImageView *GetUAV(uint32_t mip) { return m_uavs[mip]; }
         void SetRTV(ImageView *view) { m_rtv = view; }
         bool HasGeneratedMips() { return m_mipmapsGenerated; }
+        bool HasZeroAlpha() const { return m_hasZeroAlpha.load(std::memory_order_acquire); }
+        void SetHasZeroAlpha(bool hasZeroAlpha);
+        void MarkZeroAlphaUnknown();
+        static void InvalidateZeroAlphaForBarrier(const ImageBarrierInfo &info);
+        static uint64_t GetZeroAlphaVersion();
         vec4 GetClearColor() { return m_clearColor; }
         void SetClearColor(const vec4 &color) { m_clearColor = color; }
 
@@ -190,6 +196,7 @@ namespace pe
         std::vector<ImageView *> m_uavs{};
         std::vector<std::vector<ImageTrackInfo>> m_trackInfos{};
         bool m_mipmapsGenerated = false;
+        std::atomic<bool> m_hasZeroAlpha{true};
         vec4 m_clearColor = vec4(0.0f, 0.0f, 0.0f, 1.0f);
         PeImageAspectFlags m_aspectMaskOverride{PE_IMAGE_ASPECT_NONE};
         std::string m_name;
