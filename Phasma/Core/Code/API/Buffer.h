@@ -1,9 +1,11 @@
 #pragma once
 
 #include "API/RHITypes.h"
+#include "Base/PhasmaExport.h"
 
 namespace pe
 {
+    PE_API uint64_t NextDescriptorResourceId();
     struct BufferRange
     {
         void *data;    // source data
@@ -53,6 +55,7 @@ namespace pe
         PeMemoryUsage MemoryUsage() const { return m_memoryUsage; }
         const std::string &GetName() const { return m_name; }
         uint64_t GetDeviceAddress() const;
+        uint64_t GetUniqueId() const { return m_uniqueId; }
         BufferTrackInfo &GetTrackInfo() { return m_trackInfo; }
 
     private:
@@ -80,6 +83,7 @@ namespace pe
         PeBufferUsageFlags m_usage;
         PeMemoryUsage m_memoryUsage;
         std::string m_name;
+        const uint64_t m_uniqueId = NextDescriptorResourceId();
         BufferTrackInfo m_trackInfo{};
     };
 } // namespace pe

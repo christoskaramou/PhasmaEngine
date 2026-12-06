@@ -1,5 +1,9 @@
 #include "API/Descriptor_Internal.h"
+#include "API/Buffer.h"
+#include "API/Image.h"
+#include "API/ImageView.h"
 #include "API/RHI.h"
+#include "API/Sampler.h"
 #if defined(PE_VULKAN)
 #include "API/Vulkan/VulkanDescriptorImpl.h"
 #endif
@@ -12,6 +16,12 @@
 
 namespace pe
 {
+    uint64_t NextDescriptorResourceId()
+    {
+        static std::atomic<uint64_t> s_nextId{1};
+        return s_nextId.fetch_add(1, std::memory_order_relaxed);
+    }
+
     DescriptorPool::Impl *CreateDescriptorPoolImpl(DescriptorPool *owner, const DescriptorPoolDesc &desc)
     {
         switch (RHII.GetApi())
@@ -106,35 +116,422 @@ namespace pe
                    !info.accelerationStructures.empty();
         }
 
+        bool IsImageBindingType(PeBindingType type)
+        {
+            return type == PE_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                   type == PE_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                   type == PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                   type == PE_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        }
+
+        bool IsBufferBindingType(PeBindingType type)
+        {
+            return type == PE_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                   type == PE_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                   type == PE_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                   type == PE_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                   type == PE_DESCRIPTOR_TYPE_STRUCTURED_BUFFER ||
+                   type == PE_DESCRIPTOR_TYPE_BYTE_ADDRESS_BUFFER;
+        }
+
+        bool IsSamplerBindingType(PeBindingType type)
+        {
+            return type == PE_DESCRIPTOR_TYPE_SAMPLER ||
+                   type == PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        }
+
+        bool IsAccelerationStructureBindingType(PeBindingType type)
+        {
+            return type == PE_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE;
+        }
+
+        int32_t ResolveBindingIndex(uint32_t binding,
+                                    const std::vector<DescriptorBindingInfo> &bindingInfos,
+                                    bool (*isExpectedType)(PeBindingType),
+                                    const char *expectedKind)
+        {
+            const int32_t bindingIndex = GetBindingIndex(binding, bindingInfos);
+            if (bindingIndex == -1)
+                return -1;
+
+            if (!isExpectedType(bindingInfos[bindingIndex].type))
+            {
+                PE_WARN("[Descriptor] Type mismatch: Binding %u is not %s type!", binding, expectedKind);
+                return -1;
+            }
+
+            return bindingIndex;
+        }
+
+        void ResetUpdateInfo(DescriptorUpdateInfo &info, uint32_t binding, bool keepViews, bool keepSamplers)
+        {
+            info.binding = binding;
+            info.buffers.clear();
+            info.offsets.clear();
+            info.ranges.clear();
+            info.accelerationStructures.clear();
+
+            if (!keepViews)
+                info.views.clear();
+
+            if (!keepSamplers)
+                info.samplers.clear();
+        }
+
+        void ClearUpdateInfo(DescriptorUpdateInfo &info)
+        {
+            ResetUpdateInfo(info, static_cast<uint32_t>(-1), false, false);
+        }
+
+        uint64_t ResourceId(const Buffer *buffer)
+        {
+            return buffer ? buffer->GetUniqueId() : 0;
+        }
+
+        uint64_t ResourceId(const ImageView *view)
+        {
+            return view ? view->GetUniqueId() : 0;
+        }
+
+        uint64_t ResourceId(const Sampler *sampler)
+        {
+            return sampler ? sampler->GetUniqueId() : 0;
+        }
+
+        template <class T>
+        bool MatchesResourceIds(const std::vector<uint64_t> &boundIds, const std::vector<T *> &updatePtrs)
+        {
+            if (updatePtrs.empty())
+                return true;
+
+            if (boundIds.size() != updatePtrs.size())
+                return false;
+
+            for (size_t i = 0; i < updatePtrs.size(); ++i)
+            {
+                if (boundIds[i] != ResourceId(updatePtrs[i]))
+                    return false;
+            }
+
+            return true;
+        }
+
+        void ResolveCombinedSamplers(DescriptorUpdateInfo &update)
+        {
+            if (update.views.empty())
+                return;
+
+            if (update.samplers.size() > update.views.size())
+                update.samplers.resize(update.views.size());
+            else if (update.samplers.size() < update.views.size())
+                update.samplers.resize(update.views.size(), nullptr);
+
+            for (size_t i = 0; i < update.views.size(); ++i)
+            {
+                if (update.samplers[i])
+                    continue;
+
+                ImageView *view = update.views[i];
+                if (view && view->GetParent())
+                    update.samplers[i] = view->GetParent()->GetSampler();
+            }
+        }
+
+        void TrimTrailingNullSamplers(std::vector<Sampler *> &samplers)
+        {
+            while (!samplers.empty() && !samplers.back())
+                samplers.pop_back();
+        }
+
+        void StoreTrailingPendingSamplers(std::vector<Sampler *> &pendingSamplers,
+                                          const std::vector<Sampler *> &samplers,
+                                          size_t startIndex)
+        {
+            if (samplers.size() <= startIndex)
+                return;
+
+            if (pendingSamplers.size() < samplers.size())
+                pendingSamplers.resize(samplers.size(), nullptr);
+
+            std::copy(samplers.begin() + startIndex, samplers.end(), pendingSamplers.begin() + startIndex);
+        }
+
+        bool PrepareCombinedImageSamplerUpdate(DescriptorUpdateInfo &update,
+                                               const DescriptorUpdateInfo &bound,
+                                               std::vector<Sampler *> &pendingSamplers)
+        {
+            if (update.views.empty() && !update.samplers.empty())
+            {
+                // Vulkan descriptor sets and DX12 skip sampler-only writes on combined bindings; pair only the
+                // supplied sampler prefix with its corresponding views so untouched tail views are not replayed.
+                const size_t count = std::min(update.samplers.size(), bound.views.size());
+
+                // Clear slots paired with bound views now, and preserve pending samplers past the supplied prefix.
+                const size_t clearCount = std::min(count, pendingSamplers.size());
+                for (size_t i = 0; i < clearCount; ++i)
+                    pendingSamplers[i] = nullptr;
+
+                StoreTrailingPendingSamplers(pendingSamplers, update.samplers, count);
+                TrimTrailingNullSamplers(pendingSamplers);
+
+                if (count == 0)
+                    return false;
+
+                update.views.assign(bound.views.begin(), bound.views.begin() + count);
+                update.samplers.resize(count);
+            }
+            else if (!update.views.empty())
+            {
+                if (update.samplers.size() > update.views.size() && bound.views.size() > update.views.size())
+                {
+                    const size_t pairedCount = std::min(update.samplers.size(), bound.views.size());
+                    update.views.insert(update.views.end(),
+                                        bound.views.begin() + update.views.size(),
+                                        bound.views.begin() + pairedCount);
+                }
+
+                const size_t writeCount = update.views.size();
+                if (update.samplers.size() > writeCount)
+                {
+                    StoreTrailingPendingSamplers(pendingSamplers, update.samplers, writeCount);
+                    update.samplers.resize(writeCount);
+                }
+                else if (update.samplers.size() < writeCount)
+                {
+                    update.samplers.resize(writeCount, nullptr);
+                }
+
+                const size_t pendingCount = std::min(writeCount, pendingSamplers.size());
+                for (size_t i = 0; i < pendingCount; ++i)
+                {
+                    if (!update.samplers[i])
+                        update.samplers[i] = pendingSamplers[i];
+
+                    pendingSamplers[i] = nullptr;
+                }
+
+                TrimTrailingNullSamplers(pendingSamplers);
+            }
+
+            ResolveCombinedSamplers(update);
+            return true;
+        }
+
+        bool MatchesBufferSignature(const std::vector<uint64_t> &boundIds,
+                                    const std::vector<uint64_t> &boundOffsets,
+                                    const std::vector<uint64_t> &boundRanges,
+                                    const DescriptorUpdateInfo &update)
+        {
+            if (update.buffers.empty())
+                return true;
+
+            const size_t count = update.buffers.size();
+            if (boundIds.size() != count || boundOffsets.size() != count || boundRanges.size() != count)
+                return false;
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                const uint64_t offset = i < update.offsets.size() ? update.offsets[i] : 0;
+                const uint64_t range = i < update.ranges.size() ? update.ranges[i] : 0;
+                if (boundIds[i] != ResourceId(update.buffers[i]) ||
+                    boundOffsets[i] != offset ||
+                    boundRanges[i] != range)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool MatchesBindingSignature(bool valid,
+                                     const std::vector<uint64_t> &bufferIds,
+                                     const std::vector<uint64_t> &offsets,
+                                     const std::vector<uint64_t> &ranges,
+                                     const std::vector<uint64_t> &viewIds,
+                                     const std::vector<uint64_t> &samplerIds,
+                                     const DescriptorUpdateInfo &update)
+        {
+            if (!valid)
+                return false;
+
+            if (!MatchesBufferSignature(bufferIds, offsets, ranges, update))
+                return false;
+
+            if (!MatchesResourceIds(viewIds, update.views))
+                return false;
+
+            return MatchesResourceIds(samplerIds, update.samplers);
+        }
+
+        void UpdateBindingSignature(bool &valid,
+                                    std::vector<uint64_t> &bufferIds,
+                                    std::vector<uint64_t> &offsets,
+                                    std::vector<uint64_t> &ranges,
+                                    std::vector<uint64_t> &viewIds,
+                                    std::vector<uint64_t> &samplerIds,
+                                    const DescriptorUpdateInfo &update)
+        {
+            if (!update.accelerationStructures.empty())
+            {
+                valid = false;
+                bufferIds.clear();
+                offsets.clear();
+                ranges.clear();
+                viewIds.clear();
+                samplerIds.clear();
+                return;
+            }
+
+            valid = true;
+
+            if (!update.views.empty())
+            {
+                const size_t count = update.views.size();
+                viewIds.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    viewIds[i] = ResourceId(update.views[i]);
+            }
+
+            if (!update.samplers.empty())
+            {
+                const size_t count = update.samplers.size();
+                samplerIds.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                    samplerIds[i] = ResourceId(update.samplers[i]);
+            }
+
+            if (!update.buffers.empty())
+            {
+                const size_t count = update.buffers.size();
+                bufferIds.resize(count);
+                offsets.resize(count);
+                ranges.resize(count);
+                for (size_t i = 0; i < count; ++i)
+                {
+                    bufferIds[i] = ResourceId(update.buffers[i]);
+                    offsets[i] = i < update.offsets.size() ? update.offsets[i] : 0;
+                    ranges[i] = i < update.ranges.size() ? update.ranges[i] : 0;
+                }
+            }
+        }
+
         template <class T>
         void MergeDescriptorValues(std::vector<T> &bound, const std::vector<T> &update, size_t count)
         {
             if (bound.size() < count)
                 bound.resize(count);
 
-            // Offsets and ranges may be shorter than the buffers they describe (Lua passes them as given).
             const size_t copied = std::min(update.size(), count);
             std::copy_n(update.begin(), copied, bound.begin());
             std::fill(bound.begin() + copied, bound.begin() + count, T{});
         }
 
-        template <class T>
-        std::vector<T> LimitDescriptorValues(const std::vector<T> &values,
-                                             uint32_t maxCount,
-                                             const char *kind,
-                                             const std::string &descriptorName,
-                                             uint32_t binding)
+        void NormalizeBufferValues(std::vector<uint64_t> &dst,
+                                   const std::vector<uint64_t> &src,
+                                   size_t targetCount)
         {
-            if (values.size() <= maxCount)
-                return values;
+            dst.reserve(targetCount);
+
+            const size_t copied = std::min(src.size(), targetCount);
+            dst.assign(src.begin(), src.begin() + copied);
+            dst.resize(targetCount, 0);
+        }
+
+        size_t LimitEntryCount(size_t valueCount,
+                               uint32_t maxCount,
+                               const char *kind,
+                               const std::string &descriptorName,
+                               uint32_t binding)
+        {
+            if (valueCount <= maxCount)
+                return valueCount;
 
             PE_WARN("[Descriptor] Truncating %s for '%s' binding %u from %zu to %u entries",
                     kind,
                     descriptorName.c_str(),
                     binding,
-                    values.size(),
+                    valueCount,
                     maxCount);
-            return std::vector<T>(values.begin(), values.begin() + maxCount);
+
+            return maxCount;
+        }
+
+        template <class T>
+        void AssignLimitedValues(std::vector<T> &dst,
+                                 std::span<const T> values,
+                                 uint32_t maxCount,
+                                 const char *kind,
+                                 const std::string &descriptorName,
+                                 uint32_t binding)
+        {
+            const size_t count = LimitEntryCount(values.size(), maxCount, kind, descriptorName, binding);
+            dst.assign(values.begin(), values.begin() + count);
+        }
+
+        struct CombinedUpdateBackup
+        {
+            size_t index = 0;
+            std::vector<ImageView *> views{};
+            std::vector<Sampler *> samplers{};
+            std::vector<Sampler *> pendingSamplers{};
+        };
+
+        void RestoreCombinedBackups(std::vector<CombinedUpdateBackup> &backups,
+                                    std::vector<DescriptorUpdateInfo> &updateInfos,
+                                    std::vector<std::vector<Sampler *>> &pendingSamplers)
+        {
+            for (CombinedUpdateBackup &backup : backups)
+            {
+                updateInfos[backup.index].views = std::move(backup.views);
+                updateInfos[backup.index].samplers = std::move(backup.samplers);
+                pendingSamplers[backup.index] = std::move(backup.pendingSamplers);
+            }
+        }
+
+        void ApplyImageViewsUpdate(DescriptorUpdateInfo &info,
+                                   const DescriptorBindingInfo &bindingInfo,
+                                   uint32_t capacity,
+                                   const std::string &descriptorName,
+                                   uint32_t binding,
+                                   std::span<ImageView *const> views,
+                                   std::span<Sampler *const> samplers)
+        {
+            const bool isCombined = bindingInfo.type == PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            const bool preserveSamplers =
+                isCombined && !views.empty() && info.views.empty() && !info.samplers.empty();
+
+            ResetUpdateInfo(info, binding, false, preserveSamplers);
+            AssignLimitedValues(info.views, views, capacity, "image views", descriptorName, binding);
+
+            if (!preserveSamplers)
+            {
+                AssignLimitedValues(info.samplers, samplers, capacity, "samplers", descriptorName, binding);
+                return;
+            }
+
+            const size_t count = LimitEntryCount(samplers.size(), capacity, "samplers", descriptorName, binding);
+            if (info.samplers.size() < count)
+                info.samplers.resize(count, nullptr);
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (samplers[i])
+                    info.samplers[i] = samplers[i];
+            }
+        }
+
+        void ApplySamplersUpdate(DescriptorUpdateInfo &info,
+                                 const DescriptorBindingInfo &bindingInfo,
+                                 uint32_t capacity,
+                                 const std::string &descriptorName,
+                                 uint32_t binding,
+                                 std::span<Sampler *const> samplers)
+        {
+            const bool keepViews = bindingInfo.type == PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+            ResetUpdateInfo(info, binding, keepViews, false);
+            AssignLimitedValues(info.samplers, samplers, capacity, "samplers", descriptorName, binding);
         }
     } // namespace
 
@@ -492,6 +889,14 @@ namespace pe
         for (size_t i = 0; i < m_boundResources.size(); ++i)
             m_boundResources[i] = DescriptorUpdateInfo{.binding = m_bindingInfos[i].binding};
 
+        std::vector<BoundSignature> previousSignatures = m_boundSignatures;
+        for (BoundSignature &sig : m_boundSignatures)
+            sig = {};
+
+        std::vector<std::vector<Sampler *>> previousPendingSamplers = m_pendingSamplers;
+        for (std::vector<Sampler *> &pending : m_pendingSamplers)
+            pending.clear();
+
         m_variableCount = count;
         try
         {
@@ -508,6 +913,8 @@ namespace pe
             m_impl = previousImpl;
             m_variableCount = previousCount;
             m_boundResources = std::move(previousResources);
+            m_boundSignatures = std::move(previousSignatures);
+            m_pendingSamplers = std::move(previousPendingSamplers);
             return false;
         }
 
@@ -539,6 +946,8 @@ namespace pe
           m_bindingInfos{bindingInfos},
           m_updateInfos(bindingInfos.size()),
           m_boundResources(bindingInfos.size()),
+          m_boundSignatures(bindingInfos.size()),
+          m_pendingSamplers(bindingInfos.size()),
           m_stage{stage},
           m_name{name},
           m_dynamicOffsets{}
@@ -601,31 +1010,34 @@ namespace pe
                                    const std::vector<ImageView *> &views,
                                    const std::vector<Sampler *> &samplers)
     {
-        int32_t bindingIndex = GetBindingIndex(binding, m_bindingInfos);
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsImageBindingType, "an image");
         if (bindingIndex == -1)
             return;
 
-        const auto type = m_bindingInfos[bindingIndex].type;
-        if (type != PE_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-            type != PE_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-            type != PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
-            type != PE_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
-        {
-            PE_WARN("[Descriptor] Type mismatch: Binding %u is not an image type!", binding);
-            return;
-        }
-
-        DescriptorUpdateInfo info{};
-        info.binding = binding;
-        const uint32_t capacity = GetBindingCapacity(bindingIndex);
-        info.views = LimitDescriptorValues(views, capacity, "image views", m_name, binding);
-        info.samplers = LimitDescriptorValues(samplers, capacity, "samplers", m_name, binding);
-        m_updateInfos[bindingIndex] = info;
+        ApplyImageViewsUpdate(m_updateInfos[bindingIndex],
+                              m_bindingInfos[bindingIndex],
+                              GetBindingCapacity(bindingIndex),
+                              m_name,
+                              binding,
+                              views,
+                              samplers);
     }
 
     void Descriptor::SetImageView(uint32_t binding, ImageView *view, Sampler *sampler)
     {
-        SetImageViews(binding, {view}, {sampler});
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsImageBindingType, "an image");
+        if (bindingIndex == -1)
+            return;
+
+        ImageView *const views[] = {view};
+        Sampler *const samplers[] = {sampler};
+        ApplyImageViewsUpdate(m_updateInfos[bindingIndex],
+                              m_bindingInfos[bindingIndex],
+                              GetBindingCapacity(bindingIndex),
+                              m_name,
+                              binding,
+                              views,
+                              samplers);
     }
 
     void Descriptor::SetBuffers(uint32_t binding,
@@ -633,76 +1045,105 @@ namespace pe
                                 const std::vector<uint64_t> &offsets,
                                 const std::vector<uint64_t> &ranges)
     {
-        int32_t bindingIndex = GetBindingIndex(binding, m_bindingInfos);
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsBufferBindingType, "a buffer");
         if (bindingIndex == -1)
             return;
 
-        const auto type = m_bindingInfos[bindingIndex].type;
-        if (type != PE_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
-            type != PE_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
-            type != PE_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
-            type != PE_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
-            type != PE_DESCRIPTOR_TYPE_STRUCTURED_BUFFER &&
-            type != PE_DESCRIPTOR_TYPE_BYTE_ADDRESS_BUFFER)
+        const uint32_t capacity = GetBindingCapacity(bindingIndex);
+        if (buffers.size() > capacity)
         {
-            PE_WARN("[Descriptor] Type mismatch: Binding %u is not a buffer type!", binding);
+            PE_WARN("[Descriptor] Buffer count %zu exceeds capacity %u for '%s' binding %u",
+                    buffers.size(),
+                    capacity,
+                    m_name.c_str(),
+                    binding);
             return;
         }
 
-        DescriptorUpdateInfo info{};
+        DescriptorUpdateInfo &info = m_updateInfos[bindingIndex];
+        ClearUpdateInfo(info);
         info.binding = binding;
-        info.buffers = buffers;
-        info.offsets = offsets;
-        info.ranges = ranges;
-        m_updateInfos[bindingIndex] = info;
+        info.buffers.assign(buffers.begin(), buffers.end());
+        NormalizeBufferValues(info.offsets, offsets, info.buffers.size());
+        NormalizeBufferValues(info.ranges, ranges, info.buffers.size());
     }
 
     void Descriptor::SetBuffer(uint32_t binding, Buffer *buffer, uint64_t offset, uint64_t range)
     {
-        SetBuffers(binding, {buffer}, {offset}, {range});
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsBufferBindingType, "a buffer");
+        if (bindingIndex == -1)
+            return;
+
+        DescriptorUpdateInfo &info = m_updateInfos[bindingIndex];
+        ClearUpdateInfo(info);
+        info.binding = binding;
+        info.buffers.assign(1, buffer);
+        info.offsets.assign(1, offset);
+        info.ranges.assign(1, range);
     }
 
     void Descriptor::SetSamplers(uint32_t binding, const std::vector<Sampler *> &samplers)
     {
-        int32_t bindingIndex = GetBindingIndex(binding, m_bindingInfos);
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsSamplerBindingType, "a sampler");
         if (bindingIndex == -1)
             return;
 
-        const auto type = m_bindingInfos[bindingIndex].type;
-        if (type != PE_DESCRIPTOR_TYPE_SAMPLER && type != PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-        {
-            PE_WARN("[Descriptor] Type mismatch: Binding %u is not a sampler type!", binding);
-            return;
-        }
-
-        DescriptorUpdateInfo info{};
-        info.binding = binding;
-        info.samplers = samplers;
-        m_updateInfos[bindingIndex] = info;
+        ApplySamplersUpdate(m_updateInfos[bindingIndex],
+                            m_bindingInfos[bindingIndex],
+                            GetBindingCapacity(bindingIndex),
+                            m_name,
+                            binding,
+                            samplers);
     }
 
     void Descriptor::SetSampler(uint32_t binding, Sampler *sampler)
     {
-        SetSamplers(binding, {sampler});
+        const int32_t bindingIndex = ResolveBindingIndex(binding, m_bindingInfos, IsSamplerBindingType, "a sampler");
+        if (bindingIndex == -1)
+            return;
+
+        Sampler *const samplers[] = {sampler};
+        ApplySamplersUpdate(m_updateInfos[bindingIndex],
+                            m_bindingInfos[bindingIndex],
+                            GetBindingCapacity(bindingIndex),
+                            m_name,
+                            binding,
+                            samplers);
     }
 
     void Descriptor::SetAccelerationStructure(uint32_t binding, AccelerationStructure *tlas)
     {
-        int32_t bindingIndex = GetBindingIndex(binding, m_bindingInfos);
+        const int32_t bindingIndex =
+            ResolveBindingIndex(binding, m_bindingInfos, IsAccelerationStructureBindingType, "an acceleration structure");
         if (bindingIndex == -1)
             return;
 
-        const auto type = m_bindingInfos[bindingIndex].type;
-        if (type != PE_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE)
-        {
-            PE_WARN("[Descriptor] Type mismatch: Binding %u is not an acceleration structure type!", binding);
-            return;
-        }
-
-        DescriptorUpdateInfo info{};
+        DescriptorUpdateInfo &info = m_updateInfos[bindingIndex];
+        ClearUpdateInfo(info);
         info.binding = binding;
-        info.accelerationStructures = {tlas};
-        m_updateInfos[bindingIndex] = info;
+        info.accelerationStructures.assign(1, tlas);
+    }
+
+    bool Descriptor::MatchesBoundSignature(const BoundSignature &sig, const DescriptorUpdateInfo &update)
+    {
+        return MatchesBindingSignature(sig.valid,
+                                       sig.bufferIds,
+                                       sig.offsets,
+                                       sig.ranges,
+                                       sig.viewIds,
+                                       sig.samplerIds,
+                                       update);
+    }
+
+    void Descriptor::UpdateBoundSignature(BoundSignature &sig, const DescriptorUpdateInfo &update)
+    {
+        UpdateBindingSignature(sig.valid,
+                               sig.bufferIds,
+                               sig.offsets,
+                               sig.ranges,
+                               sig.viewIds,
+                               sig.samplerIds,
+                               update);
     }
 
     void Descriptor::Update()
@@ -710,21 +1151,139 @@ namespace pe
         PE_PROFILE_COUNTER("Descriptor Update Calls", 1);
         PE_PROFILE_COUNTER("Descriptor Update Bindings", m_updateInfos.size());
         PE_PROFILE_SCOPE("Descriptor Update");
+
+        bool anyChanged = false;
+        uint64_t samplerOnlyMask = 0;
+        std::vector<size_t> extraSamplerOnly{};
+        std::vector<CombinedUpdateBackup> combinedBackups{};
+
+        for (size_t i = 0; i < m_updateInfos.size(); ++i)
+        {
+            DescriptorUpdateInfo &update = m_updateInfos[i];
+            const DescriptorBindingInfo &bindingInfo = m_bindingInfos[i];
+            const bool isBindlessUpdate = bindingInfo.bindless && update.binding == bindingInfo.binding;
+
+            if (!HasDescriptorUpdate(update) && !isBindlessUpdate)
+            {
+                ClearUpdateInfo(update);
+                continue;
+            }
+
+            bool pushedBackup = false;
+            if (bindingInfo.type == PE_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+            {
+                const bool wasSamplerOnly = update.views.empty() && !update.samplers.empty();
+                const bool needsBackup =
+                    wasSamplerOnly || !m_pendingSamplers[i].empty() || update.samplers.size() > update.views.size();
+
+                if (needsBackup)
+                {
+                    combinedBackups.push_back({i, update.views, update.samplers, m_pendingSamplers[i]});
+                    pushedBackup = true;
+                }
+
+                if (!PrepareCombinedImageSamplerUpdate(update, m_boundResources[i], m_pendingSamplers[i]))
+                {
+                    if (pushedBackup)
+                        combinedBackups.pop_back();
+
+                    ClearUpdateInfo(update);
+                    continue;
+                }
+
+                if (wasSamplerOnly)
+                {
+                    if (i < 64)
+                        samplerOnlyMask |= (uint64_t{1} << i);
+                    else
+                        extraSamplerOnly.push_back(i);
+                }
+            }
+
+            if (isBindlessUpdate || !update.accelerationStructures.empty())
+            {
+                anyChanged = true;
+                continue;
+            }
+
+            const BoundSignature &sig = m_boundSignatures[i];
+            if (MatchesBindingSignature(sig.valid,
+                                        sig.bufferIds,
+                                        sig.offsets,
+                                        sig.ranges,
+                                        sig.viewIds,
+                                        sig.samplerIds,
+                                        update))
+            {
+                if (pushedBackup)
+                    combinedBackups.pop_back();
+
+                ClearUpdateInfo(update);
+                continue;
+            }
+
+            anyChanged = true;
+        }
+
+        if (!anyChanged)
+            return;
+
         {
             PE_PROFILE_SCOPE("Descriptor Backend Update");
-            m_impl->Update(m_bindingInfos, m_updateInfos);
+            try
+            {
+                m_impl->Update(m_bindingInfos, m_updateInfos);
+            }
+            catch (...)
+            {
+                RestoreCombinedBackups(combinedBackups, m_updateInfos, m_pendingSamplers);
+
+                for (size_t i = 0; i < m_updateInfos.size(); ++i)
+                {
+                    const DescriptorUpdateInfo &update = m_updateInfos[i];
+                    const DescriptorBindingInfo &bindingInfo = m_bindingInfos[i];
+                    const bool isBindlessUpdate =
+                        bindingInfo.bindless && update.binding == bindingInfo.binding;
+
+                    if (HasDescriptorUpdate(update) || isBindlessUpdate)
+                        m_boundSignatures[i] = {};
+                }
+
+                throw;
+            }
         }
 
         {
             PE_PROFILE_SCOPE("Descriptor Store Bound Resources");
-            for (uint32_t i = 0; i < m_updateInfos.size(); i++)
+            for (size_t i = 0; i < m_updateInfos.size(); i++)
             {
                 const auto &update = m_updateInfos[i];
                 auto &bound = m_boundResources[i];
-                // A bindless array is always written whole, even empty, so entries past the new list must not linger.
+                BoundSignature &sig = m_boundSignatures[i];
+
                 if (m_bindingInfos[i].bindless && update.binding == m_bindingInfos[i].binding)
                 {
-                    bound = update;
+                    const bool isSamplerOnly =
+                        i < 64 ? ((samplerOnlyMask & (uint64_t{1} << i)) != 0)
+                               : (std::find(extraSamplerOnly.begin(), extraSamplerOnly.end(), i) !=
+                                  extraSamplerOnly.end());
+
+                    if (isSamplerOnly)
+                    {
+                        bound.binding = update.binding;
+                        MergeDescriptorValues(bound.views, update.views, update.views.size());
+                        MergeDescriptorValues(bound.samplers, update.samplers, update.samplers.size());
+                        sig = {};
+                    }
+                    else
+                    {
+                        // A bindless array is always written whole, even empty, so entries past the new list must not linger.
+                        bound = update;
+                        sig = {};
+                        if (update.views.empty())
+                            m_pendingSamplers[i].clear();
+                    }
+
                     continue;
                 }
 
@@ -738,12 +1297,21 @@ namespace pe
                 MergeDescriptorValues(bound.buffers, update.buffers, update.buffers.size());
                 MergeDescriptorValues(bound.offsets, update.offsets, update.buffers.size());
                 MergeDescriptorValues(bound.ranges, update.ranges, update.buffers.size());
-                MergeDescriptorValues(bound.accelerationStructures, update.accelerationStructures,
+                MergeDescriptorValues(bound.accelerationStructures,
+                                      update.accelerationStructures,
                                       update.accelerationStructures.size());
+
+                UpdateBindingSignature(sig.valid,
+                                       sig.bufferIds,
+                                       sig.offsets,
+                                       sig.ranges,
+                                       sig.viewIds,
+                                       sig.samplerIds,
+                                       update);
             }
         }
 
-        m_updateInfos.clear();
-        m_updateInfos.resize(m_bindingInfos.size());
+        for (DescriptorUpdateInfo &update : m_updateInfos)
+            ClearUpdateInfo(update);
     }
 } // namespace pe

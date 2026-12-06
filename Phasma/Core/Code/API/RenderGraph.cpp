@@ -31,9 +31,12 @@ namespace pe
         Barrier(image, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_SAMPLED_READ);
     }
 
-    void RGBuilder::ReadCompute(Image *image)
+    void RGBuilder::ReadCompute(Image *image, bool crossFrameHistory)
     {
         Barrier(image, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_SAMPLED_READ);
+
+        if (image && crossFrameHistory)
+            m_crossFrameInputs.push_back(image);
     }
 
     void RGBuilder::WriteCompute(Image *image)
@@ -107,6 +110,7 @@ namespace pe
     void RGBuilder::Reset()
     {
         m_inputs.clear();
+        m_crossFrameInputs.clear();
         m_outputs.clear();
         m_bufferReads.clear();
         m_bufferWrites.clear();
@@ -141,6 +145,7 @@ namespace pe
 
         std::unordered_map<const void *, size_t> lastWriter;
         std::vector<std::tuple<size_t, Image *, const char *>> beforeWriter; // last-frame loads and reads, with their verb
+        std::vector<std::pair<size_t, Image *>> crossFrameHistoryReads;
         std::unordered_set<Image *> seen;
         auto problem = [&](const Pass &pass, const void *resource, std::string text)
         {
@@ -209,7 +214,30 @@ namespace pe
 
             for (auto *img : io.inputs)
             {
-                auto it = lastWriter.find(img);
+                const auto it = lastWriter.find(img);
+                const bool isCrossFrame = std::find(m_builderScratch.m_crossFrameInputs.begin(),
+                                                    m_builderScratch.m_crossFrameInputs.end(),
+                                                    img) != m_builderScratch.m_crossFrameInputs.end();
+                if (isCrossFrame)
+                {
+                    if (it != lastWriter.end())
+                    {
+                        problem(pass,
+                                img,
+                                pass.name + " reads cross-frame history image '" + img->GetName() +
+                                    "' after " + m_passes[it->second].name + " overwrites it");
+                    }
+                    else if (std::find(io.outputs.begin(), io.outputs.end(), img) != io.outputs.end())
+                    {
+                        beforeWriter.emplace_back(i, img, "reads");
+                    }
+                    else
+                    {
+                        crossFrameHistoryReads.emplace_back(i, img);
+                    }
+                    continue;
+                }
+
                 if (it == lastWriter.end())
                 {
                     // An image the pass also writes holds its own last-frame output (TAA, GI history), which is
@@ -294,6 +322,27 @@ namespace pe
                 problem(m_passes[index], image, m_passes[index].name + " " + verb + " image '" + image->GetName() + "' before " + m_passes[later].name + " writes it");
                 break;
             }
+
+        for (const auto &[index, image] : crossFrameHistoryReads)
+        {
+            bool writtenLater = false;
+            for (size_t later = index + 1; later < m_passes.size(); ++later)
+            {
+                const std::vector<Image *> &outputs = m_passIO[later].outputs;
+                if (std::find(outputs.begin(), outputs.end(), image) != outputs.end())
+                {
+                    writtenLater = true;
+                    break;
+                }
+            }
+
+            if (!writtenLater)
+            {
+                problem(m_passes[index],
+                        image,
+                        m_passes[index].name + " reads image '" + image->GetName() + "' before any pass writes it");
+            }
+        }
 
         // A script (callback) pass that declares nothing records whatever it touches out of the graph's sight, so it runs alone.
         for (size_t begin = 0; begin < m_passes.size();)

@@ -99,7 +99,12 @@ namespace pe
         void Apply(const PassVariant &variant);
         void DestroyShaders();
         void Update();
+        // Adopts reflected descriptors, hash, shaders, and pipeline state; caller manages any prior shaders on *this.
+        void Adopt(PassInfo &&other);
         const std::vector<Descriptor *> &GetDescriptors(uint32_t frame) const { return m_descriptorsPF[frame]; }
+        uint64_t GetDescriptorsGeneration() const { return m_descriptorsGeneration; }
+        std::vector<std::vector<Descriptor *>> TakeDescriptors();
+        void RestoreDescriptors(std::vector<std::vector<Descriptor *>> &&descriptorsPF);
 
         Shader *pVertShader;
         Shader *pFragShader;
@@ -144,6 +149,7 @@ namespace pe
         void ReflectDescriptors();
         void UpdateHash() override;
 
+        uint64_t m_descriptorsGeneration{0};
         std::vector<PeShaderStageFlags> m_pushConstantStages;
         std::vector<uint32_t> m_pushConstantOffsets;
         std::vector<uint32_t> m_pushConstantSizes;

@@ -1,9 +1,11 @@
 #pragma once
 
 #include "API/RHITypes.h"
+#include "Base/PhasmaExport.h"
 
 namespace pe
 {
+    PE_API uint64_t NextDescriptorResourceId();
     class Image;
 
     struct ImageViewDesc
@@ -33,6 +35,7 @@ namespace pe
         Image *GetParent() { return m_parent; }
         const ImageViewDesc &GetDesc() const { return m_desc; }
         const std::string &GetName() const { return m_name; }
+        uint64_t GetUniqueId() const { return m_uniqueId; }
 
     private:
         friend struct VulkanImageViewImpl;
@@ -47,5 +50,6 @@ namespace pe
         Image *m_parent{};
         ImageViewDesc m_desc{};
         std::string m_name{};
+        const uint64_t m_uniqueId = NextDescriptorResourceId();
     };
 } // namespace pe

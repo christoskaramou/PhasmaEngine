@@ -30,7 +30,7 @@ namespace pe
                      PeBarrierAccess accessMask);
 
         void Read(Image *image);
-        void ReadCompute(Image *image);
+        void ReadCompute(Image *image, bool crossFrameHistory = false);
         void WriteCompute(Image *image);
         void ReadRayTracing(Image *image);
         void WriteRayTracing(Image *image);
@@ -51,6 +51,7 @@ namespace pe
         friend class RenderGraph;
 
         std::vector<InputInfo> m_inputs;
+        std::vector<Image *> m_crossFrameInputs;
         std::vector<OutputInfo> m_outputs;
         std::vector<Buffer *> m_bufferReads;
         std::vector<Buffer *> m_bufferWrites;

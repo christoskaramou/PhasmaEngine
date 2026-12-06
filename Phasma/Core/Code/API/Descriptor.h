@@ -1,9 +1,12 @@
 #pragma once
 
 #include "API/RHITypes.h"
+#include "Base/PhasmaExport.h"
 
 namespace pe
 {
+    PE_API uint64_t NextDescriptorResourceId();
+
     class AccelerationStructure;
     class Buffer;
     class ImageView;
@@ -249,6 +252,16 @@ namespace pe
         friend struct Dx12DescriptorImpl;
         friend struct WebGpuDescriptorImpl;
 
+        struct BoundSignature
+        {
+            bool valid = false;
+            std::vector<uint64_t> bufferIds{};
+            std::vector<uint64_t> offsets{};
+            std::vector<uint64_t> ranges{};
+            std::vector<uint64_t> viewIds{};
+            std::vector<uint64_t> samplerIds{};
+        };
+
         Descriptor(const std::vector<DescriptorBindingInfo> &bindingInfos,
                    PeShaderStageFlags stage,
                    bool pushDescriptor,
@@ -258,6 +271,8 @@ namespace pe
         DescriptorPool *CreatePool() const;
         void CreateBackend();
         bool SetVariableCount(uint32_t count);
+        static bool MatchesBoundSignature(const BoundSignature &sig, const DescriptorUpdateInfo &update);
+        static void UpdateBoundSignature(BoundSignature &sig, const DescriptorUpdateInfo &update);
 
         Impl *m_impl{};
         DescriptorPool *m_pool{};
@@ -267,6 +282,8 @@ namespace pe
         std::vector<DescriptorBindingInfo> m_bindingInfos{};
         std::vector<DescriptorUpdateInfo> m_updateInfos{}; // for partial updates
         std::vector<DescriptorUpdateInfo> m_boundResources{};
+        std::vector<BoundSignature> m_boundSignatures{};
+        std::vector<std::vector<Sampler *>> m_pendingSamplers{};
         bool m_pushDescriptor{};
         std::vector<uint32_t> m_dynamicOffsets{};
         PeShaderStageFlags m_stage{};

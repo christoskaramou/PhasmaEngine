@@ -616,7 +616,11 @@ namespace pe
 
     void CommandBuffer::GenerateMipMaps(Image *image)
     {
+        const bool willGenerate = image && !image->HasGeneratedMips() && image->GetMipLevels() >= 2;
         m_impl->GenerateMipMaps(image);
+
+        if (willGenerate)
+            image->MarkZeroAlphaUnknown();
     }
 
     void CommandBuffer::SetEvent(Image *image,

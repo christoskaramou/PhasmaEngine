@@ -450,7 +450,6 @@ namespace pe
 
                 return false;
             }
-            case PE_FORMAT_UNDEFINED:
             case PE_FORMAT_R8_UNORM:
             case PE_FORMAT_R8_SNORM:
             case PE_FORMAT_R8_SINT:

@@ -29,6 +29,7 @@ namespace pe
             std::string body;
             std::vector<StructMemberInfo> members;
             uint32_t size = 0;
+            uint32_t alignment = 4;
             bool resolving = false;
             bool resolved = false;
         };
@@ -36,6 +37,7 @@ namespace pe
         struct HlslTypeInfo
         {
             uint32_t size = 0;
+            uint32_t alignment = 4;
             StructMemberBaseType baseType = StructMemberBaseType::Unknown;
             uint32_t vecSize = 1;
             uint32_t columns = 1;
@@ -181,10 +183,14 @@ namespace pe
         {
             if (scalar == "bool")
                 return StructMemberBaseType::Boolean;
-            if (scalar == "int" || scalar == "int64_t")
+            if (scalar == "int")
                 return StructMemberBaseType::Int;
-            if (scalar == "uint" || scalar == "uint64_t")
+            if (scalar == "int64_t")
+                return StructMemberBaseType::Int64;
+            if (scalar == "uint")
                 return StructMemberBaseType::UInt;
+            if (scalar == "uint64_t")
+                return StructMemberBaseType::UInt64;
             if (scalar == "float")
                 return StructMemberBaseType::Float;
             if (scalar == "half")
@@ -203,12 +209,19 @@ namespace pe
 
             const std::string scalar = match[1].str();
             uint32_t componentSize = sizeof(uint32_t);
+            uint32_t alignment = sizeof(uint32_t);
             if (scalar == "half")
+            {
                 componentSize = sizeof(uint16_t);
+            }
             else if (scalar == "double" || scalar == "int64_t" || scalar == "uint64_t")
+            {
                 componentSize = sizeof(uint64_t);
+                alignment = sizeof(uint64_t);
+            }
 
             HlslTypeInfo info{};
+            info.alignment = alignment;
             info.baseType = GetStructMemberBaseType(scalar);
             if (match[2].matched)
                 info.vecSize = static_cast<uint32_t>(std::stoul(match[2].str()));
@@ -281,14 +294,24 @@ namespace pe
             return std::regex_search(declarator, match, nameRegex) ? match[1].str() : std::string{};
         }
 
+        uint32_t AlignUp(uint32_t value, uint32_t alignment)
+        {
+            if (alignment <= 1u)
+                return value;
+
+            return (value + alignment - 1u) & ~(alignment - 1u);
+        }
+
         std::vector<StructMemberInfo> ReflectHlslStructMembers(const std::string &body,
                                                                std::unordered_map<std::string, HlslStructDefinition> &structs,
-                                                               uint32_t &outSize)
+                                                               uint32_t &outSize,
+                                                               uint32_t &outAlignment)
         {
             std::vector<StructMemberInfo> members;
             std::stringstream stream(body);
             std::string statement;
             static const std::regex declarationRegex(R"(^([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.+))$)");
+            uint32_t maxAlign = 4u;
 
             while (std::getline(stream, statement, ';'))
             {
@@ -306,12 +329,17 @@ namespace pe
                             "DX12 reflection: unsupported StructuredBuffer member type '%s'",
                             memberType.c_str());
 
+                const uint32_t memberAlign = std::max(memberTypeInfo.alignment, 4u);
+                maxAlign = std::max(maxAlign, memberAlign);
+
                 for (std::string declarator : SplitDeclarators(match[2].str()))
                 {
                     declarator = Trim(declarator);
                     const std::string memberName = ExtractDeclaratorName(declarator);
                     if (memberName.empty())
                         continue;
+
+                    outSize = AlignUp(outSize, memberAlign);
 
                     const uint32_t multiplier = ArrayMultiplier(declarator);
                     StructMemberInfo info{};
@@ -327,6 +355,8 @@ namespace pe
                 }
             }
 
+            outSize = AlignUp(outSize, maxAlign);
+            outAlignment = maxAlign;
             return members;
         }
 
@@ -349,13 +379,15 @@ namespace pe
 
                 definition.resolving = true;
                 definition.size = 0;
-                definition.members = ReflectHlslStructMembers(definition.body, structs, definition.size);
+                definition.alignment = 4;
+                definition.members = ReflectHlslStructMembers(definition.body, structs, definition.size, definition.alignment);
                 definition.resolving = false;
                 definition.resolved = true;
             }
 
             HlslTypeInfo info{};
             info.size = definition.size;
+            info.alignment = definition.alignment;
             info.baseType = StructMemberBaseType::Struct;
             return info;
         }

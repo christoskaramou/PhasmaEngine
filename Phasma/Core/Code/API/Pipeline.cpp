@@ -376,8 +376,87 @@ namespace pe
         UpdateHash();
     }
 
+    void PassInfo::Adopt(PassInfo &&other)
+    {
+        if (this == &other)
+            return;
+
+        for (auto &descriptors : m_descriptorsPF)
+        {
+            for (auto &descriptor : descriptors)
+                Descriptor::Destroy(descriptor);
+        }
+
+        m_hash = std::exchange(other.m_hash, Hash{});
+
+        pVertShader = std::exchange(other.pVertShader, nullptr);
+        pFragShader = std::exchange(other.pFragShader, nullptr);
+        pCompShader = std::exchange(other.pCompShader, nullptr);
+        topology = other.topology;
+        polygonMode = other.polygonMode;
+        cullMode = other.cullMode;
+        lineWidth = other.lineWidth;
+        blendEnable = other.blendEnable;
+        colorBlendAttachments = std::move(other.colorBlendAttachments);
+        dynamicStates = std::move(other.dynamicStates);
+        colorFormats = std::move(other.colorFormats);
+        depthFormat = other.depthFormat;
+        depthBiasEnable = other.depthBiasEnable;
+        depthBiasConstantFactor = other.depthBiasConstantFactor;
+        depthBiasClamp = other.depthBiasClamp;
+        depthBiasSlopeFactor = other.depthBiasSlopeFactor;
+        depthWriteEnable = other.depthWriteEnable;
+        depthTestEnable = other.depthTestEnable;
+        depthCompareOp = other.depthCompareOp;
+        stencilTestEnable = other.stencilTestEnable;
+        stencilFailOp = other.stencilFailOp;
+        stencilPassOp = other.stencilPassOp;
+        stencilDepthFailOp = other.stencilDepthFailOp;
+        stencilCompareOp = other.stencilCompareOp;
+        stencilCompareMask = other.stencilCompareMask;
+        stencilWriteMask = other.stencilWriteMask;
+        stencilReference = other.stencilReference;
+
+        acceleration.rayGen = std::exchange(other.acceleration.rayGen, nullptr);
+        acceleration.miss = std::move(other.acceleration.miss);
+        other.acceleration.miss.clear();
+        acceleration.hitGroups = std::move(other.acceleration.hitGroups);
+        other.acceleration.hitGroups.clear();
+        acceleration.maxRecursionDepth = other.acceleration.maxRecursionDepth;
+
+        name = std::move(other.name);
+        m_pushConstantStages = std::move(other.m_pushConstantStages);
+        m_pushConstantOffsets = std::move(other.m_pushConstantOffsets);
+        m_pushConstantSizes = std::move(other.m_pushConstantSizes);
+        m_descriptorsPF = std::move(other.m_descriptorsPF);
+        other.m_descriptorsPF.clear();
+        ++m_descriptorsGeneration;
+    }
+
+    std::vector<std::vector<Descriptor *>> PassInfo::TakeDescriptors()
+    {
+        std::vector<std::vector<Descriptor *>> descriptors = std::move(m_descriptorsPF);
+        m_descriptorsPF.assign(descriptors.size(), {});
+
+        return descriptors;
+    }
+
+    void PassInfo::RestoreDescriptors(std::vector<std::vector<Descriptor *>> &&descriptorsPF)
+    {
+        for (auto &descriptors : m_descriptorsPF)
+        {
+            for (auto &descriptor : descriptors)
+                Descriptor::Destroy(descriptor);
+        }
+
+        m_descriptorsPF = std::move(descriptorsPF);
+        UpdateHash();
+    }
+
     void PassInfo::ReflectDescriptors()
     {
+        ++m_descriptorsGeneration;
+
         for (uint32_t frame = 0; frame < m_descriptorsPF.size(); ++frame)
         {
             auto &descriptors = m_descriptorsPF[frame];

@@ -2924,6 +2924,14 @@ namespace pe
         CommandBuffer *cmd = m_mainQueue->AcquireCommandBuffer();
         cmd->Begin();
         cmd->CopyBufferStaged(src, pattern.data(), kSize, 0);
+
+        // Publish in COPY_SOURCE so concurrent FillBuffer callers hit the read-only fast path without mutating m_state.
+        BufferBarrierInfo barrier{};
+        barrier.buffer = src;
+        barrier.stageMask = PE_STAGE_TRANSFER;
+        barrier.accessMask = PE_ACCESS_TRANSFER_READ;
+        cmd->BufferBarrier(barrier);
+
         cmd->End();
         m_mainQueue->Submit(1, &cmd, nullptr, nullptr);
         cmd->Wait();
