@@ -566,9 +566,13 @@ namespace pe
 
             component->Resize(width, height);
             const auto infos = component->GetPassInfos();
-            const bool usesSceneColor = desc.id == SceneRenderGraphPassId::TAA ||
-                                        std::any_of(infos.begin(), infos.end(), [](const PassInfo *info)
-                                                    { return info && (!info->colorFormats.empty() || info->acceleration.rayGen); });
+            const bool selfManagedResize = desc.id == SceneRenderGraphPassId::Depth ||
+                                           desc.id == SceneRenderGraphPassId::DepthLate ||
+                                           desc.id == SceneRenderGraphPassId::ClusterVisResolve;
+            const bool usesSceneColor = !selfManagedResize &&
+                                        (desc.id == SceneRenderGraphPassId::TAA ||
+                                         std::any_of(infos.begin(), infos.end(), [](const PassInfo *info)
+                                                     { return info && (!info->colorFormats.empty() || info->acceleration.rayGen); }));
             if (rebuildPipelines && usesSceneColor)
             {
                 const auto rebuild = [&]()
@@ -734,7 +738,7 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, dx12NeedGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
                            SceneUsesClusterVisBuffer() && dx12NeedGBuffer);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && dx12NeedGBuffer);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && !gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
@@ -798,7 +802,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
                        SceneUsesClusterVisBuffer() && needGBuffer);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && needGBuffer);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, renderSSAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling, gs.forward_plus && renderRaster);
@@ -872,11 +876,26 @@ namespace pe
             }
         }
 
+        // Publish shadow cascades before consumers (LightPass, ReflectionPass, RayTracingPass) read them concurrently.
+        IRenderPassComponent *updatedShadow = nullptr;
+        if (components.shadow && ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.shadow))
+        {
+            for (auto &rc : renderPassComponents)
+            {
+                if (rc == components.shadow)
+                {
+                    rc->Update();
+                    updatedShadow = rc;
+                    break;
+                }
+            }
+        }
+
         std::vector<std::shared_future<void>> futures;
         futures.reserve(renderPassComponents.size());
         for (auto &rc : renderPassComponents)
         {
-            if (!ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, rc))
+            if (rc == updatedShadow || !ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, rc))
                 continue;
 
             futures.push_back(ThreadPool::Update.Enqueue([rc]()

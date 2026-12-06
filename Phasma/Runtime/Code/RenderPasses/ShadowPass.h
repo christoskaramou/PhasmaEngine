@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OpenPBRMask.h"
+#include <optional>
 
 namespace pe
 {
@@ -41,10 +42,26 @@ namespace pe
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
 
+        struct ShadowResourceView
+        {
+            const std::vector<Image *> *textures = nullptr;
+            const std::vector<Image *> *tints = nullptr;
+            const std::vector<Buffer *> *uniforms = nullptr;
+            Sampler *sampler = nullptr;
+            uint32_t cascadeCount = 0;
+            bool hasLiveResources = false;
+        };
+
         [[nodiscard]] bool HasLiveResources() const;
+        [[nodiscard]] ShadowResourceView GetResourceView() const;
+        [[nodiscard]] uint32_t GetCascadeCount() const { return m_cascadeCount; }
+        [[nodiscard]] uint32_t GetShadowMapSize() const { return m_shadowMapSize; }
+        static bool RequestCascadeCount(uint32_t cascadeCount);
+        static std::optional<uint32_t> GetRequestedCascadeCount();
         // Every image the lighting passes sample: the depth maps, then the tint maps (Lighting.hlsl's Shadow[]).
         [[nodiscard]] std::vector<Image *> GetTextures() const;
         [[nodiscard]] std::vector<ImageView *> GetTextureViews() const;
+        [[nodiscard]] static std::vector<ImageView *> GetTextureViews(const ShadowResourceView &view);
         [[nodiscard]] Buffer *GetUniform(uint32_t frame) const;
         [[nodiscard]] Sampler *GetSampler() const { return m_sampler; }
         [[nodiscard]] float GetCascadeViewZ(uint32_t cascade) const;
@@ -86,8 +103,26 @@ namespace pe
         friend class LightOpaquePass;
         friend class LightTransparentPass;
 
+        struct StagedResources
+        {
+            uint32_t cascades = 0;
+            uint32_t mapSize = 0;
+            std::vector<Image *> textures;
+            std::vector<Image *> tints;
+            std::vector<Buffer *> uniforms;
+            Sampler *sampler = nullptr;
+            bool ownsSampler = false;
+            bool active = false;
+        };
+
+        [[nodiscard]] ShadowResourceView MakeResourceView(const StagedResources *staged) const;
         void CalculateCascades(Camera *camera);
         void DestroyResources();
+        bool PrepareResources(uint32_t desiredCascades, uint32_t desiredMapSize, StagedResources &out);
+        void CommitResources(StagedResources &staged, StagedResources &oldOut);
+        static void DiscardStagedResources(StagedResources &staged);
+        bool RebuildResources(uint32_t desiredCascades, uint32_t desiredMapSize);
+        void SyncShadowSettings();
         void UpdateFallbackPassInfo();
         void UpdateTintPassInfo();
         void DrawTints(CommandBuffer *cmd, uint32_t cascade, const PushConstants_Shadows &pc, bool shadowCull,
@@ -120,5 +155,8 @@ namespace pe
         std::shared_ptr<PassInfo> m_tintPassInfo; // Transmission casters into m_tints
 
         std::vector<std::array<vec4, 6>> m_cascadePlanes; // [cascade]
+        uint32_t m_cascadeCount = 0;
+        uint32_t m_shadowMapSize = 0;
+        std::optional<uint32_t> m_pendingCascadeCount;
     };
 } // namespace pe

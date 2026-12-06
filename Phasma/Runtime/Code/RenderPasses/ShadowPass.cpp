@@ -9,10 +9,14 @@
 #include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "GbufferPass.h"
+#include "LightPass.h"
+#include "RayTracingPass.h"
+#include "ReflectionPass.h"
 #include "Scene/HingeField.h"
 #include "Scene/Scene.h"
 #include "Render/SceneRenderTargets.h"
 #include "Scene/SceneAccess.h"
+#include <limits>
 
 namespace pe
 {
@@ -24,58 +28,293 @@ namespace pe
         {
             return SceneUsesOpenPBR() && !SceneUsesWebProfile();
         }
+
+        uint32_t DesiredShadowCascadeCount(std::optional<uint32_t> pendingCascadeCount)
+        {
+            const uint32_t raw = pendingCascadeCount.value_or(Settings::Get<SceneSettings>().num_cascades);
+            uint32_t maxCascades = kWebMaxShadowCascades;
+            if (RHII.GetImpl() && SceneUsesWebProfile())
+            {
+                const uint32_t sampled = RHII.GetGpuLimits().maxSampledTexturesPerShaderStage;
+                const uint32_t webCascades = sampled > 12u ? (sampled - 10u) / 2u : 1u;
+                maxCascades = std::min(webCascades, kWebMaxShadowCascades);
+            }
+
+            return std::clamp(raw, 1u, maxCascades);
+        }
+
+        uint32_t MaxSupportedShadowMapSize()
+        {
+            constexpr uint32_t kMaxDesktopShadowMapSize = 8192u;
+            uint32_t max2D = kMaxDesktopShadowMapSize;
+            if (RHII.GetImpl() && RHII.GetGpuLimits().maxTextureDimension2D > 0u)
+                max2D = std::min(max2D, RHII.GetGpuLimits().maxTextureDimension2D);
+
+            return std::max(1u, max2D);
+        }
+
+        uint32_t DesiredShadowMapSize()
+        {
+            const uint32_t max2D = MaxSupportedShadowMapSize();
+            const uint32_t raw = std::clamp(Settings::Get<SceneSettings>().shadow_map_size, 1u, max2D);
+            if (!SceneUsesWebProfile())
+                return raw;
+
+            uint32_t snapped = std::min(kWebShadowMapSizes.front(), max2D);
+            for (uint32_t size : kWebShadowMapSizes)
+            {
+                if (size <= raw)
+                    snapped = size;
+            }
+
+            return std::max(1u, snapped);
+        }
+
+        Image *CreateShadowDepthTexture(uint32_t index, uint32_t mapSize)
+        {
+            ImageDesc desc{};
+            desc.format = RHII.GetDepthFormat();
+            desc.width = mapSize;
+            desc.height = mapSize;
+            desc.usage = PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+                         PE_IMAGE_USAGE_SAMPLED |
+                         PE_IMAGE_USAGE_TRANSFER_DST;
+            desc.clearColor = vec4(Color::Depth, Color::Stencil, 0.0f, 1.0f);
+            desc.name = "ShadowMap_" + std::to_string(index);
+
+            Image *texture = Image::Create(desc);
+            try
+            {
+                texture->SetClearColor(desc.clearColor);
+                texture->CreateRTV();
+                texture->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            }
+            catch (...)
+            {
+                Image::Destroy(texture);
+                throw;
+            }
+
+            return texture;
+        }
+
+        Image *CreateShadowTintTexture(uint32_t index, uint32_t mapSize)
+        {
+            ImageDesc desc{};
+            desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
+            desc.width = std::max(1u, mapSize / 2u);
+            desc.height = desc.width;
+            desc.usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED;
+            desc.clearColor = vec4(1.0f, 1.0f, 1.0f, Color::Depth);
+            desc.name = "ShadowTint_" + std::to_string(index);
+
+            Image *tint = Image::Create(desc);
+            try
+            {
+                tint->SetClearColor(desc.clearColor);
+                tint->CreateRTV();
+                tint->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            }
+            catch (...)
+            {
+                Image::Destroy(tint);
+                throw;
+            }
+
+            return tint;
+        }
+
+        Sampler *CreateShadowSampler()
+        {
+            SamplerDesc samplerInfo = Sampler::CreateInfoInit();
+            samplerInfo.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            samplerInfo.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            samplerInfo.addressModeW = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            samplerInfo.maxAnisotropy = 1.f;
+            samplerInfo.borderColor = PE_SAMPLER_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            samplerInfo.compareEnable = true;
+            samplerInfo.compareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
+            return Sampler::Create(samplerInfo, "Sampler_ClampToEdge_GE_FOW");
+        }
+
+        Buffer *CreateShadowUniformBuffer(size_t uniformSize)
+        {
+            Buffer *uniform = Buffer::Create({
+                .size = uniformSize,
+                .usage = PE_BUFFER_USAGE_UNIFORM_BUFFER,
+                .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
+                .name = "Shadows_uniform_buffer",
+            });
+            try
+            {
+                uniform->Map();
+                uniform->Zero();
+                uniform->Flush();
+            }
+            catch (...)
+            {
+                Buffer::Destroy(uniform);
+                throw;
+            }
+
+            return uniform;
+        }
+
+        void DestroyShadowResourceVectors(std::vector<Image *> &textures,
+                                          std::vector<Image *> &tints,
+                                          std::vector<Buffer *> &uniforms)
+        {
+            for (Image *&texture : textures)
+                Image::Destroy(texture);
+            textures.clear();
+
+            for (Image *&tint : tints)
+                Image::Destroy(tint);
+            tints.clear();
+
+            for (Buffer *&uniform : uniforms)
+                Buffer::Destroy(uniform);
+            uniforms.clear();
+        }
+
+        bool HasShadowResourceSet(uint32_t cascadeCount,
+                                  uint32_t mapSize,
+                                  const Sampler *sampler,
+                                  const std::vector<Image *> &textures,
+                                  const std::vector<Image *> &tints,
+                                  const std::vector<Buffer *> &uniforms)
+        {
+            if (cascadeCount == 0u ||
+                mapSize == 0u ||
+                !sampler ||
+                textures.size() < cascadeCount ||
+                tints.size() < cascadeCount ||
+                uniforms.size() < RHII.GetSwapchainImageCount())
+            {
+                return false;
+            }
+
+            for (uint32_t i = 0; i < cascadeCount; ++i)
+            {
+                if (!textures[i] || !tints[i])
+                    return false;
+            }
+
+            for (const Buffer *uniform : uniforms)
+            {
+                if (!uniform)
+                    return false;
+            }
+
+            return true;
+        }
+
+        template <class PassT>
+        bool PassNeedsShadowRebuild(const PassT *pass, uint32_t cascades, uint32_t shadowMapSize)
+        {
+            return pass && pass->IsInitialized() && pass->NeedsShadowVariantRebuild(cascades, shadowMapSize);
+        }
+
+        template <class PassT>
+        void PickPassBuiltShadowConfig(const PassT *pass, uint32_t &cascades, uint32_t &mapSize)
+        {
+            if (!pass || !pass->IsInitialized())
+                return;
+
+            if (cascades == 0u && pass->GetBuiltShadowCascades() > 0u)
+                cascades = pass->GetBuiltShadowCascades();
+
+            if (mapSize == 0u && pass->GetBuiltShadowMapSize() > 0u)
+                mapSize = pass->GetBuiltShadowMapSize();
+        }
+
+        template <class PassT, class StageT>
+        bool PreparePassShadowVariant(PassT *pass,
+                                      bool needed,
+                                      uint32_t cascades,
+                                      uint32_t shadowMapSize,
+                                      const ShadowPass::ShadowResourceView &shadowView,
+                                      StageT &staged)
+        {
+            if (!needed || !pass || !pass->IsInitialized())
+                return true;
+
+            return pass->PrepareShadowVariant(cascades, shadowMapSize, staged, &shadowView);
+        }
+
+        template <class PassT>
+        void RefreshShadowConsumerDescriptors(const char *passLabel, PassT *pass)
+        {
+            if (!pass)
+                return;
+
+            try
+            {
+                pass->UpdateDescriptorSets();
+            }
+            catch (const std::exception &e)
+            {
+                PE_WARN("[%s] Failed to refresh shadow descriptors after commit: %s", passLabel, e.what());
+            }
+            catch (...)
+            {
+                PE_WARN("[%s] Failed to refresh shadow descriptors after commit", passLabel);
+            }
+        }
+
+        template <class PassT, class StageT>
+        void CommitPassShadowVariant(const char *passLabel, PassT *pass, StageT &staged, bool shadowRebuilt)
+        {
+            if (!pass || !pass->IsInitialized())
+                return;
+
+            if (staged.active)
+            {
+                pass->CommitShadowVariant(staged);
+                return;
+            }
+
+            if (shadowRebuilt)
+                RefreshShadowConsumerDescriptors(passLabel, pass);
+        }
     } // namespace
 
     void ShadowPass::Init()
     {
-        m_textures.resize(Settings::Get<SceneSettings>().num_cascades);
-        int i = 0;
-        for (auto *&texture : m_textures)
+        auto &gs = Settings::Get<SceneSettings>();
+        if (m_pendingCascadeCount.has_value())
         {
-            ImageDesc desc{};
-            desc.format = RHII.GetDepthFormat();
-            desc.width = Settings::Get<SceneSettings>().shadow_map_size;
-            desc.height = Settings::Get<SceneSettings>().shadow_map_size;
-            desc.usage = PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_TRANSFER_DST;
-            desc.clearColor = vec4(Color::Depth, Color::Stencil, 0.0f, 1.0f);
-            desc.name = "ShadowMap_" + std::to_string(i++);
-            texture = Image::Create(desc);
-            texture->SetClearColor(desc.clearColor);
-
-            texture->CreateRTV();
-            texture->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            gs.num_cascades = std::clamp(*m_pendingCascadeCount, 1u, kWebMaxShadowCascades);
+            m_pendingCascadeCount.reset();
         }
+
+        ApplyWebProfileSettings();
+
+        const uint32_t desiredCascades = DesiredShadowCascadeCount(std::nullopt);
+        const uint32_t desiredMapSize = DesiredShadowMapSize();
+        gs.num_cascades = desiredCascades;
+        gs.shadow_map_size = desiredMapSize;
+
+        m_cascadeCount = desiredCascades;
+        m_shadowMapSize = desiredMapSize;
+
+        m_textures.resize(m_cascadeCount);
+        for (uint32_t i = 0; i < m_cascadeCount; ++i)
+            m_textures[i] = CreateShadowDepthTexture(i, m_shadowMapSize);
 
         // Cleared to full transmittance (rgb 1) and no caster (depth 0, reverse-Z far).
         m_tints.resize(m_textures.size());
-        for (size_t c = 0; c < m_tints.size(); c++)
-        {
-            ImageDesc desc{};
-            desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
-            desc.width = std::max(1u, Settings::Get<SceneSettings>().shadow_map_size / 2u);
-            desc.height = desc.width;
-            desc.usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED;
-            desc.clearColor = vec4(1.0f, 1.0f, 1.0f, Color::Depth);
-            desc.name = "ShadowTint_" + std::to_string(c);
-            m_tints[c] = Image::Create(desc);
-            m_tints[c]->SetClearColor(desc.clearColor);
-            m_tints[c]->CreateRTV();
-            m_tints[c]->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
-        }
+        for (uint32_t c = 0; c < static_cast<uint32_t>(m_tints.size()); ++c)
+            m_tints[c] = CreateShadowTintTexture(c, m_shadowMapSize);
+
+        m_cascades.assign(m_cascadeCount, mat4(1.0f));
+        m_cascadePlanes.resize(m_cascadeCount);
 
         m_tintAttachment = {};
         m_tintAttachment.loadOp = PE_LOAD_OP_CLEAR;
         m_tintAttachment.storeOp = PE_STORE_OP_STORE;
 
-        SamplerDesc samplerInfo = Sampler::CreateInfoInit();
-        samplerInfo.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        samplerInfo.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        samplerInfo.addressModeW = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        samplerInfo.maxAnisotropy = 1.f;
-        samplerInfo.borderColor = PE_SAMPLER_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        samplerInfo.compareEnable = true;
-        samplerInfo.compareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
-        m_sampler = Sampler::Create(samplerInfo, "Sampler_ClampToEdge_GE_FOW");
+        m_sampler = CreateShadowSampler();
 
         m_attachments.resize(1);
         m_attachments[0] = {};
@@ -333,8 +572,284 @@ namespace pe
             cmd->DrawIndexedIndirect(indirect, 0, capacity);
     }
 
+    bool ShadowPass::RequestCascadeCount(uint32_t cascadeCount)
+    {
+        cascadeCount = std::clamp(cascadeCount, 1u, kWebMaxShadowCascades);
+
+        ShadowPass *shadows = GetGlobalComponent<ShadowPass>();
+        const auto *lightOpaque = GetGlobalComponent<LightOpaquePass>();
+        const auto *lightTransparent = GetGlobalComponent<LightTransparentPass>();
+        const auto *materialShade = GetGlobalComponent<MaterialShadePass>();
+        const auto *openpbrForward = GetGlobalComponent<OpenPBRForwardPass>();
+
+        const bool hasLiveConsumers =
+            (shadows && (shadows->HasLiveResources() || !shadows->m_textures.empty() || !shadows->m_uniforms.empty())) ||
+            (lightOpaque && lightOpaque->IsInitialized()) ||
+            (lightTransparent && lightTransparent->IsInitialized()) ||
+            (materialShade && materialShade->IsInitialized()) ||
+            (openpbrForward && openpbrForward->IsInitialized());
+
+        if (!shadows || !hasLiveConsumers)
+        {
+            if (shadows)
+                shadows->m_pendingCascadeCount.reset();
+
+            return false;
+        }
+
+        shadows->m_pendingCascadeCount = cascadeCount;
+        return true;
+    }
+
+    std::optional<uint32_t> ShadowPass::GetRequestedCascadeCount()
+    {
+        if (const ShadowPass *shadows = GetGlobalComponent<ShadowPass>())
+            return shadows->m_pendingCascadeCount;
+
+        return std::nullopt;
+    }
+
+    void ShadowPass::DiscardStagedResources(StagedResources &staged)
+    {
+        DestroyShadowResourceVectors(staged.textures, staged.tints, staged.uniforms);
+        if (staged.ownsSampler)
+            Sampler::Destroy(staged.sampler);
+
+        staged = {};
+    }
+
+    bool ShadowPass::PrepareResources(uint32_t desiredCascades, uint32_t desiredMapSize, StagedResources &out)
+    {
+        out = {};
+
+        const uint32_t cascades = std::clamp(desiredCascades, 1u, kWebMaxShadowCascades);
+        const uint32_t mapSize = std::clamp(desiredMapSize, 1u, MaxSupportedShadowMapSize());
+        out.sampler = m_sampler;
+
+        try
+        {
+            out.textures.reserve(cascades);
+            for (uint32_t i = 0; i < cascades; ++i)
+                out.textures.push_back(CreateShadowDepthTexture(i, mapSize));
+
+            out.tints.reserve(cascades);
+            for (uint32_t c = 0; c < cascades; ++c)
+                out.tints.push_back(CreateShadowTintTexture(c, mapSize));
+
+            if (!out.sampler)
+            {
+                out.sampler = CreateShadowSampler();
+                out.ownsSampler = true;
+            }
+
+            const uint32_t swapCount = RHII.GetSwapchainImageCount();
+            const size_t uniformSize = RHII.AlignUniform(std::max(1u, cascades) * sizeof(mat4));
+            out.uniforms.reserve(swapCount);
+            for (uint32_t i = 0; i < swapCount; ++i)
+                out.uniforms.push_back(CreateShadowUniformBuffer(uniformSize));
+        }
+        catch (const std::exception &e)
+        {
+            DiscardStagedResources(out);
+            PE_WARN("[ShadowPass] Failed to rebuild shadow resources (%ux%u, %u cascades): %s",
+                    mapSize,
+                    mapSize,
+                    cascades,
+                    e.what());
+            return false;
+        }
+        catch (...)
+        {
+            DiscardStagedResources(out);
+            PE_WARN("[ShadowPass] Failed to rebuild shadow resources (%ux%u, %u cascades)",
+                    mapSize,
+                    mapSize,
+                    cascades);
+            return false;
+        }
+
+        out.cascades = cascades;
+        out.mapSize = mapSize;
+        out.active = true;
+        return true;
+    }
+
+    void ShadowPass::CommitResources(StagedResources &staged, StagedResources &oldOut)
+    {
+        CommandBuffer::ClearFramebufferCache();
+
+        oldOut = {};
+        oldOut.textures = std::move(m_textures);
+        oldOut.tints = std::move(m_tints);
+        oldOut.uniforms = std::move(m_uniforms);
+
+        m_textures = std::move(staged.textures);
+        m_tints = std::move(staged.tints);
+        m_uniforms = std::move(staged.uniforms);
+        m_sampler = staged.sampler;
+
+        m_cascadeCount = staged.cascades;
+        m_shadowMapSize = staged.mapSize;
+        m_cascades.assign(m_cascadeCount, mat4(1.0f));
+        m_cascadePlanes.resize(m_cascadeCount);
+        m_viewZ = vec4(0.0f);
+        m_texelSizeWorld = vec4(0.0f);
+
+        m_tintAttachment = {};
+        m_tintAttachment.loadOp = PE_LOAD_OP_CLEAR;
+        m_tintAttachment.storeOp = PE_STORE_OP_STORE;
+
+        m_attachments.resize(1);
+        m_attachments[0] = {};
+        m_attachments[0].loadOp = PE_LOAD_OP_CLEAR;
+        m_attachments[0].storeOp = PE_STORE_OP_STORE;
+
+        staged = {};
+    }
+
+    bool ShadowPass::RebuildResources(uint32_t desiredCascades, uint32_t desiredMapSize)
+    {
+        StagedResources staged;
+        if (!PrepareResources(desiredCascades, desiredMapSize, staged))
+            return false;
+
+        RHII.WaitDeviceIdle();
+
+        StagedResources oldResources;
+        CommitResources(staged, oldResources);
+        DiscardStagedResources(oldResources);
+        return true;
+    }
+
+    void ShadowPass::SyncShadowSettings()
+    {
+        auto &gs = Settings::Get<SceneSettings>();
+        const uint32_t desiredCascades = DesiredShadowCascadeCount(m_pendingCascadeCount);
+        const uint32_t desiredMapSize = DesiredShadowMapSize();
+
+        const bool hasShadowResources =
+            m_cascadeCount > 0u || !m_textures.empty() || !m_tints.empty() || !m_uniforms.empty();
+        const bool shadowNeedsRebuild =
+            hasShadowResources && (m_cascadeCount != desiredCascades || m_shadowMapSize != desiredMapSize);
+
+        auto *lightOpaque = GetGlobalComponent<LightOpaquePass>();
+        auto *lightTransparent = GetGlobalComponent<LightTransparentPass>();
+        auto *materialShade = GetGlobalComponent<MaterialShadePass>();
+        auto *openpbrForward = GetGlobalComponent<OpenPBRForwardPass>();
+
+        const bool opaqueNeeds = PassNeedsShadowRebuild(lightOpaque, desiredCascades, desiredMapSize);
+        const bool transparentNeeds = PassNeedsShadowRebuild(lightTransparent, desiredCascades, desiredMapSize);
+        const bool shadeNeeds = PassNeedsShadowRebuild(materialShade, desiredCascades, desiredMapSize);
+        const bool forwardNeeds = PassNeedsShadowRebuild(openpbrForward, desiredCascades, desiredMapSize);
+
+        if (!shadowNeedsRebuild && !opaqueNeeds && !transparentNeeds && !shadeNeeds && !forwardNeeds)
+        {
+            gs.num_cascades = desiredCascades;
+            gs.shadow_map_size = desiredMapSize;
+            m_pendingCascadeCount.reset();
+            return;
+        }
+
+        uint32_t restoreCascades = m_cascadeCount;
+        uint32_t restoreMapSize = m_shadowMapSize;
+        if (restoreCascades == 0u || restoreMapSize == 0u)
+        {
+            PickPassBuiltShadowConfig(lightOpaque, restoreCascades, restoreMapSize);
+            PickPassBuiltShadowConfig(lightTransparent, restoreCascades, restoreMapSize);
+            PickPassBuiltShadowConfig(materialShade, restoreCascades, restoreMapSize);
+            PickPassBuiltShadowConfig(openpbrForward, restoreCascades, restoreMapSize);
+        }
+
+        auto restoreAndAbort = [&]()
+        {
+            if (restoreCascades > 0u)
+                gs.num_cascades = restoreCascades;
+            if (restoreMapSize > 0u)
+                gs.shadow_map_size = restoreMapSize;
+            m_pendingCascadeCount.reset();
+        };
+
+        StagedResources stagedShadow;
+        if (shadowNeedsRebuild && !PrepareResources(desiredCascades, desiredMapSize, stagedShadow))
+        {
+            restoreAndAbort();
+            return;
+        }
+
+        const ShadowResourceView targetShadowView = MakeResourceView(stagedShadow.active ? &stagedShadow : nullptr);
+
+        StagedLightingShadowVariant stagedOpaque;
+        StagedLightingShadowVariant stagedTransparent;
+        MaterialShadePass::StagedShadowVariant stagedShade;
+        MaterialShadePass::StagedShadowVariant stagedForward;
+
+        const bool variantsPrepared =
+            PreparePassShadowVariant(lightOpaque,
+                                     opaqueNeeds,
+                                     desiredCascades,
+                                     desiredMapSize,
+                                     targetShadowView,
+                                     stagedOpaque) &&
+            PreparePassShadowVariant(lightTransparent,
+                                     transparentNeeds,
+                                     desiredCascades,
+                                     desiredMapSize,
+                                     targetShadowView,
+                                     stagedTransparent) &&
+            PreparePassShadowVariant(materialShade,
+                                     shadeNeeds,
+                                     desiredCascades,
+                                     desiredMapSize,
+                                     targetShadowView,
+                                     stagedShade) &&
+            PreparePassShadowVariant(openpbrForward,
+                                     forwardNeeds,
+                                     desiredCascades,
+                                     desiredMapSize,
+                                     targetShadowView,
+                                     stagedForward);
+
+        if (!variantsPrepared)
+        {
+            DiscardStagedResources(stagedShadow);
+            restoreAndAbort();
+            return;
+        }
+
+        RHII.WaitDeviceIdle();
+
+        StagedResources oldShadow;
+        struct StagedResourcesGuard
+        {
+            StagedResources &resources;
+            ~StagedResourcesGuard() { DiscardStagedResources(resources); }
+        } oldShadowGuard{oldShadow};
+
+        if (stagedShadow.active)
+            CommitResources(stagedShadow, oldShadow);
+
+        gs.num_cascades = desiredCascades;
+        gs.shadow_map_size = desiredMapSize;
+        if (SceneUsesWebProfile())
+            ApplyWebProfileSettings();
+        m_pendingCascadeCount.reset();
+
+        CommitPassShadowVariant("LightOpaquePass", lightOpaque, stagedOpaque, shadowNeedsRebuild);
+        CommitPassShadowVariant("LightTransparentPass", lightTransparent, stagedTransparent, shadowNeedsRebuild);
+        CommitPassShadowVariant("MaterialShadePass", materialShade, stagedShade, shadowNeedsRebuild);
+        CommitPassShadowVariant("OpenPBRForwardPass", openpbrForward, stagedForward, shadowNeedsRebuild);
+
+        if (shadowNeedsRebuild)
+        {
+            RefreshShadowConsumerDescriptors("RayTracingPass", GetGlobalComponent<RayTracingPass>());
+            RefreshShadowConsumerDescriptors("ReflectionPass", GetGlobalComponent<ReflectionPass>());
+        }
+    }
+
     void ShadowPass::SyncMaskModules(Scene &scene, bool enabled)
     {
+        SyncShadowSettings();
+
         if (!enabled)
         {
             m_masks.Clear();
@@ -347,7 +862,10 @@ namespace pe
             for (PassInfo *info : GetPassInfos())
             {
                 if (info)
+                {
+                    CommandBuffer::RetirePipelines(*info);
                     info->DestroyShaders();
+                }
             }
 
             UpdatePassInfo();
@@ -358,18 +876,10 @@ namespace pe
 
     void ShadowPass::CreateUniforms(CommandBuffer *cmd)
     {
+        (void)cmd;
+        const size_t uniformSize = RHII.AlignUniform(std::max(1u, m_cascadeCount) * sizeof(mat4));
         for (auto &uniform : m_uniforms)
-        {
-            uniform = Buffer::Create({
-                .size = RHII.AlignUniform(Settings::Get<SceneSettings>().num_cascades * sizeof(mat4)),
-                .usage = PE_BUFFER_USAGE_UNIFORM_BUFFER,
-                .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
-                .name = "Shadows_uniform_buffer",
-            });
-            uniform->Map();
-            uniform->Zero();
-            uniform->Flush();
-        }
+            uniform = CreateShadowUniformBuffer(uniformSize);
     }
 
     void ShadowPass::UpdateDescriptorSets()
@@ -378,20 +888,44 @@ namespace pe
 
     bool ShadowPass::HasLiveResources() const
     {
-        const uint32_t cascadeCount = Settings::Get<SceneSettings>().num_cascades;
-        if (cascadeCount == 0 || !m_sampler || m_textures.size() < cascadeCount || m_tints.size() < cascadeCount ||
-            m_uniforms.size() < RHII.GetSwapchainImageCount())
-        {
-            return false;
-        }
+        return HasShadowResourceSet(m_cascadeCount,
+                                    m_shadowMapSize,
+                                    m_sampler,
+                                    m_textures,
+                                    m_tints,
+                                    m_uniforms);
+    }
 
-        for (uint32_t i = 0; i < cascadeCount; i++)
-        {
-            if (!m_textures[i] || !m_tints[i])
-                return false;
-        }
+    ShadowPass::ShadowResourceView ShadowPass::GetResourceView() const
+    {
+        return {
+            .textures = &m_textures,
+            .tints = &m_tints,
+            .uniforms = &m_uniforms,
+            .sampler = m_sampler,
+            .cascadeCount = m_cascadeCount,
+            .hasLiveResources = HasLiveResources(),
+        };
+    }
 
-        return true;
+    ShadowPass::ShadowResourceView ShadowPass::MakeResourceView(const StagedResources *staged) const
+    {
+        if (!staged || !staged->active)
+            return GetResourceView();
+
+        return {
+            .textures = &staged->textures,
+            .tints = &staged->tints,
+            .uniforms = &staged->uniforms,
+            .sampler = staged->sampler,
+            .cascadeCount = staged->cascades,
+            .hasLiveResources = HasShadowResourceSet(staged->cascades,
+                                                     staged->mapSize,
+                                                     staged->sampler,
+                                                     staged->textures,
+                                                     staged->tints,
+                                                     staged->uniforms),
+        };
     }
 
     std::vector<Image *> ShadowPass::GetTextures() const
@@ -401,17 +935,28 @@ namespace pe
         return textures;
     }
 
-    std::vector<ImageView *> ShadowPass::GetTextureViews() const
+    std::vector<ImageView *> ShadowPass::GetTextureViews(const ShadowResourceView &view)
     {
-        const uint32_t cascadeCount = Settings::Get<SceneSettings>().num_cascades;
-        std::vector<ImageView *> views(cascadeCount * 2);
-        for (uint32_t i = 0; i < cascadeCount; i++)
+        if (!view.textures || !view.tints)
+            return {};
+
+        const size_t cascadeCount =
+            std::min<size_t>(view.cascadeCount, std::min(view.textures->size(), view.tints->size()));
+        std::vector<ImageView *> views(cascadeCount * 2, nullptr);
+        for (size_t i = 0; i < cascadeCount; i++)
         {
-            views[i] = m_textures[i]->GetSRV();
-            views[cascadeCount + i] = m_tints[i]->GetSRV();
+            Image *texture = (*view.textures)[i];
+            Image *tint = (*view.tints)[i];
+            views[i] = texture ? texture->GetSRV() : nullptr;
+            views[cascadeCount + i] = tint ? tint->GetSRV() : nullptr;
         }
 
         return views;
+    }
+
+    std::vector<ImageView *> ShadowPass::GetTextureViews() const
+    {
+        return GetTextureViews(GetResourceView());
     }
 
     Buffer *ShadowPass::GetUniform(uint32_t frame) const
@@ -432,16 +977,22 @@ namespace pe
     void ShadowPass::Update()
     {
         auto &gSettings = Settings::Get<SceneSettings>();
-        if (gSettings.shadows)
+        if (gSettings.shadows && HasLiveResources())
         {
             Camera *camera_main = GetActiveScene()->GetActiveCamera();
             CalculateCascades(camera_main);
 
-            BufferRange range{};
-            range.data = m_cascades.data();
-            range.size = gSettings.num_cascades * sizeof(mat4);
-            range.offset = 0;
-            m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
+            const uint32_t frame = RHII.GetFrameIndex();
+            const uint32_t cascadeCount =
+                std::min<uint32_t>(m_cascadeCount, static_cast<uint32_t>(m_cascades.size()));
+            if (frame < m_uniforms.size() && m_uniforms[frame] && cascadeCount > 0u)
+            {
+                BufferRange range{};
+                range.data = m_cascades.data();
+                range.size = cascadeCount * sizeof(mat4);
+                range.offset = 0;
+                m_uniforms[frame]->Copy(1, &range, false);
+            }
 
             Scene &scene = *GetActiveScene();
             m_masks.Update(scene);
@@ -481,8 +1032,14 @@ namespace pe
 
     void ShadowPass::CalculateCascades(Camera *camera)
     {
+        m_viewZ = vec4(0.0f);
+        m_texelSizeWorld = vec4(0.0f);
+
+        const uint32_t cascades = std::min<uint32_t>(m_cascadeCount, 4u);
+        if (cascades == 0u || !camera)
+            return;
+
         auto &gSettings = Settings::Get<SceneSettings>();
-        uint32_t cascades = gSettings.num_cascades;
         m_cascades.resize(cascades);
         m_cascadePlanes.resize(cascades);
 
@@ -595,7 +1152,7 @@ namespace pe
             if (std::abs(glm::dot(lightDir, glm::normalize(lightUp))) > 0.95f)
                 lightUp = camera->WorldFront();
 
-            const float texelSizeWorld = (radius * 2.0f) / static_cast<float>(gSettings.shadow_map_size);
+            const float texelSizeWorld = (radius * 2.0f) / static_cast<float>(std::max(1u, m_shadowMapSize));
             // Snap in a rotation-only light view: its origin is world-fixed, so the texel grid ignores camera motion.
             const mat4 lightRotation = lookAt(vec3(0.0f), lightDir, lightUp);
             vec4 centerLightSpace = lightRotation * vec4(frustumCenter, 1.0f);
@@ -623,7 +1180,8 @@ namespace pe
 
     void ShadowPass::ClearDepths(CommandBuffer *cmd)
     {
-        cmd->ClearDepthStencils(m_textures);
+        if (!m_textures.empty())
+            cmd->ClearDepthStencils(m_textures);
     }
 
     void ShadowPass::ExecutePass(CommandBuffer *cmd)
@@ -631,6 +1189,13 @@ namespace pe
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
 
         cmd->BeginDebugRegion("ShadowPass");
+
+        if (!HasLiveResources())
+        {
+            cmd->EndDebugRegion();
+            m_scene = nullptr;
+            return;
+        }
 
         if (m_scene->GetMeshCount() == 0)
         {
@@ -664,7 +1229,9 @@ namespace pe
 
             m_masks.Prepare(cmd, *m_scene);
 
-            uint32_t cascades = Settings::Get<SceneSettings>().num_cascades;
+            const uint32_t cascades = std::min<uint32_t>(
+                m_cascadeCount,
+                static_cast<uint32_t>(std::min({m_textures.size(), m_tints.size(), m_cascades.size(), m_cascadePlanes.size()})));
             const bool fixedBounds = gSettings.shadow_fixed_bounds && gSettings.shadow_bounds_radius > 0.0f;
             for (uint32_t i = 0; i < cascades; i++)
             {
@@ -800,16 +1367,32 @@ namespace pe
 
     void ShadowPass::Resize(uint32_t width, uint32_t height)
     {
-        const auto &gs = Settings::Get<SceneSettings>();
-        if (m_textures.size() == gs.num_cascades && !m_textures.empty() &&
-            m_textures.front()->GetWidth() == gs.shadow_map_size &&
+        (void)width;
+        (void)height;
+
+        const uint32_t targetCascades =
+            m_cascadeCount > 0u ? m_cascadeCount : DesiredShadowCascadeCount(m_pendingCascadeCount);
+        const uint32_t targetMapSize = m_shadowMapSize > 0u ? m_shadowMapSize : DesiredShadowMapSize();
+
+        if (m_cascadeCount == targetCascades &&
+            m_shadowMapSize == targetMapSize &&
+            HasLiveResources() &&
             m_uniforms.size() == RHII.GetSwapchainImageCount())
+        {
             return;
-        Scene *scene = m_scene;
-        DestroyResources();
-        Init();
-        CreateUniforms(nullptr);
-        m_scene = scene;
+        }
+
+        if (!RebuildResources(targetCascades, targetMapSize))
+            return;
+
+        if (m_cascadeCount > 0u && m_shadowMapSize > 0u)
+        {
+            auto &gs = Settings::Get<SceneSettings>();
+            if (gs.num_cascades == 0u)
+                gs.num_cascades = m_cascadeCount;
+            if (gs.shadow_map_size == 0u)
+                gs.shadow_map_size = m_shadowMapSize;
+        }
     }
 
     std::array<vec4, 6> ShadowPass::ExtractFrustumPlanes(const mat4 &M)
@@ -858,23 +1441,17 @@ namespace pe
         m_masks.Clear();
         CommandBuffer::ClearFramebufferCache();
 
-        for (auto &texture : m_textures)
-            Image::Destroy(texture);
-        m_textures.clear();
-
-        for (auto &tint : m_tints)
-            Image::Destroy(tint);
-        m_tints.clear();
+        DestroyShadowResourceVectors(m_textures, m_tints, m_uniforms);
 
         Sampler::Destroy(m_sampler);
         m_sampler = nullptr;
 
-        for (auto &uniform : m_uniforms)
-            Buffer::Destroy(uniform);
-        m_uniforms.clear();
-
         m_cascades.clear();
         m_cascadePlanes.clear();
+        m_viewZ = vec4(0.0f);
+        m_texelSizeWorld = vec4(0.0f);
+        m_cascadeCount = 0;
+        m_shadowMapSize = 0;
         m_attachments.clear();
         m_scene = nullptr;
     }

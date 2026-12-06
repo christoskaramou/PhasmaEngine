@@ -378,9 +378,10 @@ namespace pe
         uint32_t height = GetScaledRenderHeight(useRenderTargetScale);
         if (useRenderTargetScale)
         {
-            Image *ref = GetSceneRenderTarget(depthStencilTargets, "viewport");
+            Image *ref = GetSceneRenderTarget(depthStencilTargets, "depthStencil");
             if (!ref)
-                ref = GetSceneRenderTarget(depthStencilTargets, "depthStencil");
+                ref = GetSceneRenderTarget(depthStencilTargets, "viewport");
+
             if (ref)
             {
                 width = ref->GetWidth();

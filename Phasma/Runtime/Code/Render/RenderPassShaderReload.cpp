@@ -1,8 +1,10 @@
 #include "Render/RenderPassShaderReload.h"
 #include "API/Command.h"
+#include "API/Descriptor.h"
 #include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/Shader.h"
+#include "RenderPasses/LightPass.h"
 
 namespace pe
 {
@@ -158,6 +160,45 @@ namespace pe
             return hashes;
         }
 
+        std::vector<uint64_t> CaptureDescriptorGenerations(const std::vector<PassInfo *> &passInfos)
+        {
+            std::vector<uint64_t> generations;
+            generations.reserve(passInfos.size());
+            for (const PassInfo *info : passInfos)
+                generations.push_back(info->GetDescriptorsGeneration());
+
+            return generations;
+        }
+
+        void DestroyDescriptorSets(std::vector<std::vector<Descriptor *>> &descriptorsPF)
+        {
+            for (auto &descriptors : descriptorsPF)
+            {
+                for (auto &descriptor : descriptors)
+                    Descriptor::Destroy(descriptor);
+            }
+
+            descriptorsPF.clear();
+        }
+
+        struct StashedPassDescriptors
+        {
+            std::vector<std::vector<std::vector<Descriptor *>>> byPass;
+
+            explicit StashedPassDescriptors(const std::vector<PassInfo *> &passInfos)
+            {
+                byPass.reserve(passInfos.size());
+                for (PassInfo *info : passInfos)
+                    byPass.push_back(info->TakeDescriptors());
+            }
+
+            ~StashedPassDescriptors()
+            {
+                for (auto &descriptorsPF : byPass)
+                    DestroyDescriptorSets(descriptorsPF);
+            }
+        };
+
         // The pipeline cache is keyed by PassInfo::GetHash (shader contents, cached descriptor layouts, fixed-function
         // state), so a pass whose hash survived the reload keeps its pipelines. Rebuilding them all took 18 s per
         // reload on Vulkan with a MaterialX RT hit group: the driver never caches RT pipelines with descriptor heaps.
@@ -170,63 +211,99 @@ namespace pe
             }
         }
 
-        // A pass info updated before the failure still hashes the shaders it gave back: reflect the restored ones, or
-        // a later reload of the same sources would find the old shaders' pipeline under the new hash.
-        void ResyncRestoredPassInfos(IRenderPassComponent &renderPass,
-                                     const std::vector<PassInfo *> &passInfos,
-                                     const std::vector<size_t> &oldHashes)
+        void CommitReloadDescriptors(const std::vector<PassInfo *> &passInfos,
+                                     StashedPassDescriptors &oldDescriptors,
+                                     const std::vector<uint64_t> &oldGenerations)
         {
-            bool resynced = false;
             for (size_t i = 0; i < passInfos.size(); ++i)
             {
-                if (static_cast<size_t>(passInfos[i]->GetHash()) == oldHashes[i])
-                    continue;
-
-                passInfos[i]->Update();
-                resynced = true;
+                if (passInfos[i]->GetDescriptorsGeneration() == oldGenerations[i])
+                    passInfos[i]->RestoreDescriptors(std::move(oldDescriptors.byPass[i]));
+                else
+                    DestroyDescriptorSets(oldDescriptors.byPass[i]);
             }
+        }
 
-            if (resynced)
-                renderPass.UpdateDescriptorSets();
+        void RestoreReloadDescriptors(const std::vector<PassInfo *> &passInfos,
+                                      StashedPassDescriptors &oldDescriptors)
+        {
+            for (size_t i = 0; i < passInfos.size(); ++i)
+                passInfos[i]->RestoreDescriptors(std::move(oldDescriptors.byPass[i]));
+        }
 
-            RetireChangedPipelines(passInfos, oldHashes);
+        bool CaptureLightingDescriptorsBound(const IRenderPassComponent &renderPass)
+        {
+            if (const auto *opaque = dynamic_cast<const LightOpaquePass *>(&renderPass))
+                return opaque->AreDescriptorsBound();
+
+            if (const auto *transparent = dynamic_cast<const LightTransparentPass *>(&renderPass))
+                return transparent->AreDescriptorsBound();
+
+            return true;
+        }
+
+        void RestoreLightingDescriptorsBound(IRenderPassComponent &renderPass, bool bound)
+        {
+            if (auto *opaque = dynamic_cast<LightOpaquePass *>(&renderPass))
+                opaque->SetDescriptorsBound(bound);
+            else if (auto *transparent = dynamic_cast<LightTransparentPass *>(&renderPass))
+                transparent->SetDescriptorsBound(bound);
         }
     } // namespace
 
     bool ReloadRenderPassShaders(IRenderPassComponent &renderPass, std::optional<size_t> changedShaderHash)
     {
-        std::vector<PassInfo *> passInfos = renderPass.GetPassInfos();
-        passInfos.erase(std::remove(passInfos.begin(), passInfos.end(), nullptr), passInfos.end());
+        std::vector<PassInfo *> passInfos;
+        for (PassInfo *info : renderPass.GetPassInfos())
+        {
+            if (info && std::find(passInfos.begin(), passInfos.end(), info) == passInfos.end())
+                passInfos.push_back(info);
+        }
+
         if (passInfos.empty())
             return false;
 
         const std::vector<PassInfoShaderState> oldStates = CaptureShaderStates(passInfos);
-        if (CollectShaders(oldStates).empty())
+        const std::vector<Shader *> oldShaders = CollectShaders(oldStates);
+        if (oldShaders.empty())
             return false;
 
         if (!MatchesShaderHash(oldStates, changedShaderHash))
             return false;
 
         const std::vector<size_t> oldHashes = CaptureHashes(passInfos);
+        const std::vector<uint64_t> oldGenerations = CaptureDescriptorGenerations(passInfos);
+        const bool hadBoundLightingDescriptors = CaptureLightingDescriptorsBound(renderPass);
+        StashedPassDescriptors oldDescriptors(passInfos);
+        std::vector<Shader *> newShaders;
+
         try
         {
             renderPass.UpdatePassInfo();
             renderPass.UpdateDescriptorSets();
 
+            if (hadBoundLightingDescriptors && !CaptureLightingDescriptorsBound(renderPass))
+                throw std::runtime_error("Lighting descriptors unavailable during shader reload");
+
             const std::vector<PassInfoShaderState> newStates = CaptureShaderStates(passInfos);
-            DestroyShadersNotIn(CollectShaders(oldStates), CollectShaders(newStates));
-            RetireChangedPipelines(passInfos, oldHashes);
-            return true;
+            newShaders = CollectShaders(newStates);
         }
         catch (const std::exception &)
         {
             const std::vector<PassInfoShaderState> currentStates = CaptureShaderStates(passInfos);
-            DestroyShadersNotIn(CollectShaders(currentStates), CollectShaders(oldStates));
+            DestroyShadersNotIn(CollectShaders(currentStates), oldShaders);
             RestoreShaderStates(passInfos, oldStates);
-            ResyncRestoredPassInfos(renderPass, passInfos, oldHashes);
+            RestoreReloadDescriptors(passInfos, oldDescriptors);
+            RestoreLightingDescriptorsBound(renderPass, hadBoundLightingDescriptors);
+            RetireChangedPipelines(passInfos, oldHashes);
+            return false;
         }
 
-        return false;
+        // All fallible reload work has succeeded; commit ownership without entering rollback.
+        CommitReloadDescriptors(passInfos, oldDescriptors, oldGenerations);
+        DestroyShadersNotIn(oldShaders, newShaders);
+        RetireChangedPipelines(passInfos, oldHashes);
+        return true;
     }
 
     void ReloadRenderPassShaders(const OrderedMap<size_t, IRenderPassComponent *> &renderPassComponents,

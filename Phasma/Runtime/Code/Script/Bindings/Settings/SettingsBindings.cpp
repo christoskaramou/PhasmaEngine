@@ -4,7 +4,11 @@
 #include "API/RHI.h"
 #include "API/Surface.h"
 #include "Base/EventSystem.h"
+#include "Render/SceneRenderTargets.h"
+#include "RenderPasses/ShadowPass.h"
 #include "UI/RuntimeUi.h"
+
+#include <limits>
 
 namespace pe
 {
@@ -157,6 +161,32 @@ namespace pe
         return true;
     }
 
+    static uint32_t MaxShadowCascades()
+    {
+        uint32_t maxCascades = kWebMaxShadowCascades;
+        if (RHII.GetImpl() && SceneUsesWebProfile())
+        {
+            const uint32_t sampled = RHII.GetGpuLimits().maxSampledTexturesPerShaderStage;
+            const uint32_t cascades = sampled > 12 ? (sampled - 10) / 2 : 1u;
+            maxCascades = std::min(cascades, kWebMaxShadowCascades);
+        }
+
+        return maxCascades;
+    }
+
+    static uint32_t MaxShadowMapSize()
+    {
+        constexpr uint32_t kMaxDesktopShadowMapSize = 8192u;
+        uint32_t max2D = kMaxDesktopShadowMapSize;
+        if (RHII.GetImpl() && RHII.GetGpuLimits().maxTextureDimension2D > 0u)
+            max2D = std::min(max2D, RHII.GetGpuLimits().maxTextureDimension2D);
+
+        if (RHII.GetImpl() && SceneUsesWebProfile())
+            max2D = std::min(max2D, kWebShadowMapSizes.back());
+
+        return std::max(1u, max2D);
+    }
+
     // The array settings, one number per element (lod_distances, depth_bias).
     static float *ArraySetting(SceneSettings &gs, std::string_view name)
     {
@@ -195,7 +225,18 @@ namespace pe
         else if (const auto it = s_floatSettings.find(name); it != s_floatSettings.end())
             value = gs.*(it->second);
         else if (const auto it = s_uint32Settings.find(name); it != s_uint32Settings.end())
+        {
+            if (name == "num_cascades")
+            {
+                if (const std::optional<uint32_t> pending = ShadowPass::GetRequestedCascadeCount())
+                {
+                    value = *pending;
+                    return true;
+                }
+            }
+
             value = gs.*(it->second);
+        }
         else if (const auto it = s_intSettings.find(name); it != s_intSettings.end())
             value = gs.*(it->second);
         else
@@ -207,21 +248,61 @@ namespace pe
     {
         if (!std::isfinite(value))
             return false;
+
         if (double applied = 0.0; UiReferenceSetting(name, &value, applied))
             return true;
+
         auto &gs = Settings::Get<SceneSettings>();
         if (float *element = ArraySetting(gs, name))
+        {
             *element = static_cast<float>(value);
+        }
         else if (const auto it = s_boolSettings.find(name); it != s_boolSettings.end())
+        {
             gs.*(it->second) = value != 0.0;
+        }
         else if (const auto it = s_floatSettings.find(name); it != s_floatSettings.end())
-            gs.*(it->second) = name == "render_scale" ? ClampRenderScale(static_cast<float>(value)) : static_cast<float>(value);
+        {
+            const float floatVal = static_cast<float>(value);
+            gs.*(it->second) = name == "render_scale" ? ClampRenderScale(floatVal) : floatVal;
+        }
         else if (const auto it = s_uint32Settings.find(name); it != s_uint32Settings.end())
-            gs.*(it->second) = static_cast<uint32_t>(std::max(0.0, value));
+        {
+            const double clamped = std::clamp(value,
+                                              0.0,
+                                              static_cast<double>(std::numeric_limits<uint32_t>::max()));
+            uint32_t uintVal = static_cast<uint32_t>(clamped);
+            if (name == "cluster_page_pool_mb")
+                uintVal = std::clamp(uintVal, 1u, 1024u);
+            else if (name == "shadow_map_size")
+                uintVal = std::clamp(uintVal, 1u, MaxShadowMapSize());
+            else if (name == "num_cascades")
+            {
+                uintVal = std::clamp(uintVal, 1u, MaxShadowCascades());
+                if (ShadowPass::RequestCascadeCount(uintVal))
+                    return true;
+            }
+
+            gs.*(it->second) = uintVal;
+        }
         else if (const auto it = s_intSettings.find(name); it != s_intSettings.end())
-            gs.*(it->second) = static_cast<int>(value);
+        {
+            const double clamped = std::clamp(value,
+                                              static_cast<double>(std::numeric_limits<int>::min()),
+                                              static_cast<double>(std::numeric_limits<int>::max()));
+            int intVal = static_cast<int>(clamped);
+            if (name == "cluster_debug_mode")
+                intVal = std::clamp(intVal, 0, 5);
+            else if (name == "shadow_debug_mode")
+                intVal = std::clamp(intVal, 0, 3);
+
+            gs.*(it->second) = intVal;
+        }
         else
+        {
             return false;
+        }
+
         return true;
     }
 
@@ -310,7 +391,15 @@ namespace pe
                         return sol::make_object(lua, gs.*(fIt->second));
                     auto uIt = s_uint32Settings.find(std::string_view(name));
                     if (uIt != s_uint32Settings.end())
+                    {
+                        if (name == "num_cascades")
+                        {
+                            if (const std::optional<uint32_t> pending = ShadowPass::GetRequestedCascadeCount())
+                                return sol::make_object(lua, *pending);
+                        }
+
                         return sol::make_object(lua, gs.*(uIt->second));
+                    }
                     auto iIt = s_intSettings.find(std::string_view(name));
                     if (iIt != s_intSettings.end())
                         return sol::make_object(lua, gs.*(iIt->second));
@@ -348,30 +437,7 @@ namespace pe
                     }
                     else if (value.is<float>() || value.is<double>())
                     {
-                        auto fIt = s_floatSettings.find(std::string_view(name));
-                        if (fIt != s_floatSettings.end())
-                        {
-                            const float number = value.as<float>();
-                            gs.*(fIt->second) = name == "render_scale" ? ClampRenderScale(number) : number;
-                            return;
-                        }
-                        auto uIt = s_uint32Settings.find(std::string_view(name));
-                        if (uIt != s_uint32Settings.end())
-                        {
-                            gs.*(uIt->second) = static_cast<uint32_t>(value.as<double>());
-                            return;
-                        }
-                        auto iIt = s_intSettings.find(std::string_view(name));
-                        if (iIt != s_intSettings.end())
-                        {
-                            int intVal = static_cast<int>(value.as<double>());
-                            if (name == "cluster_debug_mode")
-                                intVal = std::clamp(intVal, 0, 5);
-                            else if (name == "shadow_debug_mode")
-                                intVal = std::clamp(intVal, 0, 3);
-
-                            gs.*(iIt->second) = intVal;
-                        }
+                        SetSceneSettingNumber(name, value.as<double>());
                     }
                 });
 

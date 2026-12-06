@@ -2,6 +2,7 @@
 
 #include "GlobalIlluminationPass.h"
 #include "RenderPasses/ModulePipelines.h"
+#include "ShadowPass.h"
 #include <filesystem>
 
 namespace pe
@@ -35,6 +36,32 @@ namespace pe
     class Sampler;
     struct Define;
 
+    struct StagedLightingShadowVariant
+    {
+        StagedLightingShadowVariant() = default;
+        StagedLightingShadowVariant(const StagedLightingShadowVariant &) = delete;
+        StagedLightingShadowVariant &operator=(const StagedLightingShadowVariant &) = delete;
+        StagedLightingShadowVariant(StagedLightingShadowVariant &&other) noexcept;
+        StagedLightingShadowVariant &operator=(StagedLightingShadowVariant &&other) noexcept;
+        ~StagedLightingShadowVariant();
+
+        void Reset() noexcept;
+
+        std::shared_ptr<PassInfo> passInfo;
+        std::vector<ImageView *> shadowFallbackViews;
+        std::vector<Image *> boundAO;
+        std::vector<Buffer *> boundLightStorage;
+        std::vector<bool> boundShadowsAvailable;
+        std::vector<bool> boundVsmAvailable;
+        std::vector<Image *> boundVsmAtlas;
+        std::vector<uint8_t> shadowSetValid;
+        bool boundForwardPlusEnabled = true;
+        bool descriptorsBound = false;
+        uint32_t cascades = 0;
+        uint32_t mapSize = 0;
+        bool active = false;
+    };
+
     class LightOpaquePass : public IRenderPassComponent
     {
     public:
@@ -51,9 +78,23 @@ namespace pe
         // Web profile: the active scene's <scene>.pegi (null without one), loaded when the scene changes.
         Image *LoadBakedProbes();
         const GlobalIlluminationPass::ProbeUniforms &GetBakedUniforms() const { return m_bakedUniforms; }
+        [[nodiscard]] bool IsInitialized() const { return !m_uniforms.empty() && m_uniforms.front() != nullptr; }
+        [[nodiscard]] bool AreDescriptorsBound() const { return m_descriptorsBound; }
+        void SetDescriptorsBound(bool bound) { m_descriptorsBound = bound; }
+        [[nodiscard]] uint32_t GetBuiltShadowCascades() const { return m_builtShadowCascades; }
+        [[nodiscard]] uint32_t GetBuiltShadowMapSize() const { return m_builtShadowMapSize; }
+        [[nodiscard]] bool NeedsShadowVariantRebuild(uint32_t cascades, uint32_t shadowMapSize) const;
+        [[nodiscard]] bool PrepareShadowVariant(uint32_t cascades,
+                                                uint32_t shadowMapSize,
+                                                StagedLightingShadowVariant &out,
+                                                const ShadowPass::ShadowResourceView *stagedShadow = nullptr);
+        void CommitShadowVariant(StagedLightingShadowVariant &staged);
+        bool RebuildShadowVariant();
 
     private:
         friend class MaterialShadePass; // reads m_uniforms (written only in Init)
+
+        void UpdateDescriptorSetsForCascades(uint32_t cascades);
 
         Image *m_bakedProbes = nullptr;
         GlobalIlluminationPass::ProbeUniforms m_bakedUniforms{};
@@ -74,15 +115,19 @@ namespace pe
         Image *m_shadowFallbackTexture = nullptr;
         Sampler *m_shadowFallbackSampler = nullptr;
         std::vector<ImageView *> m_shadowFallbackViews;
-        bool m_boundShadowsAvailable = false;
-        bool m_boundVsmAvailable = false;
-        Image *m_boundVsmAtlas = nullptr;
+        std::vector<bool> m_boundShadowsAvailable;
+        std::vector<uint8_t> m_shadowSetValid;
+        std::vector<bool> m_boundVsmAvailable;
+        std::vector<Image *> m_boundVsmAtlas;
         bool m_boundForwardPlusEnabled = true;
+        bool m_descriptorsBound = false;
         std::vector<Buffer *> m_vsmFallbackUniforms;
         Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
+        uint32_t m_builtShadowCascades = 0;
+        uint32_t m_builtShadowMapSize = 0;
     };
 
     class LightTransparentPass : public IRenderPassComponent
@@ -97,8 +142,22 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
+        [[nodiscard]] bool IsInitialized() const { return !m_uniforms.empty() && m_uniforms.front() != nullptr; }
+        [[nodiscard]] bool AreDescriptorsBound() const { return m_descriptorsBound; }
+        void SetDescriptorsBound(bool bound) { m_descriptorsBound = bound; }
+        [[nodiscard]] uint32_t GetBuiltShadowCascades() const { return m_builtShadowCascades; }
+        [[nodiscard]] uint32_t GetBuiltShadowMapSize() const { return m_builtShadowMapSize; }
+        [[nodiscard]] bool NeedsShadowVariantRebuild(uint32_t cascades, uint32_t shadowMapSize) const;
+        [[nodiscard]] bool PrepareShadowVariant(uint32_t cascades,
+                                                uint32_t shadowMapSize,
+                                                StagedLightingShadowVariant &out,
+                                                const ShadowPass::ShadowResourceView *stagedShadow = nullptr);
+        void CommitShadowVariant(StagedLightingShadowVariant &staged);
+        bool RebuildShadowVariant();
 
     private:
+        void UpdateDescriptorSetsForCascades(uint32_t cascades);
+
         std::vector<Buffer *> m_uniforms;
         Image *m_ibl_brdf_lut;
         Image *m_normalRT;
@@ -115,15 +174,19 @@ namespace pe
         Image *m_shadowFallbackTexture = nullptr;
         Sampler *m_shadowFallbackSampler = nullptr;
         std::vector<ImageView *> m_shadowFallbackViews;
-        bool m_boundShadowsAvailable = false;
-        bool m_boundVsmAvailable = false;
-        Image *m_boundVsmAtlas = nullptr;
+        std::vector<bool> m_boundShadowsAvailable;
+        std::vector<uint8_t> m_shadowSetValid;
+        std::vector<bool> m_boundVsmAvailable;
+        std::vector<Image *> m_boundVsmAtlas;
         bool m_boundForwardPlusEnabled = true;
+        bool m_descriptorsBound = false;
         std::vector<Buffer *> m_vsmFallbackUniforms;
         Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
         std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
         LightPassUBO m_ubo;
+        uint32_t m_builtShadowCascades = 0;
+        uint32_t m_builtShadowMapSize = 0;
     };
 
     // Material pass 2 (desktop OpenPBR): MaterialX's generated shading for visibility pixels of MaterialX materials,
@@ -132,6 +195,26 @@ namespace pe
     class MaterialShadePass : public IRenderPassComponent, public ModulePipelines
     {
     public:
+        struct StagedShadowVariant
+        {
+            StagedShadowVariant() = default;
+            StagedShadowVariant(const StagedShadowVariant &) = delete;
+            StagedShadowVariant &operator=(const StagedShadowVariant &) = delete;
+            StagedShadowVariant(StagedShadowVariant &&other) noexcept;
+            StagedShadowVariant &operator=(StagedShadowVariant &&other) noexcept;
+            ~StagedShadowVariant();
+
+            void Reset() noexcept;
+
+            std::map<uint32_t, std::shared_ptr<PassInfo>> modulePassInfos;
+            std::vector<ImageView *> shadowFallbackViews;
+            std::vector<bool> boundFrames;
+            std::string builtDefines;
+            uint32_t cascades = 0;
+            uint32_t mapSize = 0;
+            bool active = false;
+        };
+
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override {}
@@ -147,20 +230,46 @@ namespace pe
         std::vector<std::function<void(PassInfo &)>> ModuleBuilders(uint32_t module) const override;
         void AdoptModule(uint32_t module, const std::vector<std::shared_ptr<PassInfo>> &infos) override;
         bool HasModule(uint32_t module) const override { return m_modulePassInfos.contains(module); }
+        [[nodiscard]] bool IsInitialized() const { return m_viewportRT != nullptr && !m_boundFrames.empty(); }
+        [[nodiscard]] uint32_t GetBuiltShadowCascades() const { return m_builtShadowCascades; }
+        [[nodiscard]] uint32_t GetBuiltShadowMapSize() const { return m_builtShadowMapSize; }
+        [[nodiscard]] bool NeedsShadowVariantRebuild(uint32_t cascades, uint32_t shadowMapSize) const;
+        [[nodiscard]] bool PrepareShadowVariant(uint32_t cascades,
+                                                uint32_t shadowMapSize,
+                                                StagedShadowVariant &out,
+                                                const ShadowPass::ShadowResourceView *stagedShadow = nullptr);
+        void CommitShadowVariant(StagedShadowVariant &staged);
+        bool RebuildShadowVariant();
 
     protected:
-        virtual std::function<void(PassInfo &)> PipelineBuilder(uint32_t module) const;
-        virtual std::vector<Define> Defines() const;
+        virtual std::function<void(PassInfo &)> PipelineBuilder(uint32_t module,
+                                                                uint32_t cascades,
+                                                                uint32_t shadowMapSize) const;
+        virtual std::vector<Define> Defines(uint32_t cascades, uint32_t shadowMapSize) const;
+        std::vector<Define> Defines() const;
         virtual bool TargetsReady() const;
+        virtual const std::vector<Attachment> &TargetAttachments() const { return m_attachments; }
         void BindSceneDescriptors(PassInfo &info, uint32_t frame);
-        void BindEnvironmentDescriptors(PassInfo &info, uint32_t frame);
+        void BindEnvironmentDescriptors(PassInfo &info,
+                                        uint32_t frame,
+                                        const ShadowPass::ShadowResourceView &shadows,
+                                        const std::vector<ImageView *> &shadowFallbackViews);
+        bool BindModulePassInfosFrame(const std::map<uint32_t, std::shared_ptr<PassInfo>> &passInfos,
+                                      uint32_t frame,
+                                      const ShadowPass::ShadowResourceView &shadows,
+                                      const std::vector<ImageView *> &shadowFallbackViews);
         void BindFrame(uint32_t frame);
+        void BindFrameForCascades(uint32_t frame, uint32_t cascades);
+        void UpdateDescriptorSetsForCascades(uint32_t cascades);
 
         std::map<uint32_t, std::shared_ptr<PassInfo>> m_modulePassInfos;
         Image *m_viewportRT = nullptr;
         Image *m_visibility = nullptr;
         Image *m_albedoRT = nullptr; // bound to Ssao when the SSAO target is absent, as LightOpaquePass does
         std::string m_builtDefines;
+        bool m_definesMismatch = false;
+        uint32_t m_builtShadowCascades = 0;
+        uint32_t m_builtShadowMapSize = 0;
         std::vector<bool> m_boundFrames;
         // Its own shadow fallbacks: LightOpaquePass rewrites its copies in its Update, which runs in parallel.
         std::vector<Buffer *> m_shadowFallbackUniforms;
@@ -189,9 +298,12 @@ namespace pe
         Image *GetTransparentDepth() const;
 
     protected:
-        std::function<void(PassInfo &)> PipelineBuilder(uint32_t module) const override;
-        std::vector<Define> Defines() const override;
+        std::function<void(PassInfo &)> PipelineBuilder(uint32_t module,
+                                                        uint32_t cascades,
+                                                        uint32_t shadowMapSize) const override;
+        std::vector<Define> Defines(uint32_t cascades, uint32_t shadowMapSize) const override;
         bool TargetsReady() const override;
+        const std::vector<Attachment> &TargetAttachments() const override { return m_attachments; }
 
     private:
         std::vector<Attachment> m_attachments;
