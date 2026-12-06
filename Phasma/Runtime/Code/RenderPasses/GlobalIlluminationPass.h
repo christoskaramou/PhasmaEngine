@@ -10,7 +10,6 @@ namespace pe
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
-        void UpdateDescriptorSets() override;
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
         void DeclareOutputs(RGBuilder &builder) override;
@@ -65,6 +64,8 @@ namespace pe
         }
 
     private:
+        bool PrepareDerivedDescriptorUpdate() override;
+        bool UpdateDerivedDescriptorSets(uint32_t frame) override;
         void BakeProbes(Scene *scene);
 
         static constexpr uint32_t kCascadeProbes = 512;

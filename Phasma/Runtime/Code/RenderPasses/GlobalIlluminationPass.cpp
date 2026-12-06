@@ -181,48 +181,98 @@ namespace pe
         RayTracingPass::CreateUniforms(cmd);
     }
 
-    void GlobalIlluminationPass::UpdateDescriptorSets()
+    bool GlobalIlluminationPass::PrepareDerivedDescriptorUpdate()
     {
-        RayTracingPass::UpdateDescriptorSets();
-        for (uint32_t frame = 0; frame < RHII.GetSwapchainImageCount(); ++frame)
-        {
-            auto &raySets = m_passInfo->GetDescriptors(frame);
-            if (raySets.size() > 2 && raySets[2])
-            {
-                auto *set = raySets[2];
-                set->SetBuffer(0, m_probeUniforms[frame]);
-                set->SetImageView(1, m_irradianceHistory->GetSRV());
-                set->SetImageView(2, m_distanceHistory->GetSRV());
-                set->SetSampler(3, m_display->GetSampler());
-                set->SetImageView(4, m_rayDirections->GetSRV());
-                set->SetImageView(5, m_farRays->GetUAV(0));
-                set->Update();
-            }
-            auto *update = m_updatePass->GetDescriptors(frame)[0];
-            update->SetBuffer(8, m_probeUniforms[frame]);
-            update->SetImageView(1, m_irradianceHistory->GetSRV());
-            update->SetImageView(2, m_distanceHistory->GetSRV());
-            update->SetImageView(3, m_display->GetSRV());
-            update->SetImageView(4, m_irradiance->GetUAV(0));
-            update->SetImageView(5, m_distance->GetUAV(0));
-            update->SetImageView(6, m_rayDirections->GetSRV());
-            update->Update();
-            auto *sample = m_samplePass->GetDescriptors(frame)[0];
-            sample->SetBuffer(8, m_probeUniforms[frame]);
-            sample->SetImageView(4, m_rayDirections->GetUAV(0));
-            sample->SetImageView(5, m_radianceHistory->GetSRV());
-            sample->Update();
-            auto *radiance = m_radiancePass->GetDescriptors(frame)[0];
-            radiance->SetBuffer(8, m_probeUniforms[frame]);
-            radiance->SetImageView(3, m_display->GetSRV());
-            radiance->SetImageView(6, m_rayDirections->GetSRV());
-            radiance->SetImageView(7, m_radianceHistory->GetSRV());
-            radiance->SetImageView(10, m_radiance->GetUAV(0));
-            radiance->SetImageView(4, m_farRays->GetSRV());
-            radiance->SetImageView(5, m_farRadianceHistory->GetSRV());
-            radiance->SetImageView(11, m_farRadiance->GetUAV(0));
-            radiance->Update();
-        }
+        const bool resourcesMissing = !m_passInfo ||
+                                      !m_updatePass ||
+                                      !m_samplePass ||
+                                      !m_radiancePass ||
+                                      !m_display ||
+                                      !m_display->GetSRV() ||
+                                      !m_display->GetSampler() ||
+                                      !m_rayDirections ||
+                                      !m_rayDirections->GetSRV() ||
+                                      !m_rayDirections->GetUAV(0) ||
+                                      !m_radiance ||
+                                      !m_radiance->GetUAV(0) ||
+                                      !m_radianceHistory ||
+                                      !m_radianceHistory->GetSRV() ||
+                                      !m_farRays ||
+                                      !m_farRays->GetSRV() ||
+                                      !m_farRays->GetUAV(0) ||
+                                      !m_farRadiance ||
+                                      !m_farRadiance->GetUAV(0) ||
+                                      !m_farRadianceHistory ||
+                                      !m_farRadianceHistory->GetSRV() ||
+                                      !m_irradiance ||
+                                      !m_irradiance->GetUAV(0) ||
+                                      !m_distance ||
+                                      !m_distance->GetUAV(0) ||
+                                      !m_irradianceHistory ||
+                                      !m_irradianceHistory->GetSRV() ||
+                                      !m_distanceHistory ||
+                                      !m_distanceHistory->GetSRV() ||
+                                      m_probeUniforms.empty();
+        return !resourcesMissing;
+    }
+
+    bool GlobalIlluminationPass::UpdateDerivedDescriptorSets(uint32_t frame)
+    {
+        if (frame >= m_probeUniforms.size() || !m_probeUniforms[frame])
+            return false;
+
+        auto &raySets = m_passInfo->GetDescriptors(frame);
+        const auto &updateSets = m_updatePass->GetDescriptors(frame);
+        const auto &sampleSets = m_samplePass->GetDescriptors(frame);
+        const auto &radianceSets = m_radiancePass->GetDescriptors(frame);
+
+        const bool raySet2Ready = raySets.size() > 2 && raySets[2] != nullptr;
+        const bool computeReady = !updateSets.empty() &&
+                                  updateSets[0] &&
+                                  !sampleSets.empty() &&
+                                  sampleSets[0] &&
+                                  !radianceSets.empty() &&
+                                  radianceSets[0];
+        if (!raySet2Ready || !computeReady)
+            return false;
+
+        auto *set = raySets[2];
+        set->SetBuffer(0, m_probeUniforms[frame]);
+        set->SetImageView(1, m_irradianceHistory->GetSRV());
+        set->SetImageView(2, m_distanceHistory->GetSRV());
+        set->SetSampler(3, m_display->GetSampler());
+        set->SetImageView(4, m_rayDirections->GetSRV());
+        set->SetImageView(5, m_farRays->GetUAV(0));
+        set->Update();
+
+        auto *update = updateSets[0];
+        update->SetBuffer(8, m_probeUniforms[frame]);
+        update->SetImageView(1, m_irradianceHistory->GetSRV());
+        update->SetImageView(2, m_distanceHistory->GetSRV());
+        update->SetImageView(3, m_display->GetSRV());
+        update->SetImageView(4, m_irradiance->GetUAV(0));
+        update->SetImageView(5, m_distance->GetUAV(0));
+        update->SetImageView(6, m_rayDirections->GetSRV());
+        update->Update();
+
+        auto *sample = sampleSets[0];
+        sample->SetBuffer(8, m_probeUniforms[frame]);
+        sample->SetImageView(4, m_rayDirections->GetUAV(0));
+        sample->SetImageView(5, m_radianceHistory->GetSRV());
+        sample->Update();
+
+        auto *radiance = radianceSets[0];
+        radiance->SetBuffer(8, m_probeUniforms[frame]);
+        radiance->SetImageView(3, m_display->GetSRV());
+        radiance->SetImageView(6, m_rayDirections->GetSRV());
+        radiance->SetImageView(7, m_radianceHistory->GetSRV());
+        radiance->SetImageView(10, m_radiance->GetUAV(0));
+        radiance->SetImageView(4, m_farRays->GetSRV());
+        radiance->SetImageView(5, m_farRadianceHistory->GetSRV());
+        radiance->SetImageView(11, m_farRadiance->GetUAV(0));
+        radiance->Update();
+
+        return true;
     }
 
     void GlobalIlluminationPass::Update()
@@ -378,7 +428,20 @@ namespace pe
     void GlobalIlluminationPass::ExecutePass(CommandBuffer *cmd)
     {
         if (!m_scene || !m_scene->GetTLAS())
+        {
+            m_scene = nullptr;
             return;
+        }
+
+        RebindStaleFrame();
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        if ((m_staleDescriptorFrames & (1u << frame)) != 0u)
+        {
+            m_scene = nullptr;
+            return;
+        }
+
         Scene *scene = m_scene;
         cmd->BeginDebugRegion("GI_ProbeSample");
         cmd->BindPipeline(*m_samplePass);

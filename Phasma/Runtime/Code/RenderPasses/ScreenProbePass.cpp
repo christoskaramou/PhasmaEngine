@@ -121,84 +121,175 @@ namespace pe
         RayTracingPass::CreateUniforms(cmd);
     }
 
-    void ScreenProbePass::UpdateDescriptorSets()
+    bool ScreenProbePass::PrepareDerivedDescriptorUpdate()
     {
-        RayTracingPass::UpdateDescriptorSets();
+        const bool passesMissing = !m_passInfo ||
+                                   !m_placePass ||
+                                   !m_adaptivePass ||
+                                   !m_integratePass ||
+                                   !m_filterPass ||
+                                   !m_resolvePass;
+        const bool targetsMissing = !m_depth ||
+                                    !m_depth->GetSRV() ||
+                                    !m_normal ||
+                                    !m_normal->GetSRV() ||
+                                    !m_positions ||
+                                    !m_positions->GetSRV() ||
+                                    !m_positions->GetUAV(0) ||
+                                    !m_positionsHistory ||
+                                    !m_positionsHistory->GetSRV() ||
+                                    !m_normals ||
+                                    !m_normals->GetSRV() ||
+                                    !m_normals->GetUAV(0) ||
+                                    !m_normalsHistory ||
+                                    !m_normalsHistory->GetSRV() ||
+                                    !m_directions ||
+                                    !m_directions->GetSRV() ||
+                                    !m_directions->GetUAV(0) ||
+                                    !m_display ||
+                                    !m_display->GetSRV() ||
+                                    !m_display->GetSampler() ||
+                                    !m_binRadiance ||
+                                    !m_binRadiance->GetSRV() ||
+                                    !m_binRadiance->GetUAV(0) ||
+                                    !m_binRadianceHistory ||
+                                    !m_binRadianceHistory->GetSRV() ||
+                                    !m_binPrior ||
+                                    !m_binPrior->GetSRV() ||
+                                    !m_binPrior->GetUAV(0) ||
+                                    !m_shFiltered ||
+                                    !m_shFiltered->GetSRV() ||
+                                    !m_shFiltered->GetUAV(0) ||
+                                    !m_irradiance ||
+                                    !m_irradiance->GetUAV(0) ||
+                                    !m_irradianceHistory ||
+                                    !m_irradianceHistory->GetSRV() ||
+                                    !m_geometry ||
+                                    !m_geometry->GetUAV(0) ||
+                                    !m_geometryHistory ||
+                                    !m_geometryHistory->GetSRV() ||
+                                    !m_adaptiveMap ||
+                                    !m_adaptiveMap->GetSRV() ||
+                                    !m_adaptiveMap->GetUAV(0) ||
+                                    !m_adaptiveCount ||
+                                    m_spUniforms.empty();
+        return !passesMissing && !targetsMissing;
+    }
+
+    bool ScreenProbePass::UpdateDerivedDescriptorSets(uint32_t frame)
+    {
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-        for (uint32_t frame = 0; frame < RHII.GetSwapchainImageCount(); ++frame)
-        {
-            auto &raySets = m_passInfo->GetDescriptors(frame);
-            Buffer *giUniform = gi ? gi->GetProbeUniform(frame) : nullptr;
-            if (raySets.size() > 2 && raySets[2] && giUniform)
-            {
-                auto *set = raySets[2];
-                set->SetBuffer(0, giUniform);
-                set->SetImageView(1, gi->GetIrradianceHistory()->GetSRV());
-                set->SetImageView(2, gi->GetDistanceHistory()->GetSRV());
-                set->SetSampler(3, m_display->GetSampler());
-                set->SetImageView(4, m_directions->GetSRV());
-                set->SetImageView(5, gi->GetFarRadianceHistory()->GetSRV());
-                set->SetImageView(6, m_positions->GetSRV());
-                set->SetImageView(7, m_normals->GetSRV());
-                set->Update();
-                m_boundGIUniforms[frame] = giUniform;
-            }
-            auto *place = m_placePass->GetDescriptors(frame)[0];
-            place->SetBuffer(14, m_spUniforms[frame]);
-            place->SetImageView(3, m_depth->GetSRV());
-            place->SetImageView(4, m_normal->GetSRV());
-            place->SetImageView(5, m_positionsHistory->GetSRV());
-            place->SetImageView(6, m_normalsHistory->GetSRV());
-            place->SetImageView(7, m_binRadianceHistory->GetSRV());
-            place->SetImageView(10, m_positions->GetUAV(0));
-            place->SetImageView(11, m_normals->GetUAV(0));
-            place->SetImageView(12, m_directions->GetUAV(0));
-            place->SetImageView(13, m_binPrior->GetUAV(0));
-            place->SetImageView(15, (m_velocity ? m_velocity : m_normal)->GetSRV());
-            place->SetImageView(16, m_adaptiveMap->GetUAV(0));
-            place->SetBuffer(17, m_adaptiveCount);
-            place->Update();
-            auto *adaptive = m_adaptivePass->GetDescriptors(frame)[0];
-            adaptive->SetBuffer(14, m_spUniforms[frame]);
-            adaptive->SetImageView(3, m_depth->GetSRV());
-            adaptive->SetImageView(4, m_normal->GetSRV());
-            adaptive->SetImageView(10, m_positions->GetUAV(0));
-            adaptive->SetImageView(11, m_normals->GetUAV(0));
-            adaptive->SetImageView(12, m_directions->GetUAV(0));
-            adaptive->SetImageView(13, m_binPrior->GetUAV(0));
-            adaptive->SetImageView(16, m_adaptiveMap->GetUAV(0));
-            adaptive->SetBuffer(17, m_adaptiveCount);
-            adaptive->Update();
-            auto *integrate = m_integratePass->GetDescriptors(frame)[0];
-            integrate->SetImageView(3, m_display->GetSRV());
-            integrate->SetImageView(4, m_directions->GetSRV());
-            integrate->SetImageView(5, m_positions->GetSRV());
-            integrate->SetImageView(10, m_normals->GetSRV());
-            integrate->SetImageView(11, m_binPrior->GetSRV());
-            integrate->SetImageView(7, m_binRadiance->GetUAV(0));
-            integrate->Update();
-            auto *filter = m_filterPass->GetDescriptors(frame)[0];
-            filter->SetBuffer(14, m_spUniforms[frame]);
-            filter->SetImageView(3, m_binRadiance->GetSRV());
-            filter->SetImageView(4, m_positions->GetSRV());
-            filter->SetImageView(5, m_normals->GetSRV());
-            filter->SetImageView(6, m_shFiltered->GetUAV(0));
-            filter->Update();
-            auto *resolve = m_resolvePass->GetDescriptors(frame)[0];
-            resolve->SetBuffer(14, m_spUniforms[frame]);
-            resolve->SetImageView(3, m_depth->GetSRV());
-            resolve->SetImageView(4, m_normal->GetSRV());
-            resolve->SetImageView(5, m_shFiltered->GetSRV());
-            resolve->SetImageView(6, m_positions->GetSRV());
-            resolve->SetImageView(7, m_normals->GetSRV());
-            resolve->SetImageView(10, m_irradianceHistory->GetSRV());
-            resolve->SetImageView(11, m_geometryHistory->GetSRV());
-            resolve->SetImageView(12, m_irradiance->GetUAV(0));
-            resolve->SetImageView(13, m_geometry->GetUAV(0));
-            resolve->SetImageView(15, (m_velocity ? m_velocity : m_normal)->GetSRV());
-            resolve->SetImageView(16, m_adaptiveMap->GetSRV());
-            resolve->Update();
-        }
+        auto &raySets = m_passInfo->GetDescriptors(frame);
+        Buffer *giUniform = gi ? gi->GetProbeUniform(frame) : nullptr;
+        Image *irradianceHistory = gi ? gi->GetIrradianceHistory() : nullptr;
+        Image *distanceHistory = gi ? gi->GetDistanceHistory() : nullptr;
+        Image *farRadianceHistory = gi ? gi->GetFarRadianceHistory() : nullptr;
+        const bool raySet2Ready = raySets.size() > 2 &&
+                                  raySets[2] &&
+                                  giUniform &&
+                                  irradianceHistory &&
+                                  irradianceHistory->GetSRV() &&
+                                  distanceHistory &&
+                                  distanceHistory->GetSRV() &&
+                                  farRadianceHistory &&
+                                  farRadianceHistory->GetSRV();
+
+        const auto &placeSets = m_placePass->GetDescriptors(frame);
+        const auto &adaptiveSets = m_adaptivePass->GetDescriptors(frame);
+        const auto &integrateSets = m_integratePass->GetDescriptors(frame);
+        const auto &filterSets = m_filterPass->GetDescriptors(frame);
+        const auto &resolveSets = m_resolvePass->GetDescriptors(frame);
+        const bool computeReady = frame < m_spUniforms.size() &&
+                                  m_spUniforms[frame] &&
+                                  !placeSets.empty() &&
+                                  placeSets[0] &&
+                                  !adaptiveSets.empty() &&
+                                  adaptiveSets[0] &&
+                                  !integrateSets.empty() &&
+                                  integrateSets[0] &&
+                                  !filterSets.empty() &&
+                                  filterSets[0] &&
+                                  !resolveSets.empty() &&
+                                  resolveSets[0];
+
+        if (!raySet2Ready || !computeReady)
+            return false;
+
+        auto *set = raySets[2];
+        set->SetBuffer(0, giUniform);
+        set->SetImageView(1, irradianceHistory->GetSRV());
+        set->SetImageView(2, distanceHistory->GetSRV());
+        set->SetSampler(3, m_display->GetSampler());
+        set->SetImageView(4, m_directions->GetSRV());
+        set->SetImageView(5, farRadianceHistory->GetSRV());
+        set->SetImageView(6, m_positions->GetSRV());
+        set->SetImageView(7, m_normals->GetSRV());
+        set->Update();
+
+        auto *place = placeSets[0];
+        place->SetBuffer(14, m_spUniforms[frame]);
+        place->SetImageView(3, m_depth->GetSRV());
+        place->SetImageView(4, m_normal->GetSRV());
+        place->SetImageView(5, m_positionsHistory->GetSRV());
+        place->SetImageView(6, m_normalsHistory->GetSRV());
+        place->SetImageView(7, m_binRadianceHistory->GetSRV());
+        place->SetImageView(10, m_positions->GetUAV(0));
+        place->SetImageView(11, m_normals->GetUAV(0));
+        place->SetImageView(12, m_directions->GetUAV(0));
+        place->SetImageView(13, m_binPrior->GetUAV(0));
+        place->SetImageView(15, (m_velocity ? m_velocity : m_normal)->GetSRV());
+        place->SetImageView(16, m_adaptiveMap->GetUAV(0));
+        place->SetBuffer(17, m_adaptiveCount);
+        place->Update();
+
+        auto *adaptive = adaptiveSets[0];
+        adaptive->SetBuffer(14, m_spUniforms[frame]);
+        adaptive->SetImageView(3, m_depth->GetSRV());
+        adaptive->SetImageView(4, m_normal->GetSRV());
+        adaptive->SetImageView(10, m_positions->GetUAV(0));
+        adaptive->SetImageView(11, m_normals->GetUAV(0));
+        adaptive->SetImageView(12, m_directions->GetUAV(0));
+        adaptive->SetImageView(13, m_binPrior->GetUAV(0));
+        adaptive->SetImageView(16, m_adaptiveMap->GetUAV(0));
+        adaptive->SetBuffer(17, m_adaptiveCount);
+        adaptive->Update();
+
+        auto *integrate = integrateSets[0];
+        integrate->SetImageView(3, m_display->GetSRV());
+        integrate->SetImageView(4, m_directions->GetSRV());
+        integrate->SetImageView(5, m_positions->GetSRV());
+        integrate->SetImageView(10, m_normals->GetSRV());
+        integrate->SetImageView(11, m_binPrior->GetSRV());
+        integrate->SetImageView(7, m_binRadiance->GetUAV(0));
+        integrate->Update();
+
+        auto *filter = filterSets[0];
+        filter->SetBuffer(14, m_spUniforms[frame]);
+        filter->SetImageView(3, m_binRadiance->GetSRV());
+        filter->SetImageView(4, m_positions->GetSRV());
+        filter->SetImageView(5, m_normals->GetSRV());
+        filter->SetImageView(6, m_shFiltered->GetUAV(0));
+        filter->Update();
+
+        auto *resolve = resolveSets[0];
+        resolve->SetBuffer(14, m_spUniforms[frame]);
+        resolve->SetImageView(3, m_depth->GetSRV());
+        resolve->SetImageView(4, m_normal->GetSRV());
+        resolve->SetImageView(5, m_shFiltered->GetSRV());
+        resolve->SetImageView(6, m_positions->GetSRV());
+        resolve->SetImageView(7, m_normals->GetSRV());
+        resolve->SetImageView(10, m_irradianceHistory->GetSRV());
+        resolve->SetImageView(11, m_geometryHistory->GetSRV());
+        resolve->SetImageView(12, m_irradiance->GetUAV(0));
+        resolve->SetImageView(13, m_geometry->GetUAV(0));
+        resolve->SetImageView(15, (m_velocity ? m_velocity : m_normal)->GetSRV());
+        resolve->SetImageView(16, m_adaptiveMap->GetSRV());
+        resolve->Update();
+
+        if (frame < m_boundGIUniforms.size())
+            m_boundGIUniforms[frame] = giUniform;
+
+        return true;
     }
 
     void ScreenProbePass::Update()
@@ -209,13 +300,15 @@ namespace pe
         const uint32_t frame = RHII.GetFrameIndex();
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
         if (gi && gi->GetProbeUniform(frame) && m_boundGIUniforms[frame] != gi->GetProbeUniform(frame))
-            UpdateDescriptorSets();
+            RebindDescriptorSets();
         // The velocity target comes and goes with the settings that need it (SceneNeedsVelocityRT).
         if (Image *velocity = RequireActiveSceneRendererHost().GetRenderTarget("velocity"); velocity != m_velocity)
         {
             m_velocity = velocity;
-            UpdateDescriptorSets();
+            RebindDescriptorSets();
         }
+
+        RebindStaleFrame();
         m_data.hasVelocity = m_velocity ? 1u : 0u;
         // A frame rendered without this pass (GI toggled off, no TLAS) leaves history that no longer matches the view.
         const bool reset = m_historyScene != scene || m_historyGeneration != scene->GetGeneration() || !m_lastUpdate ||
@@ -278,7 +371,20 @@ namespace pe
     void ScreenProbePass::ExecutePass(CommandBuffer *cmd)
     {
         if (!m_scene || !m_scene->GetTLAS())
+        {
+            m_scene = nullptr;
             return;
+        }
+
+        RebindStaleFrame();
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        if ((m_staleDescriptorFrames & (1u << frame)) != 0u)
+        {
+            m_scene = nullptr;
+            return;
+        }
+
         Scene *scene = m_scene;
         cmd->BeginDebugRegion("SP_Place");
         cmd->BindPipeline(*m_placePass);

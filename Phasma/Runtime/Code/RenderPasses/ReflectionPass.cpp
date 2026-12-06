@@ -104,50 +104,95 @@ namespace pe
         RayTracingPass::CreateUniforms(cmd);
     }
 
-    void ReflectionPass::UpdateDescriptorSets()
+    bool ReflectionPass::PrepareDerivedDescriptorUpdate()
     {
-        RayTracingPass::UpdateDescriptorSets();
-        auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-        const std::vector<Image *> probes = ScreenProbeImages();
-        m_boundProbeImages = probes;
-        for (uint32_t frame = 0; frame < RHII.GetSwapchainImageCount(); ++frame)
+        if (!m_passInfo ||
+            !m_resolvePass ||
+            !m_display ||
+            !m_display->GetSRV() ||
+            !m_display->GetSampler() ||
+            !m_depth ||
+            !m_depth->GetSRV() ||
+            !m_normal ||
+            !m_normal->GetSRV() ||
+            !m_material ||
+            !m_material->GetSRV() ||
+            !m_history ||
+            !m_history->GetSRV() ||
+            !m_specular ||
+            !m_specular->GetUAV(0) ||
+            m_lrUniforms.empty())
         {
-            if (!UpdatesFrame(frame))
-                continue;
-
-            auto &raySets = m_passInfo->GetDescriptors(frame);
-            Buffer *giUniform = gi ? gi->GetProbeUniform(frame) : nullptr;
-            if (raySets.size() > 2 && raySets[2] && giUniform)
-            {
-                auto *set = raySets[2];
-                set->SetBuffer(0, giUniform);
-                set->SetImageView(1, gi->GetIrradianceHistory()->GetSRV());
-                set->SetImageView(2, gi->GetDistanceHistory()->GetSRV());
-                set->SetSampler(3, m_display->GetSampler());
-                set->SetImageView(6, m_depth->GetSRV());
-                set->SetImageView(7, m_normal->GetSRV());
-                set->SetImageView(8, m_material->GetSRV());
-                set->Update();
-                m_boundGIUniforms[frame] = giUniform;
-            }
-            if (probes.empty())
-                continue;
-            auto *resolve = m_resolvePass->GetDescriptors(frame)[0];
-            resolve->SetBuffer(14, m_lrUniforms[frame]);
-            resolve->SetImageView(3, m_display->GetSRV());
-            resolve->SetImageView(4, m_depth->GetSRV());
-            resolve->SetImageView(5, m_normal->GetSRV());
-            resolve->SetImageView(6, m_material->GetSRV());
-            resolve->SetImageView(7, probes[0]->GetSRV());
-            resolve->SetImageView(10, probes[1]->GetSRV());
-            resolve->SetImageView(11, probes[2]->GetSRV());
-            resolve->SetImageView(12, probes[3]->GetSRV());
-            resolve->SetImageView(13, m_history->GetSRV());
-            resolve->SetImageView(15, m_specular->GetUAV(0));
-            resolve->SetImageView(16, (m_velocity ? m_velocity : m_normal)->GetSRV());
-            resolve->SetImageView(17, probes[4]->GetSRV());
-            resolve->Update();
+            m_boundProbeImages.clear();
+            return false;
         }
+
+        const std::vector<Image *> probes = ScreenProbeImages();
+        const bool probesReady = probes.size() >= 5 &&
+                                 std::all_of(probes.begin(),
+                                             probes.end(),
+                                             [](Image *img)
+                                             { return img != nullptr && img->GetSRV() != nullptr; });
+        m_boundProbeImages = probesReady ? probes : std::vector<Image *>{};
+        return probesReady;
+    }
+
+    bool ReflectionPass::UpdateDerivedDescriptorSets(uint32_t frame)
+    {
+        auto &raySets = m_passInfo->GetDescriptors(frame);
+        const bool hasRaySet2 = raySets.size() > 2 && raySets[2] != nullptr;
+        auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
+        Buffer *giUniform = gi ? gi->GetProbeUniform(frame) : nullptr;
+        Image *irradianceHistory = gi ? gi->GetIrradianceHistory() : nullptr;
+        Image *distanceHistory = gi ? gi->GetDistanceHistory() : nullptr;
+        const bool giResourcesReady = giUniform &&
+                                      irradianceHistory &&
+                                      irradianceHistory->GetSRV() &&
+                                      distanceHistory &&
+                                      distanceHistory->GetSRV();
+        if (hasRaySet2 && !giResourcesReady)
+            return false;
+
+        if (m_boundProbeImages.size() < 5 || frame >= m_lrUniforms.size() || !m_lrUniforms[frame])
+            return false;
+
+        const auto &resolveSets = m_resolvePass->GetDescriptors(frame);
+        if (resolveSets.empty() || !resolveSets[0])
+            return false;
+
+        if (hasRaySet2)
+        {
+            auto *set = raySets[2];
+            set->SetBuffer(0, giUniform);
+            set->SetImageView(1, irradianceHistory->GetSRV());
+            set->SetImageView(2, distanceHistory->GetSRV());
+            set->SetSampler(3, m_display->GetSampler());
+            set->SetImageView(6, m_depth->GetSRV());
+            set->SetImageView(7, m_normal->GetSRV());
+            set->SetImageView(8, m_material->GetSRV());
+            set->Update();
+        }
+
+        auto *resolve = resolveSets[0];
+        resolve->SetBuffer(14, m_lrUniforms[frame]);
+        resolve->SetImageView(3, m_display->GetSRV());
+        resolve->SetImageView(4, m_depth->GetSRV());
+        resolve->SetImageView(5, m_normal->GetSRV());
+        resolve->SetImageView(6, m_material->GetSRV());
+        resolve->SetImageView(7, m_boundProbeImages[0]->GetSRV());
+        resolve->SetImageView(10, m_boundProbeImages[1]->GetSRV());
+        resolve->SetImageView(11, m_boundProbeImages[2]->GetSRV());
+        resolve->SetImageView(12, m_boundProbeImages[3]->GetSRV());
+        resolve->SetImageView(13, m_history->GetSRV());
+        resolve->SetImageView(15, m_specular->GetUAV(0));
+        resolve->SetImageView(16, (m_velocity ? m_velocity : m_normal)->GetSRV());
+        resolve->SetImageView(17, m_boundProbeImages[4]->GetSRV());
+        resolve->Update();
+
+        if (hasRaySet2 && frame < m_boundGIUniforms.size())
+            m_boundGIUniforms[frame] = giUniform;
+
+        return true;
     }
 
     void ReflectionPass::Update()
@@ -224,8 +269,21 @@ namespace pe
 
     void ReflectionPass::ExecutePass(CommandBuffer *cmd)
     {
-        if (!m_scene || !m_scene->GetTLAS() || m_boundProbeImages.empty())
+        if (!m_scene || !m_scene->GetTLAS())
+        {
+            m_scene = nullptr;
             return;
+        }
+
+        RebindStaleFrame();
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        if (m_boundProbeImages.empty() || (m_staleDescriptorFrames & (1u << frame)) != 0u)
+        {
+            m_scene = nullptr;
+            return;
+        }
+
         Scene *scene = m_scene;
         RayTracingPass::ExecutePass(cmd);
         cmd->BeginDebugRegion("Reflections");

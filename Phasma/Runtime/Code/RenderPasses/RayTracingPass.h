@@ -41,7 +41,7 @@ namespace pe
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
-        void UpdateDescriptorSets() override;
+        void UpdateDescriptorSets() override final;
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
         void DeclareOutputs(RGBuilder &builder) override;
@@ -90,9 +90,11 @@ namespace pe
         // read them (a slider drag on a glass sphere's transmission in Full RT, 2026-11-06).
         void RebindDescriptorSets();
         void RebindStaleFrame();
+        virtual bool PrepareDerivedDescriptorUpdate() { return true; }
+        virtual bool UpdateDerivedDescriptorSets(uint32_t frame) { return true; }
         bool UpdatesFrame(uint32_t frame) const { return m_descriptorFrame == UINT32_MAX || frame == m_descriptorFrame; }
         uint32_t m_descriptorFrame = UINT32_MAX; // the one frame UpdateDescriptorSets writes; UINT32_MAX: all (idle GPU)
-        uint32_t m_staleDescriptorFrames = 0;
+        uint32_t m_staleDescriptorFrames = ~0u;
         uint32_t m_traceHeight = 0; // rays traced per column; 0: the display image's height
         Buffer *m_giFallbackUniform = nullptr;
         Scene *m_scene = nullptr;
