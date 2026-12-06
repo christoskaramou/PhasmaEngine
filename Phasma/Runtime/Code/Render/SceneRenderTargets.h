@@ -30,6 +30,8 @@ namespace pe
     bool SceneUsesOpenPBRDebug();
     // cluster_geometry is on and this desktop GPU supports fragment barycentrics + 7 color attachments.
     bool SceneUsesClusterVisBuffer();
+    // Direct visibility-buffer material shading skips fat G-buffer MRT writes and shades clustered pixels in LightOpaque.
+    bool SceneUsesClusterDirectShading();
     bool SceneUsesVirtualShadowMaps();
     bool SceneUsesVisibilityBuffer();
     // The device has no bindless textures (WebGPU, or Vulkan under PHASMA_CAPS_PROFILE=webgpu): the web profile's

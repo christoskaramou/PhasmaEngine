@@ -23,7 +23,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     const bool clusterDebugOverlay = pc.cameraPosition.w > 0.5;
     if (clusterDebugOverlay &&
         mc.clusterBvhRootCount != 0u &&
-        mc.renderType == 1u &&
+        (mc.renderType == 1u || mc.renderType == 2u) &&
         (mc.editorFlags & 20u) == 0u)
     {
         return;

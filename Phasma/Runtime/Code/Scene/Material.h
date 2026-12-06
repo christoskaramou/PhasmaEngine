@@ -19,7 +19,7 @@ namespace pe
         vec4 pbrParams;            // x = metallic, y = roughness, z = alphaCutoff, w = occlusionStrength
         vec4 transmissionVolume;   // x = thicknessFactor, y = attenuationDistance, z = ior, w = raw uint OpenPBR module index (runtime byte record only)
         vec4 attenuationColor;     // xyz = attenuationColor, w = nightEmissive
-        vec4 shadowTransmittance;  // xyz = light a sun shadow keeps through one surface of a Transmission mesh
+        vec4 shadowTransmittance;  // xyz = light a sun shadow keeps through one surface of a Transmission mesh, w = displacementScale
     };
 
     // Identifies which VS/PS shaders a material uses per render pass.
@@ -90,6 +90,9 @@ namespace pe
         // Opaque-only: when > 0, emissive shows only where direct lighting is
         // dim (city lights fading across a planet's day side).
         float nightEmissive = 0.f;
+
+        // Micro-polygon heightmap displacement amplitude (world/object scale). 0 = disabled.
+        float displacementScale = 0.f;
 
         // --- Render state ---
         RenderType renderType = RenderType::Opaque;
@@ -202,6 +205,7 @@ namespace pe
         bool SetAttenuationDistance(float v);
         bool SetIor(float v);
         bool SetAttenuationColor(const vec3 &v);
+        bool SetDisplacementScale(float v);
         void SetRenderType(RenderType type);
         void SetTexture(TextureType slot, ResourceHandle<Image> img);
         void SetTextureMask(uint32_t mask);
@@ -232,6 +236,7 @@ namespace pe
         float GetAttenuationDistance() const { return m_attenuationDistanceOverride.value_or(m_parent->attenuationDistance); }
         float GetIor() const { return m_iorOverride.value_or(m_parent->ior); }
         vec3 GetAttenuationColor() const { return m_attenuationColorOverride.value_or(m_parent->attenuationColor); }
+        float GetDisplacementScale() const { return m_displacementScaleOverride.value_or(m_parent->displacementScale); }
         uint32_t GetTextureMask() const { return m_textureMaskOverride.value_or(m_parent->textureMask); }
 
         // Build GPU data without a full Material copy
@@ -312,6 +317,7 @@ namespace pe
         std::optional<float> m_attenuationDistanceOverride;
         std::optional<float> m_iorOverride;
         std::optional<vec3> m_attenuationColorOverride;
+        std::optional<float> m_displacementScaleOverride;
         std::optional<RenderType> m_renderTypeOverride;
         std::optional<uint32_t> m_textureMaskOverride;
         bool m_openpbr = false;

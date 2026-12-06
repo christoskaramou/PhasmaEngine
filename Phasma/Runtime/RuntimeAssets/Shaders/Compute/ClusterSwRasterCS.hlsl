@@ -1,4 +1,6 @@
 #include "../Common/Structures.hlsl"
+#include "../Common/MaterialFlags.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] ByteAddressBuffer GeometryBuffer;
@@ -7,6 +9,13 @@
 [[vk::binding(3, 0)]] ByteAddressBuffer ClusterSwQueue;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint64_t> SwVisBuffer;
 [[vk::binding(5, 0)]] ByteAddressBuffer ClusterPositions;
+[[vk::binding(6, 0)]] ByteAddressBuffer pe_deformed;
+[[vk::binding(7, 0)]] ByteAddressBuffer ClusterAttributes;
+[[vk::binding(8, 0)]] StructuredBuffer<MaterialGpuData> MaterialTable;
+[[vk::binding(9, 0)]] ByteAddressBuffer MaterialBytes;
+[[vk::binding(10, 0)]] SamplerState material_sampler;
+
+[[vk::binding(0, 1)]] Texture2D pe_textures[] : register(t0, space100);
 
 struct PushConstants_ClusterSwRaster
 {
@@ -15,6 +24,7 @@ struct PushConstants_ClusterSwRaster
     uint viewportHeight;
     uint swQueueCapacity;
     uint phaseBit;
+    uint verticesOffset;
 };
 [[vk::push_constant]] PushConstants_ClusterSwRaster pc;
 
@@ -48,36 +58,116 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint v2 = uint(int(idx3.z) + vertexOffset);
 
     Mesh_Constants constants = MeshConstants[instanceIdx];
+    float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
+    float4x4 vp = PeLoadMatrix(NodeData, 0u);
 
-    float3 p0;
-    float3 p1;
-    float3 p2;
-    if ((constants.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+    float dispScale = PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes);
+    bool useLuminance = false;
+    uint heightTexIdx = (abs(dispScale) > 1e-6f) ? PeSelectHeightTextureIndex(constants, useLuminance) : 0xFFFFFFFFu;
+
+    precise float4 c0;
+    precise float4 c1;
+    precise float4 c2;
+    if ((constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u)
     {
-        float3 meshAabbMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
-        float3 meshAabbMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
-        uint cv0 = uint(int(v0) + constants.clusterVertexDelta);
-        uint cv1 = uint(int(v1) + constants.clusterVertexDelta);
-        uint cv2 = uint(int(v2) + constants.clusterVertexDelta);
-        float dummySign = 1.0f;
+        PeDeformedVertex dv0;
+        PeDeformedVertex dv1;
+        PeDeformedVertex dv2;
+        bool ok0 = PeLoadDeformedVertex(pe_deformed, instanceIdx, v0, dv0);
+        bool ok1 = PeLoadDeformedVertex(pe_deformed, instanceIdx, v1, dv1);
+        bool ok2 = PeLoadDeformedVertex(pe_deformed, instanceIdx, v2, dv2);
+        if (!ok0 || !ok1 || !ok2)
+            return;
 
-        p0 = PeUnpackClusterPosition(ClusterPositions.Load2(cv0 * 8u), meshAabbMin, meshAabbMax, dummySign);
-        p1 = PeUnpackClusterPosition(ClusterPositions.Load2(cv1 * 8u), meshAabbMin, meshAabbMax, dummySign);
-        p2 = PeUnpackClusterPosition(ClusterPositions.Load2(cv2 * 8u), meshAabbMin, meshAabbMax, dummySign);
+        if (heightTexIdx != 0xFFFFFFFFu)
+        {
+            float2 uv0 = asfloat(GeometryBuffer.Load2(pc.verticesOffset + v0 * 96u + 12u));
+            float2 uv1 = asfloat(GeometryBuffer.Load2(pc.verticesOffset + v1 * 96u + 12u));
+            float2 uv2 = asfloat(GeometryBuffer.Load2(pc.verticesOffset + v2 * 96u + 12u));
+            float4 h0 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv0, 0.0f);
+            float4 h1 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv1, 0.0f);
+            float4 h2 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv2, 0.0f);
+            dv0.position += PeSafeNormalize(dv0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+            dv1.position += PeSafeNormalize(dv1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+            dv2.position += PeSafeNormalize(dv2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+            c0 = mul(float4(dv0.position, 1.0f), vp);
+            c1 = mul(float4(dv1.position, 1.0f), vp);
+            c2 = mul(float4(dv2.position, 1.0f), vp);
+        }
+        else
+        {
+            c0 = dv0.clip;
+            c1 = dv1.clip;
+            c2 = dv2.clip;
+        }
     }
     else
     {
-        p0 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v0 * 52u));
-        p1 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v1 * 52u));
-        p2 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v2 * 52u));
-    }
-    float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
-    float4x4 vp = PeLoadMatrix(NodeData, 0u);
-    float4x4 finalMat = mul(world, vp);
+        float3 p0;
+        float3 p1;
+        float3 p2;
+        if ((constants.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+        {
+            float3 meshAabbMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
+            float3 meshAabbMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
+            uint cv0 = uint(int(v0) + constants.clusterVertexDelta);
+            uint cv1 = uint(int(v1) + constants.clusterVertexDelta);
+            uint cv2 = uint(int(v2) + constants.clusterVertexDelta);
+            float dummySign = 1.0f;
 
-    precise float4 c0 = mul(float4(p0, 1.0), finalMat);
-    precise float4 c1 = mul(float4(p1, 1.0), finalMat);
-    precise float4 c2 = mul(float4(p2, 1.0), finalMat);
+            p0 = PeUnpackClusterPosition(ClusterPositions.Load2(cv0 * 8u), meshAabbMin, meshAabbMax, dummySign);
+            p1 = PeUnpackClusterPosition(ClusterPositions.Load2(cv1 * 8u), meshAabbMin, meshAabbMax, dummySign);
+            p2 = PeUnpackClusterPosition(ClusterPositions.Load2(cv2 * 8u), meshAabbMin, meshAabbMax, dummySign);
+
+            if (heightTexIdx != 0xFFFFFFFFu)
+            {
+                uint4 a0 = ClusterAttributes.Load4(cv0 * 20u);
+                uint4 a1 = ClusterAttributes.Load4(cv1 * 20u);
+                uint4 a2 = ClusterAttributes.Load4(cv2 * 20u);
+                float2 uv0 = float2(asfloat(a0.z), asfloat(a0.w));
+                float2 uv1 = float2(asfloat(a1.z), asfloat(a1.w));
+                float2 uv2 = float2(asfloat(a2.z), asfloat(a2.w));
+                float4 h0 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv0, 0.0f);
+                float4 h1 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv1, 0.0f);
+                float4 h2 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv2, 0.0f);
+                p0 += PeSafeNormalize(PeDecodeOctSnorm16(a0.x)) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+                p1 += PeSafeNormalize(PeDecodeOctSnorm16(a1.x)) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+                p2 += PeSafeNormalize(PeDecodeOctSnorm16(a2.x)) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+            }
+        }
+        else if (heightTexIdx != 0xFFFFFFFFu)
+        {
+            uint o0 = pc.verticesOffset + v0 * 96u;
+            uint o1 = pc.verticesOffset + v1 * 96u;
+            uint o2 = pc.verticesOffset + v2 * 96u;
+            p0 = asfloat(GeometryBuffer.Load3(o0 + 0u));
+            p1 = asfloat(GeometryBuffer.Load3(o1 + 0u));
+            p2 = asfloat(GeometryBuffer.Load3(o2 + 0u));
+            float2 uv0 = asfloat(GeometryBuffer.Load2(o0 + 12u));
+            float2 uv1 = asfloat(GeometryBuffer.Load2(o1 + 12u));
+            float2 uv2 = asfloat(GeometryBuffer.Load2(o2 + 12u));
+            float3 n0 = asfloat(GeometryBuffer.Load3(o0 + 20u));
+            float3 n1 = asfloat(GeometryBuffer.Load3(o1 + 20u));
+            float3 n2 = asfloat(GeometryBuffer.Load3(o2 + 20u));
+            float4 h0 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv0, 0.0f);
+            float4 h1 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv1, 0.0f);
+            float4 h2 = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(material_sampler, uv2, 0.0f);
+            p0 += PeSafeNormalize(n0) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+            p1 += PeSafeNormalize(n1) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+            p2 += PeSafeNormalize(n2) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+        }
+        else
+        {
+            p0 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v0 * 52u));
+            p1 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v1 * 52u));
+            p2 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v2 * 52u));
+        }
+
+        float4x4 finalMat = mul(world, vp);
+        c0 = mul(float4(p0, 1.0), finalMat);
+        c1 = mul(float4(p1, 1.0), finalMat);
+        c2 = mul(float4(p2, 1.0), finalMat);
+    }
     if (c0.w <= 0.0 || c1.w <= 0.0 || c2.w <= 0.0)
         return;
 

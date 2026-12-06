@@ -46,6 +46,8 @@ namespace pe
         {"openpbr_debug", &SceneSettings::openpbr_debug},
         {"cluster_geometry", &SceneSettings::cluster_geometry},
         {"cluster_streaming", &SceneSettings::cluster_streaming},
+        {"cluster_direct_shading", &SceneSettings::cluster_direct_shading},
+        {"cluster_mesh_shaders", &SceneSettings::cluster_mesh_shaders},
         {"randomize_lights", &SceneSettings::randomize_lights},
         {"physical_point_falloff", &SceneSettings::physical_point_falloff},
         {"use_Disney_PBR", &SceneSettings::use_Disney_PBR},

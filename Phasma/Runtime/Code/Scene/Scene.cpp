@@ -1751,10 +1751,16 @@ namespace pe
                 traverseSet->SetBuffer(6, occlusionData);
             if (m_clusterPageTableBuffer && traverseSet->HasBinding(7))
                 traverseSet->SetBuffer(7, m_clusterPageTableBuffer);
+            if (traverseSet->HasBinding(8))
+                traverseSet->SetBuffer(8, m_materialTable ? m_materialTable : m_buffer);
+            if (traverseSet->HasBinding(9))
+                traverseSet->SetBuffer(9, m_materialByteBuffer ? m_materialByteBuffer : m_buffer);
             traverseSet->Update();
 
             PushConstants_ClusterCull traversePc = basePushConstants;
-            const uint32_t maxPasses = m_clusterBvhMaxDepth;
+            // ClusterBvhTraverseCS expands <= 64 input nodes and <= 512 level-1 nodes in LDS per pass,
+            // guaranteeing >= 2 BVH levels of worst-case progress per indirect dispatch.
+            const uint32_t maxPasses = (m_clusterBvhMaxDepth + 1u) / 2u;
             for (uint32_t level = 0; level < maxPasses; ++level)
             {
                 const uint32_t pingPong = level & 1u;
@@ -1865,6 +1871,10 @@ namespace pe
             emitSet->SetImageView(16, prevHiZPyramid->GetSRV());
         if (prevOcclusionData && emitSet->HasBinding(17))
             emitSet->SetBuffer(17, prevOcclusionData);
+        if (emitSet->HasBinding(18))
+            emitSet->SetBuffer(18, m_materialTable ? m_materialTable : m_buffer);
+        if (emitSet->HasBinding(19))
+            emitSet->SetBuffer(19, m_materialByteBuffer ? m_materialByteBuffer : m_buffer);
         emitSet->Update();
 
         cmd->BindPipeline(*clusterPipelines.emit);
@@ -2006,12 +2016,16 @@ namespace pe
         });
         cmd->CopyBuffer(swQueue, indirectArgs, 12, 4, 0);
         std::vector<BufferBarrierInfo> swBarriers;
-        swBarriers.reserve(4);
+        swBarriers.reserve(6);
         swBarriers.push_back(makeBufferBarrier(indirectArgs, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, indirectArgsSize));
         swBarriers.push_back(makeBufferBarrier(swQueue, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, swQueueSize));
         swBarriers.push_back(makeBufferBarrier(m_buffer, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, m_buffer->Size()));
         if (m_clusterPositionBuffer)
             swBarriers.push_back(makeBufferBarrier(m_clusterPositionBuffer, PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, m_clusterPositionBuffer->Size()));
+        if (m_clusterAttributeBuffer)
+            swBarriers.push_back(makeBufferBarrier(m_clusterAttributeBuffer, PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS, PE_ACCESS_SHADER_READ, m_clusterAttributeBuffer->Size()));
+        if (Buffer *deformed = GetOpenPBRSkinningBuffer(frame))
+            swBarriers.push_back(makeBufferBarrier(deformed, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ, deformed->Size()));
         cmd->BufferBarriers(swBarriers);
 
         // Step C: software rasterize micro-triangles into the 64-bit visbuffer.
@@ -2024,26 +2038,38 @@ namespace pe
         rasterSet->SetBuffer(4, swVisBuffer);
         if (rasterSet->HasBinding(5))
             rasterSet->SetBuffer(5, m_clusterPositionBuffer ? m_clusterPositionBuffer : m_buffer);
+        if (rasterSet->HasBinding(6))
+            rasterSet->SetBuffer(6, GetOpenPBRSkinningBinding(frame));
+        if (rasterSet->HasBinding(7))
+            rasterSet->SetBuffer(7, m_clusterAttributeBuffer ? m_clusterAttributeBuffer : m_buffer);
+        if (rasterSet->HasBinding(8))
+            rasterSet->SetBuffer(8, m_materialTable ? m_materialTable : m_buffer);
+        if (rasterSet->HasBinding(9))
+            rasterSet->SetBuffer(9, m_materialByteBuffer ? m_materialByteBuffer : m_buffer);
+        if (rasterSet->HasBinding(10) && GetDefaultSampler())
+            rasterSet->SetSampler(10, GetDefaultSampler());
         rasterSet->Update();
 
         struct SwRasterPushConstants
         {
             uint32_t positionsOffset;
-            uint32_t width;
-            uint32_t height;
+            uint32_t viewportWidth;
+            uint32_t viewportHeight;
             uint32_t queueCapacity;
             uint32_t phaseBit;
+            uint32_t verticesOffset;
         } rasterPc{
             static_cast<uint32_t>(m_positionsOffset),
             width,
             height,
             m_clusterSwQueueCapacity,
             phaseBit,
+            static_cast<uint32_t>(m_verticesOffset),
         };
-        static_assert(sizeof(SwRasterPushConstants) == 20);
+        static_assert(sizeof(SwRasterPushConstants) == 24);
 
         cmd->BindPipeline(*swRasterPassInfo);
-        cmd->BindDescriptors(1, &rasterSet);
+        cmd->BindDescriptors(static_cast<uint32_t>(rasterSets.size()), rasterSets.data());
         cmd->SetConstants(rasterPc);
         cmd->PushConstants();
         cmd->DispatchIndirect(indirectArgs, 0);
@@ -2145,7 +2171,7 @@ namespace pe
         PE_PROFILE_COUNTER("Culling AlphaBlend Sort Capacity", alphaBlendSortCapacity);
         PE_PROFILE_COUNTER("Culling Transmission Sort Capacity", transmissionSortCapacity);
 
-        const uint64_t countersSize = 12 * sizeof(uint32_t);
+        const uint64_t countersSize = 18 * sizeof(uint32_t);
         {
             PE_PROFILE_SCOPE("Culling Fill Buffers");
             cmd->FillBuffer(m_cullingCountersBuffers[frame], 0, countersSize, 0);
@@ -2591,8 +2617,10 @@ namespace pe
             addIndirectBarrier(m_indirectAlphaCutDS[frame], meshIndirectSize);
             if (clusterVisBuffer && clusterActive)
             {
-                addIndirectBarrier(hwSS, indirectSize);
-                addIndirectBarrier(hwDS, indirectSize);
+                const PeBarrierSync hwClusterStage = PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS;
+                const PeAccessFlags hwClusterAccess = PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ;
+                indirectBarriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, indirectSize));
+                indirectBarriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, indirectSize));
             }
             if (hasAlphaBlendMeshes)
                 addIndirectBarrier(m_indirectAlphaBlend[frame], meshIndirectSize);
@@ -2602,8 +2630,8 @@ namespace pe
             addIndirectBarrier(m_indirectVoxels[frame], meshIndirectSize);
             addIndirectBarrier(m_indirectTerrain[frame], meshIndirectSize);
             indirectBarriers.push_back(makeBufferBarrier(m_cullingCountersBuffers[frame],
-                                                         PE_STAGE_DRAW_INDIRECT,
-                                                         PE_ACCESS_INDIRECT_COMMAND_READ,
+                                                         PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS,
+                                                         PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ,
                                                          countersSize));
             cmd->BufferBarriers(indirectBarriers);
         }
@@ -2760,7 +2788,7 @@ namespace pe
         const bool clusterVisBuffer = SceneUsesClusterVisBuffer();
         const uint64_t opaqueSize = clusterVisBuffer ? meshIndirectSize : indirectSize;
         const uint64_t indirectAllSize = m_indirectAll ? static_cast<uint64_t>(m_indirectAll->Size()) : 0ull;
-        const uint64_t countersSize = 12 * sizeof(uint32_t);
+        const uint64_t countersSize = 18 * sizeof(uint32_t);
         const uint64_t visibilitySize = static_cast<uint64_t>(m_meshIndirectCapacity) * sizeof(uint32_t);
 
         // Output set: phase 1 -> A (last-frame-visible), phase 2 -> B (newly-disoccluded). Opaque only.
@@ -3015,10 +3043,15 @@ namespace pe
             addDrawBarrier(alphaCutDS, meshIndirectSize);
             if (clusterVisBuffer && clusterActive)
             {
-                addDrawBarrier(hwSS, indirectSize);
-                addDrawBarrier(hwDS, indirectSize);
+                const PeBarrierSync hwClusterStage = PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS;
+                const PeAccessFlags hwClusterAccess = PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ;
+                barriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, indirectSize));
+                barriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, indirectSize));
             }
-            barriers.push_back(makeBufferBarrier(counters, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, countersSize));
+            barriers.push_back(makeBufferBarrier(counters,
+                                                 PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS,
+                                                 PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ,
+                                                 countersSize));
             cmd->BufferBarriers(barriers);
         }
     }
@@ -3380,15 +3413,17 @@ namespace pe
             uint32_t groupCount;
             uint32_t bvhNodeCount;
         };
-        std::map<std::array<uint32_t, 4>, UploadedClusterRange> uploaded;
+        std::map<std::array<uint32_t, 5>, UploadedClusterRange> uploaded;
         std::vector<ClusterPositionGPU> packedPositions;
         std::vector<ClusterAttributeGPU> packedAttributes;
         for (size_t i = 0; i < m_meshes.size(); ++i)
         {
             Mesh &mesh = m_meshes[i];
+            const bool clusterRenderType = mesh.renderType == RenderType::Opaque ||
+                                           (mesh.renderType == RenderType::AlphaCut && !MeshUsesOpenPBR(mesh));
+
             if (!mesh.live ||
-                mesh.skinned ||
-                mesh.renderType != RenderType::Opaque ||
+                !clusterRenderType ||
                 (mesh.material && mesh.material->terrain) ||
                 !mesh.indexCount)
             {
@@ -3397,8 +3432,12 @@ namespace pe
             if (mesh.vertexOffset > m_vertexStore.size() || mesh.vertexCount > m_vertexStore.size() - mesh.vertexOffset ||
                 mesh.indexOffset > m_indexStore.size() || mesh.indexCount > m_indexStore.size() - mesh.indexOffset)
                 continue;
-            const std::array<uint32_t, 4> range{mesh.vertexOffset, mesh.vertexCount, mesh.indexOffset, mesh.indexCount};
-            if (auto shared = uploaded.find(range); shared != uploaded.end())
+            const std::array<uint32_t, 5> cacheKey{mesh.vertexOffset,
+                                                   mesh.vertexCount,
+                                                   mesh.indexOffset,
+                                                   mesh.indexCount,
+                                                   mesh.skinned ? 1u : 0u};
+            if (auto shared = uploaded.find(cacheKey); shared != uploaded.end())
             {
                 mesh.clusterOffset = shared->second.clusterOffset;
                 mesh.clusterCount = shared->second.clusterCount;
@@ -3409,6 +3448,7 @@ namespace pe
                 mesh.clusterBvhNodeCount = shared->second.bvhNodeCount;
                 continue;
             }
+            const std::array<uint32_t, 4> range{mesh.vertexOffset, mesh.vertexCount, mesh.indexOffset, mesh.indexCount};
             const ClusterGeometry *geometry = nullptr;
             bool bakedClustersValid = true;
             if (!m_invalidatedClusterRanges.empty())
@@ -3459,22 +3499,26 @@ namespace pe
             PE_ERROR_IF((!streaming && m_clusterIndexStore.size() + geometry->indices.size() > UINT32_MAX) ||
                             m_clusterStore.size() + bvh.clusterOrder.size() > UINT32_MAX ||
                             m_clusterBvhStore.size() + bvh.nodes.size() > UINT32_MAX ||
-                            m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX,
+                            (!mesh.skinned && m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX),
                         "Cluster geometry capacity overflow");
 
             const uint32_t clusterBase = static_cast<uint32_t>(m_clusterStore.size());
             const uint32_t nodeBase = static_cast<uint32_t>(m_clusterBvhStore.size());
-            const uint32_t basePosIndex = static_cast<uint32_t>(m_clusterPositionStore.size());
+            uint32_t basePosIndex = 0xFFFFFFFFu;
 
-            const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
-            const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
-            PackClusterVertices({m_vertexStore.data() + mesh.vertexOffset, mesh.vertexCount},
-                                aabbMin,
-                                aabbMax,
-                                packedPositions,
-                                packedAttributes);
-            m_clusterPositionStore.insert(m_clusterPositionStore.end(), packedPositions.begin(), packedPositions.end());
-            m_clusterAttributeStore.insert(m_clusterAttributeStore.end(), packedAttributes.begin(), packedAttributes.end());
+            if (!mesh.skinned)
+            {
+                basePosIndex = static_cast<uint32_t>(m_clusterPositionStore.size());
+                const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
+                const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
+                PackClusterVertices({m_vertexStore.data() + mesh.vertexOffset, mesh.vertexCount},
+                                    aabbMin,
+                                    aabbMax,
+                                    packedPositions,
+                                    packedAttributes);
+                m_clusterPositionStore.insert(m_clusterPositionStore.end(), packedPositions.begin(), packedPositions.end());
+                m_clusterAttributeStore.insert(m_clusterAttributeStore.end(), packedAttributes.begin(), packedAttributes.end());
+            }
 
             mesh.clusterOffset = clusterBase;
             mesh.clusterCount = static_cast<uint32_t>(bvh.clusterOrder.size());
@@ -3517,13 +3561,13 @@ namespace pe
                 }
             }
 
-            uploaded[range] = {mesh.clusterOffset,
-                               mesh.clusterCount,
-                               mesh.clusterBvhRootOffset,
-                               mesh.clusterBvhRootCount,
-                               mesh.clusterVertexOffset,
-                               mesh.clusterGroupCount,
-                               mesh.clusterBvhNodeCount};
+            uploaded[cacheKey] = {mesh.clusterOffset,
+                                  mesh.clusterCount,
+                                  mesh.clusterBvhRootOffset,
+                                  mesh.clusterBvhRootCount,
+                                  mesh.clusterVertexOffset,
+                                  mesh.clusterGroupCount,
+                                  mesh.clusterBvhNodeCount};
 
             for (ClusterBvhNodeGPU node : bvh.nodes)
             {

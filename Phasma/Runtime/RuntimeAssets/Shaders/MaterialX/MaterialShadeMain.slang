@@ -20,7 +20,7 @@ bool PeShadedPixel(uint2 pixel, uint2 size, out uint4 vis)
     const bool clusterDebugOverlay = (pc.shadow_debug_mode & 0x100u) != 0u;
     if (clusterDebugOverlay &&
         mc.clusterBvhRootCount != 0u &&
-        mc.renderType == 1u &&
+        (mc.renderType == 1u || mc.renderType == 2u) &&
         (mc.editorFlags & 20u) == 0u)
     {
         return false;

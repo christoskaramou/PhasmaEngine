@@ -92,6 +92,12 @@ namespace pe
         if (mesh.clusterVertexOffset != 0xFFFFFFFFu && !isSprite)
             flags |= 2048u; // PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES
 
+        const float displacementScale = mesh.materialInstance
+                                            ? mesh.materialInstance->GetDisplacementScale()
+                                            : (mesh.material ? mesh.material->displacementScale : 0.0f);
+        if (std::abs(displacementScale) > 1e-6f)
+            flags |= 4096u; // PE_EDITOR_FLAG_DISPLACED
+
         return flags;
     }
 
@@ -456,7 +462,7 @@ namespace pe
                                   0);
             BufferBarrierInfo barrier{};
             barrier.buffer = m_clusterPositionBuffer;
-            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
             barrier.accessMask = PE_ACCESS_SHADER_READ;
             cmd->BufferBarrier(barrier);
         }
@@ -475,7 +481,7 @@ namespace pe
                                   0);
             BufferBarrierInfo barrier{};
             barrier.buffer = m_clusterAttributeBuffer;
-            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
             barrier.accessMask = PE_ACCESS_SHADER_READ;
             cmd->BufferBarrier(barrier);
         }
@@ -628,7 +634,7 @@ namespace pe
 
             BufferBarrierInfo indexBarrierInfo{};
             indexBarrierInfo.buffer = m_buffer;
-            indexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+            indexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
             indexBarrierInfo.accessMask = PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
             indexBarrierInfo.size = m_indicesCount * sizeof(uint32_t);
             indexBarrierInfo.offset = 0;
@@ -1011,7 +1017,7 @@ namespace pe
         m_pendingIndirectUpload = true;
 
         EnsureBufferRing(m_cullingCountersBuffers, swapCount, "culling_counters_",
-                         12 * sizeof(uint32_t), counterUsage); // 9 buckets + instance-ID allocator + 2 HW cluster buckets
+                         18 * sizeof(uint32_t), counterUsage); // 9 buckets + instance-ID allocator + 2 HW cluster buckets + 2 DispatchMesh args
         CreateDrawInstanceBuffers();
 
         // LOD params UBO (CullingCS binding 16): refilled each frame from SceneSettings in UpdateLodUniforms.
@@ -1070,8 +1076,8 @@ namespace pe
         // --- Two-phase Hi-Z occlusion (opaque-only A/B indirect sets + per-set counters + a
         // persistent per-draw visibility flag). Re-seeded on every draw-index rebuild (draw indices
         // are reassigned here, so stale bits are invalid).
-        EnsureBufferRing(m_occCountersA, swapCount, "occ_countersA_", 12 * sizeof(uint32_t), counterUsage);
-        EnsureBufferRing(m_occCountersB, swapCount, "occ_countersB_", 12 * sizeof(uint32_t), counterUsage);
+        EnsureBufferRing(m_occCountersA, swapCount, "occ_countersA_", 18 * sizeof(uint32_t), counterUsage);
+        EnsureBufferRing(m_occCountersB, swapCount, "occ_countersB_", 18 * sizeof(uint32_t), counterUsage);
         EnsureBufferRing(m_occOpaqueSSA, swapCount, "occ_OpaqueSSA_", opaqueBucketBytes, indirectUsage);
         EnsureBufferRing(m_occAlphaCutSSA, swapCount, "occ_AlphaCutSSA_", meshIndirectBytes, indirectUsage);
         EnsureBufferRing(m_occOpaqueDSA, swapCount, "occ_OpaqueDSA_", opaqueBucketBytes, indirectUsage);
@@ -1302,7 +1308,7 @@ namespace pe
 
     void Scene::SyncOpenPBRSkinningBuffers()
     {
-        if (!SceneUsesOpenPBR() || m_openpbrSkinningJobCount == 0)
+        if ((!SceneUsesOpenPBR() && !SceneUsesClusterVisBuffer()) || m_openpbrSkinningJobCount == 0)
         {
             DestroyOpenPBRSkinningBuffers();
             return;
@@ -2415,11 +2421,7 @@ namespace pe
                 return;
 
             Mesh_Constants constants = ComputeMeshConstants(nodeIndex, meshIndex);
-            BufferRange range{};
-            range.data = &constants;
-            range.offset = static_cast<size_t>(indirectSlot) * sizeof(Mesh_Constants);
-            // Scalar material edits also affect depth coverage; preserve the remaining draw constants.
-            range.size = offsetof(Mesh_Constants, meshDataOffset);
+            const size_t slotOffset = static_cast<size_t>(indirectSlot) * sizeof(Mesh_Constants);
             if (!meshConstantsMapped)
             {
                 m_meshConstants->Map();
@@ -2427,17 +2429,46 @@ namespace pe
             }
 
             const auto *mapped = static_cast<const uint8_t *>(m_meshConstants->Data());
-            if (std::memcmp(mapped + range.offset, &constants, range.size) == 0)
+            const size_t alphaSize = offsetof(Mesh_Constants, meshDataOffset);
+            const bool alphaChanged = std::memcmp(mapped + slotOffset, &constants, alphaSize) != 0;
+            const size_t flagsOffset = slotOffset + offsetof(Mesh_Constants, editorFlags);
+            const bool flagsChanged = std::memcmp(mapped + flagsOffset, &constants.editorFlags, sizeof(constants.editorFlags)) != 0;
+            if (!alphaChanged && !flagsChanged)
                 return;
 
-            m_meshConstants->Copy(1, &range, true);
-            m_meshConstants->Flush(range.size, range.offset);
+            if (alphaChanged)
+            {
+                BufferRange range{};
+                range.data = &constants;
+                range.offset = slotOffset;
+                range.size = alphaSize;
+                m_meshConstants->Copy(1, &range, true);
+                m_meshConstants->Flush(range.size, range.offset);
+            }
+
+            if (flagsChanged)
+            {
+                BufferRange range{};
+                range.data = &constants.editorFlags;
+                range.offset = flagsOffset;
+                range.size = sizeof(constants.editorFlags);
+                m_meshConstants->Copy(1, &range, true);
+                m_meshConstants->Flush(range.size, range.offset);
+            }
 
             if (m_meshConstantsDevice)
             {
                 m_pendingMeshConstantsMirror = true;
-                m_meshConstantsMirrorBegin = std::min(m_meshConstantsMirrorBegin, range.offset);
-                m_meshConstantsMirrorEnd = std::max(m_meshConstantsMirrorEnd, range.offset + range.size);
+                if (alphaChanged)
+                {
+                    m_meshConstantsMirrorBegin = std::min(m_meshConstantsMirrorBegin, slotOffset);
+                    m_meshConstantsMirrorEnd = std::max(m_meshConstantsMirrorEnd, slotOffset + alphaSize);
+                }
+                if (flagsChanged)
+                {
+                    m_meshConstantsMirrorBegin = std::min(m_meshConstantsMirrorBegin, flagsOffset);
+                    m_meshConstantsMirrorEnd = std::max(m_meshConstantsMirrorEnd, flagsOffset + sizeof(constants.editorFlags));
+                }
             }
             anyDirty = true;
             ++m_transformVersion;
@@ -4056,7 +4087,7 @@ namespace pe
         if (m_meshConstantsDevice)
         {
             const PeBarrierSync mcStages =
-                PE_STAGE_COMPUTE_SHADER | PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER;
+                PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
             whole(m_meshConstantsDevice, mcStages, PE_ACCESS_SHADER_STORAGE_READ);
             BufferBarrierInfo bi{};
             bi.buffer = m_meshConstantsDevice;

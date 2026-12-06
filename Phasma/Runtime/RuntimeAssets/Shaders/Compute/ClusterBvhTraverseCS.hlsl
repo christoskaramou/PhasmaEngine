@@ -1,4 +1,5 @@
 #include "../Common/Structures.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<Mesh_Constants> MeshConstants;
@@ -45,10 +46,15 @@
 #endif
 
 [[vk::binding(7, 0)]] StructuredBuffer<uint> ClusterPageTable;
+[[vk::binding(8, 0)]] StructuredBuffer<MaterialGpuData> MaterialTable;
+[[vk::binding(9, 0)]] ByteAddressBuffer MaterialBytes;
 
 [[vk::push_constant]] PushConstants_ClusterCull pc;
 
-static const uint PE_LOCAL_QUEUE_CAP = 512u;
+// 1024-entry workgroup ring buffer (8 KiB LDS) guarantees >= 2 BVH levels per pass:
+// step 0 expands <= 64 roots into <= 512 level-1 nodes (zero spill), and steps 1..8
+// expand all <= 512 level-1 nodes before any remaining/spilled nodes touch level 2+.
+static const uint PE_LOCAL_QUEUE_CAP = 1024u;
 static const uint PE_LOCAL_QUEUE_MASK = PE_LOCAL_QUEUE_CAP - 1u;
 static const uint PE_LOCAL_TRAVERSE_STEPS = 64u;
 
@@ -60,6 +66,8 @@ void EvaluateClusterBvhChild(uint childIdx,
                              float4x4 world,
                              float scale,
                              float3 camPos,
+                             bool isDeformed,
+                             float dispPad,
                              out bool emitInternal,
                              out bool emitLeaf)
 {
@@ -76,21 +84,23 @@ void EvaluateClusterBvhChild(uint childIdx,
 
     float3 aabbMin;
     float3 aabbMax;
-    bool pass = PeClusterNodePassesLodAndFrustum(child,
-                                                 world,
-                                                 scale,
-                                                 camPos,
-                                                 pc.clusterProjectionScale,
-                                                 pc.clusterOrthographic,
-                                                 pc.clusterErrorPixels,
-                                                 pc.enableFrustumCulling,
-                                                 pc.frustumPlanes,
-                                                 allowFinerPrune,
-                                                 aabbMin,
-                                                 aabbMax);
+    bool pass = PeClusterNodePassesLodAndFrustumPadded(child,
+                                                       world,
+                                                       scale,
+                                                       camPos,
+                                                       pc.clusterProjectionScale,
+                                                       pc.clusterOrthographic,
+                                                       pc.clusterErrorPixels,
+                                                       isDeformed ? 0u : pc.enableFrustumCulling,
+                                                       pc.frustumPlanes,
+                                                       allowFinerPrune,
+                                                       dispPad,
+                                                       aabbMin,
+                                                       aabbMax);
 
 #ifdef HIZ_OCCLUSION
     if (pass &&
+        !isDeformed &&
         PeAABBOccluded(aabbMin, aabbMax, HiZPyramid, occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
     {
         pass = false;
@@ -165,6 +175,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         uint childOffset = 0u;
         float4x4 world = (float4x4)0;
         float scale = 1.0f;
+        bool isDeformed = false;
+        float dispPad = 0.0f;
 
         if (isActive)
         {
@@ -177,6 +189,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 Mesh_Constants constants = MeshConstants[instanceIdx];
                 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
                 scale = PeMatrixMaxScale(world);
+                isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+                dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale;
             }
         }
 
@@ -190,7 +204,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             if (isActive && c < childCount)
             {
                 childIdx = childOffset + c;
-                EvaluateClusterBvhChild(childIdx, world, scale, camPos, emitInternal, emitLeaf);
+                EvaluateClusterBvhChild(childIdx, world, scale, camPos, isDeformed, dispPad, emitInternal, emitLeaf);
             }
 
             uint2 outItem = uint2(rawInstanceIdx, childIdx);

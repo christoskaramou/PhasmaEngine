@@ -1,4 +1,5 @@
 #include "../Common/Structures.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
@@ -253,16 +254,18 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
         {
             nodeIdx = constants.clusterBvhRootOffset + r;
             ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
+            bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+            uint frustumEnable = isDeformed ? 0u : pc.enableFrustumCulling;
             float3 nodeMin;
             float3 nodeMax;
             bool pass = PeClusterNodePassesLodAndFrustum(node, worldMatrix, scale, camPos,
                                                          clusterProjectionScale, clusterOrthographic,
-                                                         clusterErrorPixels, pc.enableFrustumCulling,
+                                                         clusterErrorPixels, frustumEnable,
                                                          pc.frustumPlanes, clusterStreamingEnabled == 0u,
                                                          nodeMin, nodeMax);
 #if defined(HIZ_OCCLUSION) || defined(PHASE2)
-            if (pass && PeAABBOccluded(nodeMin, nodeMax, HiZPyramid,
-                                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+            if (pass && !isDeformed && PeAABBOccluded(nodeMin, nodeMax, HiZPyramid,
+                                                      occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
             {
                 pass = false;
             }
@@ -318,8 +321,9 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     // bit4 = terrain: like voxels, drawn by a dedicated pipeline from its own bucket (frustum-only,
     // not the standard-pbr two-phase Hi-Z buckets).
     bool isTerrain = (constants.editorFlags & 16u) != 0u;
+    const bool clusterRenderType = constants.renderType == 1u || constants.renderType == 2u;
     bool isClustered = (pc.cullFlags & 2u) != 0u && clustersEnabled != 0u &&
-                       constants.clusterBvhRootCount != 0u && constants.renderType == 1u &&
+                       constants.clusterBvhRootCount != 0u && clusterRenderType &&
                        !isVoxel && !isTerrain;
 
     // Per-instance render-visible flag (NodeGpuData byte offset 128, after the two matrices).
@@ -408,8 +412,8 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
 #endif
     bool emitOpaqueSS = !isClustered && !isVoxel && !isTerrain && (type == 1) && !doubleSided;
     bool emitOpaqueDS = !isClustered && !isVoxel && !isTerrain && (type == 1) && doubleSided;
-    bool emitAlphaCutSS = !isVoxel && !isTerrain && (type == 2) && !doubleSided;
-    bool emitAlphaCutDS = !isVoxel && !isTerrain && (type == 2) && doubleSided;
+    bool emitAlphaCutSS = !isClustered && !isVoxel && !isTerrain && (type == 2) && !doubleSided;
+    bool emitAlphaCutDS = !isClustered && !isVoxel && !isTerrain && (type == 2) && doubleSided;
     bool emitAlphaBlend = !isVoxel && !isTerrain && (type == 3);
     bool emitTransmission = !isVoxel && !isTerrain && (type == 4);
     bool emitSelected = !isVoxel && ((constants.editorFlags & 1) != 0);

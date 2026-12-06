@@ -1,5 +1,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/MaterialFlags.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
@@ -69,6 +70,8 @@
     float prevOccBias;
 };
 #endif
+[[vk::binding(18, 0)]] StructuredBuffer<MaterialGpuData> MaterialTable;
+[[vk::binding(19, 0)]] ByteAddressBuffer MaterialBytes;
 
 [[vk::push_constant]] PushConstants_ClusterCull pc;
 
@@ -124,6 +127,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
     float scale = PeMatrixMaxScale(world);
     float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
+    bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+    float dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale;
 
 #ifdef SHADOW
     uint counterIdx = 0u;
@@ -131,10 +136,10 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     bool doubleSided = (constants.editorFlags & 2u) != 0u;
     uint counterIdx = (clusterVisBufferEnabled != 0u) ? (doubleSided ? 11u : 10u) : (doubleSided ? 5u : 0u);
 
-    // Mesh_Constants.editorFlags bit 10 (PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) is set on CPU when
-    // a mesh's base-color texture actually contains zero-alpha pixels, allowing fully opaque textured
-    // meshes to use the SW micro-triangle rasterizer.
-    bool canSwAlphaDiscard = (constants.editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u ||
+    // AlphaCut (renderType == 2) and zero-alpha opaque meshes must always use HW raster so pixel
+    // alpha cutout runs; SW raster has no texture alpha-discard path.
+    bool canSwAlphaDiscard = constants.renderType == 2u ||
+                             (constants.editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u ||
                              constants.baseColorAlpha <= 0.0f ||
                              constants.alphaCut > 0.0f;
     bool swRoutingEnabled = clusterVisBufferEnabled != 0u &&
@@ -171,21 +176,22 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 if (clusterStreamingEnabled != 0u || finerErr <= pc.clusterErrorPixels)
                 {
                     float3 center = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;
-                    float radius = cluster.bounds.w * scale;
+                    float radius = cluster.bounds.w * scale + dispPad;
                     aabbMin = center - radius;
                     aabbMax = center + radius;
-                    bool visible = pc.enableFrustumCulling == 0u || PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
+                    bool visible = isDeformed || pc.enableFrustumCulling == 0u || PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
 #ifdef PHASE2_PREV_HIZ
                     if (visible && instanceWasVisible &&
-                        !PeAABBOccluded(aabbMin, aabbMax, PrevHiZPyramid,
-                                        prevOccViewProj, prevOccPyrWidth, prevOccPyrHeight, prevOccMipCount, prevOccBias))
+                        (isDeformed || !PeAABBOccluded(aabbMin, aabbMax, PrevHiZPyramid,
+                                                       prevOccViewProj, prevOccPyrWidth, prevOccPyrHeight, prevOccMipCount, prevOccBias)))
                     {
                         visible = false;
                     }
 #endif
 #ifdef HIZ_OCCLUSION
-                    if (visible && PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
-                                                  occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+                    if (visible && !isDeformed &&
+                        PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
                     {
                         visible = false;
                     }
@@ -363,6 +369,19 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             {
                 uint dummyMin;
                 InterlockedMin(Counters[counterIdx], clusterDrawCapacity, dummyMin);
+            }
+
+            uint clampedBase = min(baseSlot, clusterDrawCapacity);
+            uint endSlot = clampedBase + min(waveCount, clusterDrawCapacity - clampedBase);
+            if (endSlot > 0u)
+            {
+                uint gx = min(endSlot, 65535u);
+                uint gy = (endSlot + 65534u) / 65535u;
+                uint argBase = doubleSided ? 15u : 12u;
+                uint dummyMax;
+                InterlockedMax(Counters[argBase + 0u], gx, dummyMax);
+                InterlockedMax(Counters[argBase + 1u], gy, dummyMax);
+                InterlockedMax(Counters[argBase + 2u], 1u, dummyMax);
             }
         }
 

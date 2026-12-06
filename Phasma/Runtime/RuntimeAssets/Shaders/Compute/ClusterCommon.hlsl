@@ -62,6 +62,55 @@ static const float PE_CLUSTER_SW_TINY_PIXELS = 16.0;
 static const uint PE_CLUSTER_SW_PAYLOAD_OFFSET = 16u;
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u; // Mesh_Constants.editorFlags bit 10
 static const uint PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES = 2048u;     // Mesh_Constants.editorFlags bit 11
+static const uint PE_EDITOR_FLAG_DISPLACED = 4096u;                   // Mesh_Constants.editorFlags bit 12
+
+float3 PeSafeNormalize(float3 v)
+{
+    float len2 = dot(v, v);
+    return len2 > 1e-12f ? v * rsqrt(len2) : float3(0.0f, 0.0f, 0.0f);
+}
+
+#ifdef STRUCTURES_H_
+float PeLoadDisplacementScale(Mesh_Constants mc,
+                              StructuredBuffer<MaterialGpuData> matTable,
+                              ByteAddressBuffer matBytes)
+{
+    if ((mc.editorFlags & PE_EDITOR_FLAG_DISPLACED) == 0u)
+        return 0.0f;
+
+    return (mc.materialByteOffset != 0xFFFFFFFFu)
+               ? asfloat(matBytes.Load(mc.materialByteOffset + 92u))
+               : matTable[mc.materialId].shadowTransmittance.w;
+}
+
+#ifdef MATERIAL_FLAGS_H_
+uint PeSelectHeightTextureIndex(Mesh_Constants mc, out bool useLuminance)
+{
+    useLuminance = false;
+    if (HasTexture(mc.textureMask, TEX_OCCLUSION_BIT) && uint(mc.meshImageIndex[3]) != 0xFFFFFFFFu)
+        return uint(mc.meshImageIndex[3]);
+
+    if (HasTexture(mc.textureMask, TEX_METAL_ROUGH_BIT) && uint(mc.meshImageIndex[1]) != 0xFFFFFFFFu)
+        return uint(mc.meshImageIndex[1]);
+
+    if (HasTexture(mc.textureMask, TEX_BASE_COLOR_BIT) && uint(mc.meshImageIndex[0]) != 0xFFFFFFFFu)
+    {
+        useLuminance = true;
+        return uint(mc.meshImageIndex[0]);
+    }
+
+    return 0xFFFFFFFFu;
+}
+
+float PeComputeHeightOffset(float4 texSample, bool useLuminance, float displacementScale)
+{
+    float h = useLuminance
+                  ? dot(texSample.rgb, float3(0.2126f, 0.7152f, 0.0722f))
+                  : texSample.r;
+    return (h - 0.5f) * displacementScale;
+}
+#endif
+#endif
 
 float3 PeUnpackClusterPosition(uint2 packedPos, float3 aabbMin, float3 aabbMax, out float tangentSign)
 {
@@ -236,16 +285,17 @@ float PeClusterMinProjectedError(float4 bounds, float minFinerError, float4x4 wo
     return minFinerError * scale * projScale / maxDist;
 }
 
-bool PeClusterNodePassesLodAndFrustum(ClusterBvhNode node, float4x4 world, float scale,
-                                      float3 camPos, float projScale, uint orthographic,
-                                      float errorPixels, uint enableFrustum, float4 planes[6],
-                                      bool allowFinerPrune, out float3 aabbMin, out float3 aabbMax)
+bool PeClusterNodePassesLodAndFrustumPadded(ClusterBvhNode node, float4x4 world, float scale,
+                                            float3 camPos, float projScale, uint orthographic,
+                                            float errorPixels, uint enableFrustum, float4 planes[6],
+                                            bool allowFinerPrune, float boundsPad,
+                                            out float3 aabbMin, out float3 aabbMax)
 {
     aabbMin = float3(0.0, 0.0, 0.0);
     aabbMax = float3(0.0, 0.0, 0.0);
 
     float3 center = mul(float4(node.bounds.xyz, 1.0), world).xyz;
-    float radius = node.bounds.w * scale;
+    float radius = node.bounds.w * scale + boundsPad;
     float camDist = orthographic != 0u ? 1.0 : distance(center, camPos);
     float scaleProj = scale * projScale;
 
@@ -267,6 +317,26 @@ bool PeClusterNodePassesLodAndFrustum(ClusterBvhNode node, float4x4 world, float
         return false;
 
     return true;
+}
+
+bool PeClusterNodePassesLodAndFrustum(ClusterBvhNode node, float4x4 world, float scale,
+                                      float3 camPos, float projScale, uint orthographic,
+                                      float errorPixels, uint enableFrustum, float4 planes[6],
+                                      bool allowFinerPrune, out float3 aabbMin, out float3 aabbMax)
+{
+    return PeClusterNodePassesLodAndFrustumPadded(node,
+                                                 world,
+                                                 scale,
+                                                 camPos,
+                                                 projScale,
+                                                 orthographic,
+                                                 errorPixels,
+                                                 enableFrustum,
+                                                 planes,
+                                                 allowFinerPrune,
+                                                 0.0f,
+                                                 aabbMin,
+                                                 aabbMax);
 }
 
 #ifndef PE_WEB_PROFILE

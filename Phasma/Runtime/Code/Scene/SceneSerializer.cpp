@@ -309,6 +309,8 @@ namespace pe
             settings.AddMember("cluster_geometry", s.cluster_geometry, allocator);
             settings.AddMember("cluster_error_pixels", s.cluster_error_pixels, allocator);
             settings.AddMember("cluster_streaming", s.cluster_streaming, allocator);
+            settings.AddMember("cluster_direct_shading", s.cluster_direct_shading, allocator);
+            settings.AddMember("cluster_mesh_shaders", s.cluster_mesh_shaders, allocator);
             settings.AddMember("cluster_page_pool_mb", s.cluster_page_pool_mb, allocator);
             settings.AddMember("cluster_debug_mode", s.cluster_debug_mode, allocator);
             settings.AddMember("global_illumination", s.global_illumination, allocator);
@@ -581,6 +583,12 @@ namespace pe
             gSettings.cluster_streaming = settings.HasMember("cluster_streaming") &&
                                           settings["cluster_streaming"].IsBool() &&
                                           settings["cluster_streaming"].GetBool();
+            gSettings.cluster_direct_shading = !settings.HasMember("cluster_direct_shading") ||
+                                               !settings["cluster_direct_shading"].IsBool() ||
+                                               settings["cluster_direct_shading"].GetBool();
+            gSettings.cluster_mesh_shaders = !settings.HasMember("cluster_mesh_shaders") ||
+                                             !settings["cluster_mesh_shaders"].IsBool() ||
+                                             settings["cluster_mesh_shaders"].GetBool();
             gSettings.cluster_page_pool_mb =
                 settings.HasMember("cluster_page_pool_mb") && settings["cluster_page_pool_mb"].IsUint()
                     ? std::clamp(settings["cluster_page_pool_mb"].GetUint(), 1u, 1024u)

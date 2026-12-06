@@ -475,6 +475,7 @@ namespace pe
                     t["alpha_cutoff"] = inst ? inst->GetAlphaCutoff() : mesh.material->alphaCutoff;
                     t["occlusion_strength"] = inst ? inst->GetOcclusionStrength() : mesh.material->occlusionStrength;
                     t["normal_scale"] = inst ? inst->GetNormalScale() : mesh.material->normalScale;
+                    t["displacement_scale"] = inst ? inst->GetDisplacementScale() : mesh.material->displacementScale;
                     t["ior"] = inst ? inst->GetIor() : mesh.material->ior;
                     t["thickness_factor"] = inst ? inst->GetThicknessFactor() : mesh.material->thicknessFactor;
                     t["attenuation_distance"] = inst ? inst->GetAttenuationDistance() : mesh.material->attenuationDistance;
@@ -545,6 +546,8 @@ namespace pe
                         changed = inst->SetOcclusionStrength(value);
                     else if (prop == "normal_scale")
                         changed = inst->SetNormalScale(value);
+                    else if (prop == "displacement_scale")
+                        changed = inst->SetDisplacementScale(value);
                     else if (prop == "ior")
                         changed = inst->SetIor(value);
                     else if (prop == "thickness_factor")

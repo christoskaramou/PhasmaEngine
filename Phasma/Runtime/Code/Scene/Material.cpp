@@ -25,6 +25,30 @@ namespace pe
             }
         }
 
+        void WriteDisplacementScale(std::vector<uint8_t> &buffer,
+                                    const std::vector<StructMemberInfo> &layout,
+                                    float displacementScale)
+        {
+            if (buffer.size() < sizeof(MaterialGpuData))
+                return;
+
+            bool matchesMaterialGpuData = false;
+            for (const auto &member : layout)
+            {
+                if (member.name == "nightEmissive" &&
+                    member.offset == offsetof(MaterialGpuData, attenuationColor) + 3u * sizeof(float))
+                {
+                    matchesMaterialGpuData = true;
+                    break;
+                }
+            }
+            if (!matchesMaterialGpuData)
+                return;
+
+            const uint32_t offset = static_cast<uint32_t>(offsetof(MaterialGpuData, shadowTransmittance) + 3u * sizeof(float));
+            WriteParamValue(buffer, offset, displacementScale);
+        }
+
         // glTF transmission (KHR_materials_transmission): the uncovered share passes, and the covered share's
         // non-metallic transmitted part is tinted by the base colour.
         // ponytail: constant factors only, as authored (no base colour texture, no linear_color decode); sample the
@@ -64,8 +88,9 @@ namespace pe
         factors[0][2][2] = alphaCutoff;
         factors[0][2][3] = occlusionStrength;
 
-        // [3] = unused, normalScale, unused, unused
+        // [3] = unused, normalScale, displacementScale, unused
         factors[0][3][1] = normalScale;
+        factors[0][3][2] = displacementScale;
 
         // factors[1] layout:
         // [0] = thicknessFactor, attenuationDistance, ior
@@ -98,6 +123,7 @@ namespace pe
         occlusionStrength = factors[0][2][3];
 
         normalScale = factors[0][3][1];
+        displacementScale = factors[0][3][2];
 
         thicknessFactor = factors[1][0][0];
         attenuationDistance = factors[1][0][1];
@@ -136,6 +162,7 @@ namespace pe
         combine(std::hash<float>{}(transmissionFactor));
         combine(std::hash<float>{}(occlusionStrength));
         combine(std::hash<float>{}(normalScale));
+        combine(std::hash<float>{}(displacementScale));
         combine(std::hash<float>{}(thicknessFactor));
         combine(std::hash<float>{}(ior));
         combine(static_cast<size_t>(renderType));
@@ -175,6 +202,8 @@ namespace pe
             return false;
         if (normalScale != other.normalScale)
             return false;
+        if (displacementScale != other.displacementScale)
+            return false;
         if (transmissionFactor != other.transmissionFactor)
             return false;
         if (thicknessFactor != other.thicknessFactor)
@@ -211,6 +240,7 @@ namespace pe
         params["ior"] = ior;
         params["attenuationColor"] = attenuationColor;
         params["nightEmissive"] = nightEmissive;
+        params["displacementScale"] = displacementScale;
     }
 
     void Material::SyncLegacyFromParams()
@@ -255,6 +285,7 @@ namespace pe
         ior = getFloat("ior", ior);
         attenuationColor = getVec3("attenuationColor", attenuationColor);
         nightEmissive = getFloat("nightEmissive", nightEmissive);
+        displacementScale = getFloat("displacementScale", displacementScale);
     }
 
     MaterialGpuData Material::BuildGpuData() const
@@ -267,6 +298,7 @@ namespace pe
         data.transmissionVolume = vec4(thicknessFactor, attenuationDistance, ior, 0.f);
         data.attenuationColor = vec4(attenuationColor, nightEmissive);
         data.shadowTransmittance = LegacyShadowTransmittance(baseColorFactor, metallic, transmissionFactor);
+        data.shadowTransmittance.w = displacementScale;
         return data;
     }
 
@@ -327,6 +359,8 @@ namespace pe
             m_iorOverride.reset();
         else if (paramKey == "attenuationColor")
             m_attenuationColorOverride.reset();
+        else if (paramKey == "displacementScale")
+            m_displacementScaleOverride.reset();
     }
 
     void MaterialInstance::SetOptionalForParamKey(const std::string &paramKey, const MaterialParamValue &value)
@@ -361,6 +395,8 @@ namespace pe
                 m_attenuationDistanceOverride = *fp;
             else if (paramKey == "ior")
                 m_iorOverride = *fp;
+            else if (paramKey == "displacementScale")
+                m_displacementScaleOverride = *fp;
         }
     }
 
@@ -407,6 +443,10 @@ namespace pe
     bool MaterialInstance::SetAttenuationColor(const vec3 &v)
     {
         return SetScalarOverride(m_attenuationColorOverride, "attenuationColor", v);
+    }
+    bool MaterialInstance::SetDisplacementScale(float v)
+    {
+        return SetScalarOverride(m_displacementScaleOverride, "displacementScale", v);
     }
 
     // normalScale is packed into the legacy MaterialGpuData factors matrix
@@ -486,7 +526,7 @@ namespace pe
             m_alphaCutoffOverride || m_emissiveOverride || m_occlusionStrengthOverride ||
             m_normalScaleOverride || m_transmissionFactorOverride || m_thicknessFactorOverride ||
             m_attenuationDistanceOverride || m_iorOverride || m_attenuationColorOverride ||
-            m_renderTypeOverride || m_textureMaskOverride)
+            m_displacementScaleOverride || m_renderTypeOverride || m_textureMaskOverride)
             return true;
 
         for (int i = 0; i < 5; i++)
@@ -526,6 +566,8 @@ namespace pe
             resolved.ior = *m_iorOverride;
         if (m_attenuationColorOverride)
             resolved.attenuationColor = *m_attenuationColorOverride;
+        if (m_displacementScaleOverride)
+            resolved.displacementScale = *m_displacementScaleOverride;
         if (m_renderTypeOverride)
             resolved.renderType = *m_renderTypeOverride;
         if (m_textureMaskOverride)
@@ -550,9 +592,12 @@ namespace pe
         data.transmissionVolume = vec4(GetThicknessFactor(), GetAttenuationDistance(), GetIor(), 0.f);
         data.attenuationColor = vec4(GetAttenuationColor(), m_parent->nightEmissive);
         if (GetOpenPBR() && m_openpbrSource)
-            data.shadowTransmittance = vec4(OpenPBRShadowTransmittance(*this), 0.0f);
+            data.shadowTransmittance = vec4(OpenPBRShadowTransmittance(*this), GetDisplacementScale());
         else
+        {
             data.shadowTransmittance = LegacyShadowTransmittance(GetBaseColorFactor(), GetMetallic(), GetTransmissionFactor());
+            data.shadowTransmittance.w = GetDisplacementScale();
+        }
 
         return data;
     }
@@ -593,6 +638,8 @@ namespace pe
             SetIor(resolved.ior);
         if (resolved.attenuationColor != GetAttenuationColor())
             SetAttenuationColor(resolved.attenuationColor);
+        if (resolved.displacementScale != GetDisplacementScale())
+            SetDisplacementScale(resolved.displacementScale);
         if (resolved.renderType != GetRenderType())
             SetRenderType(resolved.renderType);
         if (resolved.textureMask != GetTextureMask())
@@ -679,6 +726,7 @@ namespace pe
                 WriteParamValue(buffer, member.offset, it->second);
         }
         WriteEffectiveAlphaCutoff(buffer, layout, GetRenderType(), GetAlphaCutoff());
+        WriteDisplacementScale(buffer, layout, GetDisplacementScale());
 
         // Override named texture bindless indices from instance's namedTextureIndices
         for (const auto &slot : textureSlots)
@@ -720,6 +768,7 @@ namespace pe
             }
         }
         WriteEffectiveAlphaCutoff(buffer, layout, renderType, alphaCutoff);
+        WriteDisplacementScale(buffer, layout, displacementScale);
 
         // Write named texture bindless indices
         for (const auto &slot : textureSlots)

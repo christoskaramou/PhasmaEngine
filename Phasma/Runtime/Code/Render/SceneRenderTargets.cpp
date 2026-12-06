@@ -101,6 +101,30 @@ namespace pe
 #endif
     }
 
+    bool SceneUsesClusterDirectShading()
+    {
+        if (!SceneUsesClusterVisBuffer())
+            return false;
+
+        const auto &gs = Settings::Get<SceneSettings>();
+        if (!gs.cluster_direct_shading || gs.cluster_debug_mode != 0)
+            return false;
+
+        if (SceneUsesOpenPBRDebug())
+            return false;
+
+        const auto &pp = ActivePostProcessProfile();
+        if (pp.ssr)
+            return false;
+
+        Scene *activeScene = GetActiveScene();
+        const bool hasRayTracingGeometry = activeScene && activeScene->GetTLAS() != nullptr && RHII.GetCaps().rayTracing;
+        if (gs.global_illumination && hasRayTracingGeometry)
+            return false;
+
+        return true;
+    }
+
     bool SceneUsesVirtualShadowMaps()
     {
         const auto &gs = Settings::Get<SceneSettings>();
