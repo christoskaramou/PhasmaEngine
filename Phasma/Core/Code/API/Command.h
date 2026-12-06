@@ -131,6 +131,8 @@ namespace pe
         void DrawIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride = PE_DRAW_INDIRECT_COMMAND_SIZE);
         void DrawIndexedIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride = PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE);
         void DrawIndexedIndirectCount(Buffer *indirectBuffer, size_t offset, Buffer *countBuffer, size_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride = PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE);
+        void DrawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);
+        void DrawMeshTasksIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride = 12u);
         void FillBuffer(Buffer *buffer, size_t offset, size_t size, uint32_t data);
         void TraceRays(uint32_t width, uint32_t height, uint32_t depth);
         // BuildAccelerationStructures lives in Vulkan/AccelerationStructure.h as a

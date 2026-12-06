@@ -1980,6 +1980,8 @@ namespace pe
             optionalExtensionsAllowed && IsDeviceExtensionValid(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         const bool derivativesExtAvailable =
             optionalExtensionsAllowed && IsDeviceExtensionValid(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        const bool meshShaderExtAvailable =
+            optionalExtensionsAllowed && IsDeviceExtensionValid(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         const bool descriptorBufferExtAvailable =
             optionalExtensionsAllowed && IsDeviceExtensionValid(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         const bool presentWait2ExtensionsAvailable =
@@ -2090,6 +2092,13 @@ namespace pe
             featureQueryChain = &barycentricFeatures;
         }
 
+        vk::PhysicalDeviceMeshShaderFeaturesEXT meshShaderFeatures{};
+        if (meshShaderExtAvailable)
+        {
+            meshShaderFeatures.pNext = featureQueryChain;
+            featureQueryChain = &meshShaderFeatures;
+        }
+
         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivativeFeatures{};
         if (derivativesExtAvailable)
         {
@@ -2155,10 +2164,16 @@ namespace pe
 
         const bool barycentricEnabled = barycentricExtAvailable && barycentricFeatures.fragmentShaderBarycentric;
         const bool derivativeQuadsEnabled = derivativesExtAvailable && derivativeFeatures.computeDerivativeGroupQuads;
+        const bool meshShaderEnabled = meshShaderExtAvailable && meshShaderFeatures.meshShader;
         if (barycentricEnabled)
             deviceExtensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         if (derivativeQuadsEnabled)
             deviceExtensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        if (meshShaderEnabled)
+        {
+            deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+            m_caps.meshShaders = true;
+        }
 
         m_caps.pushDescriptor = pushDescriptorExtensionAvailable ||
                                 (vulkan14Available && static_cast<bool>(deviceFeatures14.pushDescriptor));
@@ -2312,6 +2327,15 @@ namespace pe
             deviceFeatureChain = &derivativeEnable;
         }
 
+        vk::PhysicalDeviceMeshShaderFeaturesEXT meshShaderEnable{};
+        meshShaderEnable.meshShader = VK_TRUE;
+        meshShaderEnable.taskShader = meshShaderFeatures.taskShader;
+        if (meshShaderEnabled)
+        {
+            meshShaderEnable.pNext = deviceFeatureChain;
+            deviceFeatureChain = &meshShaderEnable;
+        }
+
         if (m_caps.descriptorBuffer.supported)
         {
             requestedDescriptorBufferFeatures.pNext = deviceFeatureChain;
@@ -2336,7 +2360,7 @@ namespace pe
         }
         deviceFeatures2.pNext = deviceFeatureChain;
 
-        PE_INFO("[Vulkan] Effective caps: bufferDeviceAddress=%u, sync2=%u, copyCommands2=%u, dynamicRendering=%u, extendedDynamicState=%u, descriptorUpdateAfterBind=%u, indirectCount=%u, maintenance5=%u, atomicInt64=%u",
+        PE_INFO("[Vulkan] Effective caps: bufferDeviceAddress=%u, sync2=%u, copyCommands2=%u, dynamicRendering=%u, extendedDynamicState=%u, descriptorUpdateAfterBind=%u, indirectCount=%u, maintenance5=%u, atomicInt64=%u, meshShaders=%u",
                 m_caps.bufferDeviceAddress ? 1u : 0u,
                 m_caps.sync2 ? 1u : 0u,
                 m_caps.copyCommands2 ? 1u : 0u,
@@ -2345,7 +2369,8 @@ namespace pe
                 m_caps.descriptorUpdateAfterBind ? 1u : 0u,
                 m_caps.indirectCount ? 1u : 0u,
                 m_caps.maintenance5 ? 1u : 0u,
-                m_caps.atomicInt64 ? 1u : 0u);
+                m_caps.atomicInt64 ? 1u : 0u,
+                m_caps.meshShaders ? 1u : 0u);
 
         vk::DeviceCreateInfo deviceCreateInfo{};
         deviceCreateInfo.queueCreateInfoCount = 1;

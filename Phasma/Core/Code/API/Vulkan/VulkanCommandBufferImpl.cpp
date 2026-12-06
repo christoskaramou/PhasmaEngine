@@ -775,6 +775,22 @@ namespace pe
         m_apiHandle.drawIndexedIndirect(pe::GetVulkanBuffer(indirectBuffer), offset, maxDrawCount, stride);
     }
 
+    void VulkanCommandBufferImpl::DrawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
+    {
+        PE_ERROR_IF(!RHII.GetCaps().meshShaders,
+                    "VulkanCommandBufferImpl::DrawMeshTasks: mesh shaders are not supported on this device");
+        FlushBarriers();
+        m_apiHandle.drawMeshTasksEXT(groupCountX, groupCountY, groupCountZ);
+    }
+
+    void VulkanCommandBufferImpl::DrawMeshTasksIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride)
+    {
+        PE_ERROR_IF(!RHII.GetCaps().meshShaders,
+                    "VulkanCommandBufferImpl::DrawMeshTasksIndirect: mesh shaders are not supported on this device");
+        FlushBarriers();
+        m_apiHandle.drawMeshTasksIndirectEXT(pe::GetVulkanBuffer(indirectBuffer), offset, drawCount, stride);
+    }
+
     void VulkanCommandBufferImpl::FillBuffer(Buffer *buffer, size_t offset, size_t size, uint32_t data)
     {
         BufferBarrierInfo fillBarrier{};

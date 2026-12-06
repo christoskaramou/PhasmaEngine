@@ -467,6 +467,21 @@ namespace pe
         m_impl->DrawIndexedIndirectCount(indirectBuffer, offset, countBuffer, countBufferOffset, maxDrawCount, stride);
     }
 
+    void CommandBuffer::DrawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
+    {
+        PE_PROFILE_COUNTER("Cmd DrawMeshTasks Calls", 1);
+        PE_PROFILE_SCOPE("Cmd DrawMeshTasks");
+        m_impl->DrawMeshTasks(groupCountX, groupCountY, groupCountZ);
+    }
+
+    void CommandBuffer::DrawMeshTasksIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride)
+    {
+        PE_PROFILE_COUNTER("Cmd DrawMeshTasksIndirect Calls", 1);
+        PE_PROFILE_COUNTER("Cmd DrawMeshTasksIndirect DrawCount", drawCount);
+        PE_PROFILE_SCOPE("Cmd DrawMeshTasksIndirect");
+        m_impl->DrawMeshTasksIndirect(indirectBuffer, offset, drawCount, stride);
+    }
+
     void CommandBuffer::FillBuffer(Buffer *buffer, size_t offset, size_t size, uint32_t data)
     {
         PE_PROFILE_COUNTER("Cmd FillBuffer Calls", 1);

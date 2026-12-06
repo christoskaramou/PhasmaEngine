@@ -96,6 +96,8 @@ namespace pe
 
     PassInfo::PassInfo()
         : pVertShader{},
+          pTaskShader{},
+          pMeshShader{},
           pFragShader{},
           pCompShader{},
           topology{PE_TOPOLOGY_TRIANGLE_LIST},
@@ -142,6 +144,8 @@ namespace pe
         std::vector<Shader *> destroyed;
         DestroyShaderSlot(pCompShader, destroyed);
         DestroyShaderSlot(pVertShader, destroyed);
+        DestroyShaderSlot(pTaskShader, destroyed);
+        DestroyShaderSlot(pMeshShader, destroyed);
         DestroyShaderSlot(pFragShader, destroyed);
         DestroyShaderSlot(acceleration.rayGen, destroyed);
         for (auto &miss : acceleration.miss)
@@ -390,6 +394,8 @@ namespace pe
         m_hash = std::exchange(other.m_hash, Hash{});
 
         pVertShader = std::exchange(other.pVertShader, nullptr);
+        pTaskShader = std::exchange(other.pTaskShader, nullptr);
+        pMeshShader = std::exchange(other.pMeshShader, nullptr);
         pFragShader = std::exchange(other.pFragShader, nullptr);
         pCompShader = std::exchange(other.pCompShader, nullptr);
         topology = other.topology;
@@ -553,6 +559,16 @@ namespace pe
             if (pVertShader)
             {
                 m_hash.Combine(pVertShader->GetCache().GetHash());
+            }
+
+            if (pTaskShader)
+            {
+                m_hash.Combine(pTaskShader->GetCache().GetHash());
+            }
+
+            if (pMeshShader)
+            {
+                m_hash.Combine(pMeshShader->GetCache().GetHash());
             }
 
             if (pFragShader)

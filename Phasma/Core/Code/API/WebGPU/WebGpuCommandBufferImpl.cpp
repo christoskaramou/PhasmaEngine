@@ -763,6 +763,16 @@ namespace pe
         PE_ERROR("WebGpuCommandBufferImpl::DrawIndexedIndirectCount: WebGPU has no indirect count (caps.indirectCount is false)");
     }
 
+    void WebGpuCommandBufferImpl::DrawMeshTasks(uint32_t, uint32_t, uint32_t)
+    {
+        PE_ERROR("WebGpuCommandBufferImpl::DrawMeshTasks: mesh shaders are not supported on WebGPU");
+    }
+
+    void WebGpuCommandBufferImpl::DrawMeshTasksIndirect(Buffer *, size_t, uint32_t, uint32_t)
+    {
+        PE_ERROR("WebGpuCommandBufferImpl::DrawMeshTasksIndirect: mesh shaders are not supported on WebGPU");
+    }
+
     void WebGpuCommandBufferImpl::CopyDataToImageStaged(Image *image,
                                                         void *data,
                                                         size_t size,

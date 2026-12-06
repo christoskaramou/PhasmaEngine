@@ -107,6 +107,8 @@ namespace pe
         void RestoreDescriptors(std::vector<std::vector<Descriptor *>> &&descriptorsPF);
 
         Shader *pVertShader;
+        Shader *pTaskShader;
+        Shader *pMeshShader;
         Shader *pFragShader;
         Shader *pCompShader;
         PeTopology topology;

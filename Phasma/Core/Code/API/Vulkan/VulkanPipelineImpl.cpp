@@ -279,89 +279,96 @@ namespace pe
 
         // Shader stages
         vk::ShaderModule vertModule;
+        vk::ShaderModule taskModule;
+        vk::ShaderModule meshModule;
         vk::ShaderModule fragModule;
 
         std::vector<vk::PipelineShaderStageCreateInfo> stages;
-        stages.reserve(2);
+        stages.reserve(3);
 
-        if (m_info.pVertShader)
+        auto addShaderStage = [&](Shader *shader, vk::ShaderStageFlagBits vkStage, vk::ShaderModule &outModule)
         {
+            if (!shader)
+                return;
+
             vk::ShaderModuleCreateInfo smci{};
-            smci.codeSize = GetVulkanShaderSpirvSizeBytes(m_info.pVertShader);
-            smci.pCode = GetVulkanShaderSpirv(m_info.pVertShader);
-            vertModule = VulkanRhi::Device().createShaderModule(smci);
+            smci.codeSize = GetVulkanShaderSpirvSizeBytes(shader);
+            smci.pCode = GetVulkanShaderSpirv(shader);
+            outModule = VulkanRhi::Device().createShaderModule(smci);
 
             vk::PipelineShaderStageCreateInfo pssci{};
-            pssci.stage = vk::ShaderStageFlagBits::eVertex;
-            pssci.module = vertModule;
-            pssci.pName = m_info.pVertShader->GetEntryName().c_str();
+            pssci.stage = vkStage;
+            pssci.module = outModule;
+            pssci.pName = shader->GetEntryName().c_str();
             stages.push_back(pssci);
-        }
-        if (m_info.pFragShader)
-        {
-            vk::ShaderModuleCreateInfo smci{};
-            smci.codeSize = GetVulkanShaderSpirvSizeBytes(m_info.pFragShader);
-            smci.pCode = GetVulkanShaderSpirv(m_info.pFragShader);
-            fragModule = VulkanRhi::Device().createShaderModule(smci);
+        };
 
-            vk::PipelineShaderStageCreateInfo pssci{};
-            pssci.stage = vk::ShaderStageFlagBits::eFragment;
-            pssci.module = fragModule;
-            pssci.pName = m_info.pFragShader->GetEntryName().c_str();
-            stages.push_back(pssci);
+        if (m_info.pMeshShader)
+        {
+            addShaderStage(m_info.pTaskShader, vk::ShaderStageFlagBits::eTaskEXT, taskModule);
+            addShaderStage(m_info.pMeshShader, vk::ShaderStageFlagBits::eMeshEXT, meshModule);
         }
+        else
+        {
+            addShaderStage(m_info.pVertShader, vk::ShaderStageFlagBits::eVertex, vertModule);
+        }
+
+        addShaderStage(m_info.pFragShader, vk::ShaderStageFlagBits::eFragment, fragModule);
 
         pipeinfo.stageCount = static_cast<uint32_t>(stages.size());
         pipeinfo.pStages = stages.data();
 
-        // Vertex Input state
-        const std::vector<VertexInputBinding> neutralBindings = m_info.pVertShader->GetReflection().GetVertexBindings();
-        const std::vector<VertexInputAttribute> neutralAttribs = m_info.pVertShader->GetReflection().GetVertexAttributes();
-
-        const auto &inputs = m_info.pVertShader->GetReflection().GetInputs();
-        const bool hasDrawIdInput = std::any_of(inputs.begin(), inputs.end(),
-                                                [](const ShaderInOutDesc &input)
-                                                { return input.name == "in.var.PE_DRAW_ID"; });
-        PE_ERROR_IF(hasDrawIdInput && std::any_of(inputs.begin(), inputs.end(),
-                                                  [](const ShaderInOutDesc &input)
-                                                  { return input.binding == 1 && input.name != "in.var.PE_DRAW_ID"; }),
-                    "PE_DRAW_ID reserves vertex input slot 1");
-
+        // Vertex Input and Input Assembly states (unused for mesh shader pipelines)
         std::vector<vk::VertexInputBindingDescription> vibds;
-        vibds.reserve(neutralBindings.size());
-        for (const VertexInputBinding &b : neutralBindings)
-        {
-            vk::VertexInputBindingDescription d{};
-            d.binding = b.binding;
-            d.stride = b.stride;
-            d.inputRate = hasDrawIdInput && b.binding == 1 ? vk::VertexInputRate::eInstance : vk::VertexInputRate::eVertex;
-            vibds.push_back(d);
-        }
-
         std::vector<vk::VertexInputAttributeDescription> vidas;
-        vidas.reserve(neutralAttribs.size());
-        for (const VertexInputAttribute &a : neutralAttribs)
-        {
-            vk::VertexInputAttributeDescription d{};
-            d.location = a.location;
-            d.binding = a.binding;
-            d.format = ToVkFormat(a.format);
-            d.offset = a.offset;
-            vidas.push_back(d);
-        }
-
         vk::PipelineVertexInputStateCreateInfo pvisci{};
-        pvisci.vertexBindingDescriptionCount = static_cast<uint32_t>(vibds.size());
-        pvisci.pVertexBindingDescriptions = vibds.data();
-        pvisci.vertexAttributeDescriptionCount = static_cast<uint32_t>(vidas.size());
-        pvisci.pVertexAttributeDescriptions = vidas.data();
-        pipeinfo.pVertexInputState = &pvisci;
-
-        // Input Assembly stage
         vk::PipelineInputAssemblyStateCreateInfo piasci{};
-        piasci.topology = ToVkTopology(m_info.topology);
-        piasci.primitiveRestartEnable = VK_FALSE;
-        pipeinfo.pInputAssemblyState = &piasci;
+
+        if (!m_info.pMeshShader && m_info.pVertShader)
+        {
+            const std::vector<VertexInputBinding> neutralBindings = m_info.pVertShader->GetReflection().GetVertexBindings();
+            const std::vector<VertexInputAttribute> neutralAttribs = m_info.pVertShader->GetReflection().GetVertexAttributes();
+
+            const auto &inputs = m_info.pVertShader->GetReflection().GetInputs();
+            const bool hasDrawIdInput = std::any_of(inputs.begin(), inputs.end(),
+                                                    [](const ShaderInOutDesc &input)
+                                                    { return input.name == "in.var.PE_DRAW_ID"; });
+            PE_ERROR_IF(hasDrawIdInput && std::any_of(inputs.begin(), inputs.end(),
+                                                      [](const ShaderInOutDesc &input)
+                                                      { return input.binding == 1 && input.name != "in.var.PE_DRAW_ID"; }),
+                        "PE_DRAW_ID reserves vertex input slot 1");
+
+            vibds.reserve(neutralBindings.size());
+            for (const VertexInputBinding &b : neutralBindings)
+            {
+                vk::VertexInputBindingDescription d{};
+                d.binding = b.binding;
+                d.stride = b.stride;
+                d.inputRate = hasDrawIdInput && b.binding == 1 ? vk::VertexInputRate::eInstance : vk::VertexInputRate::eVertex;
+                vibds.push_back(d);
+            }
+
+            vidas.reserve(neutralAttribs.size());
+            for (const VertexInputAttribute &a : neutralAttribs)
+            {
+                vk::VertexInputAttributeDescription d{};
+                d.location = a.location;
+                d.binding = a.binding;
+                d.format = ToVkFormat(a.format);
+                d.offset = a.offset;
+                vidas.push_back(d);
+            }
+
+            pvisci.vertexBindingDescriptionCount = static_cast<uint32_t>(vibds.size());
+            pvisci.pVertexBindingDescriptions = vibds.data();
+            pvisci.vertexAttributeDescriptionCount = static_cast<uint32_t>(vidas.size());
+            pvisci.pVertexAttributeDescriptions = vidas.data();
+            pipeinfo.pVertexInputState = &pvisci;
+
+            piasci.topology = ToVkTopology(m_info.topology);
+            piasci.primitiveRestartEnable = VK_FALSE;
+            pipeinfo.pInputAssemblyState = &piasci;
+        }
 
         // Dynamic states
         std::vector<vk::DynamicState> vkDynamicStates;
@@ -448,50 +455,89 @@ namespace pe
         pipeinfo.pColorBlendState = &pcbsci;
 
         // Push Constant Range
-        std::vector<vk::PushConstantRange> pcrs;
-        pcrs.reserve(2);
-        const PushConstantDesc &pushConstantVert = m_info.pVertShader ? m_info.pVertShader->GetPushConstantDesc() : PushConstantDesc{};
-        const PushConstantDesc &pushConstantFrag = m_info.pFragShader ? m_info.pFragShader->GetPushConstantDesc() : PushConstantDesc{};
-        if (pushConstantVert.size > 0 && pushConstantVert == pushConstantFrag)
+        struct StagePushConst
         {
-            vk::PushConstantRange vertPcr{};
-            vertPcr.size = static_cast<uint32_t>(pushConstantVert.size);
-            vertPcr.offset = 0;
-            vertPcr.stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment;
-            pcrs.push_back(vertPcr);
-            PE_ERROR_IF(vertPcr.size > RHII.GetMaxPushConstantsSize(), "Push constant size is greater than maxPushConstantsSize");
+            const PushConstantDesc *desc = nullptr;
+            vk::ShaderStageFlagBits vkStage{};
+            PeShaderStageFlags peStage = 0;
+        };
 
-            m_info.m_pushConstantStages.push_back(PE_SHADER_STAGE_VERTEX | PE_SHADER_STAGE_FRAGMENT);
-            m_info.m_pushConstantOffsets.push_back(vertPcr.offset);
-            m_info.m_pushConstantSizes.push_back(vertPcr.size);
+        std::vector<StagePushConst> activePushConsts;
+        auto gatherPushConst = [&](Shader *shader, vk::ShaderStageFlagBits vkStage, PeShaderStageFlags peStage)
+        {
+            if (!shader)
+                return;
+
+            const PushConstantDesc &desc = shader->GetPushConstantDesc();
+            if (desc.size > 0)
+                activePushConsts.push_back({&desc, vkStage, peStage});
+        };
+
+        if (m_info.pMeshShader)
+        {
+            gatherPushConst(m_info.pTaskShader, vk::ShaderStageFlagBits::eTaskEXT, PE_SHADER_STAGE_TASK_EXT);
+            gatherPushConst(m_info.pMeshShader, vk::ShaderStageFlagBits::eMeshEXT, PE_SHADER_STAGE_MESH_EXT);
         }
         else
         {
-            vk::PushConstantRange vertPcr{};
-            vk::PushConstantRange fragPcr{};
-            if (pushConstantVert.size > 0)
-            {
-                vertPcr.size = static_cast<uint32_t>(pushConstantVert.size);
-                vertPcr.offset = 0;
-                vertPcr.stageFlags = vk::ShaderStageFlagBits::eVertex;
-                pcrs.push_back(vertPcr);
-                PE_ERROR_IF(vertPcr.size > RHII.GetMaxPushConstantsSize(), "Vertex push constant size is greater than maxPushConstantsSize");
+            gatherPushConst(m_info.pVertShader, vk::ShaderStageFlagBits::eVertex, PE_SHADER_STAGE_VERTEX);
+        }
+        gatherPushConst(m_info.pFragShader, vk::ShaderStageFlagBits::eFragment, PE_SHADER_STAGE_FRAGMENT);
 
-                m_info.m_pushConstantStages.push_back(PE_SHADER_STAGE_VERTEX);
-                m_info.m_pushConstantOffsets.push_back(vertPcr.offset);
-                m_info.m_pushConstantSizes.push_back(vertPcr.size);
+        std::vector<vk::PushConstantRange> pcrs;
+        if (!activePushConsts.empty())
+        {
+            const PushConstantDesc &firstDesc = *activePushConsts[0].desc;
+            bool allShared = activePushConsts.size() > 1;
+            for (size_t i = 1; i < activePushConsts.size(); ++i)
+            {
+                if (!(*activePushConsts[i].desc == firstDesc))
+                {
+                    allShared = false;
+                    break;
+                }
             }
-            if (pushConstantFrag.size > 0)
-            {
-                fragPcr.size = static_cast<uint32_t>(pushConstantFrag.size);
-                fragPcr.offset = vertPcr.size;
-                fragPcr.stageFlags = vk::ShaderStageFlagBits::eFragment;
-                pcrs.push_back(fragPcr);
-                PE_ERROR_IF(fragPcr.offset + fragPcr.size > RHII.GetMaxPushConstantsSize(), "Fragment push constant size is greater than maxPushConstantsSize");
 
-                m_info.m_pushConstantStages.push_back(PE_SHADER_STAGE_FRAGMENT);
-                m_info.m_pushConstantOffsets.push_back(fragPcr.offset);
-                m_info.m_pushConstantSizes.push_back(fragPcr.size);
+            if (allShared)
+            {
+                vk::PushConstantRange sharedPcr{};
+                sharedPcr.size = static_cast<uint32_t>(firstDesc.size);
+                sharedPcr.offset = 0;
+
+                PeShaderStageFlags peStages = 0;
+                for (const StagePushConst &entry : activePushConsts)
+                {
+                    sharedPcr.stageFlags |= entry.vkStage;
+                    peStages |= entry.peStage;
+                }
+
+                PE_ERROR_IF(sharedPcr.size > RHII.GetMaxPushConstantsSize(),
+                            "Push constant size is greater than maxPushConstantsSize");
+                pcrs.push_back(sharedPcr);
+
+                m_info.m_pushConstantStages.push_back(peStages);
+                m_info.m_pushConstantOffsets.push_back(sharedPcr.offset);
+                m_info.m_pushConstantSizes.push_back(sharedPcr.size);
+            }
+            else
+            {
+                uint32_t runningOffset = 0;
+                for (const StagePushConst &entry : activePushConsts)
+                {
+                    vk::PushConstantRange stagePcr{};
+                    stagePcr.size = static_cast<uint32_t>(entry.desc->size);
+                    stagePcr.offset = runningOffset;
+                    stagePcr.stageFlags = entry.vkStage;
+                    PE_ERROR_IF(stagePcr.offset + stagePcr.size > RHII.GetMaxPushConstantsSize(),
+                                "Push constant size is greater than maxPushConstantsSize");
+                    pcrs.push_back(stagePcr);
+
+                    m_info.m_pushConstantStages.push_back(entry.peStage);
+                    m_info.m_pushConstantOffsets.push_back(stagePcr.offset);
+                    m_info.m_pushConstantSizes.push_back(stagePcr.size);
+
+                    runningOffset += stagePcr.size;
+                }
             }
         }
 
@@ -565,6 +611,10 @@ namespace pe
 
         if (vertModule)
             VulkanRhi::Device().destroyShaderModule(vertModule);
+        if (taskModule)
+            VulkanRhi::Device().destroyShaderModule(taskModule);
+        if (meshModule)
+            VulkanRhi::Device().destroyShaderModule(meshModule);
         if (fragModule)
             VulkanRhi::Device().destroyShaderModule(fragModule);
 

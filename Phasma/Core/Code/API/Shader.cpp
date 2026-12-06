@@ -356,6 +356,8 @@ namespace pe
     {
         Shader *comp = passInfo.pCompShader;
         Shader *vert = passInfo.pVertShader;
+        Shader *task = passInfo.pTaskShader;
+        Shader *mesh = passInfo.pMeshShader;
         Shader *frag = passInfo.pFragShader;
         Shader *rayGen = passInfo.acceleration.rayGen;
         const auto &miss = passInfo.acceleration.miss;
@@ -391,6 +393,26 @@ namespace pe
                     descriptors = CombineDescriptors(descriptors, desc);
                 }
             }
+            return descriptors;
+        }
+        if (mesh)
+        {
+            ValidateShaderStage(mesh, PE_SHADER_STAGE_MESH_EXT);
+
+            std::vector<Descriptor *> descriptors = mesh->GetReflection().GetDescriptors();
+            if (task)
+            {
+                ValidateShaderStage(task, PE_SHADER_STAGE_TASK_EXT);
+                auto taskDesc = task->GetReflection().GetDescriptors();
+                descriptors = CombineDescriptors(descriptors, taskDesc);
+            }
+            if (frag)
+            {
+                ValidateShaderStage(frag, PE_SHADER_STAGE_FRAGMENT);
+                auto fragDesc = frag->GetReflection().GetDescriptors();
+                descriptors = CombineDescriptors(descriptors, fragDesc);
+            }
+
             return descriptors;
         }
         if (vert && frag)

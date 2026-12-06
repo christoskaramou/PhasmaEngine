@@ -496,6 +496,10 @@ namespace pe
                 return L"ps_6_6";
             if (stage == PE_SHADER_STAGE_COMPUTE)
                 return L"cs_6_6";
+            if (stage == PE_SHADER_STAGE_TASK_EXT)
+                return L"as_6_6";
+            if (stage == PE_SHADER_STAGE_MESH_EXT)
+                return L"ms_6_6";
             if (stage & PE_SHADER_STAGE_RAY_TRACING)
                 return L"lib_6_6";
 

@@ -51,6 +51,13 @@ namespace pe
             return out.str();
         }
 
+        template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T>
+        struct alignas(void *) PsoSubobject
+        {
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+            T value{};
+        };
+
         D3D12_RASTERIZER_DESC MakeRasterizerDesc(const PassInfo &info)
         {
             D3D12_RASTERIZER_DESC desc{};
@@ -208,15 +215,135 @@ namespace pe
             return;
         }
 
-        const PushConstantDesc &pushConstantVert = info.pVertShader ? info.pVertShader->GetPushConstantDesc() : PushConstantDesc{};
-        const PushConstantDesc &pushConstantFrag = info.pFragShader ? info.pFragShader->GetPushConstantDesc() : PushConstantDesc{};
-        const uint32_t pushConstantSize = static_cast<uint32_t>(std::max(pushConstantVert.size, pushConstantFrag.size));
+        uint32_t pushConstantSize = 0;
+        PeShaderStageFlags pushConstantStages = 0;
+        auto gatherDx12PushConst = [&](Shader *shader, PeShaderStageFlags stageFlag)
+        {
+            if (!shader)
+                return;
+
+            const PushConstantDesc &desc = shader->GetPushConstantDesc();
+            if (desc.size > 0)
+            {
+                pushConstantSize = std::max(pushConstantSize, static_cast<uint32_t>(desc.size));
+                pushConstantStages |= stageFlag;
+            }
+        };
+
+        if (info.pMeshShader)
+        {
+            gatherDx12PushConst(info.pTaskShader, PE_SHADER_STAGE_TASK_EXT);
+            gatherDx12PushConst(info.pMeshShader, PE_SHADER_STAGE_MESH_EXT);
+        }
+        else
+        {
+            gatherDx12PushConst(info.pVertShader, PE_SHADER_STAGE_VERTEX);
+        }
+        gatherDx12PushConst(info.pFragShader, PE_SHADER_STAGE_FRAGMENT);
+
         if (pushConstantSize > 0)
         {
             PE_ERROR_IF(pushConstantSize > RHII.GetMaxPushConstantsSize(), "DX12 push constant size is greater than maxPushConstantsSize");
-            info.m_pushConstantStages.push_back(PE_SHADER_STAGE_VERTEX | PE_SHADER_STAGE_FRAGMENT);
+            info.m_pushConstantStages.push_back(pushConstantStages);
             info.m_pushConstantOffsets.push_back(0);
             info.m_pushConstantSizes.push_back(pushConstantSize);
+        }
+
+        if (info.pMeshShader)
+        {
+            PE_ERROR_IF(!RHII.GetCaps().meshShaders,
+                        "Dx12PipelineImpl('%s'): mesh shaders are not supported on this device",
+                        info.name.c_str());
+
+            Microsoft::WRL::ComPtr<ID3D12Device2> device2;
+            HRESULT hr = rhi->GetDevice()->QueryInterface(IID_PPV_ARGS(&device2));
+            PE_ERROR_IF(FAILED(hr) || !device2,
+                        "Dx12PipelineImpl('%s'): ID3D12Device2 is required for mesh shader PSOs (0x%08X)",
+                        info.name.c_str(),
+                        static_cast<unsigned>(hr));
+
+            D3D12_RT_FORMAT_ARRAY rtFormats{};
+            rtFormats.NumRenderTargets = std::min<UINT>(static_cast<UINT>(info.colorFormats.size()), D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+            for (UINT i = 0; i < rtFormats.NumRenderTargets; ++i)
+                rtFormats.RTFormats[i] = pe_dx12::Format(info.colorFormats[i]);
+
+            auto createMeshPso = [&](auto &stream) -> HRESULT
+            {
+                stream.rootSig.value = rhi->GetSharedRootSig()->Get();
+                stream.ms.value = GetDx12ShaderBytecode(info.pMeshShader);
+                stream.ps.value = GetDx12ShaderBytecode(info.pFragShader);
+                stream.blend.value = MakeBlendDesc(info);
+                stream.sampleMask.value = UINT_MAX;
+                stream.rasterizer.value = MakeRasterizerDesc(info);
+                stream.depthStencil.value = MakeDepthStencilDesc(info);
+                stream.rtFormats.value = rtFormats;
+                stream.dsvFormat.value = pe_dx12::Format(info.depthFormat);
+                stream.sampleDesc.value = {1, 0};
+                stream.flags.value = D3D12_PIPELINE_STATE_FLAG_NONE;
+
+                D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{};
+                streamDesc.SizeInBytes = sizeof(stream);
+                streamDesc.pPipelineStateSubobjectStream = &stream;
+                return device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(&m_pso));
+            };
+
+            if (info.pTaskShader)
+            {
+                struct MeshPipelineStreamWithAs
+                {
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rootSig;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sampleMask;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depthStencil;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rtFormats;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsvFormat;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sampleDesc;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_FLAGS> flags;
+                } stream{};
+
+                stream.as.value = GetDx12ShaderBytecode(info.pTaskShader);
+                hr = createMeshPso(stream);
+            }
+            else
+            {
+                struct MeshPipelineStream
+                {
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> rootSig;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sampleMask;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depthStencil;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rtFormats;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsvFormat;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sampleDesc;
+                    PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, D3D12_PIPELINE_STATE_FLAGS> flags;
+                } stream{};
+
+                hr = createMeshPso(stream);
+            }
+
+            const std::string infoQueueMessages = FAILED(hr) ? DrainInfoQueue(rhi->GetDevice()) : std::string{};
+            PE_ERROR_IF(FAILED(hr),
+                        "Dx12PipelineImpl('%s'): CreatePipelineState (mesh) failed (0x%08X, colorTargets=%u, depthFormat=%d)%s%s",
+                        info.name.c_str(),
+                        static_cast<unsigned>(hr),
+                        rtFormats.NumRenderTargets,
+                        static_cast<int>(info.depthFormat),
+                        infoQueueMessages.empty() ? "" : ": ",
+                        infoQueueMessages.c_str());
+
+            if (m_pso && !info.name.empty())
+            {
+                const std::wstring wname(info.name.begin(), info.name.end());
+                m_pso->SetName(wname.c_str());
+            }
+            return;
         }
 
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;

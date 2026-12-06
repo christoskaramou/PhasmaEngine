@@ -74,6 +74,8 @@ namespace pe
         void DrawIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride) override;
         void DrawIndexedIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride) override;
         void DrawIndexedIndirectCount(Buffer *indirectBuffer, size_t offset, Buffer *countBuffer, size_t countBufferOffset, uint32_t maxDrawCount, uint32_t stride) override;
+        void DrawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) override;
+        void DrawMeshTasksIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride) override;
 
         void FillBuffer(Buffer *buffer, size_t offset, size_t size, uint32_t data) override;
         void CopyBuffer(Buffer *src, Buffer *dst, size_t size, size_t srcOffset, size_t dstOffset) override;
@@ -125,6 +127,7 @@ namespace pe
         ID3D12CommandSignature *GetDrawIndirectSignature(uint32_t stride);
         ID3D12CommandSignature *GetDrawIndexedIndirectSignature(uint32_t stride);
         ID3D12CommandSignature *GetDispatchIndirectSignature();
+        ID3D12CommandSignature *GetDispatchMeshIndirectSignature(uint32_t stride);
         void MarkPendingImageBarrierRegion(const char *name);
         void PrepareImageForFirstWrite(Dx12ImageImpl *img, D3D12_RESOURCE_STATES requestedState, PeBarrierAccess accessMask);
 
@@ -136,8 +139,10 @@ namespace pe
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_drawIndirectSignature;
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_drawIndexedIndirectSignature;
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchIndirectSignature;
+        Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_dispatchMeshIndirectSignature;
         uint32_t m_drawIndirectSignatureStride = 0;
         uint32_t m_drawIndexedIndirectSignatureStride = 0;
+        uint32_t m_dispatchMeshIndirectSignatureStride = 0;
         std::string m_pendingImageBarrierRegion;
     };
 

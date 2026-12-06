@@ -180,6 +180,10 @@ namespace pe
                 kind = shaderc_intersection_shader;
             else if (stage == PE_SHADER_STAGE_CALLABLE_KHR)
                 kind = shaderc_callable_shader;
+            else if (stage == PE_SHADER_STAGE_TASK_EXT)
+                kind = shaderc_task_shader;
+            else if (stage == PE_SHADER_STAGE_MESH_EXT)
+                kind = shaderc_mesh_shader;
             else
             {
                 PE_ERROR("[Shader] Invalid shader stage!");
@@ -266,6 +270,10 @@ namespace pe
                 args.push_back(L"ps_6_3");
             else if (stage == PE_SHADER_STAGE_COMPUTE)
                 args.push_back(L"cs_6_3");
+            else if (stage == PE_SHADER_STAGE_TASK_EXT)
+                args.push_back(L"as_6_5");
+            else if (stage == PE_SHADER_STAGE_MESH_EXT)
+                args.push_back(L"ms_6_5");
             else if (isLibraryTarget)
                 args.push_back(L"lib_6_3");
             else

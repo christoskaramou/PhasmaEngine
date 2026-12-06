@@ -443,8 +443,30 @@ namespace pe
 
         Dx12RhiImpl *rhi = static_cast<Dx12RhiImpl *>(RHII.GetImpl());
         PE_ERROR_IF(!rhi || !rhi->GetDevice(), "Dx12CommandBufferImpl::GetDispatchIndirectSignature: DX12 device unavailable");
+        m_dispatchIndirectSignature.Reset();
         PE_CHECK(rhi->GetDevice()->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&m_dispatchIndirectSignature)));
         return m_dispatchIndirectSignature.Get();
+    }
+
+    ID3D12CommandSignature *Dx12CommandBufferImpl::GetDispatchMeshIndirectSignature(uint32_t stride)
+    {
+        if (m_dispatchMeshIndirectSignature && m_dispatchMeshIndirectSignatureStride == stride)
+            return m_dispatchMeshIndirectSignature.Get();
+
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+
+        D3D12_COMMAND_SIGNATURE_DESC desc{};
+        desc.ByteStride = stride;
+        desc.NumArgumentDescs = 1;
+        desc.pArgumentDescs = &argument;
+
+        Dx12RhiImpl *rhi = static_cast<Dx12RhiImpl *>(RHII.GetImpl());
+        PE_ERROR_IF(!rhi || !rhi->GetDevice(), "Dx12CommandBufferImpl::GetDispatchMeshIndirectSignature: DX12 device unavailable");
+        m_dispatchMeshIndirectSignature.Reset();
+        PE_CHECK(rhi->GetDevice()->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&m_dispatchMeshIndirectSignature)));
+        m_dispatchMeshIndirectSignatureStride = stride;
+        return m_dispatchMeshIndirectSignature.Get();
     }
 
     void Dx12CommandBufferImpl::FlushBarriers()
@@ -718,11 +740,14 @@ namespace pe
                 else
                 {
                     m_cmdList->SetGraphicsRootSignature(rootSig);
-                    const D3D12_PRIMITIVE_TOPOLOGY topology = Topology(passInfo.topology);
-                    if (topology != m_lastTopology)
+                    if (!passInfo.pMeshShader)
                     {
-                        m_cmdList->IASetPrimitiveTopology(topology);
-                        m_lastTopology = topology;
+                        const D3D12_PRIMITIVE_TOPOLOGY topology = Topology(passInfo.topology);
+                        if (topology != m_lastTopology)
+                        {
+                            m_cmdList->IASetPrimitiveTopology(topology);
+                            m_lastTopology = topology;
+                        }
                     }
                 }
             }
@@ -1169,6 +1194,42 @@ namespace pe
                                    static_cast<UINT64>(offset),
                                    Dx12BufferImpl::From(countBuffer)->GetResource(),
                                    static_cast<UINT64>(countBufferOffset));
+    }
+
+    void Dx12CommandBufferImpl::DrawMeshTasks(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)
+    {
+        PE_ERROR_IF(!RHII.GetCaps().meshShaders, "Dx12CommandBufferImpl::DrawMeshTasks: mesh shaders are not supported on this device");
+        ValidateIndirectDrawState(m_owner->m_boundPipeline, m_externalRenderPipelineBound, "DrawMeshTasks");
+
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> cmdList6;
+        PE_CHECK(m_cmdList.As(&cmdList6));
+        FlushBarriers();
+        cmdList6->DispatchMesh(groupCountX, groupCountY, groupCountZ);
+    }
+
+    void Dx12CommandBufferImpl::DrawMeshTasksIndirect(Buffer *indirectBuffer, size_t offset, uint32_t drawCount, uint32_t stride)
+    {
+        static_assert(sizeof(D3D12_DISPATCH_MESH_ARGUMENTS) == 12);
+        PE_ERROR_IF(!RHII.GetCaps().meshShaders, "Dx12CommandBufferImpl::DrawMeshTasksIndirect: mesh shaders are not supported on this device");
+        ValidateIndirectDrawState(m_owner->m_boundPipeline, m_externalRenderPipelineBound, "DrawMeshTasksIndirect");
+        PE_ERROR_IF(!indirectBuffer, "Dx12CommandBufferImpl::DrawMeshTasksIndirect: null indirect buffer");
+        PE_ERROR_IF(stride < sizeof(D3D12_DISPATCH_MESH_ARGUMENTS),
+                    "Dx12CommandBufferImpl::DrawMeshTasksIndirect: stride %u is smaller than D3D12_DISPATCH_MESH_ARGUMENTS (%u)",
+                    stride,
+                    static_cast<uint32_t>(sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)));
+        PE_ERROR_IF(!IndirectRangeFits(indirectBuffer->Size(), offset, drawCount, stride, sizeof(D3D12_DISPATCH_MESH_ARGUMENTS)),
+                    "Dx12CommandBufferImpl::DrawMeshTasksIndirect: argument range exceeds buffer size");
+        if (drawCount == 0)
+            return;
+
+        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        FlushBarriers();
+        m_cmdList->ExecuteIndirect(GetDispatchMeshIndirectSignature(stride),
+                                   drawCount,
+                                   Dx12BufferImpl::From(indirectBuffer)->GetResource(),
+                                   static_cast<UINT64>(offset),
+                                   nullptr,
+                                   0);
     }
 
     void Dx12CommandBufferImpl::FillBuffer(Buffer *buffer, size_t offset, size_t size, uint32_t data)
