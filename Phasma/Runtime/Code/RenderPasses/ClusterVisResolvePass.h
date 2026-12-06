@@ -17,9 +17,11 @@ namespace pe
         {
             m_lastGeometryVersion = ~0ull;
             m_lastDebugGeometryVersion = ~0ull;
+            m_lastThinGeometryVersion = ~0ull;
         }
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
+        void DeclareOutputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
@@ -29,6 +31,8 @@ namespace pe
 
     private:
         void EnsureDebugPassInfo();
+        void EnsureThinPassInfo();
+        const std::vector<Attachment> &ActiveAttachments(bool thinResolve) const noexcept;
 
         Image *m_visibility = nullptr;
         Image *m_normal = nullptr;
@@ -38,10 +42,14 @@ namespace pe
         Image *m_emissive = nullptr;
         Image *m_transparency = nullptr;
         Scene *m_scene = nullptr;
+        std::vector<Attachment> m_thinAttachments;
         std::shared_ptr<PassInfo> m_debugPassInfo;
+        std::shared_ptr<PassInfo> m_thinPassInfo;
         PassInfo *m_preparedPassInfo = nullptr;
         uint32_t m_preparedDebugMode = 0u;
+        bool m_preparedThinResolve = false;
         uint64_t m_lastGeometryVersion = ~0ull;
         uint64_t m_lastDebugGeometryVersion = ~0ull;
+        uint64_t m_lastThinGeometryVersion = ~0ull;
     };
 } // namespace pe

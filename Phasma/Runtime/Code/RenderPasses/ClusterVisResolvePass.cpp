@@ -51,11 +51,21 @@ namespace pe
             return formats;
         }
 
+        std::vector<::PeFormat> BuildThinResolveColorFormats(Image *normal, Image *velocity)
+        {
+            std::vector<::PeFormat> formats{normal->GetFormat()};
+            if (velocity)
+                formats.push_back(velocity->GetFormat());
+
+            return formats;
+        }
+
         void PopulateResolvePassInfo(PassInfo &info,
                                      const char *name,
                                      const std::vector<::PeFormat> &colorFormats,
                                      bool hasVelocity,
-                                     bool debugView)
+                                     bool debugView,
+                                     bool thinResolve)
         {
             std::vector<Define> defines;
             if (!hasVelocity)
@@ -63,6 +73,9 @@ namespace pe
 
             if (debugView)
                 defines.push_back(Define{"CLUSTER_DEBUG_VIEW", "1"});
+
+            if (thinResolve)
+                defines.push_back(Define{"CLUSTER_THIN_RESOLVE", "1"});
 
             const std::string shaderPath = Path::RuntimeAssets + "Shaders/Gbuffer/ClusterVisResolve.hlsl";
             info.name = name;
@@ -115,9 +128,30 @@ namespace pe
         pushLoadColor(m_emissive);
         pushLoadColor(m_transparency);
 
+        m_thinAttachments.clear();
+        auto pushThinLoadColor = [&](Image *image)
+        {
+            Attachment attachment{};
+            attachment.image = image;
+            attachment.loadOp = PE_LOAD_OP_LOAD;
+            attachment.storeOp = PE_STORE_OP_STORE;
+            m_thinAttachments.push_back(attachment);
+        };
+
+        pushThinLoadColor(m_normal);
+        if (m_velocity)
+            pushThinLoadColor(m_velocity);
+
         m_lastGeometryVersion = ~0ull;
         m_lastDebugGeometryVersion = ~0ull;
+        m_lastThinGeometryVersion = ~0ull;
+        m_preparedThinResolve = false;
         m_scene = nullptr;
+    }
+
+    const std::vector<Attachment> &ClusterVisResolvePass::ActiveAttachments(bool thinResolve) const noexcept
+    {
+        return thinResolve ? m_thinAttachments : m_attachments;
     }
 
     void ClusterVisResolvePass::EnsureDebugPassInfo()
@@ -136,9 +170,31 @@ namespace pe
                                 "ClusterVisResolveDebug_pipeline",
                                 colorFormats,
                                 m_velocity != nullptr,
-                                true);
+                                true,
+                                false);
 
         m_lastDebugGeometryVersion = ~0ull;
+    }
+
+    void ClusterVisResolvePass::EnsureThinPassInfo()
+    {
+        if (m_thinPassInfo)
+            return;
+
+        if (!m_normal)
+            return;
+
+        m_thinPassInfo = std::make_shared<PassInfo>();
+
+        const std::vector<::PeFormat> colorFormats = BuildThinResolveColorFormats(m_normal, m_velocity);
+        PopulateResolvePassInfo(*m_thinPassInfo,
+                                "ClusterVisResolveThin_pipeline",
+                                colorFormats,
+                                m_velocity != nullptr,
+                                false,
+                                true);
+
+        m_lastThinGeometryVersion = ~0ull;
     }
 
     void ClusterVisResolvePass::UpdatePassInfo()
@@ -147,13 +203,22 @@ namespace pe
             m_normal, m_albedo, m_srm, m_velocity, m_emissive, m_transparency);
         const bool hasVelocity = m_velocity != nullptr;
 
-        PopulateResolvePassInfo(*m_passInfo, "ClusterVisResolve_pipeline", colorFormats, hasVelocity, false);
+        PopulateResolvePassInfo(*m_passInfo, "ClusterVisResolve_pipeline", colorFormats, hasVelocity, false, false);
         m_lastGeometryVersion = ~0ull;
 
         if (m_debugPassInfo)
         {
-            PopulateResolvePassInfo(*m_debugPassInfo, "ClusterVisResolveDebug_pipeline", colorFormats, hasVelocity, true);
+            PopulateResolvePassInfo(
+                *m_debugPassInfo, "ClusterVisResolveDebug_pipeline", colorFormats, hasVelocity, true, false);
             m_lastDebugGeometryVersion = ~0ull;
+        }
+
+        if (m_thinPassInfo)
+        {
+            const std::vector<::PeFormat> thinColorFormats = BuildThinResolveColorFormats(m_normal, m_velocity);
+            PopulateResolvePassInfo(
+                *m_thinPassInfo, "ClusterVisResolveThin_pipeline", thinColorFormats, hasVelocity, false, true);
+            m_lastThinGeometryVersion = ~0ull;
         }
     }
 
@@ -163,6 +228,9 @@ namespace pe
         if (m_debugPassInfo)
             passInfos.push_back(m_debugPassInfo.get());
 
+        if (m_thinPassInfo)
+            passInfos.push_back(m_thinPassInfo.get());
+
         return passInfos;
     }
 
@@ -170,6 +238,7 @@ namespace pe
     {
         m_preparedPassInfo = nullptr;
         m_preparedDebugMode = 0u;
+        m_preparedThinResolve = false;
 
         Scene *scene = GetActiveScene();
         if (!scene || !m_visibility)
@@ -184,16 +253,25 @@ namespace pe
 
         const auto &gs = Settings::Get<SceneSettings>();
         const bool useDebug = gs.cluster_debug_mode != 0;
+        const bool useThin = !useDebug && SceneUsesClusterDirectShading();
         if (useDebug)
             EnsureDebugPassInfo();
+        else if (useThin)
+            EnsureThinPassInfo();
 
-        PassInfo *activeInfo = (useDebug && m_debugPassInfo) ? m_debugPassInfo.get() : m_passInfo.get();
+        PassInfo *activeInfo = m_passInfo.get();
+        if (useDebug && m_debugPassInfo)
+            activeInfo = m_debugPassInfo.get();
+        else if (useThin && m_thinPassInfo)
+            activeInfo = m_thinPassInfo.get();
+
         if (!activeInfo)
             return;
 
-        uint64_t &lastGeometryVersion = (activeInfo == m_debugPassInfo.get())
-                                            ? m_lastDebugGeometryVersion
-                                            : m_lastGeometryVersion;
+        uint64_t &lastGeometryVersion =
+            (activeInfo == m_debugPassInfo.get())
+                ? m_lastDebugGeometryVersion
+                : ((activeInfo == m_thinPassInfo.get()) ? m_lastThinGeometryVersion : m_lastGeometryVersion);
         if (scene->GetGeometryVersion() != lastGeometryVersion)
         {
             lastGeometryVersion = scene->GetGeometryVersion();
@@ -201,7 +279,7 @@ namespace pe
             for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
             {
                 const auto &sets = activeInfo->GetDescriptors(i);
-                if (sets.size() > 1 && sets[1])
+                if (sets.size() > 1 && sets[1] && sets[1]->HasBinding(0))
                 {
                     sets[1]->SetSampler(0, scene->GetDefaultSampler());
                     sets[1]->Update();
@@ -245,10 +323,12 @@ namespace pe
 
             bindBufferOrFallback(12, scene->GetClusterPositionBuffer());
             bindBufferOrFallback(13, scene->GetClusterAttributeBuffer());
+            bindBufferOrFallback(15, scene->GetOpenPBRSkinningBinding(frame));
 
             set->Update();
 
             m_preparedPassInfo = activeInfo;
+            m_preparedThinResolve = activeInfo == m_thinPassInfo.get();
             m_preparedDebugMode = (activeInfo == m_debugPassInfo.get())
                                       ? static_cast<uint32_t>(std::clamp(gs.cluster_debug_mode, 0, 5))
                                       : 0u;
@@ -259,6 +339,21 @@ namespace pe
     {
         if (m_visibility)
             builder.Read(m_visibility);
+
+        if (Scene *scene = GetActiveScene())
+            builder.ReadBuffer(scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()));
+    }
+
+    void ClusterVisResolvePass::DeclareOutputs(RGBuilder &builder)
+    {
+        const std::vector<Attachment> &attachments = ActiveAttachments(SceneUsesClusterDirectShading());
+        for (const Attachment &att : attachments)
+        {
+            if (!att.image)
+                continue;
+
+            builder.OutputColor(att.image, att.loadOp == PE_LOAD_OP_LOAD);
+        }
     }
 
     void ClusterVisResolvePass::ExecutePass(CommandBuffer *cmd)
@@ -314,7 +409,8 @@ namespace pe
             }
         }
 
-        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "ClusterVisResolvePass");
+        std::vector<Attachment> &attachments = m_preparedThinResolve ? m_thinAttachments : m_attachments;
+        cmd->BeginPass(static_cast<uint32_t>(attachments.size()), attachments.data(), "ClusterVisResolvePass");
         cmd->SetViewport(0.f, 0.f, m_visibility->GetWidth_f(), m_visibility->GetHeight_f());
         cmd->SetScissor(0, 0, m_visibility->GetWidth(), m_visibility->GetHeight());
         cmd->BindPipeline(*activeInfo);
@@ -333,6 +429,7 @@ namespace pe
 
         m_preparedPassInfo = nullptr;
         m_preparedDebugMode = 0u;
+        m_preparedThinResolve = false;
 
         const bool hadVelocity = m_velocity != nullptr;
         Init();
@@ -355,6 +452,12 @@ namespace pe
             m_debugPassInfo->DestroyShaders();
         }
 
+        if (m_thinPassInfo)
+        {
+            CommandBuffer::RetirePipelines(*m_thinPassInfo);
+            m_thinPassInfo->DestroyShaders();
+        }
+
         UpdatePassInfo();
         UpdateDescriptorSets();
     }
@@ -363,8 +466,10 @@ namespace pe
     {
         m_preparedPassInfo = nullptr;
         m_preparedDebugMode = 0u;
+        m_preparedThinResolve = false;
         m_lastGeometryVersion = ~0ull;
         m_lastDebugGeometryVersion = ~0ull;
+        m_lastThinGeometryVersion = ~0ull;
 
         if (m_passInfo)
         {
@@ -379,6 +484,14 @@ namespace pe
             m_debugPassInfo.reset();
         }
 
+        if (m_thinPassInfo)
+        {
+            CommandBuffer::RetirePipelines(*m_thinPassInfo);
+            m_thinPassInfo->DestroyShaders();
+            m_thinPassInfo.reset();
+        }
+
+        m_thinAttachments.clear();
         m_visibility = nullptr;
         m_normal = nullptr;
         m_albedo = nullptr;

@@ -1,0 +1,611 @@
+#define PE_OPENPBR_SHADE 1
+#include "Lighting.hlsl"
+#include "../Common/MaterialFlags.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
+#include "../Compute/ClusterCommon.hlsl"
+
+[[vk::binding(14, 0)]] Texture2D<uint4> pe_visibility;
+[[vk::binding(15, 0)]] ByteAddressBuffer pe_geometry;
+[[vk::binding(16, 0)]] ByteAddressBuffer pe_frameData;
+[[vk::binding(17, 0)]] StructuredBuffer<Mesh_Constants> pe_constants;
+[[vk::binding(18, 0)]] StructuredBuffer<MaterialGpuData> pe_materialTable;
+[[vk::binding(19, 0)]] ByteAddressBuffer pe_materialBytes;
+[[vk::binding(20, 0)]] ByteAddressBuffer pe_clusterPositions;
+[[vk::binding(21, 0)]] ByteAddressBuffer pe_clusterAttributes;
+[[vk::binding(22, 0)]] SamplerState pe_materialSampler;
+[[vk::binding(23, 0)]] ByteAddressBuffer pe_deformed;
+
+[[vk::binding(0, 4)]] Texture2D pe_textures[] : register(t0, space100);
+
+struct PS_INPUT_ClusterVisShade
+{
+    float2 uv : TEXCOORD0;
+    float4 position : SV_POSITION;
+};
+
+struct VisVertex
+{
+    float3 position;
+    float2 uv;
+    float2 nextUv;
+    float spriteBlend;
+    float3 normal;
+    float4 tangent;
+    float4 color;
+};
+
+float4x4 LoadFrameMatrix(uint offset)
+{
+    float4x4 m;
+    m[0] = asfloat(pe_frameData.Load4(offset + 0u));
+    m[1] = asfloat(pe_frameData.Load4(offset + 16u));
+    m[2] = asfloat(pe_frameData.Load4(offset + 32u));
+    m[3] = asfloat(pe_frameData.Load4(offset + 48u));
+    return m;
+}
+
+VisVertex LoadVisVertex(uint vertexIndex, Mesh_Constants mc, bool needTangent)
+{
+    if ((mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+    {
+        uint cv = uint(int(vertexIndex) + mc.clusterVertexDelta);
+        float3 aabbMin = float3(mc.aabbMinX, mc.aabbMinY, mc.aabbMinZ);
+        float3 aabbMax = float3(mc.aabbMaxX, mc.aabbMaxY, mc.aabbMaxZ);
+        float tangentSign = 1.0f;
+
+        VisVertex v;
+        v.position = PeUnpackClusterPosition(pe_clusterPositions.Load2(cv * 8u), aabbMin, aabbMax, tangentSign);
+
+        uint ao = cv * 20u;
+        uint4 attr0 = pe_clusterAttributes.Load4(ao);
+        uint colorPacked = pe_clusterAttributes.Load(ao + 16u);
+        v.normal = PeDecodeOctSnorm16(attr0.x);
+        v.tangent = needTangent
+                        ? float4(PeDecodeOctSnorm16(attr0.y), tangentSign)
+                        : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        v.uv = float2(asfloat(attr0.z), asfloat(attr0.w));
+        v.nextUv = v.uv;
+        v.spriteBlend = 0.0f;
+        v.color = PeUnpackRgba8(colorPacked);
+        return v;
+    }
+
+    uint o = pc.vertices_offset + vertexIndex * 96u;
+    VisVertex v;
+    v.position = asfloat(pe_geometry.Load3(o + 0u));
+    v.uv = asfloat(pe_geometry.Load2(o + 12u));
+    v.normal = asfloat(pe_geometry.Load3(o + 20u));
+    v.tangent = needTangent ? asfloat(pe_geometry.Load4(o + 32u)) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    v.color = asfloat(pe_geometry.Load4(o + 48u));
+
+    uint4 joints = pe_geometry.Load4(o + 64u);
+    bool sprite = joints.w == SPRITE_FRAME_BLEND_MARKER;
+    v.nextUv = sprite ? asfloat(joints.xy) : v.uv;
+    v.spriteBlend = sprite ? saturate(asfloat(joints.z)) : 0.0f;
+    return v;
+}
+
+MaterialGpuData LoadMaterialFromBytes(uint byteOffset)
+{
+    MaterialGpuData m;
+    m.baseColorFactor = asfloat(pe_materialBytes.Load4(byteOffset));
+    m.emissiveTransmission = asfloat(pe_materialBytes.Load4(byteOffset + 16u));
+    m.pbrParams = asfloat(pe_materialBytes.Load4(byteOffset + 32u));
+    m.transmissionVolume = asfloat(pe_materialBytes.Load4(byteOffset + 48u));
+    m.attenuationColor = asfloat(pe_materialBytes.Load4(byteOffset + 64u));
+    m.shadowTransmittance = asfloat(pe_materialBytes.Load4(byteOffset + 80u));
+    return m;
+}
+
+float3 SafeNormalize(float3 v)
+{
+    float len2 = dot(v, v);
+    return len2 > 1e-12 ? v * rsqrt(len2) : float3(0.0f, 0.0f, 0.0f);
+}
+
+void PeClipBarycentricsAndDerivs(float4 c0,
+                                 float4 c1,
+                                 float4 c2,
+                                 float2 ndc,
+                                 float2 invSize,
+                                 out float3 b,
+                                 out float3 dbDx,
+                                 out float3 dbDy)
+{
+    float3 cw = float3(c0.w, c1.w, c2.w);
+    float3 u = float3(c0.x, c1.x, c2.x) - ndc.x * cw;
+    float3 v = float3(c0.y, c1.y, c2.y) - ndc.y * cw;
+    float3 n = cross(u, v);
+    float sum = n.x + n.y + n.z;
+    float invSum = abs(sum) > 1e-20f ? (1.0f / sum) : 0.0f;
+    b = abs(sum) > 1e-20f ? (n * invSum) : float3(1.0f, 0.0f, 0.0f);
+
+    float3 dnDx = cross(v, cw);
+    float3 dnDy = cross(cw, u);
+    float2 dNdc = 2.0f * invSize;
+    dbDx = (dnDx - b * (dnDx.x + dnDx.y + dnDx.z)) * (invSum * dNdc.x);
+    dbDy = (dnDy - b * (dnDy.x + dnDy.y + dnDy.z)) * (invSum * dNdc.y);
+}
+
+float4 SampleArrayGrad(float2 uv, float2 ddxUv, float2 ddyUv, uint index)
+{
+    if (index == 0xFFFFFFFFu)
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    return pe_textures[NonUniformResourceIndex(index)].SampleGrad(pe_materialSampler, uv, ddxUv, ddyUv);
+}
+
+float4 SampleArrayLevel(float2 uv, uint index)
+{
+    if (index == 0xFFFFFFFFu)
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    return pe_textures[NonUniformResourceIndex(index)].SampleLevel(pe_materialSampler, uv, 0.0f);
+}
+
+float4 SampleSpriteGrad(VisVertex v0,
+                        VisVertex v1,
+                        VisVertex v2,
+                        float3 b,
+                        float3 dbDx,
+                        float3 dbDy,
+                        uint index)
+{
+    float2 nextUv = v0.nextUv * b.x + v1.nextUv * b.y + v2.nextUv * b.z;
+    float2 ddxNextUv = v0.nextUv * dbDx.x + v1.nextUv * dbDx.y + v2.nextUv * dbDx.z;
+    float2 ddyNextUv = v0.nextUv * dbDy.x + v1.nextUv * dbDy.y + v2.nextUv * dbDy.z;
+    return SampleArrayGrad(nextUv, ddxNextUv, ddyNextUv, index);
+}
+
+float3 ComputePerturbedWorldNormal(Mesh_Constants mc,
+                                   bool isDeformed,
+                                   VisVertex v0,
+                                   VisVertex v1,
+                                   VisVertex v2,
+                                   float4x4 world,
+                                   float3x3 worldRotation,
+                                   float3 N,
+                                   float3 b,
+                                   float2 uv,
+                                   float2 ddxUv,
+                                   float2 ddyUv)
+{
+    float3 tangentNormal = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[2]).xyz;
+    float3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+    float3 T = isDeformed ? rawT : mul(rawT, worldRotation);
+    float sign = v0.tangent.w * b.x + v1.tangent.w * b.y + v2.tangent.w * b.z;
+
+    if (dot(T, T) < 1e-8)
+    {
+        float3 e1 = isDeformed ? (v1.position - v0.position) : mul(v1.position - v0.position, (float3x3)world);
+        float3 e2 = isDeformed ? (v2.position - v0.position) : mul(v2.position - v0.position, (float3x3)world);
+        float2 d1 = v1.uv - v0.uv;
+        float2 d2 = v2.uv - v0.uv;
+        float det = d1.x * d2.y - d2.x * d1.y;
+        T = (e1 * d2.y - e2 * d1.y) * (det < 0.0 ? -1.0 : 1.0);
+        sign = det < 0.0 ? -1.0 : 1.0;
+    }
+
+    T -= N * dot(N, T);
+    if (dot(T, T) < 1e-12f)
+        T = abs(N.x) < 0.9f ? cross(N, float3(1.0f, 0.0f, 0.0f)) : cross(N, float3(0.0f, 1.0f, 0.0f));
+
+    T = SafeNormalize(T);
+    float3 B = cross(N, T) * (sign < 0.0f ? -1.0f : 1.0f);
+    float3x3 TBN = float3x3(T, B, N);
+    float3 normalWS = SafeNormalize(mul(tangentNormal * 2.0f - 1.0f, TBN));
+    return dot(normalWS, normalWS) < 1e-12f ? N : normalWS;
+}
+
+float3 OrthoSkyDirection(float2 uv)
+{
+    float2 ndc = UvToNdc(uv);
+
+    float3 orthoCenter = GetPosFromUV(float2(0.5, 0.5), 0.0, cb_invViewProj);
+    float3 orthoRight = GetPosFromUV(float2(1.0, 0.5), 0.0, cb_invViewProj) - orthoCenter;
+    float3 orthoUp = GetPosFromUV(float2(0.5, 1.0), 0.0, cb_invViewProj) - orthoCenter;
+    float aspect = length(orthoRight) / max(length(orthoUp), FLT_EPSILON);
+    float tanHalfFovY = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
+
+    return normalize(cb_camForward.xyz +
+                     normalize(orthoRight) * ndc.x * aspect * tanHalfFovY +
+                     normalize(orthoUp) * ndc.y * tanHalfFovY);
+}
+
+PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
+{
+    uint4 vis = pe_visibility.Load(int3(input.position.xy, 0));
+    if (vis.x == 0u)
+        discard;
+
+    uint id = vis.x - 1u;
+    Mesh_Constants mc = pe_constants[id];
+    bool linearColor = cb_linearColor != 0u;
+    bool openpbrActive = (pc.shadow_debug_mode & 0x400u) != 0u;
+
+    if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
+        mc.clusterBvhRootCount == 0u ||
+        (mc.renderType != 1u && mc.renderType != 2u) ||
+        (mc.editorFlags & 20u) != 0u)
+    {
+        discard;
+    }
+
+    uint textureMask = mc.textureMask;
+    bool needTangent = HasTexture(textureMask, TEX_NORMAL_BIT);
+    VisVertex v0 = LoadVisVertex(vis.y, mc, needTangent);
+    VisVertex v1 = LoadVisVertex(vis.z, mc, needTangent);
+    VisVertex v2 = LoadVisVertex(vis.w, mc, needTangent);
+
+    float4x4 world = LoadFrameMatrix(mc.meshDataOffset);
+    float4x4 vp = LoadFrameMatrix(0u);
+
+    bool isDeformed = (mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+    precise float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    if (isDeformed)
+    {
+        PeDeformedVertex dv0;
+        PeDeformedVertex dv1;
+        PeDeformedVertex dv2;
+        if (PeLoadDeformedVertex(pe_deformed, id, vis.y, dv0) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.z, dv1) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.w, dv2))
+        {
+            v0.position = dv0.position;
+            v1.position = dv1.position;
+            v2.position = dv2.position;
+            v0.normal = dv0.normal;
+            v1.normal = dv1.normal;
+            v2.normal = dv2.normal;
+            v0.tangent = dv0.tangent;
+            v1.tangent = dv1.tangent;
+            v2.tangent = dv2.tangent;
+            c0 = dv0.clip;
+            c1 = dv1.clip;
+            c2 = dv2.clip;
+        }
+        else
+        {
+            isDeformed = false;
+        }
+    }
+
+    float dispScale = PeLoadDisplacementScale(mc, pe_materialTable, pe_materialBytes);
+    bool useLuminance = false;
+    uint heightTexIdx = (abs(dispScale) > 1e-6f) ? PeSelectHeightTextureIndex(mc, useLuminance) : 0xFFFFFFFFu;
+    if (heightTexIdx != 0xFFFFFFFFu)
+    {
+        float4 h0 = SampleArrayLevel(v0.uv, heightTexIdx);
+        float4 h1 = SampleArrayLevel(v1.uv, heightTexIdx);
+        float4 h2 = SampleArrayLevel(v2.uv, heightTexIdx);
+        v0.position += SafeNormalize(v0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+        v1.position += SafeNormalize(v1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+        v2.position += SafeNormalize(v2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+    }
+
+    if (!isDeformed)
+    {
+        c0 = mul(mul(float4(v0.position, 1.0), world), vp);
+        c1 = mul(mul(float4(v1.position, 1.0), world), vp);
+        c2 = mul(mul(float4(v2.position, 1.0), world), vp);
+    }
+    else if (heightTexIdx != 0xFFFFFFFFu)
+    {
+        c0 = mul(float4(v0.position, 1.0f), vp);
+        c1 = mul(float4(v1.position, 1.0f), vp);
+        c2 = mul(float4(v2.position, 1.0f), vp);
+    }
+
+    float2 invSize = 1.0f / max(pc.framebufferSize, float2(1.0f, 1.0f));
+    float2 ndc = input.position.xy * invSize * 2.0f - 1.0f;
+    float3 b;
+    float3 dbDx;
+    float3 dbDy;
+    PeClipBarycentricsAndDerivs(c0, c1, c2, ndc, invSize, b, dbDx, dbDy);
+
+    float3x3 worldRotation = remove_scale3x3((float3x3)world);
+    float3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+    float3 N = SafeNormalize(isDeformed ? rawN : mul(rawN, worldRotation));
+    if (dot(N, N) < 1e-12f)
+        N = float3(0.0f, 0.0f, 1.0f);
+
+    float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
+    float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
+    float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
+    float spriteBlend = v0.spriteBlend;
+
+    MaterialGpuData mat;
+    if (mc.materialByteOffset != 0xFFFFFFFFu)
+        mat = LoadMaterialFromBytes(mc.materialByteOffset);
+    else
+        mat = pe_materialTable[mc.materialId];
+
+    float4 sampledBaseColor = HasTexture(textureMask, TEX_BASE_COLOR_BIT)
+                                  ? SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[0])
+                                  : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (spriteBlend > 0.0f && HasTexture(textureMask, TEX_BASE_COLOR_BIT))
+    {
+        float4 nextBase = SampleSpriteGrad(v0, v1, v2, b, dbDx, dbDy, (uint)mc.meshImageIndex[0]);
+        sampledBaseColor = lerp(sampledBaseColor, nextBase, spriteBlend);
+    }
+
+    float4 color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
+    float4 authored = color * mat.baseColorFactor;
+    if (linearColor)
+        authored.rgb = SrgbToLinear(color.rgb) * SrgbToLinear(mat.baseColorFactor.rgb);
+
+    float4 combinedColor = sampledBaseColor * authored;
+    if (combinedColor.a <= 0.0f || combinedColor.a < mat.pbrParams.z)
+        discard;
+
+    float3 normal = needTangent
+                        ? ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, world, worldRotation, N, b, uv, ddxUv, ddyUv)
+                        : N;
+
+    float metallic = mat.pbrParams.x;
+    float roughness = mat.pbrParams.y;
+    if (HasTexture(textureMask, TEX_METAL_ROUGH_BIT))
+    {
+        float3 mrSample = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[1]).xyz;
+        metallic *= mrSample.z;
+        roughness *= mrSample.y;
+    }
+
+    metallic = saturate(metallic);
+    roughness = saturate(roughness);
+
+    float materialAO = 1.0f;
+    if (HasTexture(textureMask, TEX_OCCLUSION_BIT))
+    {
+        float occlusionSample = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[3]).r;
+        materialAO = lerp(1.0f, occlusionSample, mat.pbrParams.w);
+    }
+
+    float3 emissive = linearColor
+                          ? SrgbToLinearHdr(mat.emissiveTransmission.xyz)
+                          : mat.emissiveTransmission.xyz;
+    if (HasTexture(textureMask, TEX_EMISSIVE_BIT))
+    {
+        float3 sampledEmissive = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[4]).xyz;
+        if (spriteBlend > 0.0f)
+        {
+            float3 nextEmissive = SampleSpriteGrad(v0, v1, v2, b, dbDx, dbDy, (uint)mc.meshImageIndex[4]).xyz;
+            sampledEmissive = lerp(sampledEmissive, nextEmissive, spriteBlend);
+        }
+
+        emissive *= sampledEmissive;
+    }
+
+    float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
+    float3 worldPos = isDeformed ? localPos : mul(float4(localPos, 1.0f), world).xyz;
+
+    Material material;
+    material.albedo = combinedColor.xyz;
+    material.roughness = roughness;
+    material.metallic = metallic;
+    material.F0 = lerp(0.04f, material.albedo, material.metallic);
+    material.transmission = 0.0f;
+
+    float screenAO = 1.0f;
+    float3 bentNormal = normal;
+    bool hasBentNormal = false;
+
+    if (cb_ssao != 0u)
+    {
+        if ((cb_ssao & 2u) != 0u)
+        {
+            float4 aoSample = SampleAO(Ssao, sampler_Ssao, input.uv);
+            screenAO = aoSample.a;
+            if ((cb_ssao & 8u) != 0u)
+            {
+                float3 rawBent = aoSample.rgb * 2.0f - 1.0f;
+                if (dot(rawBent, rawBent) > 1e-6f)
+                {
+                    bentNormal = normalize(rawBent);
+                    hasBentNormal = true;
+                }
+            }
+        }
+        else
+        {
+            screenAO = SampleAO(Ssao, sampler_Ssao, input.uv).r;
+        }
+    }
+
+    float occlusion = screenAO * materialAO;
+    float3 multiBounceAlbedo = linearColor ? material.albedo : SrgbToLinear(material.albedo);
+    float3 diffuseOcclusion = ((cb_ssao & 4u) != 0u)
+                                  ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
+                                  : occlusion.xxx;
+    float3 V = cb_orthographicCamera != 0u
+                   ? normalize(-cb_camForward.xyz)
+                   : normalize(cb_camPos.xyz - worldPos);
+    float specOcclusion = (hasBentNormal
+                               ? ComputeBentSpecularOcclusion(reflect(-V, normal), bentNormal, screenAO, material.roughness)
+                               : screenAO) *
+                          materialAO;
+    float3 fragColor = 0.0f;
+
+    float NdV = clamp(dot(normal, V), 0.001f, 1.0f);
+    float2 envBRDF = LutIBL.Sample(sampler_LutIBL, float2(NdV, material.roughness)).xy;
+    float E_spec = envBRDF.x + envBRDF.y;
+    float3 energyCompensation = 1.0f + material.F0 * (1.0f / max(E_spec, 0.001f) - 1.0f);
+
+    PS_OUTPUT_Color output;
+
+    if (cb_shadows != 0u)
+    {
+        DirectionalLight sun = LoadDirectionalLight(0);
+        float3 sunDir = RotateVectorByQuat(float3(0.0f, 0.0f, -1.0f), sun.rotation);
+        float viewDepth = max(0.0f, dot(worldPos - cb_camPos.xyz, cb_camForward.xyz));
+        float3 shadowTint;
+        float shadow = CalculateShadows(worldPos, viewDepth, dot(normal, -sunDir), normal, shadowTint);
+
+        uint shadowDebugMode = pc.shadow_debug_mode & 0xFFu;
+        if (shadowDebugMode == 1u)
+        {
+#ifndef PE_WEB_PROFILE
+            if (vsmEnabled != 0u)
+            {
+                output.color = float4(VsmDebugColor(worldPos, 1u), 1.0f);
+                return output;
+            }
+#endif
+            int cascade = SelectShadowCascade(viewDepth);
+            output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
+            return output;
+        }
+
+        if (shadowDebugMode == 2u)
+        {
+            output.color = float4(shadow * shadowTint, 1.0f);
+            return output;
+        }
+
+        if (shadowDebugMode == 3u)
+        {
+#ifndef PE_WEB_PROFILE
+            if (vsmEnabled != 0u)
+            {
+                output.color = float4(VsmDebugColor(worldPos, 3u), 1.0f);
+                return output;
+            }
+#endif
+            int cascade = SelectShadowCascade(viewDepth);
+            output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
+            return output;
+        }
+
+        for (uint i = 0u; i < cb_numDirectionalLights; ++i)
+        {
+            DirectionalLight light = LoadDirectionalLight(i);
+            float s = (i == 0u) ? shadow : 1.0f;
+            if (i == 0u)
+                light.color.rgb *= shadowTint;
+
+            fragColor += DirectLight(light, material, worldPos, V, normal, diffuseOcclusion, s, energyCompensation);
+        }
+    }
+    else
+    {
+        for (uint i = 0u; i < cb_numDirectionalLights; ++i)
+            fragColor += DirectLight(LoadDirectionalLight(i), material, worldPos, V, normal, diffuseOcclusion, 1.0f, energyCompensation);
+    }
+
+    if (cb_forwardPlus == 0u)
+    {
+        for (uint i = 0u; i < cb_numPointLights; ++i)
+            fragColor += ComputePointLight(i, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+
+        for (uint j = 0u; j < cb_numSpotLights; ++j)
+            fragColor += ComputeSpotLight(j, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+    }
+    else
+    {
+        uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
+        uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
+        uint4 forwardPlusTileData = ForwardPlusTileLightData[forwardPlusTileIndex];
+
+        if ((forwardPlusTileData.z & 1u) != 0u)
+        {
+            for (uint i = 0u; i < cb_numPointLights; ++i)
+                fragColor += ComputePointLight(i, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+        }
+        else
+        {
+            for (uint i = 0u; i < forwardPlusTileData.x; ++i)
+                fragColor += ComputePointLight(ForwardPlusPointLightIndices[forwardPlusListBase + i],
+                                               material,
+                                               worldPos,
+                                               V,
+                                               normal,
+                                               diffuseOcclusion,
+                                               energyCompensation);
+        }
+
+        if ((forwardPlusTileData.z & 2u) != 0u)
+        {
+            for (uint j = 0u; j < cb_numSpotLights; ++j)
+                fragColor += ComputeSpotLight(j, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+        }
+        else
+        {
+            for (uint j = 0u; j < forwardPlusTileData.y; ++j)
+                fragColor += ComputeSpotLight(ForwardPlusSpotLightIndices[forwardPlusListBase + j],
+                                              material,
+                                              worldPos,
+                                              V,
+                                              normal,
+                                              diffuseOcclusion,
+                                              energyCompensation);
+        }
+    }
+
+    for (uint k = 0u; k < cb_numAreaLights; ++k)
+        fragColor += ComputeAreaLight(k, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+
+    float4 indirect = ProbeLighting(worldPos, normal);
+    if (cb_screenProbes != 0u)
+    {
+        float4 screen = ScreenProbeIrradianceAt(input.uv);
+        float weight = lerp(indirect.a, 1.0f, screen.a);
+        indirect.rgb = weight > 0.0f ? lerp(indirect.rgb * indirect.a, screen.rgb, screen.a) / weight : 0.0f.xxx;
+        indirect.a = weight;
+    }
+
+    float indirectWeight = gi_intensity > 0.0f ? indirect.a : 0.0f;
+    if (indirectWeight > 0.0f)
+    {
+        float3 diffuseWeight = max(0.0f, 1.0f - (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation) *
+                               (1.0f - material.metallic);
+        const float3 indirectOcclusion = cb_screenProbes != 0u ? materialAO.xxx : diffuseOcclusion;
+        fragColor += indirect.rgb * material.albedo * diffuseWeight * indirectOcclusion * (gi_intensity * indirectWeight / PI);
+    }
+
+    float cubeSpecular = 1.0f;
+    if (cb_reflections != 0u)
+    {
+        float4 reflection = ScreenReflectionsAt(input.uv);
+        if (reflection.a > 0.0f)
+        {
+            fragColor += reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation * specOcclusion;
+            cubeSpecular = 0.0f;
+        }
+    }
+
+    if (cb_IBL != 0u)
+    {
+        float3 ibl = ImageBasedLighting(material,
+                                        normal,
+                                        V,
+                                        Cube,
+                                        sampler_Cube,
+                                        envBRDF,
+                                        diffuseOcclusion,
+                                        specOcclusion,
+                                        bentNormal,
+                                        1.0f - indirectWeight,
+                                        cubeSpecular);
+        fragColor += ibl * cb_IBL_intensity;
+    }
+
+    if (mat.attenuationColor.w > 0.5f)
+        emissive *= 1.0f - saturate(dot(fragColor, float3(0.2126f, 0.7152f, 0.0722f)) * 4.0f);
+
+    output.color.rgb = fragColor + emissive;
+    output.color.a = combinedColor.a;
+
+    if (cb_fogDensity > 0.0f)
+    {
+        float dist = length(worldPos - cb_camPos.xyz);
+        float fogAmount = 1.0f - exp(-max(dist - cb_fogStart, 0.0f) * cb_fogDensity);
+        float3 fogDir = cb_orthographicCamera != 0u ? OrthoSkyDirection(input.uv) : -V;
+        float3 fogColor = Cube.SampleLevel(sampler_Cube, fogDir, 2.0f).xyz;
+        output.color.rgb = lerp(output.color.rgb, fogColor, fogAmount);
+    }
+
+    return output;
+}

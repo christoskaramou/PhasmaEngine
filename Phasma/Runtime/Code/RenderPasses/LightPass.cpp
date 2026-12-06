@@ -664,7 +664,8 @@ namespace pe
                                    const char *name,
                                    ::PeFormat viewportFormat,
                                    bool transparentPass,
-                                   const std::vector<Define> &definesFrag)
+                                   const std::vector<Define> &definesFrag,
+                                   const char *fragShaderPath = "Shaders/Gbuffer/LightingPS.hlsl")
         {
             passInfo.name = name;
             passInfo.pVertShader = Shader::Create({
@@ -674,7 +675,7 @@ namespace pe
                 .defines = std::vector<Define>{},
             });
             passInfo.pFragShader = Shader::Create({
-                .sourcePath = Path::RuntimeAssets + "Shaders/Gbuffer/LightingPS.hlsl",
+                .sourcePath = Path::RuntimeAssets + fragShaderPath,
                 .entryPoint = "mainPS",
                 .stage = PE_SHADER_STAGE_FRAGMENT,
                 .defines = definesFrag,
@@ -696,10 +697,11 @@ namespace pe
                                     const char *name,
                                     ::PeFormat viewportFormat,
                                     bool transparentPass,
-                                    const std::vector<Define> &definesFrag)
+                                    const std::vector<Define> &definesFrag,
+                                    const char *fragShaderPath = "Shaders/Gbuffer/LightingPS.hlsl")
         {
             PassInfo candidate;
-            BuildLightingPassInfo(candidate, name, viewportFormat, transparentPass, definesFrag);
+            BuildLightingPassInfo(candidate, name, viewportFormat, transparentPass, definesFrag, fragShaderPath);
             dst.Adopt(std::move(candidate));
         }
 
@@ -738,6 +740,7 @@ namespace pe
             Image *emissiveRT = nullptr;
             Image *ssaoRT = nullptr;
             Image *transparencyRT = nullptr;
+            Image *visibilityRT = nullptr;
             std::vector<Buffer *> &shadowFallbackUniforms;
             Image *&shadowFallbackTexture;
             Sampler *&shadowFallbackSampler;
@@ -818,6 +821,40 @@ namespace pe
             track.boundVsmAvailable.assign(swapCount, useVsmResources);
             track.boundVsmAtlas.assign(swapCount, useVsmResources ? vsm->GetPhysicalAtlas() : nullptr);
 
+            auto bindClusterVisBindings = [&](Descriptor *DSet, uint32_t frame) -> bool
+            {
+                if (!DSet->HasBinding(14))
+                    return true;
+
+                const bool hasClusterBuffers = scene->GetBuffer() &&
+                                               scene->GetMeshConstants() &&
+                                               scene->GetMaterialTable() &&
+                                               scene->GetMaterialByteBuffer();
+                if (!res.visibilityRT || !hasClusterBuffers)
+                    return false;
+
+                Buffer *fallback = scene->GetBuffer();
+                auto bindBuf = [&](uint32_t binding, Buffer *buffer)
+                {
+                    if (DSet->HasBinding(binding))
+                        DSet->SetBuffer(binding, buffer ? buffer : fallback);
+                };
+
+                DSet->SetImageView(14, res.visibilityRT->GetSRV());
+                bindBuf(15, scene->GetBuffer());
+                bindBuf(16, scene->GetUniforms(frame));
+                bindBuf(17, scene->GetMeshConstants());
+                bindBuf(18, scene->GetMaterialTable());
+                bindBuf(19, scene->GetMaterialByteBuffer());
+                bindBuf(20, scene->GetClusterPositionBuffer());
+                bindBuf(21, scene->GetClusterAttributeBuffer());
+                if (DSet->HasBinding(22) && scene->GetDefaultSampler())
+                    DSet->SetSampler(22, scene->GetDefaultSampler());
+                bindBuf(23, scene->GetOpenPBRSkinningBinding(frame));
+
+                return true;
+            };
+
             for (uint32_t i = 0; i < swapCount; i++)
             {
                 auto &sets = passInfo.GetDescriptors(i);
@@ -825,17 +862,30 @@ namespace pe
                 {
                     auto *DSet = sets[0];
                     Image *ssaoRT = res.ssaoRT ? res.ssaoRT : res.albedoRT;
-                    DSet->SetImageView(0, res.depthStencilRT->GetSRV(), res.depthStencilRT->GetSampler());
-                    DSet->SetImageView(1, res.normalRT->GetSRV(), res.normalRT->GetSampler());
-                    DSet->SetImageView(2, res.albedoRT->GetSRV(), res.albedoRT->GetSampler());
-                    DSet->SetImageView(3, res.srmRT->GetSRV(), res.srmRT->GetSampler());
-                    DSet->SetBuffer(4, scene->GetLightUniform(i));
-                    DSet->SetImageView(5, ssaoRT->GetSRV(), ssaoRT->GetSampler());
-                    DSet->SetImageView(6, res.emissiveRT->GetSRV(), res.emissiveRT->GetSampler());
-                    DSet->SetBuffer(7, res.uniforms[i]);
-                    DSet->SetImageView(8, res.transparencyRT->GetSRV(), res.transparencyRT->GetSampler());
-                    DSet->SetImageView(9, ibl_brdf_lut->GetSRV(), ibl_brdf_lut->GetSampler());
-                    DSet->SetBuffer(10, scene->GetLightStorage(i));
+                    if (DSet->HasBinding(0))
+                        DSet->SetImageView(0, res.depthStencilRT->GetSRV(), res.depthStencilRT->GetSampler());
+                    if (DSet->HasBinding(1))
+                        DSet->SetImageView(1, res.normalRT->GetSRV(), res.normalRT->GetSampler());
+                    if (DSet->HasBinding(2))
+                        DSet->SetImageView(2, res.albedoRT->GetSRV(), res.albedoRT->GetSampler());
+                    if (DSet->HasBinding(3))
+                        DSet->SetImageView(3, res.srmRT->GetSRV(), res.srmRT->GetSampler());
+                    if (DSet->HasBinding(4))
+                        DSet->SetBuffer(4, scene->GetLightUniform(i));
+                    if (DSet->HasBinding(5))
+                        DSet->SetImageView(5, ssaoRT->GetSRV(), ssaoRT->GetSampler());
+                    if (DSet->HasBinding(6))
+                        DSet->SetImageView(6, res.emissiveRT->GetSRV(), res.emissiveRT->GetSampler());
+                    if (DSet->HasBinding(7))
+                        DSet->SetBuffer(7, res.uniforms[i]);
+                    if (DSet->HasBinding(8))
+                        DSet->SetImageView(8, res.transparencyRT->GetSRV(), res.transparencyRT->GetSampler());
+                    if (DSet->HasBinding(9))
+                        DSet->SetImageView(9, ibl_brdf_lut->GetSRV(), ibl_brdf_lut->GetSampler());
+                    if (DSet->HasBinding(10))
+                        DSet->SetBuffer(10, scene->GetLightStorage(i));
+                    if (!bindClusterVisBindings(DSet, i))
+                        return false;
                     track.boundAO[i] = ssaoRT;
                     track.boundLightStorage[i] = scene->GetLightStorage(i);
                     const bool frameBoundForwardPlusResources =
@@ -1077,7 +1127,9 @@ namespace pe
             cmd->SetConstantAt(19, gSettings.shadow_filter_radius);
             const uint32_t shadowDebugAndFlags =
                 static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 3)) |
-                ((SceneUsesClusterVisBuffer() && gSettings.cluster_debug_mode > 0) ? 0x100u : 0u);
+                ((SceneUsesClusterVisBuffer() && gSettings.cluster_debug_mode > 0) ? 0x100u : 0u) |
+                (SceneUsesClusterDirectShading() ? 0x200u : 0u) |
+                (SceneUsesOpenPBR() ? 0x400u : 0u);
             cmd->SetConstantAt(20, shadowDebugAndFlags);
         }
 
@@ -1139,7 +1191,17 @@ namespace pe
           descriptorsBound(std::exchange(other.descriptorsBound, false)),
           cascades(std::exchange(other.cascades, 0u)),
           mapSize(std::exchange(other.mapSize, 0u)),
-          active(std::exchange(other.active, false))
+          active(std::exchange(other.active, false)),
+          clusterVisShadePassInfo(std::move(other.clusterVisShadePassInfo)),
+          clusterVisShadeShadowFallbackViews(std::move(other.clusterVisShadeShadowFallbackViews)),
+          clusterVisShadeBoundAO(std::move(other.clusterVisShadeBoundAO)),
+          clusterVisShadeBoundLightStorage(std::move(other.clusterVisShadeBoundLightStorage)),
+          clusterVisShadeBoundShadowsAvailable(std::move(other.clusterVisShadeBoundShadowsAvailable)),
+          clusterVisShadeBoundVsmAvailable(std::move(other.clusterVisShadeBoundVsmAvailable)),
+          clusterVisShadeBoundVsmAtlas(std::move(other.clusterVisShadeBoundVsmAtlas)),
+          clusterVisShadeShadowSetValid(std::move(other.clusterVisShadeShadowSetValid)),
+          clusterVisShadeBoundForwardPlusEnabled(std::exchange(other.clusterVisShadeBoundForwardPlusEnabled, true)),
+          clusterVisShadeDescriptorsBound(std::exchange(other.clusterVisShadeDescriptorsBound, false))
     {
     }
 
@@ -1162,6 +1224,16 @@ namespace pe
         cascades = std::exchange(other.cascades, 0u);
         mapSize = std::exchange(other.mapSize, 0u);
         active = std::exchange(other.active, false);
+        clusterVisShadePassInfo = std::move(other.clusterVisShadePassInfo);
+        clusterVisShadeShadowFallbackViews = std::move(other.clusterVisShadeShadowFallbackViews);
+        clusterVisShadeBoundAO = std::move(other.clusterVisShadeBoundAO);
+        clusterVisShadeBoundLightStorage = std::move(other.clusterVisShadeBoundLightStorage);
+        clusterVisShadeBoundShadowsAvailable = std::move(other.clusterVisShadeBoundShadowsAvailable);
+        clusterVisShadeBoundVsmAvailable = std::move(other.clusterVisShadeBoundVsmAvailable);
+        clusterVisShadeBoundVsmAtlas = std::move(other.clusterVisShadeBoundVsmAtlas);
+        clusterVisShadeShadowSetValid = std::move(other.clusterVisShadeShadowSetValid);
+        clusterVisShadeBoundForwardPlusEnabled = std::exchange(other.clusterVisShadeBoundForwardPlusEnabled, true);
+        clusterVisShadeDescriptorsBound = std::exchange(other.clusterVisShadeDescriptorsBound, false);
         return *this;
     }
 
@@ -1178,6 +1250,12 @@ namespace pe
             passInfo.reset();
         }
 
+        if (clusterVisShadePassInfo)
+        {
+            RetireModulePassInfo(clusterVisShadePassInfo);
+            clusterVisShadePassInfo.reset();
+        }
+
         shadowFallbackViews.clear();
         boundAO.clear();
         boundLightStorage.clear();
@@ -1190,6 +1268,15 @@ namespace pe
         cascades = 0;
         mapSize = 0;
         active = false;
+        clusterVisShadeShadowFallbackViews.clear();
+        clusterVisShadeBoundAO.clear();
+        clusterVisShadeBoundLightStorage.clear();
+        clusterVisShadeBoundShadowsAvailable.clear();
+        clusterVisShadeBoundVsmAvailable.clear();
+        clusterVisShadeBoundVsmAtlas.clear();
+        clusterVisShadeShadowSetValid.clear();
+        clusterVisShadeBoundForwardPlusEnabled = true;
+        clusterVisShadeDescriptorsBound = false;
     }
 
     void LightOpaquePass::Init()
@@ -1204,6 +1291,7 @@ namespace pe
         m_ssaoRT = ActiveAmbientOcclusionTarget(*rs, ActivePostProcessProfile());
         m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
         m_transparencyRT = rs->GetRenderTarget("transparency");
+        m_visibilityRT = rs->GetRenderTarget("visibility");
 
         m_attachments.resize(1);
         m_attachments[0] = {};
@@ -1212,6 +1300,7 @@ namespace pe
 
         m_uniforms.resize(RHII.GetSwapchainImageCount());
         m_shadowSetValid.clear();
+        m_clusterVisShadeShadowSetValid.clear();
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
                                            m_shadowFallbackSampler,
@@ -1224,6 +1313,36 @@ namespace pe
                                            "LightOpaque");
     }
 
+    std::vector<PassInfo *> LightOpaquePass::GetPassInfos() noexcept
+    {
+        std::vector<PassInfo *> infos{m_passInfo.get()};
+        if (m_clusterVisShadePassInfo)
+            infos.push_back(m_clusterVisShadePassInfo.get());
+
+        return infos;
+    }
+
+    void LightOpaquePass::EnsureClusterVisShadePassInfo()
+    {
+        if (m_clusterVisShadePassInfo || SceneUsesWebProfile() || !m_viewportRT || !m_visibilityRT)
+            return;
+
+        const uint32_t cascades = EffectiveLightingCascades(m_builtShadowCascades);
+        const uint32_t shadowMapSize = m_builtShadowMapSize > 0u
+                                           ? m_builtShadowMapSize
+                                           : std::max(1u, Settings::Get<SceneSettings>().shadow_map_size);
+
+        m_clusterVisShadePassInfo = std::make_shared<PassInfo>();
+        UpdateLightingPassInfo(*m_clusterVisShadePassInfo,
+                               "cluster_vis_shade_pipeline",
+                               m_viewportRT->GetFormat(),
+                               false,
+                               LightingDefines(cascades, shadowMapSize),
+                               "Shaders/Gbuffer/ClusterVisShadePS.hlsl");
+        m_clusterVisShadeShadowSetValid.clear();
+        m_clusterVisShadeDescriptorsBound = false;
+    }
+
     void LightOpaquePass::UpdatePassInfo()
     {
         static std::once_flag webEditorBake;
@@ -1232,12 +1351,25 @@ namespace pe
         const SceneSettings &settings = Settings::Get<SceneSettings>();
         const uint32_t cascades = std::clamp(settings.num_cascades, 1u, kWebMaxShadowCascades);
         const uint32_t shadowMapSize = std::max(1u, settings.shadow_map_size);
+        const std::vector<Define> definesFrag = LightingDefines(cascades, shadowMapSize);
 
         UpdateLightingPassInfo(*m_passInfo,
                                "lighting_opaque_pipeline",
                                m_viewportRT->GetFormat(),
                                false,
-                               LightingDefines());
+                               definesFrag);
+
+        if (m_clusterVisShadePassInfo)
+        {
+            UpdateLightingPassInfo(*m_clusterVisShadePassInfo,
+                                   "cluster_vis_shade_pipeline",
+                                   m_viewportRT->GetFormat(),
+                                   false,
+                                   definesFrag,
+                                   "Shaders/Gbuffer/ClusterVisShadePS.hlsl");
+            m_clusterVisShadeShadowSetValid.clear();
+            m_clusterVisShadeDescriptorsBound = false;
+        }
 
         m_builtShadowCascades = cascades;
         m_builtShadowMapSize = shadowMapSize;
@@ -1316,6 +1448,219 @@ namespace pe
             m_boundVsmAtlas.clear();
             m_boundAO.clear();
             m_boundLightStorage.clear();
+        }
+
+        if (m_clusterVisShadePassInfo)
+            BindClusterVisShadeDescriptorSets(cascades);
+    }
+
+    void LightOpaquePass::BindClusterVisShadeDescriptorSets(uint32_t cascades)
+    {
+        if (!m_clusterVisShadePassInfo)
+            return;
+
+        LightingBindResources bindResources{
+            .namePrefix = "ClusterVisShade",
+            .bindScreenProbesAndReflections = true,
+            .uniforms = m_uniforms,
+            .depthStencilRT = m_depthStencilRT,
+            .normalRT = m_normalRT,
+            .albedoRT = m_albedoRT,
+            .srmRT = m_srmRT,
+            .emissiveRT = m_emissiveRT,
+            .ssaoRT = m_ssaoRT,
+            .transparencyRT = m_transparencyRT,
+            .visibilityRT = m_visibilityRT,
+            .shadowFallbackUniforms = m_shadowFallbackUniforms,
+            .shadowFallbackTexture = m_shadowFallbackTexture,
+            .shadowFallbackSampler = m_shadowFallbackSampler,
+            .vsmFallbackUniforms = m_vsmFallbackUniforms,
+            .vsmFallbackPageTable = m_vsmFallbackPageTable,
+            .forwardPlusFallbackTileData = m_forwardPlusFallbackTileData,
+            .forwardPlusFallbackLightIndices = m_forwardPlusFallbackLightIndices,
+        };
+        LightingBindTracking track{
+            .shadowFallbackViews = m_clusterVisShadeShadowFallbackViews,
+            .boundAO = m_clusterVisShadeBoundAO,
+            .boundLightStorage = m_clusterVisShadeBoundLightStorage,
+            .boundShadowsAvailable = m_clusterVisShadeBoundShadowsAvailable,
+            .boundVsmAvailable = m_clusterVisShadeBoundVsmAvailable,
+            .boundVsmAtlas = m_clusterVisShadeBoundVsmAtlas,
+            .shadowSetValid = m_clusterVisShadeShadowSetValid,
+            .boundForwardPlusEnabled = m_clusterVisShadeBoundForwardPlusEnabled,
+        };
+        m_clusterVisShadeDescriptorsBound = BindLightingDescriptorSets(
+            *m_clusterVisShadePassInfo, cascades, ResolveShadowView(nullptr), bindResources, track);
+        if (!m_clusterVisShadeDescriptorsBound)
+        {
+            m_clusterVisShadeBoundShadowsAvailable.clear();
+            m_clusterVisShadeShadowSetValid.clear();
+            m_clusterVisShadeBoundVsmAvailable.clear();
+            m_clusterVisShadeBoundVsmAtlas.clear();
+            m_clusterVisShadeBoundAO.clear();
+            m_clusterVisShadeBoundLightStorage.clear();
+        }
+    }
+
+    void LightOpaquePass::UpdateClusterVisShadeShadowSet(uint32_t frame,
+                                                         uint32_t swapCount,
+                                                         uint32_t cascadeCount,
+                                                         const ShadowPass &shadows,
+                                                         bool shadowsAvailable,
+                                                         const VirtualShadowMapPass *vsm,
+                                                         bool vsmAvailable,
+                                                         Image *vsmAtlas)
+    {
+        EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
+                                           m_shadowFallbackTexture,
+                                           m_shadowFallbackSampler,
+                                           m_clusterVisShadeShadowFallbackViews,
+                                           cascadeCount,
+                                           "ClusterVisShade");
+        EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "ClusterVisShade");
+        m_clusterVisShadeShadowSetValid.resize(swapCount, 0u);
+        m_clusterVisShadeBoundShadowsAvailable.resize(swapCount, false);
+        m_clusterVisShadeBoundVsmAvailable.resize(swapCount, false);
+        m_clusterVisShadeBoundVsmAtlas.resize(swapCount, nullptr);
+
+        auto &sets = m_clusterVisShadePassInfo->GetDescriptors(frame);
+        if (sets.size() > 1 && sets[1])
+        {
+            UpdateShadowDescriptorSet(sets[1],
+                                      frame,
+                                      shadows.GetResourceView(),
+                                      shadowsAvailable,
+                                      vsm,
+                                      vsmAvailable,
+                                      m_shadowFallbackUniforms,
+                                      m_clusterVisShadeShadowFallbackViews,
+                                      m_shadowFallbackSampler,
+                                      m_vsmFallbackUniforms,
+                                      m_vsmFallbackPageTable,
+                                      m_shadowFallbackTexture);
+            m_clusterVisShadeShadowSetValid[frame] = 1u;
+        }
+
+        m_clusterVisShadeBoundShadowsAvailable[frame] = shadowsAvailable;
+        m_clusterVisShadeBoundVsmAvailable[frame] = vsmAvailable;
+        m_clusterVisShadeBoundVsmAtlas[frame] = vsmAtlas;
+    }
+
+    void LightOpaquePass::UpdateClusterVisShadeSceneSet(uint32_t frame, uint32_t swapCount, Image *aoRT, Scene *scene)
+    {
+        auto &sets = m_clusterVisShadePassInfo->GetDescriptors(frame);
+        if (sets.empty() || !sets[0])
+            return;
+
+        Descriptor *set = sets[0];
+        Image *boundAO = aoRT ? aoRT : m_albedoRT;
+        if (boundAO && (frame >= m_clusterVisShadeBoundAO.size() || m_clusterVisShadeBoundAO[frame] != boundAO))
+        {
+            m_clusterVisShadeBoundAO.resize(swapCount, nullptr);
+            if (set->HasBinding(5))
+                set->SetImageView(5, boundAO->GetSRV(), boundAO->GetSampler());
+
+            m_clusterVisShadeBoundAO[frame] = boundAO;
+        }
+
+        const bool hasClusterBuffers = scene->GetBuffer() &&
+                                       scene->GetMeshConstants() &&
+                                       scene->GetMaterialTable() &&
+                                       scene->GetMaterialByteBuffer();
+        if (m_visibilityRT && hasClusterBuffers)
+        {
+            Buffer *fallback = scene->GetBuffer();
+            auto bindBuf = [&](uint32_t binding, Buffer *buffer)
+            {
+                if (set->HasBinding(binding))
+                    set->SetBuffer(binding, buffer ? buffer : fallback);
+            };
+
+            if (set->HasBinding(14))
+                set->SetImageView(14, m_visibilityRT->GetSRV());
+
+            bindBuf(15, scene->GetBuffer());
+            bindBuf(16, scene->GetUniforms(frame));
+            bindBuf(17, scene->GetMeshConstants());
+            bindBuf(18, scene->GetMaterialTable());
+            bindBuf(19, scene->GetMaterialByteBuffer());
+            bindBuf(20, scene->GetClusterPositionBuffer());
+            bindBuf(21, scene->GetClusterAttributeBuffer());
+            if (set->HasBinding(22) && scene->GetDefaultSampler())
+                set->SetSampler(22, scene->GetDefaultSampler());
+            bindBuf(23, scene->GetOpenPBRSkinningBinding(frame));
+        }
+
+        set->Update();
+    }
+
+    void LightOpaquePass::UpdateClusterVisShadeFrame(uint32_t frame,
+                                                     uint32_t swapCount,
+                                                     uint32_t cascadeCount,
+                                                     const ShadowPass &shadows,
+                                                     bool shadowsAvailable,
+                                                     const VirtualShadowMapPass *vsm,
+                                                     bool vsmAvailable,
+                                                     Image *vsmAtlas,
+                                                     Image *aoRT,
+                                                     bool forwardPlusEnabled,
+                                                     bool lightStorageMoved,
+                                                     Image *screenIrradiance,
+                                                     Image *reflections)
+    {
+        EnsureClusterVisShadePassInfo();
+        if (!m_clusterVisShadePassInfo)
+            return;
+
+        Scene *scene = GetActiveScene();
+        if (!scene)
+            return;
+
+        const bool clusterLightStorageMoved =
+            frame >= m_clusterVisShadeBoundLightStorage.size() ||
+            m_clusterVisShadeBoundLightStorage[frame] != scene->GetLightStorage(frame);
+        if (m_clusterVisShadeShadowFallbackViews.size() != cascadeCount * 2)
+        {
+            m_clusterVisShadeBoundShadowsAvailable.clear();
+            m_clusterVisShadeShadowSetValid.clear();
+        }
+
+        const bool shadowBindingsChanged = frame >= m_clusterVisShadeShadowSetValid.size() ||
+                                           !m_clusterVisShadeShadowSetValid[frame] ||
+                                           frame >= m_clusterVisShadeBoundShadowsAvailable.size() ||
+                                           frame >= m_clusterVisShadeBoundVsmAvailable.size() ||
+                                           frame >= m_clusterVisShadeBoundVsmAtlas.size() ||
+                                           shadowsAvailable != m_clusterVisShadeBoundShadowsAvailable[frame] ||
+                                           vsmAvailable != m_clusterVisShadeBoundVsmAvailable[frame] ||
+                                           vsmAtlas != m_clusterVisShadeBoundVsmAtlas[frame];
+        if (!m_clusterVisShadeDescriptorsBound ||
+            forwardPlusEnabled != m_clusterVisShadeBoundForwardPlusEnabled ||
+            lightStorageMoved ||
+            clusterLightStorageMoved)
+        {
+            BindClusterVisShadeDescriptorSets(cascadeCount);
+            if (!m_clusterVisShadeDescriptorsBound)
+                return;
+        }
+        else
+        {
+            if (shadowBindingsChanged)
+            {
+                UpdateClusterVisShadeShadowSet(
+                    frame, swapCount, cascadeCount, shadows, shadowsAvailable, vsm, vsmAvailable, vsmAtlas);
+            }
+
+            UpdateClusterVisShadeSceneSet(frame, swapCount, aoRT, scene);
+        }
+
+        if (m_clusterVisShadeDescriptorsBound)
+        {
+            BindProbeLighting(*m_clusterVisShadePassInfo,
+                              m_uniforms[frame],
+                              frame,
+                              false,
+                              screenIrradiance,
+                              reflections);
         }
     }
 
@@ -1440,6 +1785,23 @@ namespace pe
         range.offset = 0;
         m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
         BindProbeLighting(*m_passInfo, m_uniforms[RHII.GetFrameIndex()], RHII.GetFrameIndex(), false, screenIrradiance, reflections);
+
+        if (SceneUsesClusterDirectShading())
+        {
+            UpdateClusterVisShadeFrame(frame,
+                                       swapCount,
+                                       cascadeCount,
+                                       shadows,
+                                       shadowsAvailable,
+                                       vsm,
+                                       vsmAvailable,
+                                       vsmAtlas,
+                                       aoRT,
+                                       forwardPlusEnabled,
+                                       lightStorageMoved,
+                                       screenIrradiance,
+                                       reflections);
+        }
     }
 
     void LightOpaquePass::DeclareInputs(RGBuilder &builder)
@@ -1452,6 +1814,13 @@ namespace pe
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
+        if (SceneUsesClusterDirectShading())
+        {
+            if (m_visibilityRT)
+                builder.Read(m_visibilityRT);
+            if (Scene *scene = GetActiveScene())
+                builder.ReadBuffer(scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()));
+        }
         if (Image *aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
             builder.Read(aoRT);
         builder.Read(m_transparencyRT);
@@ -1490,6 +1859,21 @@ namespace pe
         cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
         cmd->PushConstants();
         cmd->Draw(3, 1, 0, 0);
+
+        Scene *scene = GetActiveScene();
+        if (SceneUsesClusterDirectShading() &&
+            m_clusterVisShadePassInfo &&
+            m_clusterVisShadeDescriptorsBound &&
+            m_visibilityRT &&
+            scene &&
+            scene->GetMeshCount() > 0)
+        {
+            cmd->SetConstantAt(21, static_cast<uint32_t>(scene->GetVerticesOffset()));
+            cmd->BindPipeline(*m_clusterVisShadePassInfo);
+            cmd->PushConstants();
+            cmd->Draw(3, 1, 0, 0);
+        }
+
         cmd->EndPass();
     }
 
@@ -1528,21 +1912,120 @@ namespace pe
             .forwardPlusFallbackTileData = m_forwardPlusFallbackTileData,
             .forwardPlusFallbackLightIndices = m_forwardPlusFallbackLightIndices,
         };
-        return PrepareLightingShadowVariant("LightOpaquePass",
-                                            "lighting_opaque_pipeline",
-                                            false,
-                                            m_viewportRT,
-                                            m_attachments,
-                                            cascades,
-                                            shadowMapSize,
-                                            stagedShadow,
-                                            bindResources,
-                                            out);
+        if (!PrepareLightingShadowVariant("LightOpaquePass",
+                                          "lighting_opaque_pipeline",
+                                          false,
+                                          m_viewportRT,
+                                          m_attachments,
+                                          cascades,
+                                          shadowMapSize,
+                                          stagedShadow,
+                                          bindResources,
+                                          out))
+        {
+            return false;
+        }
+
+        if (m_clusterVisShadePassInfo)
+        {
+            const uint32_t clampedCascades = std::clamp(cascades, 1u, kWebMaxShadowCascades);
+            const uint32_t clampedMapSize = std::max(1u, shadowMapSize);
+            const std::vector<Define> definesFrag = LightingDefines(clampedCascades, clampedMapSize);
+            try
+            {
+                auto candidate = std::make_shared<PassInfo>();
+                BuildLightingPassInfo(*candidate,
+                                      "cluster_vis_shade_pipeline",
+                                      m_viewportRT->GetFormat(),
+                                      false,
+                                      definesFrag,
+                                      "Shaders/Gbuffer/ClusterVisShadePS.hlsl");
+
+                LightingBindResources clusterBindResources{
+                    .namePrefix = "ClusterVisShade",
+                    .bindScreenProbesAndReflections = true,
+                    .uniforms = m_uniforms,
+                    .depthStencilRT = m_depthStencilRT,
+                    .normalRT = m_normalRT,
+                    .albedoRT = m_albedoRT,
+                    .srmRT = m_srmRT,
+                    .emissiveRT = m_emissiveRT,
+                    .ssaoRT = m_ssaoRT,
+                    .transparencyRT = m_transparencyRT,
+                    .visibilityRT = m_visibilityRT,
+                    .shadowFallbackUniforms = m_shadowFallbackUniforms,
+                    .shadowFallbackTexture = m_shadowFallbackTexture,
+                    .shadowFallbackSampler = m_shadowFallbackSampler,
+                    .vsmFallbackUniforms = m_vsmFallbackUniforms,
+                    .vsmFallbackPageTable = m_vsmFallbackPageTable,
+                    .forwardPlusFallbackTileData = m_forwardPlusFallbackTileData,
+                    .forwardPlusFallbackLightIndices = m_forwardPlusFallbackLightIndices,
+                };
+                LightingBindTracking clusterTrack{
+                    .shadowFallbackViews = out.clusterVisShadeShadowFallbackViews,
+                    .boundAO = out.clusterVisShadeBoundAO,
+                    .boundLightStorage = out.clusterVisShadeBoundLightStorage,
+                    .boundShadowsAvailable = out.clusterVisShadeBoundShadowsAvailable,
+                    .boundVsmAvailable = out.clusterVisShadeBoundVsmAvailable,
+                    .boundVsmAtlas = out.clusterVisShadeBoundVsmAtlas,
+                    .shadowSetValid = out.clusterVisShadeShadowSetValid,
+                    .boundForwardPlusEnabled = out.clusterVisShadeBoundForwardPlusEnabled,
+                };
+                out.clusterVisShadeDescriptorsBound = BindLightingDescriptorSets(*candidate,
+                                                                                 clampedCascades,
+                                                                                 ResolveShadowView(stagedShadow),
+                                                                                 clusterBindResources,
+                                                                                 clusterTrack);
+                if (!PrecreateVariantPipeline(*candidate, m_attachments))
+                {
+                    out = {};
+                    LogShadowVariantFailure("ClusterVisShadePass",
+                                            clampedCascades,
+                                            clampedMapSize,
+                                            "pipeline creation failed");
+                    return false;
+                }
+
+                out.clusterVisShadePassInfo = std::move(candidate);
+            }
+            catch (const std::exception &e)
+            {
+                out = {};
+                LogShadowVariantFailure("ClusterVisShadePass", clampedCascades, clampedMapSize, e.what());
+                return false;
+            }
+            catch (...)
+            {
+                out = {};
+                LogShadowVariantFailure("ClusterVisShadePass", clampedCascades, clampedMapSize, nullptr);
+                return false;
+            }
+        }
+
+        return true;
     }
 
     void LightOpaquePass::CommitShadowVariant(StagedLightingShadowVariant &staged)
     {
         const bool committing = staged.active && staged.passInfo && staged.descriptorsBound;
+        if (committing && staged.clusterVisShadePassInfo)
+        {
+            std::shared_ptr<PassInfo> oldClusterPassInfo = std::move(m_clusterVisShadePassInfo);
+            m_clusterVisShadePassInfo = std::move(staged.clusterVisShadePassInfo);
+            if (!staged.clusterVisShadeShadowFallbackViews.empty())
+                m_clusterVisShadeShadowFallbackViews = std::move(staged.clusterVisShadeShadowFallbackViews);
+
+            m_clusterVisShadeBoundAO = std::move(staged.clusterVisShadeBoundAO);
+            m_clusterVisShadeBoundLightStorage = std::move(staged.clusterVisShadeBoundLightStorage);
+            m_clusterVisShadeBoundShadowsAvailable = std::move(staged.clusterVisShadeBoundShadowsAvailable);
+            m_clusterVisShadeBoundVsmAvailable = std::move(staged.clusterVisShadeBoundVsmAvailable);
+            m_clusterVisShadeBoundVsmAtlas = std::move(staged.clusterVisShadeBoundVsmAtlas);
+            m_clusterVisShadeShadowSetValid = std::move(staged.clusterVisShadeShadowSetValid);
+            m_clusterVisShadeBoundForwardPlusEnabled = staged.clusterVisShadeBoundForwardPlusEnabled;
+            m_clusterVisShadeDescriptorsBound = staged.clusterVisShadeDescriptorsBound;
+            RetireModulePassInfo(oldClusterPassInfo);
+        }
+
         CommitLightingShadowVariant(staged,
                                     m_passInfo,
                                     m_shadowFallbackViews,
@@ -1648,6 +2131,23 @@ namespace pe
         m_descriptorsBound = false;
         m_builtShadowCascades = 0;
         m_builtShadowMapSize = 0;
+
+        if (m_clusterVisShadePassInfo)
+        {
+            CommandBuffer::RetirePipelines(*m_clusterVisShadePassInfo);
+            m_clusterVisShadePassInfo->DestroyShaders();
+            m_clusterVisShadePassInfo.reset();
+        }
+
+        m_clusterVisShadeShadowFallbackViews.clear();
+        m_clusterVisShadeBoundShadowsAvailable.clear();
+        m_clusterVisShadeShadowSetValid.clear();
+        m_clusterVisShadeBoundVsmAvailable.clear();
+        m_clusterVisShadeBoundVsmAtlas.clear();
+        m_clusterVisShadeBoundAO.clear();
+        m_clusterVisShadeBoundLightStorage.clear();
+        m_clusterVisShadeDescriptorsBound = false;
+        m_visibilityRT = nullptr;
     }
 
     void LightTransparentPass::Init()

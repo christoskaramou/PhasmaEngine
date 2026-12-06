@@ -7,6 +7,8 @@
 
 namespace pe
 {
+    class VirtualShadowMapPass;
+
     struct LightPassUBO
     {
         mat4 invViewProj = mat4(1.0f);
@@ -60,6 +62,16 @@ namespace pe
         uint32_t cascades = 0;
         uint32_t mapSize = 0;
         bool active = false;
+        std::shared_ptr<PassInfo> clusterVisShadePassInfo;
+        std::vector<ImageView *> clusterVisShadeShadowFallbackViews;
+        std::vector<Image *> clusterVisShadeBoundAO;
+        std::vector<Buffer *> clusterVisShadeBoundLightStorage;
+        std::vector<bool> clusterVisShadeBoundShadowsAvailable;
+        std::vector<bool> clusterVisShadeBoundVsmAvailable;
+        std::vector<Image *> clusterVisShadeBoundVsmAtlas;
+        std::vector<uint8_t> clusterVisShadeShadowSetValid;
+        bool clusterVisShadeBoundForwardPlusEnabled = true;
+        bool clusterVisShadeDescriptorsBound = false;
     };
 
     class LightOpaquePass : public IRenderPassComponent
@@ -74,6 +86,7 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         // Web profile: the active scene's <scene>.pegi (null without one), loaded when the scene changes.
         Image *LoadBakedProbes();
@@ -95,6 +108,30 @@ namespace pe
         friend class MaterialShadePass; // reads m_uniforms (written only in Init)
 
         void UpdateDescriptorSetsForCascades(uint32_t cascades);
+        void EnsureClusterVisShadePassInfo();
+        void BindClusterVisShadeDescriptorSets(uint32_t cascades);
+        void UpdateClusterVisShadeShadowSet(uint32_t frame,
+                                            uint32_t swapCount,
+                                            uint32_t cascadeCount,
+                                            const ShadowPass &shadows,
+                                            bool shadowsAvailable,
+                                            const VirtualShadowMapPass *vsm,
+                                            bool vsmAvailable,
+                                            Image *vsmAtlas);
+        void UpdateClusterVisShadeSceneSet(uint32_t frame, uint32_t swapCount, Image *aoRT, Scene *scene);
+        void UpdateClusterVisShadeFrame(uint32_t frame,
+                                        uint32_t swapCount,
+                                        uint32_t cascadeCount,
+                                        const ShadowPass &shadows,
+                                        bool shadowsAvailable,
+                                        const VirtualShadowMapPass *vsm,
+                                        bool vsmAvailable,
+                                        Image *vsmAtlas,
+                                        Image *aoRT,
+                                        bool forwardPlusEnabled,
+                                        bool lightStorageMoved,
+                                        Image *screenIrradiance,
+                                        Image *reflections);
 
         Image *m_bakedProbes = nullptr;
         GlobalIlluminationPass::ProbeUniforms m_bakedUniforms{};
@@ -109,6 +146,17 @@ namespace pe
         Image *m_depthStencilRT;
         Image *m_ssaoRT;
         Image *m_transparencyRT;
+        Image *m_visibilityRT = nullptr;
+        std::shared_ptr<PassInfo> m_clusterVisShadePassInfo;
+        std::vector<ImageView *> m_clusterVisShadeShadowFallbackViews;
+        std::vector<bool> m_clusterVisShadeBoundShadowsAvailable;
+        std::vector<uint8_t> m_clusterVisShadeShadowSetValid;
+        std::vector<bool> m_clusterVisShadeBoundVsmAvailable;
+        std::vector<Image *> m_clusterVisShadeBoundVsmAtlas;
+        std::vector<Image *> m_clusterVisShadeBoundAO;
+        std::vector<Buffer *> m_clusterVisShadeBoundLightStorage;
+        bool m_clusterVisShadeBoundForwardPlusEnabled = true;
+        bool m_clusterVisShadeDescriptorsBound = false;
         std::vector<Buffer *> m_shadowFallbackUniforms;
         std::vector<Buffer *> m_forwardPlusFallbackTileData;
         std::vector<Buffer *> m_forwardPlusFallbackLightIndices;

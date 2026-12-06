@@ -41,6 +41,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     }
 
     float4 albedo    = Albedo.Sample(sampler_Albedo, input.uv);
+    if (pc.passType == 0u && (pc.shadow_debug_mode & 0x200u) != 0u && albedo.a <= 0.0f)
+        discard;
     if (cb_linearColor != 0)
         albedo.rgb = SrgbToLinear(albedo.rgb);
     float3 normal    = normalize(Normal.Sample(sampler_Normal, input.uv).xyz * 2.0 - 1.0);

@@ -1,6 +1,7 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 #include "../Common/MaterialFlags.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "../Compute/ClusterCommon.hlsl"
 
 #ifdef CLUSTER_DEBUG_VIEW
@@ -30,6 +31,7 @@ struct ClusterPageRefGPU
 #ifdef CLUSTER_DEBUG_VIEW
 [[vk::binding(14, 0)]] ByteAddressBuffer pe_swQueueB;
 #endif
+[[vk::binding(15, 0)]] ByteAddressBuffer pe_deformed;
 
 [[vk::binding(0, 1)]] SamplerState material_sampler;
 
@@ -159,6 +161,13 @@ float4 SampleArrayGrad(float2 uv, float2 ddxUv, float2 ddyUv, uint index)
     if (index == 0xFFFFFFFFu)
         return float4(1.0, 1.0, 1.0, 1.0);
     return pe_textures[NonUniformResourceIndex(index)].SampleGrad(material_sampler, uv, ddxUv, ddyUv);
+}
+
+float4 SampleArrayLevel(float2 uv, uint index)
+{
+    if (index == 0xFFFFFFFFu)
+        return float4(1.0, 1.0, 1.0, 1.0);
+    return pe_textures[NonUniformResourceIndex(index)].SampleLevel(material_sampler, uv, 0.0f);
 }
 
 float4 SampleSpriteGrad(VisVertex v0,
@@ -396,19 +405,32 @@ float3 ComputeDebugColor(uint debugMode, bool streamingEnabled, uint2 px, uint4 
 
 #ifndef GBUFFER_NO_VELOCITY
 GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
+                                             bool isDeformed,
                                              VisVertex v0,
                                              VisVertex v1,
                                              VisVertex v2,
+                                             float4 prevClip0,
+                                             float4 prevClip1,
+                                             float4 prevClip2,
                                              float4 c0,
                                              float4 c1,
                                              float4 c2,
                                              float3 b,
                                              float alpha)
 {
-    float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
-    float4x4 prevWorld = LoadFrameMatrix(mc.meshDataOffset + 64u);
-    float4x4 prevVp = LoadFrameMatrix(64u);
-    precise float4 prevClip = mul(mul(float4(localPos, 1.0), prevWorld), prevVp);
+    float4 prevClip;
+    if (isDeformed)
+    {
+        prevClip = prevClip0 * b.x + prevClip1 * b.y + prevClip2 * b.z;
+    }
+    else
+    {
+        float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
+        float4x4 prevWorld = LoadFrameMatrix(mc.meshDataOffset + 64u);
+        float4x4 prevVp = LoadFrameMatrix(64u);
+        precise float4 computedPrev = mul(mul(float4(localPos, 1.0), prevWorld), prevVp);
+        prevClip = computedPrev;
+    }
     float4 currClip = c0 * b.x + c1 * b.y + c2 * b.z;
 
     float2 currentNDC = currClip.xy / currClip.w - pc.projJitter;
@@ -418,13 +440,67 @@ GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
 }
 #endif
 
+float3 ComputePerturbedWorldNormal(Mesh_Constants mc,
+                                   bool isDeformed,
+                                   VisVertex v0,
+                                   VisVertex v1,
+                                   VisVertex v2,
+                                   float4x4 world,
+                                   float3x3 worldRotation,
+                                   float3 N,
+                                   float3 b,
+                                   float2 uv,
+                                   float2 ddxUv,
+                                   float2 ddyUv)
+{
+    float3 tangentNormal = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[2]).xyz;
+    float3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+    float3 T = isDeformed ? rawT : mul(rawT, worldRotation);
+    float sign = v0.tangent.w * b.x + v1.tangent.w * b.y + v2.tangent.w * b.z;
+
+    if (dot(T, T) < 1e-8)
+    {
+        float3 e1 = isDeformed ? (v1.position - v0.position) : mul(v1.position - v0.position, (float3x3)world);
+        float3 e2 = isDeformed ? (v2.position - v0.position) : mul(v2.position - v0.position, (float3x3)world);
+        float2 d1 = v1.uv - v0.uv;
+        float2 d2 = v2.uv - v0.uv;
+        float det = d1.x * d2.y - d2.x * d1.y;
+        T = (e1 * d2.y - e2 * d1.y) * (det < 0.0 ? -1.0 : 1.0);
+        sign = det < 0.0 ? -1.0 : 1.0;
+    }
+
+    T -= N * dot(N, T);
+    if (dot(T, T) < 1e-12f)
+        T = abs(N.x) < 0.9f ? cross(N, float3(1.0f, 0.0f, 0.0f)) : cross(N, float3(0.0f, 1.0f, 0.0f));
+
+    T = SafeNormalize(T);
+    float3 B = cross(N, T) * (sign < 0.0f ? -1.0f : 1.0f);
+    float3x3 TBN = float3x3(T, B, N);
+    float3 normalWS = SafeNormalize(mul(tangentNormal * 2.0f - 1.0f, TBN));
+    return dot(normalWS, normalWS) < 1e-12f ? N : normalWS;
+}
+
+#ifdef CLUSTER_THIN_RESOLVE
+struct PS_OUTPUT_ClusterThin
+{
+    float4 normal : SV_TARGET0;
+#ifndef GBUFFER_NO_VELOCITY
+    GBUFFER_VELOCITY_TYPE velocity : SV_TARGET1;
+#endif
+};
+#endif
+
 float4 mainVS(uint vid : SV_VertexID) : SV_Position
 {
     float2 pos = float2((vid == 2u) ? 3.0 : -1.0, (vid == 1u) ? 3.0 : -1.0);
     return float4(pos, 0.0, 1.0);
 }
 
+#ifdef CLUSTER_THIN_RESOLVE
+PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
+#else
 PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
+#endif
 {
     uint4 vis = pe_visibility.Load(int3(pos.xy, 0));
     if (vis.x == 0u)
@@ -440,7 +516,7 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
 
     if ((openpbrActive && debugMode == 0u && (mc.editorFlags & 32u) != 0u) ||
         mc.clusterBvhRootCount == 0u ||
-        mc.renderType != 1u ||
+        (mc.renderType != 1u && mc.renderType != 2u) ||
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
@@ -448,7 +524,7 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
 #else
     if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
         mc.clusterBvhRootCount == 0u ||
-        mc.renderType != 1u ||
+        (mc.renderType != 1u && mc.renderType != 2u) ||
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
@@ -460,13 +536,77 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     VisVertex v0 = LoadVisVertex(vis.y, mc, needTangent);
     VisVertex v1 = LoadVisVertex(vis.z, mc, needTangent);
     VisVertex v2 = LoadVisVertex(vis.w, mc, needTangent);
+#ifdef CLUSTER_DEBUG_VIEW
+    float3 localTriCenter = (v0.position + v1.position + v2.position) * (1.0f / 3.0f);
+#endif
 
     float4x4 world = LoadFrameMatrix(mc.meshDataOffset);
     float4x4 vp = LoadFrameMatrix(0u);
 
-    precise float4 c0 = mul(mul(float4(v0.position, 1.0), world), vp);
-    precise float4 c1 = mul(mul(float4(v1.position, 1.0), world), vp);
-    precise float4 c2 = mul(mul(float4(v2.position, 1.0), world), vp);
+    bool isDeformed = (mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+    precise float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    if (isDeformed)
+    {
+        PeDeformedVertex dv0;
+        PeDeformedVertex dv1;
+        PeDeformedVertex dv2;
+        if (PeLoadDeformedVertex(pe_deformed, id, vis.y, dv0) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.z, dv1) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.w, dv2))
+        {
+            v0.position = dv0.position;
+            v1.position = dv1.position;
+            v2.position = dv2.position;
+            v0.normal = dv0.normal;
+            v1.normal = dv1.normal;
+            v2.normal = dv2.normal;
+            v0.tangent = dv0.tangent;
+            v1.tangent = dv1.tangent;
+            v2.tangent = dv2.tangent;
+            c0 = dv0.clip;
+            c1 = dv1.clip;
+            c2 = dv2.clip;
+            prevClip0 = dv0.previousClip;
+            prevClip1 = dv1.previousClip;
+            prevClip2 = dv2.previousClip;
+        }
+        else
+        {
+            isDeformed = false;
+        }
+    }
+
+    float dispScale = PeLoadDisplacementScale(mc, pe_materialTable, pe_materialBytes);
+    bool useLuminance = false;
+    uint heightTexIdx = (abs(dispScale) > 1e-6f) ? PeSelectHeightTextureIndex(mc, useLuminance) : 0xFFFFFFFFu;
+    if (heightTexIdx != 0xFFFFFFFFu)
+    {
+        float4 h0 = SampleArrayLevel(v0.uv, heightTexIdx);
+        float4 h1 = SampleArrayLevel(v1.uv, heightTexIdx);
+        float4 h2 = SampleArrayLevel(v2.uv, heightTexIdx);
+        v0.position += SafeNormalize(v0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+        v1.position += SafeNormalize(v1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+        v2.position += SafeNormalize(v2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+    }
+
+    if (!isDeformed)
+    {
+        c0 = mul(mul(float4(v0.position, 1.0), world), vp);
+        c1 = mul(mul(float4(v1.position, 1.0), world), vp);
+        c2 = mul(mul(float4(v2.position, 1.0), world), vp);
+    }
+    else if (heightTexIdx != 0xFFFFFFFFu)
+    {
+        c0 = mul(float4(v0.position, 1.0f), vp);
+        c1 = mul(float4(v1.position, 1.0f), vp);
+        c2 = mul(float4(v2.position, 1.0f), vp);
+    }
 
     float2 invSize = 1.0f / float2(pc.width, pc.height);
     float2 ndc = pos.xy * invSize * 2.0f - 1.0f;
@@ -476,17 +616,28 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     PeClipBarycentricsAndDerivs(c0, c1, c2, ndc, invSize, b, dbDx, dbDy);
 
     float3x3 worldRotation = remove_scale3x3((float3x3)world);
-    float3 N = SafeNormalize(mul(v0.normal * b.x + v1.normal * b.y + v2.normal * b.z, worldRotation));
+    float3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+    float3 N = SafeNormalize(isDeformed ? rawN : mul(rawN, worldRotation));
     if (dot(N, N) < 1e-12f)
         N = float3(0.0f, 0.0f, 1.0f);
 
 #ifdef CLUSTER_DEBUG_VIEW
     if (debugMode != 0u)
     {
-        float3 geomNormal = SafeNormalize(mul(cross(v1.position - v0.position, v2.position - v0.position), worldRotation));
+        float3 rawGeom = cross(v1.position - v0.position, v2.position - v0.position);
+        float3 geomNormal = SafeNormalize(isDeformed ? rawGeom : mul(rawGeom, worldRotation));
         float3 debugNormal = dot(geomNormal, geomNormal) > 0.5f ? geomNormal : N;
+        VisVertex dbgV0 = v0;
+        VisVertex dbgV1 = v1;
+        VisVertex dbgV2 = v2;
+        if (isDeformed)
+        {
+            dbgV0.position = localTriCenter;
+            dbgV1.position = localTriCenter;
+            dbgV2.position = localTriCenter;
+        }
         float3 debugColor = ComputeDebugColor(debugMode, streamingEnabled, uint2(pos.xy), vis, mc,
-                                              v0, v1, v2, c0, c1, c2, b, debugNormal);
+                                              dbgV0, dbgV1, dbgV2, c0, c1, c2, b, debugNormal);
         if (linearColor)
             debugColor = SrgbToLinear(debugColor);
 
@@ -497,12 +648,29 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
         dbgOut.emissive = float4(debugColor, 1.0f);
         dbgOut.transparency = 0.0f;
 #ifndef GBUFFER_NO_VELOCITY
-        dbgOut.velocity = ComputeClusterVelocity(mc, v0, v1, v2, c0, c1, c2, b, 1.0f);
+        dbgOut.velocity = ComputeClusterVelocity(mc, isDeformed, v0, v1, v2, prevClip0, prevClip1, prevClip2, c0, c1, c2, b, 1.0f);
 #endif
         return dbgOut;
     }
 #endif
 
+#ifdef CLUSTER_THIN_RESOLVE
+    float3 normalWS = N;
+    if (needTangent)
+    {
+        float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
+        float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
+        float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
+        normalWS = ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, world, worldRotation, N, b, uv, ddxUv, ddyUv);
+    }
+
+    PS_OUTPUT_ClusterThin thinOut;
+    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
+#ifndef GBUFFER_NO_VELOCITY
+    thinOut.velocity = ComputeClusterVelocity(mc, isDeformed, v0, v1, v2, prevClip0, prevClip1, prevClip2, c0, c1, c2, b, 1.0f);
+#endif
+    return thinOut;
+#else
     float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
     float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
     float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
@@ -532,35 +700,9 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     if (combinedColor.a <= 0.0f || combinedColor.a < mat.pbrParams.z)
         discard;
 
-    float3 normalWS = N;
-    if (needTangent)
-    {
-        float3 tangentNormal = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[2]).xyz;
-        float3 T = mul(v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z, worldRotation);
-        float sign = v0.tangent.w * b.x + v1.tangent.w * b.y + v2.tangent.w * b.z;
-
-        if (dot(T, T) < 1e-8)
-        {
-            float3 e1 = mul(v1.position - v0.position, (float3x3)world);
-            float3 e2 = mul(v2.position - v0.position, (float3x3)world);
-            float2 d1 = v1.uv - v0.uv;
-            float2 d2 = v2.uv - v0.uv;
-            float det = d1.x * d2.y - d2.x * d1.y;
-            T = (e1 * d2.y - e2 * d1.y) * (det < 0.0 ? -1.0 : 1.0);
-            sign = det < 0.0 ? -1.0 : 1.0;
-        }
-
-        T -= N * dot(N, T);
-        if (dot(T, T) < 1e-12f)
-            T = abs(N.x) < 0.9f ? cross(N, float3(1.0f, 0.0f, 0.0f)) : cross(N, float3(0.0f, 1.0f, 0.0f));
-
-        T = SafeNormalize(T);
-        float3 B = cross(N, T) * (sign < 0.0f ? -1.0f : 1.0f);
-        float3x3 TBN = float3x3(T, B, N);
-        normalWS = SafeNormalize(mul(tangentNormal * 2.0f - 1.0f, TBN));
-        if (dot(normalWS, normalWS) < 1e-12f)
-            normalWS = N;
-    }
+    float3 normalWS = needTangent
+                        ? ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, world, worldRotation, N, b, uv, ddxUv, ddyUv)
+                        : N;
 
     float metallic = mat.pbrParams.x;
     float roughness = mat.pbrParams.y;
@@ -604,8 +746,9 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     output.transparency = 0.0f;
 
 #ifndef GBUFFER_NO_VELOCITY
-    output.velocity = ComputeClusterVelocity(mc, v0, v1, v2, c0, c1, c2, b, combinedColor.a);
+    output.velocity = ComputeClusterVelocity(mc, isDeformed, v0, v1, v2, prevClip0, prevClip1, prevClip2, c0, c1, c2, b, combinedColor.a);
 #endif
 
     return output;
+#endif
 }
