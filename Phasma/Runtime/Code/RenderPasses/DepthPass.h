@@ -69,6 +69,10 @@ namespace pe
                 passInfos.push_back(m_swRasterPassInfo.get());
             if (m_swResolvePassInfo)
                 passInfos.push_back(m_swResolvePassInfo.get());
+            if (m_clusterMeshPassInfo)
+                passInfos.push_back(m_clusterMeshPassInfo.get());
+            if (m_clusterMeshPassInfoDS)
+                passInfos.push_back(m_clusterMeshPassInfoDS.get());
             m_masks.AppendPassInfos(passInfos);
             return passInfos;
         }
@@ -90,6 +94,8 @@ namespace pe
         std::shared_ptr<PassInfo> m_passInfoDS;
         std::shared_ptr<PassInfo> m_swRasterPassInfo;
         std::shared_ptr<PassInfo> m_swResolvePassInfo;
+        std::shared_ptr<PassInfo> m_clusterMeshPassInfo;
+        std::shared_ptr<PassInfo> m_clusterMeshPassInfoDS;
 
         Image *m_depthStencil;
         Image *m_visibility = nullptr;
@@ -108,4 +114,36 @@ namespace pe
 
     void DestroyClusterSwPassInfos(std::shared_ptr<PassInfo> &swRasterPassInfo,
                                    std::shared_ptr<PassInfo> &swResolvePassInfo);
+
+    void UpdateClusterMeshPassInfos(bool enableMeshShaders,
+                                    bool visibility,
+                                    bool openpbrActive,
+                                    std::shared_ptr<PassInfo> &meshPassInfo,
+                                    std::shared_ptr<PassInfo> &meshPassInfoDS,
+                                    const std::string &namePrefix);
+
+    void DestroyClusterMeshPassInfos(std::shared_ptr<PassInfo> &meshPassInfo,
+                                     std::shared_ptr<PassInfo> &meshPassInfoDS);
+
+    void UpdateClusterMeshSet1(Scene &scene,
+                               uint32_t frameCount,
+                               std::shared_ptr<PassInfo> &meshPassInfo,
+                               std::shared_ptr<PassInfo> &meshPassInfoDS);
+
+    void UpdateClusterMeshSet0(Scene &scene,
+                               uint32_t frame,
+                               bool occlusion,
+                               bool isLatePass,
+                               std::shared_ptr<PassInfo> &meshPassInfo,
+                               std::shared_ptr<PassInfo> &meshPassInfoDS);
+
+    void DrawClusterMeshBucket(CommandBuffer *cmd,
+                               PassInfo &passInfo,
+                               const PushConstants_DepthPass &baseConstants,
+                               const Image &depthTarget,
+                               Buffer *counters,
+                               uint32_t counterIdx,
+                               uint32_t indirectArgSlot,
+                               uint32_t clusterCap,
+                               uint32_t positionsOffset);
 } // namespace pe

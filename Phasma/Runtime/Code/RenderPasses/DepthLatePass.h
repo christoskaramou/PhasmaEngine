@@ -39,6 +39,10 @@ namespace pe
                 passInfos.push_back(m_swRasterPassInfo.get());
             if (m_swResolvePassInfo)
                 passInfos.push_back(m_swResolvePassInfo.get());
+            if (m_clusterMeshPassInfo)
+                passInfos.push_back(m_clusterMeshPassInfo.get());
+            if (m_clusterMeshPassInfoDS)
+                passInfos.push_back(m_clusterMeshPassInfoDS.get());
             m_masks.AppendPassInfos(passInfos);
             return passInfos;
         }
@@ -59,6 +63,8 @@ namespace pe
         std::shared_ptr<PassInfo> m_passInfoDS;
         std::shared_ptr<PassInfo> m_swRasterPassInfo;
         std::shared_ptr<PassInfo> m_swResolvePassInfo;
+        std::shared_ptr<PassInfo> m_clusterMeshPassInfo;
+        std::shared_ptr<PassInfo> m_clusterMeshPassInfoDS;
 
         Image *m_depthStencil = nullptr;
         Image *m_visibility = nullptr;

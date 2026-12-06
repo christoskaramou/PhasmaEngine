@@ -21,6 +21,8 @@
 [[vk::binding(1, 0)]] StructuredBuffer<Mesh_Constants> constants;
 
 #if defined(VISIBILITY) && defined(PE_DX12)
+#ifndef PE_DRAW_INDEXED_INDIRECT_COMMAND
+#define PE_DRAW_INDEXED_INDIRECT_COMMAND
 struct DrawIndexedIndirectCommand
 {
     uint indexCount;
@@ -29,9 +31,20 @@ struct DrawIndexedIndirectCommand
     int vertexOffset;
     uint firstInstance;
 };
+#endif
 
 // Set 0 keeps this away from DepthPS's unbounded textures[] table in set 1.
 [[vk::binding(2, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectAll;
+#endif
+
+#if defined(VISIBILITY) && defined(CLUSTER_DISPLACEMENT)
+#include "../Common/MaterialFlags.hlsl"
+#include "../Compute/ClusterCommon.hlsl"
+[[vk::binding(4, 0)]] ByteAddressBuffer GeometryBuffer;
+[[vk::binding(5, 0)]] StructuredBuffer<MaterialGpuData> MaterialTable;
+[[vk::binding(6, 0)]] ByteAddressBuffer MaterialBytes;
+[[vk::binding(1, 1)]] SamplerState material_sampler : register(s1, space1);
+[[vk::binding(0, 2)]] Texture2D pe_textures[] : register(t0, space100);
 #endif
 
 static const uint MATRIX_SIZE = 64u;
@@ -78,11 +91,56 @@ VS_OUTPUT_Position_Uv_ID PeDepthVertex(VS_INPUT_Depth input)
         PeDeformedVertex vertex;
         if (PeLoadDeformedVertex(pe_deformed, id, output.vertexId, vertex))
         {
-            output.position = ApplyViewportYConvention(vertex.clip);
+            float4 clipPos = vertex.clip;
+#ifdef CLUSTER_DISPLACEMENT
+            Mesh_Constants mc = constants[id];
+            if (mc.clusterBvhRootCount != 0u)
+            {
+                float dispScale = PeLoadDisplacementScale(mc, MaterialTable, MaterialBytes);
+                bool useLuminance = false;
+                uint heightTexIdx = (abs(dispScale) > 1e-6f)
+                                        ? PeSelectHeightTextureIndex(mc, useLuminance)
+                                        : 0xFFFFFFFFu;
+                if (heightTexIdx != 0xFFFFFFFFu)
+                {
+                    float4 hSample = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(
+                        material_sampler, input.uv, 0.0f);
+                    vertex.position += PeSafeNormalize(vertex.normal) *
+                                       PeComputeHeightOffset(hSample, useLuminance, dispScale);
+                    clipPos = mul(float4(vertex.position, 1.0f), GetViewProjection());
+                }
+            }
+#endif
+            output.position = ApplyViewportYConvention(clipPos);
             output.uv = input.uv;
             output.alphaFactor = constants[id].baseColorAlpha;
             output.visEligible = 1u;
             return output;
+        }
+    }
+#endif
+
+    float3 localPosition = input.position;
+#if defined(VISIBILITY) && defined(CLUSTER_DISPLACEMENT)
+    if (!spriteFrameBlend)
+    {
+        Mesh_Constants mc = constants[id];
+        if (mc.clusterBvhRootCount != 0u)
+        {
+            float dispScale = PeLoadDisplacementScale(mc, MaterialTable, MaterialBytes);
+            bool useLuminance = false;
+            uint heightTexIdx = (abs(dispScale) > 1e-6f)
+                                    ? PeSelectHeightTextureIndex(mc, useLuminance)
+                                    : 0xFFFFFFFFu;
+            if (heightTexIdx != 0xFFFFFFFFu)
+            {
+                uint verticesOffset = asuint(pc.cutawayParams.w);
+                float3 localNormal = asfloat(GeometryBuffer.Load3(verticesOffset + output.vertexId * 96u + 20u));
+                float4 hSample = pe_textures[NonUniformResourceIndex(heightTexIdx)].SampleLevel(
+                    material_sampler, input.uv, 0.0f);
+                localPosition += PeSafeNormalize(localNormal) *
+                                 PeComputeHeightOffset(hSample, useLuminance, dispScale);
+            }
         }
     }
 #endif
@@ -105,7 +163,7 @@ VS_OUTPUT_Position_Uv_ID PeDepthVertex(VS_INPUT_Depth input)
     float4x4 final = mul(combinedMatrix, GetViewProjection());
 
     // precise: GBufferVS repeats this maths and depth-tests EQUAL against it.
-    precise float4 positionCS = mul(float4(input.position, 1.0), final);
+    precise float4 positionCS = mul(float4(localPosition, 1.0), final);
     output.position = ApplyViewportYConvention(positionCS);
     output.uv = input.uv;
     output.alphaFactor = constants[id].baseColorAlpha;

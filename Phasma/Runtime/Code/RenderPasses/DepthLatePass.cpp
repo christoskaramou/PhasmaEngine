@@ -55,11 +55,15 @@ namespace pe
                 defines.push_back(Define{"OPENPBR_ACTIVE", "1"});
             const std::string fragmentSource = visibility ? "Shaders/Depth/VisibilityPS.hlsl" : "Shaders/Depth/DepthPS.hlsl";
 
+            std::vector<Define> vertDefines = defines;
+            if (visibility && !SceneUsesWebProfile())
+                vertDefines.push_back(Define{"CLUSTER_DISPLACEMENT", "1"});
+
             passInfo.name = name;
             passInfo.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Depth/DepthVS.hlsl",
                                                    .entryPoint = "mainVS",
                                                    .stage = PE_SHADER_STAGE_VERTEX,
-                                                   .defines = defines});
+                                                   .defines = vertDefines});
             passInfo.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + fragmentSource,
                                                    .entryPoint = "mainPS",
                                                    .stage = PE_SHADER_STAGE_FRAGMENT,
@@ -86,6 +90,9 @@ namespace pe
 
         const bool enableSwRaster = m_visibility && RHII.GetCaps().atomicInt64 && !SceneUsesWebProfile();
         UpdateClusterSwPassInfos(enableSwRaster, m_swRasterPassInfo, m_swResolvePassInfo, "DepthLatePass");
+
+        const bool enableMeshShaders = m_visibility && RHII.GetCaps().meshShaders && !SceneUsesWebProfile();
+        UpdateClusterMeshPassInfos(enableMeshShaders, visibility, openpbrActive, m_clusterMeshPassInfo, m_clusterMeshPassInfoDS, "DepthLatePass");
 
         m_masks.Rebuild();
     }
@@ -115,6 +122,8 @@ namespace pe
                     dpSetTextures->Update();
                 }
             }
+
+            UpdateClusterMeshSet1(scene, RHII.GetSwapchainImageCount(), m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
         }
 
         if (scene.GetMeshCount() > 0)
@@ -135,8 +144,18 @@ namespace pe
                 if (setUniforms->HasBinding(3))
                     setUniforms->SetBuffer(3, scene.GetOpenPBRSkinningBinding(frame));
 
+                Buffer *fallback = scene.GetBuffer();
+                if (setUniforms->HasBinding(4))
+                    setUniforms->SetBuffer(4, fallback);
+                if (setUniforms->HasBinding(5))
+                    setUniforms->SetBuffer(5, scene.GetMaterialTable() ? scene.GetMaterialTable() : fallback);
+                if (setUniforms->HasBinding(6))
+                    setUniforms->SetBuffer(6, scene.GetMaterialByteBuffer() ? scene.GetMaterialByteBuffer() : fallback);
+
                 setUniforms->Update();
             }
+
+            UpdateClusterMeshSet0(scene, frame, true, true, m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
         }
     }
 
@@ -169,6 +188,14 @@ namespace pe
         uint32_t frame = RHII.GetFrameIndex();
         const bool clusterVis = SceneUsesClusterVisBuffer();
         const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
+        const bool useClusterMeshShaders = drawClusterHw &&
+                                           m_visibility &&
+                                           RHII.GetCaps().meshShaders &&
+                                           Settings::Get<SceneSettings>().cluster_mesh_shaders &&
+                                           m_clusterMeshPassInfo &&
+                                           m_clusterMeshPassInfo->pMeshShader &&
+                                           m_clusterMeshPassInfoDS &&
+                                           m_clusterMeshPassInfoDS->pMeshShader;
         const uint32_t clusterCap = m_scene->GetIndirectCapacity();
         const uint32_t meshMaxDraws = m_scene->GetMeshIndirectCapacity();
         const uint32_t opaqueMaxDraws = clusterVis ? meshMaxDraws : clusterCap;
@@ -187,18 +214,23 @@ namespace pe
         // set B (newly-disoccluded), single-sided
         cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSB(frame), 0, countersB, 0 * sizeof(uint32_t), opaqueMaxDraws);
         cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSB(frame), 0, countersB, 1 * sizeof(uint32_t), meshMaxDraws);
-        if (drawClusterHw)
+        if (drawClusterHw && !useClusterMeshShaders)
             cmd->DrawIndexedIndirectCount(m_scene->GetOccClusterHwSSB(frame), 0, countersB, 10 * sizeof(uint32_t), clusterCap);
 
         cmd->BindPipeline(*m_passInfoDS);
         // set B, double-sided
         cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSB(frame), 0, countersB, 5 * sizeof(uint32_t), opaqueMaxDraws);
         cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSB(frame), 0, countersB, 6 * sizeof(uint32_t), meshMaxDraws);
-        if (drawClusterHw)
+        if (drawClusterHw && !useClusterMeshShaders)
             cmd->DrawIndexedIndirectCount(m_scene->GetOccClusterHwDSB(frame), 0, countersB, 11 * sizeof(uint32_t), clusterCap);
 
         m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutSSB(frame), countersB, 1, meshMaxDraws, false);
         m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutDSB(frame), countersB, 6, meshMaxDraws, true);
+        if (useClusterMeshShaders)
+        {
+            DrawClusterMeshBucket(cmd, *m_clusterMeshPassInfo, pushConstants, *m_depthStencil, countersB, 10u, 12u, clusterCap, m_scene->GetPositionsOffset());
+            DrawClusterMeshBucket(cmd, *m_clusterMeshPassInfoDS, pushConstants, *m_depthStencil, countersB, 11u, 15u, clusterCap, m_scene->GetPositionsOffset());
+        }
         cmd->EndPass();
 
         if (m_visibility && m_scene->IsClusterSwRasterActive())
@@ -242,6 +274,7 @@ namespace pe
         m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
 
         DestroyClusterSwPassInfos(m_swRasterPassInfo, m_swResolvePassInfo);
+        DestroyClusterMeshPassInfos(m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
 
         if (!m_passInfoDS)
             return;
