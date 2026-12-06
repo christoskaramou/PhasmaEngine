@@ -19,8 +19,17 @@ namespace pe
     inline constexpr uint32_t kVsmPagesPerAxis = 64u;
     inline constexpr uint32_t kVsmPagesPerLevel = kVsmPagesPerAxis * kVsmPagesPerAxis;      // 4096
     inline constexpr uint32_t kVsmTotalVirtualPages = kVsmClipmapCount * kVsmPagesPerLevel; // 24576
+    inline constexpr uint32_t kVsmMaxSpotLights = 4u;
+    inline constexpr uint32_t kVsmSpotPagesPerAxis = 4u;
+    inline constexpr uint32_t kVsmSpotPagesPerLevel = kVsmSpotPagesPerAxis * kVsmSpotPagesPerAxis;      // 16
+    inline constexpr uint32_t kVsmSpotVirtualPages = kVsmMaxSpotLights * kVsmSpotPagesPerLevel;         // 64
+    inline constexpr uint32_t kVsmTotalLevels = kVsmClipmapCount + kVsmMaxSpotLights;                   // 10
+    inline constexpr uint32_t kVsmTotalPageTableEntries = kVsmTotalVirtualPages + kVsmSpotVirtualPages; // 24640
+    inline constexpr uint32_t kVsmRequestSummarySlot = kVsmTotalPageTableEntries;
+    inline constexpr uint32_t kVsmRequestBufferCount = kVsmTotalPageTableEntries + 1u;
     inline constexpr uint32_t kVsmPageSize = 128u;
-    inline constexpr uint32_t kVsmVirtualSize = kVsmPagesPerAxis * kVsmPageSize; // 8192
+    inline constexpr uint32_t kVsmVirtualSize = kVsmPagesPerAxis * kVsmPageSize;         // 8192
+    inline constexpr uint32_t kVsmSpotVirtualSize = kVsmSpotPagesPerAxis * kVsmPageSize; // 512
     inline constexpr uint32_t kVsmAtlasPagesPerAxis = 32u;
     inline constexpr uint32_t kVsmPhysicalPageCount = kVsmAtlasPagesPerAxis * kVsmAtlasPagesPerAxis; // 1024
     inline constexpr uint32_t kVsmAtlasSize = kVsmAtlasPagesPerAxis * kVsmPageSize;                  // 4096
@@ -39,8 +48,14 @@ namespace pe
         vec4 vsmLevelParams[6]{}; // x = texelSizeWorld, y = levelWorldSize, z = pageWorldSize, w = splitMaxDist
         mat4 vsmViewProj[6]{};    // world -> clip space matching ShadowsVS
         vec4 vsmCamForward = vec4(0.f);
+        uint32_t vsmSpotCount = 0;
+        uint32_t vsmPad0 = 0;
+        uint32_t vsmPad1 = 0;
+        uint32_t vsmPad2 = 0;
+        vec4 vsmSpotParams[4]{}; // x = spotLightIndex, y = range, z = normalBiasScale, w = active
+        mat4 vsmSpotViewProj[4]{};
     };
-    static_assert(sizeof(VsmUniforms) == 592, "VsmUniforms must match VsmMarkPagesCS.hlsl and Lighting.hlsl prefix");
+    static_assert(sizeof(VsmUniforms) == 928, "VsmUniforms must match VsmMarkPagesCS.hlsl and Lighting.hlsl");
 
     struct VsmStats
     {
@@ -51,6 +66,9 @@ namespace pe
         uint32_t cachedHitsLastFrame = 0;
         uint64_t totalPageRenders = 0;
         uint64_t invalidations = 0;
+        uint32_t staticPagesCached = 0;
+        uint32_t dynamicPagesComposited = 0;
+        uint64_t totalDynamicComposites = 0;
     };
 
     class VirtualShadowMapPass : public IRenderPassComponent
@@ -103,10 +121,28 @@ namespace pe
         {
             bool occupied = false;
             bool fallbackOnly = false;
+            bool staticValid = false;
+            bool dynamicDirty = false;
+            bool hasDynamicOverlay = false;
             uint32_t level = 0;
             int32_t worldPageX = 0;
             int32_t worldPageY = 0;
             uint64_t lastUsedFrame = 0;
+        };
+
+        struct DynamicDrawItem
+        {
+            uint32_t slot = 0;
+            uint32_t indexCount = 0;
+            uint32_t firstIndex = 0;
+            int32_t vertexOffset = 0;
+            uint32_t lodCount = 1;
+            uint32_t lodShift = 0;
+            bool lodEnabled = true;
+            float lodBias = 1.0f;
+            std::array<uint32_t, 4> lodIndexOffset{};
+            std::array<uint32_t, 4> lodIndexCount{};
+            AABB worldAABB{};
         };
 
         struct DirtyPage
@@ -128,12 +164,36 @@ namespace pe
             bool fallbackOnly = false;
         };
 
+        struct SpotLightCacheState
+        {
+            bool active = false;
+            uint32_t gpuSpotIndex = UINT32_MAX;
+            vec3 position = vec3(0.f);
+            vec3 direction = vec3(0.f, 0.f, -1.f);
+            float outerHalfAngleDeg = 0.f;
+            float range = 0.f;
+            mat4 viewProj = mat4(1.f);
+            float texelSizeWorld = 0.f;
+            uint64_t generation = 0ull;
+        };
+
+        [[nodiscard]] const mat4 &LevelViewProj(uint32_t level) const;
+        [[nodiscard]] uint32_t LevelPagesPerAxis(uint32_t level) const;
+        [[nodiscard]] uint32_t LevelVirtualSize(uint32_t level) const;
+        [[nodiscard]] uint32_t LevelPageTableOffset(uint32_t level) const;
+        [[nodiscard]] int32_t LevelOriginX(uint32_t level) const;
+        [[nodiscard]] int32_t LevelOriginY(uint32_t level) const;
+        [[nodiscard]] float LevelTexelSizeWorld(uint32_t level) const;
+
         void EnsurePerFrameBuffers();
         void DestroyPerFrameBuffers();
         void EnsureBinBuffers();
         void DestroyBinBuffers();
+        void DestroyStaticMeshConstants();
         void CalculateClipmaps(Camera *camera);
-        void BindScene(PassInfo &info, Scene &scene, uint32_t frame);
+        void CalculateSpotLights(Scene *scene);
+        void InvalidateSpotSlot(uint32_t spotSlot);
+        void BindScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
         void InvalidateCache(const vec3 &lightDir,
                              float depthCenterZ,
                              float shadowDistance,
@@ -146,7 +206,10 @@ namespace pe
                              const std::array<float, 3> &lodDistances,
                              uint64_t fullInvVersion,
                              uint64_t transformVersion);
-        void InvalidatePagesInBounds(const std::vector<AABB> &bounds);
+        void RebuildDynamicNodeTracking();
+        void RebuildDynamicSlots();
+        void ProcessTransformUpdates();
+        void InvalidatePagesInBounds(const std::vector<AABB> &bounds, bool staticInvalidate);
         void ProcessPageRequests(uint32_t frame, bool invalidate);
         uint32_t AllocateOrEvictSlot(bool allowEvictFallback);
         uint32_t AllocateOldestFallbackSlot();
@@ -165,6 +228,7 @@ namespace pe
                            Buffer *regularIndirect,
                            Buffer *counters,
                            bool barrierCountersForVoxels);
+        Buffer *SyncStaticMeshConstants(CommandBuffer *cmd, uint32_t frame);
         void RenderDirtyLevelPages(CommandBuffer *cmd,
                                    uint32_t level,
                                    const std::vector<DirtyPage> &dirtyPages,
@@ -172,9 +236,14 @@ namespace pe
                                    uint32_t regularCount,
                                    bool hasVoxels,
                                    uint32_t voxelCount);
+        void GatherDynamicDrawItems();
+        void CompositeAndDrawDynamicPages(CommandBuffer *cmd,
+                                          const std::array<std::vector<DirtyPage>, kVsmTotalLevels> &compositePagesByLevel,
+                                          uint32_t frame);
         void RecordPageMarking(CommandBuffer *cmd, uint32_t frame);
 
         Image *m_physicalAtlas = nullptr;
+        Image *m_staticPhysicalAtlas = nullptr;
         Image *m_depthStencil = nullptr;
         Buffer *m_pageTableBuffer = nullptr;
         std::vector<Buffer *> m_uniforms;
@@ -183,11 +252,17 @@ namespace pe
         std::vector<Buffer *> m_binDirtyPages;
         std::vector<Buffer *> m_binCounters;
         std::vector<Buffer *> m_binIndirect;
+        std::vector<Buffer *> m_staticMeshConstants;
+        std::vector<uint64_t> m_staticMcSyncedVersion;
         std::vector<bool> m_requestsRecorded;
         std::vector<uint64_t> m_recordedGridGeneration;
+        std::vector<uint64_t> m_recordedPageRemovalVersion;
         std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginX;
         std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginY;
+        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotGenerations;
 
+        std::shared_ptr<PassInfo> m_dynamicPassInfo;
+        std::shared_ptr<PassInfo> m_copyTilePassInfo;
         std::shared_ptr<PassInfo> m_voxelPassInfo;
         std::shared_ptr<PassInfo> m_markPagesPassInfo;
         std::shared_ptr<PassInfo> m_clearTilePassInfo;
@@ -231,13 +306,26 @@ namespace pe
         std::vector<uint32_t> m_prevUploadedPageTable;
         std::vector<RequestedMiss> m_pendingMisses;
         std::unordered_map<WorldPageKey, size_t, WorldPageKeyHash> m_queuedMissKeys;
-        std::array<std::vector<DirtyPage>, kVsmClipmapCount> m_dirtyPagesByLevel;
+        std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dirtyPagesByLevel;
+        std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dynamicDirtyPagesByLevel;
+        std::array<SpotLightCacheState, kVsmMaxSpotLights> m_spotCache{};
+        std::array<bool, kVsmMaxSpotLights> m_pendingSpotInvalidate{};
+
+        std::vector<uint8_t> m_nodeIsDynamic;
+        std::vector<uint8_t> m_nodePrevVisible;
+        std::vector<AABB> m_nodeLastAabb;
+        std::vector<uint32_t> m_dynamicNodeIndices;
+        std::vector<uint32_t> m_dynamicSlotList;
+        std::vector<DynamicDrawItem> m_dynamicDrawItems;
 
         uint64_t m_frameCounter = 0;
         uint64_t m_lastExecuteFrameCounter = ~0ull;
         uint64_t m_gridGeneration = 0;
+        uint64_t m_pageRemovalVersion = 1ull;
+        uint64_t m_staticMaskVersion = 1ull;
         uint64_t m_lastFullInvalidationVersion = ~0ull;
         uint64_t m_lastTransformVersion = ~0ull;
+        uint32_t m_lastReqScanHits = 0u;
         bool m_cacheInitialized = false;
         bool m_pendingFullInvalidate = false;
         bool m_pendingGridChanged = false;

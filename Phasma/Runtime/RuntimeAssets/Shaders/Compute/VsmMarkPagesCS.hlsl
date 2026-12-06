@@ -1,6 +1,14 @@
 #include "../Common/Common.hlsl"
 #include "../Shadows/VsmCommon.hlsl"
 
+static const uint VSM_MAX_SPOT_LIGHTS = 4u;
+static const uint VSM_SPOT_PAGES_PER_AXIS = 4u;
+static const uint VSM_SPOT_PAGES_PER_LEVEL = 16u;
+static const uint VSM_SPOT_VIRTUAL_SIZE = 512u;
+static const uint VSM_SPOT_PAGE_TABLE_OFFSET = VSM_TOTAL_VIRTUAL_PAGES;
+static const uint VSM_REQUEST_SUMMARY_SLOT =
+    VSM_TOTAL_VIRTUAL_PAGES + VSM_MAX_SPOT_LIGHTS * VSM_SPOT_PAGES_PER_LEVEL;
+
 [[vk::binding(0, 0)]] Texture2D<float> DepthTex;
 
 [[vk::binding(1, 0)]] cbuffer VsmMarkUBO
@@ -14,11 +22,18 @@
     float4 vsmLevelParams[VSM_CLIPMAP_COUNT];
     float4x4 vsmViewProj[VSM_CLIPMAP_COUNT];
     float4 vsmCamForward;
+    uint vsmSpotCount;
+    uint vsmPad0;
+    uint vsmPad1;
+    uint vsmPad2;
+    float4 vsmSpotParams[VSM_MAX_SPOT_LIGHTS];
+    float4x4 vsmSpotViewProj[VSM_MAX_SPOT_LIGHTS];
 };
 
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> VsmPageRequests;
+[[vk::binding(3, 0)]] StructuredBuffer<uint> VsmPageTable;
 
-void VsmMarkPageWave(bool laneActive, uint key, uint mask)
+void VsmMarkPageWave(bool laneActive, uint key, uint mask, inout bool anyReq, inout bool anyMiss)
 {
     while (WaveActiveAnyTrue(laneActive))
     {
@@ -30,6 +45,9 @@ void VsmMarkPageWave(bool laneActive, uint key, uint mask)
         {
             uint prev;
             InterlockedOr(VsmPageRequests[firstKey], combinedMask, prev);
+            anyReq = true;
+            if ((VsmPageTable[firstKey] & VSM_PAGE_VALID_BIT) == 0u)
+                anyMiss = true;
         }
 
         if (match)
@@ -43,13 +61,15 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
     if (vsmEnabled == 0u)
         return;
 
-    bool valid = (dtid.x < vsmScreenWidth) && (dtid.y < vsmScreenHeight);
-    float depth = valid ? DepthTex.Load(int3(dtid.xy, 0)) : 0.0;
-    valid = valid && (depth > 0.0);
+    bool pixelValid = (dtid.x < vsmScreenWidth) && (dtid.y < vsmScreenHeight);
+    float depth = pixelValid ? DepthTex.Load(int3(dtid.xy, 0)) : 0.0;
+    pixelValid = pixelValid && (depth > 0.0);
 
-    if (!WaveActiveAnyTrue(valid))
+    if (!WaveActiveAnyTrue(pixelValid))
         return;
 
+    float3 worldPos = float3(0.0, 0.0, 0.0);
+    bool dirValid = false;
     uint chosenLevel = 0u;
     int2 page = int2(0, 0);
     int minDx = 0;
@@ -59,11 +79,12 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
     bool hasBorderMargin = false;
     bool hasCoarse = false;
     uint coarseKey = 0u;
+    float margin = max(vsmMarkMarginTexels, 2.0);
 
-    if (valid)
+    if (pixelValid)
     {
         float2 uv = (float2(dtid.xy) + 0.5) / float2(vsmScreenWidth, vsmScreenHeight);
-        float3 worldPos = GetPosFromUV(uv, depth, vsmInvViewProj);
+        worldPos = GetPosFromUV(uv, depth, vsmInvViewProj);
 
         // Match LightingPS's view-depth cutoff so out-of-range receivers never consume atlas pages.
         float viewDepth = max(0.0, dot(worldPos - vsmCameraPos.xyz, vsmCamForward.xyz));
@@ -91,11 +112,11 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
 
             if (found)
             {
+                dirValid = true;
                 float2 vTexel = chosenProj.xy * float(VSM_VIRTUAL_SIZE);
                 page = clamp(int2(floor(vTexel / float(VSM_PAGE_SIZE))), 0, int(VSM_PAGES_PER_AXIS) - 1);
 
                 float2 localTexel = vTexel - float2(page) * float(VSM_PAGE_SIZE);
-                float margin = max(vsmMarkMarginTexels, 2.0);
                 minDx = (localTexel.x < margin && page.x > 0) ? -1 : 0;
                 maxDx = (localTexel.x > float(VSM_PAGE_SIZE) - margin &&
                          page.x + 1 < int(VSM_PAGES_PER_AXIS))
@@ -129,53 +150,152 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
                     }
                 }
             }
-            else
-            {
-                valid = false;
-            }
-        }
-        else
-        {
-            valid = false;
         }
     }
 
-    if (!WaveActiveAnyTrue(valid))
-        return;
+    bool anyReq = false;
+    bool anyMiss = false;
 
-    uint centerKey = valid
-                         ? (chosenLevel * VSM_PAGES_PER_LEVEL + uint(page.y) * VSM_PAGES_PER_AXIS + uint(page.x))
-                         : 0u;
-    VsmMarkPageWave(valid, centerKey, 1u);
-
-    if (WaveActiveAnyTrue(hasBorderMargin))
+    if (WaveActiveAnyTrue(dirValid))
     {
-        [unroll]
-        for (int dy = -1; dy <= 1; ++dy)
+        uint centerKey = dirValid
+                             ? (chosenLevel * VSM_PAGES_PER_LEVEL + uint(page.y) * VSM_PAGES_PER_AXIS + uint(page.x))
+                             : 0u;
+        VsmMarkPageWave(dirValid, centerKey, 1u, anyReq, anyMiss);
+
+        if (WaveActiveAnyTrue(hasBorderMargin))
         {
             [unroll]
-            for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
             {
-                if (dx == 0 && dy == 0)
-                    continue;
-
-                bool activeNeighbor = hasBorderMargin &&
-                                      (dx >= minDx && dx <= maxDx) &&
-                                      (dy >= minDy && dy <= maxDy);
-                if (WaveActiveAnyTrue(activeNeighbor))
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx)
                 {
-                    int2 nPage = page + int2(dx, dy);
-                    uint neighborKey = activeNeighbor
-                                           ? (chosenLevel * VSM_PAGES_PER_LEVEL +
-                                              uint(nPage.y) * VSM_PAGES_PER_AXIS +
-                                              uint(nPage.x))
-                                           : 0u;
-                    VsmMarkPageWave(activeNeighbor, neighborKey, 1u);
+                    if (dx == 0 && dy == 0)
+                        continue;
+
+                    bool activeNeighbor = hasBorderMargin &&
+                                          (dx >= minDx && dx <= maxDx) &&
+                                          (dy >= minDy && dy <= maxDy);
+                    if (WaveActiveAnyTrue(activeNeighbor))
+                    {
+                        int2 nPage = page + int2(dx, dy);
+                        uint neighborKey = activeNeighbor
+                                               ? (chosenLevel * VSM_PAGES_PER_LEVEL +
+                                                  uint(nPage.y) * VSM_PAGES_PER_AXIS +
+                                                  uint(nPage.x))
+                                               : 0u;
+                        VsmMarkPageWave(activeNeighbor, neighborKey, 1u, anyReq, anyMiss);
+                    }
+                }
+            }
+        }
+
+        if (WaveActiveAnyTrue(hasCoarse))
+            VsmMarkPageWave(hasCoarse, coarseKey, 2u, anyReq, anyMiss);
+    }
+
+    if (vsmSpotCount > 0u)
+    {
+        uint spotCount = min(vsmSpotCount, VSM_MAX_SPOT_LIGHTS);
+
+        for (uint s = 0u; s < spotCount; ++s)
+        {
+            bool spotValid = pixelValid && (vsmSpotParams[s].w > 0.5);
+            int2 spotPage = int2(0, 0);
+            int sMinDx = 0;
+            int sMaxDx = 0;
+            int sMinDy = 0;
+            int sMaxDy = 0;
+            bool spotHasMargin = false;
+
+            if (spotValid)
+            {
+                float4 clip = mul(float4(worldPos, 1.0), vsmSpotViewProj[s]);
+                if (clip.w > 1e-5)
+                {
+                    float3 ndc = clip.xyz / clip.w;
+                    float3 proj = float3(ndc.xy * 0.5 + 0.5, ndc.z);
+                    const bool inBounds = all(proj.xy >= 0.0) &&
+                                          all(proj.xy <= 1.0) &&
+                                          proj.z >= 0.0 &&
+                                          proj.z <= 1.0;
+                    if (inBounds)
+                    {
+                        float2 vTexel = proj.xy * float(VSM_SPOT_VIRTUAL_SIZE);
+                        spotPage = clamp(int2(floor(vTexel / float(VSM_PAGE_SIZE))),
+                                         0,
+                                         int(VSM_SPOT_PAGES_PER_AXIS) - 1);
+
+                        float2 localTexel = vTexel - float2(spotPage) * float(VSM_PAGE_SIZE);
+                        sMinDx = (localTexel.x < margin && spotPage.x > 0) ? -1 : 0;
+                        sMaxDx = (localTexel.x > float(VSM_PAGE_SIZE) - margin &&
+                                  spotPage.x + 1 < int(VSM_SPOT_PAGES_PER_AXIS))
+                                     ? 1
+                                     : 0;
+                        sMinDy = (localTexel.y < margin && spotPage.y > 0) ? -1 : 0;
+                        sMaxDy = (localTexel.y > float(VSM_PAGE_SIZE) - margin &&
+                                  spotPage.y + 1 < int(VSM_SPOT_PAGES_PER_AXIS))
+                                     ? 1
+                                     : 0;
+                        spotHasMargin = (sMinDx < 0 || sMaxDx > 0 || sMinDy < 0 || sMaxDy > 0);
+                    }
+                    else
+                    {
+                        spotValid = false;
+                    }
+                }
+                else
+                {
+                    spotValid = false;
+                }
+            }
+
+            if (!WaveActiveAnyTrue(spotValid))
+                continue;
+
+            uint spotBase = VSM_SPOT_PAGE_TABLE_OFFSET + s * VSM_SPOT_PAGES_PER_LEVEL;
+            uint spotKey = spotValid
+                               ? (spotBase + uint(spotPage.y) * VSM_SPOT_PAGES_PER_AXIS + uint(spotPage.x))
+                               : 0u;
+            VsmMarkPageWave(spotValid, spotKey, 1u, anyReq, anyMiss);
+
+            if (WaveActiveAnyTrue(spotHasMargin))
+            {
+                [unroll]
+                for (int dy = -1; dy <= 1; ++dy)
+                {
+                    [unroll]
+                    for (int dx = -1; dx <= 1; ++dx)
+                    {
+                        if (dx == 0 && dy == 0)
+                            continue;
+
+                        bool activeNeighbor = spotHasMargin &&
+                                              (dx >= sMinDx && dx <= sMaxDx) &&
+                                              (dy >= sMinDy && dy <= sMaxDy);
+                        if (WaveActiveAnyTrue(activeNeighbor))
+                        {
+                            int2 nPage = spotPage + int2(dx, dy);
+                            uint neighborKey = activeNeighbor
+                                                   ? (spotBase +
+                                                      uint(nPage.y) * VSM_SPOT_PAGES_PER_AXIS +
+                                                      uint(nPage.x))
+                                                   : 0u;
+                            VsmMarkPageWave(activeNeighbor, neighborKey, 1u, anyReq, anyMiss);
+                        }
+                    }
                 }
             }
         }
     }
 
-    if (WaveActiveAnyTrue(hasCoarse))
-        VsmMarkPageWave(hasCoarse, coarseKey, 2u);
+    const bool waveHasReq = WaveActiveAnyTrue(anyReq);
+    const bool waveHasMiss = WaveActiveAnyTrue(anyMiss);
+    if (waveHasReq && WaveIsFirstLane())
+    {
+        uint summaryBits = 1u | (waveHasMiss ? 2u : 0u);
+        uint prevSummary;
+        InterlockedOr(VsmPageRequests[VSM_REQUEST_SUMMARY_SLOT], summaryBits, prevSummary);
+    }
 }
