@@ -3,6 +3,7 @@
 namespace pe
 {
     class CommandBuffer;
+    class Camera;
     class Image;
     class Descriptor;
     class PassInfo;
@@ -31,12 +32,15 @@ namespace pe
         void Destroy() override;
         std::vector<PassInfo *> GetPassInfos() noexcept override;
 
-        void SetScene(Scene *scene) { m_scene = scene; }
+        void SetScene(Scene *scene);
         Image *GetPyramid() const { return m_pyramid; }
+        bool HasValidHistoryFor(const Scene *scene) const;
+        const mat4 &GetLastWrittenViewProjection() const { return m_lastWrittenViewProj; }
 
     private:
         void AcquireTargets();
         void DestroyDescriptors();
+        void InvalidateHistory();
 
         Scene *m_scene = nullptr;
         Image *m_depth = nullptr;
@@ -44,5 +48,10 @@ namespace pe
         std::shared_ptr<PassInfo> m_copyPassInfo; // scene depth (sampled) -> pyramid mip 0
         Descriptor *m_copySet = nullptr;          // {sampled depth, storage mip 0}
         std::vector<Descriptor *> m_reduceSets;   // {storage mip i, storage mip i+1}, i = 0..N-2
+        uint64_t m_lastWrittenFrameCounter = ~0ull;
+        const Scene *m_lastWrittenScene = nullptr;
+        uint32_t m_lastWrittenSceneGeneration = 0;
+        const Camera *m_lastWrittenCamera = nullptr;
+        mat4 m_lastWrittenViewProj = mat4(1.0f);
     };
 } // namespace pe

@@ -6,6 +6,7 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
+#include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
 #include "Scene/Scene.h"
 
@@ -29,8 +30,42 @@ namespace pe
         }
     } // namespace
 
+    void VoxelHiZPyramidPass::SetScene(Scene *scene)
+    {
+        if (m_scene != scene)
+            InvalidateHistory();
+
+        m_scene = scene;
+    }
+
+    bool VoxelHiZPyramidPass::HasValidHistoryFor(const Scene *scene) const
+    {
+        if (!IsEnabled() || !scene || scene->GetCameras().empty())
+            return false;
+
+        const Camera *activeCamera = scene->GetActiveCamera();
+        if (!activeCamera || m_lastWrittenCamera != activeCamera)
+            return false;
+
+        if (m_lastWrittenScene != scene || m_lastWrittenSceneGeneration != scene->GetGeneration())
+            return false;
+
+        return m_lastWrittenFrameCounter != ~0ull &&
+               m_lastWrittenFrameCounter + 1ull == static_cast<uint64_t>(RHII.GetFrameCounter());
+    }
+
+    void VoxelHiZPyramidPass::InvalidateHistory()
+    {
+        m_lastWrittenFrameCounter = ~0ull;
+        m_lastWrittenScene = nullptr;
+        m_lastWrittenSceneGeneration = 0;
+        m_lastWrittenCamera = nullptr;
+        m_lastWrittenViewProj = mat4(1.0f);
+    }
+
     void VoxelHiZPyramidPass::Init()
     {
+        InvalidateHistory();
         if (!m_copyPassInfo)
             m_copyPassInfo = std::make_shared<PassInfo>();
         AcquireTargets();
@@ -154,9 +189,12 @@ namespace pe
         // skip the build (and its bandwidth) when neither is active.
         const bool needClusterPrevHiZ = Settings::Get<SceneSettings>().cluster_geometry &&
                                         m_scene && m_scene->GetClusterBvhBuffer() != nullptr;
-        if (!m_pyramid || !m_depth || !m_copySet || !m_scene ||
-            (!m_scene->HasArenaVoxels() && !needClusterPrevHiZ))
+        const bool hasSceneNeed = m_scene && (m_scene->HasArenaVoxels() || needClusterPrevHiZ);
+        const Camera *activeCamera = (m_scene && !m_scene->GetCameras().empty()) ? m_scene->GetActiveCamera() : nullptr;
+
+        if (!m_pyramid || !m_depth || !m_copySet || !hasSceneNeed || !activeCamera)
         {
+            InvalidateHistory();
             return;
         }
 
@@ -194,12 +232,20 @@ namespace pe
         }
 
         cmd->EndDebugRegion();
+
+        m_lastWrittenFrameCounter = RHII.GetFrameCounter();
+        m_lastWrittenScene = m_scene;
+        m_lastWrittenSceneGeneration = m_scene->GetGeneration();
+        m_lastWrittenCamera = activeCamera;
+        m_lastWrittenViewProj = activeCamera->GetViewProjection();
     }
 
     void VoxelHiZPyramidPass::Resize(uint32_t width, uint32_t height)
     {
         (void)width;
         (void)height;
+
+        InvalidateHistory();
         AcquireTargets();
         UpdateDescriptorSets();
     }
@@ -219,6 +265,7 @@ namespace pe
         m_pyramid = nullptr;
         m_depth = nullptr;
         m_scene = nullptr;
+        InvalidateHistory();
     }
 
     std::vector<PassInfo *> VoxelHiZPyramidPass::GetPassInfos() noexcept

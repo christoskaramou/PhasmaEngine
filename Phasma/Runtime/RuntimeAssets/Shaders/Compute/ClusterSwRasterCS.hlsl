@@ -115,16 +115,22 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         }
     }
 
-    int minX = max(0, int(floor(min(s0.x, min(s1.x, s2.x)))));
-    int maxX = min(int(pc.viewportWidth) - 1, int(floor(max(s0.x, max(s1.x, s2.x)))));
-    int minY = max(0, int(floor(min(s0.y, min(s1.y, s2.y)))));
-    int maxY = min(int(pc.viewportHeight) - 1, int(floor(max(s0.y, max(s1.y, s2.y)))));
+    float minSx = min(s0.x, min(s1.x, s2.x));
+    float maxSx = max(s0.x, max(s1.x, s2.x));
+    float minSy = min(s0.y, min(s1.y, s2.y));
+    float maxSy = max(s0.y, max(s1.y, s2.y));
+
+    int minX = max(0, int(ceil(minSx - 0.5)));
+    int maxX = min(int(pc.viewportWidth) - 1, int(floor(maxSx - 0.5)));
+    int minY = max(0, int(ceil(minSy - 0.5)));
+    int maxY = min(int(pc.viewportHeight) - 1, int(floor(maxSy - 0.5)));
     if (minX > maxX || minY > maxY)
         return;
 
-    if ((maxX - minX + 1) * (maxY - minY + 1) > 4096)
+    if ((maxX - minX + 1) * (maxY - minY + 1) > 4624)
         return;
 
+    float invArea = 1.0 / area;
     bool tl12 = IsTopLeftEdge(s1, s2);
     bool tl20 = IsTopLeftEdge(s2, s0);
     bool tl01 = IsTopLeftEdge(s0, s1);
@@ -147,8 +153,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             if (!(e01 < 0.0 || (e01 == 0.0 && tl01)))
                 continue;
 
-            float w0 = e12 / area;
-            float w1 = e20 / area;
+            float w0 = e12 * invArea;
+            float w1 = e20 * invArea;
             float w2 = 1.0 - w0 - w1;
             float z = w0 * z0 + w1 * z1 + w2 * z2;
 

@@ -8,6 +8,7 @@
 #include "Camera/Camera.h"
 #include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/VoxelHiZPyramidPass.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -24,31 +25,41 @@ namespace pe
             uint32_t mipCount;
             float bias;
         };
+
+        bool IsTemporalHiZActive(const Image *prevHiZ, const Scene *scene)
+        {
+            if (!prevHiZ || !scene || scene->GetMeshCount() == 0)
+                return false;
+
+            const auto &gs = Settings::Get<SceneSettings>();
+            if (!gs.occlusion_culling)
+                return false;
+
+            const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+            if (!voxelHiZ || !voxelHiZ->HasValidHistoryFor(scene))
+                return false;
+
+            return scene->HasArenaVoxels() ||
+                   (gs.cluster_geometry && scene->GetClusterBvhBuffer() != nullptr);
+        }
     } // namespace
 
     void OcclusionCullingPass::Init()
     {
-        m_prevHiZValid = false;
         AcquirePyramid();
     }
 
     void OcclusionCullingPass::AcquirePyramid()
     {
-        Image *prevHiZ = nullptr;
         if (SceneRendererHost *rs = GetActiveSceneRendererHost())
         {
             m_pyramid = rs->GetRenderTarget("depthPyramid");
-            prevHiZ = rs->GetRenderTarget("voxelHiZ");
+            m_prevHiZ = rs->GetRenderTarget("voxelHiZ");
         }
         else
         {
             m_pyramid = nullptr;
-        }
-
-        if (prevHiZ != m_prevHiZ)
-        {
-            m_prevHiZ = prevHiZ;
-            m_prevHiZValid = false;
+            m_prevHiZ = nullptr;
         }
     }
 
@@ -160,37 +171,36 @@ namespace pe
         if (!m_scene || !m_pyramid || m_occlusionUniforms.empty())
             return;
 
-        Camera *camera = m_scene->GetActiveCamera();
-        if (!camera)
-            return;
-
+        Camera *camera = !m_scene->GetCameras().empty() ? m_scene->GetActiveCamera() : nullptr;
         const float bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
         const uint32_t frame = RHII.GetFrameIndex();
+        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+        const bool hasPrevHiZ = IsTemporalHiZActive(m_prevHiZ, m_scene);
 
-        OcclusionUBO ubo{};
-        ubo.viewProj = camera->GetViewProjection();
-        ubo.pyrWidth = m_pyramid->GetWidth();
-        ubo.pyrHeight = m_pyramid->GetHeight();
-        ubo.mipCount = m_pyramid->GetMipLevels();
-        ubo.bias = bias;
+        if (camera)
+        {
+            OcclusionUBO ubo{};
+            ubo.viewProj = camera->GetViewProjection();
+            ubo.pyrWidth = m_pyramid->GetWidth();
+            ubo.pyrHeight = m_pyramid->GetHeight();
+            ubo.mipCount = m_pyramid->GetMipLevels();
+            ubo.bias = bias;
 
-        BufferRange range{};
-        range.data = &ubo;
-        range.size = sizeof(ubo);
-        range.offset = 0;
-        m_occlusionUniforms[frame]->Copy(1, &range, false);
+            BufferRange range{};
+            range.data = &ubo;
+            range.size = sizeof(ubo);
+            range.offset = 0;
+            m_occlusionUniforms[frame]->Copy(1, &range, false);
+        }
 
-        if (!m_prevOcclusionUniforms.empty())
+        if (hasPrevHiZ && voxelHiZ && !m_prevOcclusionUniforms.empty())
         {
             OcclusionUBO prevUbo{};
-            if (m_prevHiZValid && m_prevHiZ)
-            {
-                prevUbo.viewProj = camera->GetPreviousViewProjection();
-                prevUbo.pyrWidth = m_prevHiZ->GetWidth();
-                prevUbo.pyrHeight = m_prevHiZ->GetHeight();
-                prevUbo.mipCount = m_prevHiZ->GetMipLevels();
-                prevUbo.bias = bias;
-            }
+            prevUbo.viewProj = voxelHiZ->GetLastWrittenViewProjection();
+            prevUbo.pyrWidth = m_prevHiZ->GetWidth();
+            prevUbo.pyrHeight = m_prevHiZ->GetHeight();
+            prevUbo.mipCount = m_prevHiZ->GetMipLevels();
+            prevUbo.bias = bias;
 
             BufferRange prevRange{};
             prevRange.data = &prevUbo;
@@ -206,11 +216,11 @@ namespace pe
         if (m_pyramid)
             builder.ReadCompute(m_pyramid);
 
-        // Read last frame's voxelHiZ (WRITE->READ barrier), matching CullingPass::DeclareInputs.
-        if (m_prevHiZ)
-            builder.ReadCompute(m_prevHiZ);
+        // Declare cross-frame history even before frame 0 writes it so pass-order validation still catches overwrites.
+        if (m_prevHiZ && Settings::Get<SceneSettings>().occlusion_culling)
+            builder.ReadCompute(m_prevHiZ, true);
 
-        if (Scene *scene = GetActiveScene())
+        if (Scene *scene = m_scene ? m_scene : GetActiveScene())
             builder.WriteBuffer(scene->GetOccCountersB(RHII.GetFrameIndex()));
     }
 
@@ -220,9 +230,19 @@ namespace pe
             return;
 
         const uint32_t frame = RHII.GetFrameIndex();
-        const bool hasPrevHiZ = !m_prevOcclusionUniforms.empty() && m_prevHiZ;
-        Image *prevHiZ = hasPrevHiZ ? m_prevHiZ : nullptr;
-        Buffer *prevUbo = hasPrevHiZ ? m_prevOcclusionUniforms[frame] : nullptr;
+        const bool hasPrevHiZ = !m_prevOcclusionUniforms.empty() && IsTemporalHiZActive(m_prevHiZ, m_scene);
+        Image *prevHiZ = hasPrevHiZ ? m_prevHiZ : m_pyramid;
+        Buffer *prevUbo = !m_prevOcclusionUniforms.empty() ? m_prevOcclusionUniforms[frame] : nullptr;
+
+        if (!hasPrevHiZ && prevUbo)
+        {
+            OcclusionUBO zeroUbo{};
+            BufferRange zeroRange{};
+            zeroRange.data = &zeroUbo;
+            zeroRange.size = sizeof(zeroUbo);
+            zeroRange.offset = 0;
+            prevUbo->Copy(1, &zeroRange, false);
+        }
 
         cmd->BeginDebugRegion("CullPhase2Pass");
         m_scene->DispatchCullingPhase(cmd,
@@ -236,12 +256,6 @@ namespace pe
                                       prevHiZ,
                                       prevUbo);
         cmd->EndDebugRegion();
-
-        const bool prevHiZWrittenThisFrame = m_prevHiZ && m_scene &&
-                                             (m_scene->HasArenaVoxels() ||
-                                              (Settings::Get<SceneSettings>().cluster_geometry &&
-                                               m_scene->GetClusterBvhBuffer() != nullptr));
-        m_prevHiZValid = prevHiZWrittenThisFrame;
     }
 
     void OcclusionCullingPass::Resize(uint32_t width, uint32_t height)
@@ -249,7 +263,6 @@ namespace pe
         (void)width;
         (void)height;
 
-        m_prevHiZValid = false;
         AcquirePyramid();
     }
 
@@ -286,6 +299,5 @@ namespace pe
 
         m_pyramid = nullptr;
         m_prevHiZ = nullptr;
-        m_prevHiZValid = false;
     }
 } // namespace pe

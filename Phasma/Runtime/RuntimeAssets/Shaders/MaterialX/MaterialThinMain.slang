@@ -19,13 +19,23 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     if (vis.x == 0u)
         return;
 
-    if (!PeMatchesModule(pe_materialBytes, pe_constants[vis.x - 1u], pc.moduleIndex))
+    const Mesh_Constants mc = pe_constants[vis.x - 1u];
+    const bool clusterDebugOverlay = pc.cameraPosition.w > 0.5;
+    if (clusterDebugOverlay &&
+        mc.clusterBvhRootCount != 0u &&
+        mc.renderType == 1u &&
+        (mc.editorFlags & 20u) == 0u)
+    {
+        return;
+    }
+
+    if (!PeMatchesModule(pe_materialBytes, mc, pc.moduleIndex))
         return;
 
     const PeTriangle tri = PeLoadTriangle(pe_geometry, pe_frameData, pe_deformed, pe_constants, pc.verticesOffset, vis);
     const PeSurfacePoint sp = PeSurfaceAt(tri, float2(lanePixel) + 0.5, float2(size));
 
-    const uint offset = pe_constants[vis.x - 1u].materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;
+    const uint offset = mc.materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;
     const PeThin thin = pe_material_thin(pc.shape, pe_materialBytes, offset, sp, sp.nextUv, sp.spriteBlend);
 
     if (!all(lane == (pixel & 1u)))

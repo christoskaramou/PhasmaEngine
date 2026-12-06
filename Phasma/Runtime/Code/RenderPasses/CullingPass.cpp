@@ -6,9 +6,9 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
-#include "Camera/Camera.h"
 #include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/VoxelHiZPyramidPass.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -38,12 +38,34 @@ namespace pe
     {
         if (SceneRendererHost *rs = GetActiveSceneRendererHost())
             m_voxelHiZ = rs->GetRenderTarget("voxelHiZ");
+        else
+            m_voxelHiZ = nullptr;
+    }
+
+    bool CullingPass::VoxelOcclusionConfigured() const
+    {
+        Scene *scene = m_scene ? m_scene : GetActiveScene();
+        if (!m_voxelHiZ || !scene || !scene->HasArenaVoxels())
+            return false;
+
+        const auto &gs = Settings::Get<SceneSettings>();
+        if (!gs.occlusion_culling || gs.render_mode == RenderMode::RayTracing)
+            return false;
+
+        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+        return voxelHiZ && voxelHiZ->IsEnabled();
     }
 
     bool CullingPass::VoxelOcclusionActive() const
     {
-        return Settings::Get<SceneSettings>().occlusion_culling && m_voxelHiZ && m_scene &&
-               m_scene->HasArenaVoxels() && !m_occlusionUniforms.empty();
+        if (!VoxelOcclusionConfigured() || !m_scene || m_scene->GetMeshCount() == 0)
+            return false;
+
+        if (m_occlusionUniforms.empty())
+            return false;
+
+        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+        return voxelHiZ && voxelHiZ->HasValidHistoryFor(m_scene);
     }
 
     void CullingPass::UpdatePassInfo()
@@ -168,21 +190,20 @@ namespace pe
         if (!m_scene || m_occlusionUniforms.empty())
             return;
 
-        Camera *camera = m_scene->GetActiveCamera();
-        if (!camera)
-            return;
+        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+        const bool hasValidHistory = voxelHiZ && voxelHiZ->HasValidHistoryFor(m_scene);
 
-        // The pyramid this frame samples was built last frame from depth rendered with last frame's
-        // view-proj, so the AABB->screen projection must use that, not this frame's camera.
+        // The pyramid this frame samples was built last frame, so project AABBs with the exact
+        // view-proj stored alongside it by VoxelHiZPyramidPass.
         OcclusionUBO ubo{};
-        ubo.viewProj = m_havePrevViewProj ? m_prevViewProj : camera->GetViewProjection();
-        if (m_voxelHiZ)
+        if (hasValidHistory && m_voxelHiZ)
         {
+            ubo.viewProj = voxelHiZ->GetLastWrittenViewProjection();
             ubo.pyrWidth = m_voxelHiZ->GetWidth();
             ubo.pyrHeight = m_voxelHiZ->GetHeight();
             ubo.mipCount = m_voxelHiZ->GetMipLevels();
+            ubo.bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
         }
-        ubo.bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
 
         const uint32_t frame = RHII.GetFrameIndex();
         BufferRange range{};
@@ -190,16 +211,14 @@ namespace pe
         range.size = sizeof(ubo);
         range.offset = 0;
         m_occlusionUniforms[frame]->Copy(1, &range, false);
-
-        m_prevViewProj = camera->GetViewProjection();
-        m_havePrevViewProj = true;
     }
 
     void CullingPass::DeclareInputs(RGBuilder &builder)
     {
-        // Read last frame's voxel pyramid (WRITE->READ barrier). Only when it actually feeds the cull.
-        if (VoxelOcclusionActive())
-            builder.ReadCompute(m_voxelHiZ);
+        // Declare cross-frame history even before frame 0 writes it so pass-order validation still catches overwrites.
+        if (VoxelOcclusionConfigured())
+            builder.ReadCompute(m_voxelHiZ, true);
+
         // The frustum draw lists; their consumers read this counters buffer.
         if (Scene *scene = GetActiveScene())
             builder.WriteBuffer(scene->GetCullingCountersBuffer(RHII.GetFrameIndex()));

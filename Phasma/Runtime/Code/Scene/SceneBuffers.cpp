@@ -18,6 +18,7 @@
 #include "Render/SceneRenderTargets.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <span>
 
@@ -927,12 +928,43 @@ namespace pe
                 if (buildInstanceBvh)
                 {
                     const NodeRuntime &nodeRt = m_nodeRuntime[i];
+                    auto isValidAabb = [](const AABB &box)
+                    {
+                        const bool finiteMin =
+                            std::isfinite(box.min.x) && std::isfinite(box.min.y) && std::isfinite(box.min.z);
+                        const bool finiteMax =
+                            std::isfinite(box.max.x) && std::isfinite(box.max.y) && std::isfinite(box.max.z);
+                        const bool ordered =
+                            box.min.x <= box.max.x && box.min.y <= box.max.y && box.min.z <= box.max.z;
+
+                        return finiteMin && finiteMax && ordered;
+                    };
+
                     const bool useSkinBounds = mesh.skinned &&
                                                nodeRt.gpuData.skinBoundsOffset != 0u &&
-                                               nodeRt.worldAABB.min.x <= nodeRt.worldAABB.max.x;
-                    const AABB worldAabb = useSkinBounds
-                                               ? nodeRt.worldAABB
-                                               : TransformAabb(mesh.boundingBox, nodeRt.gpuData.worldMatrix);
+                                               isValidAabb(nodeRt.worldAABB);
+
+                    AABB worldAabb{};
+                    if (useSkinBounds)
+                    {
+                        worldAabb = nodeRt.worldAABB;
+                    }
+                    else if (isValidAabb(mesh.boundingBox))
+                    {
+                        worldAabb = TransformAabb(mesh.boundingBox, nodeRt.gpuData.worldMatrix);
+                    }
+                    else
+                    {
+                        const vec3 origin = vec3(nodeRt.gpuData.worldMatrix[3]);
+                        const bool finiteOrigin =
+                            std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z);
+                        const vec3 safeOrigin = finiteOrigin ? origin : vec3(0.0f);
+                        worldAabb = {safeOrigin, safeOrigin};
+                    }
+
+                    if (!isValidAabb(worldAabb))
+                        worldAabb = {vec3(0.0f), vec3(0.0f)};
+
                     instanceBvhInputs.push_back({indirectCount, worldAabb.min, worldAabb.max});
                 }
 
@@ -1366,6 +1398,22 @@ namespace pe
 
         if (!uploads.empty())
         {
+            BufferTrackInfo &bufTrack = m_buffer->GetTrackInfo();
+            if (bufTrack.stageMask == PE_STAGE_NONE)
+            {
+                bufTrack.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+                bufTrack.accessMask =
+                    PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
+            }
+
+            BufferBarrierInfo preCopy{};
+            preCopy.buffer = m_buffer;
+            preCopy.stageMask = PE_STAGE_TRANSFER;
+            preCopy.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            preCopy.offset = 0;
+            preCopy.size = m_buffer->Size();
+            cmd->BufferBarrier(preCopy);
+
             for (const ClusterPageUpload &u : uploads)
             {
                 if (u.indices.empty())

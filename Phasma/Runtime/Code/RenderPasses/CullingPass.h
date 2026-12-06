@@ -40,8 +40,9 @@ namespace pe
 
     private:
         void AcquirePyramid();
-        // Temporal voxel Hi-Z is active when occlusion culling is enabled, a voxel pyramid exists, and
-        // the scene actually has live arena voxels (else the cull stays frustum-only).
+        bool VoxelOcclusionConfigured() const;
+        // Temporal voxel Hi-Z is active when occlusion culling is enabled, a voxel pyramid was
+        // written last frame, and the scene actually has live arena voxels (else frustum-only).
         bool VoxelOcclusionActive() const;
 
         Scene *m_scene = nullptr;
@@ -50,13 +51,9 @@ namespace pe
         std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
         std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
 
-        // Temporal voxel occlusion: last frame's voxel-inclusive Hi-Z (built by VoxelHiZPyramidPass)
-        // + a UBO carrying the PREVIOUS frame's view-proj (the camera that produced that depth, so the
-        // AABB->screen projection matches the pyramid). m_prevViewProj is captured each frame for use
-        // by the next.
+        // Temporal voxel occlusion: last frame's voxel-inclusive Hi-Z + UBO carrying the producing
+        // view-proj tracked by VoxelHiZPyramidPass, so AABB->screen projection matches the pyramid.
         Image *m_voxelHiZ = nullptr;
         std::vector<Buffer *> m_occlusionUniforms;
-        mat4 m_prevViewProj = mat4(1.0f);
-        bool m_havePrevViewProj = false;
     };
 } // namespace pe

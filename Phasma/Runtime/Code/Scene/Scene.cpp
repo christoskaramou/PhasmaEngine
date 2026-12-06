@@ -1809,8 +1809,13 @@ namespace pe
         cmd->CopyBuffer(workQueue, indirectArgs, 12, 36, 0);
 
         const PeBarrierAccess rw = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
+        const bool trackPageRequests = m_clusterStreaming &&
+                                       m_clusterStreaming->IsActive() &&
+                                       frame < m_clusterPageRequests.size() &&
+                                       m_clusterPageRequests[frame];
+
         std::vector<BufferBarrierInfo> emitBarriers;
-        emitBarriers.reserve(5 + (indirectOut1 ? 1 : 0));
+        emitBarriers.reserve(5 + (indirectOut1 ? 1 : 0) + (swQueue ? 1 : 0) + (trackPageRequests ? 1 : 0));
         emitBarriers.push_back(makeBufferBarrier(indirectArgs,
                                                  PE_STAGE_DRAW_INDIRECT,
                                                  PE_ACCESS_INDIRECT_COMMAND_READ,
@@ -1822,6 +1827,13 @@ namespace pe
             emitBarriers.push_back(makeBufferBarrier(indirectOut1, PE_STAGE_COMPUTE_SHADER, rw, indirectOut1->Size()));
         if (swQueue)
             emitBarriers.push_back(makeBufferBarrier(swQueue, PE_STAGE_COMPUTE_SHADER, rw, swQueue->Size()));
+        if (trackPageRequests)
+        {
+            emitBarriers.push_back(makeBufferBarrier(m_clusterPageRequests[frame],
+                                                     PE_STAGE_COMPUTE_SHADER,
+                                                     rw,
+                                                     m_clusterPageRequests[frame]->Size()));
+        }
         cmd->BufferBarriers(emitBarriers);
 
         const auto &emitSets = clusterPipelines.emit->GetDescriptors(frame);
@@ -2042,10 +2054,13 @@ namespace pe
             ti.accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
         }
 
-        // Step D: transition visbuffer, swQueue, and geometry buffer for fullscreen fragment resolve.
+        // Step D: transition visbuffer, swQueue, and geometry buffer for SW resolve (VS reads swQueue[0], PS reads all).
         cmd->BufferBarriers({
             makeBufferBarrier(swVisBuffer, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, swVisBytes),
-            makeBufferBarrier(swQueue, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, swQueueSize),
+            makeBufferBarrier(swQueue,
+                              PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER,
+                              PE_ACCESS_SHADER_READ,
+                              swQueueSize),
             makeBufferBarrier(m_buffer, PE_STAGE_FRAGMENT_SHADER, PE_ACCESS_SHADER_READ, m_buffer->Size()),
         });
 

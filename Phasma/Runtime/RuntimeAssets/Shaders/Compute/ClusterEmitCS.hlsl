@@ -72,6 +72,26 @@
 
 [[vk::push_constant]] PushConstants_ClusterCull pc;
 
+void PeWaveMaxPageRequest(uint pageId, uint priority)
+{
+    bool pending = (pageId != PE_CLUSTER_PAGE_INVALID) && (priority > 0u);
+    while (WaveActiveAnyTrue(pending))
+    {
+        uint leader = WaveActiveMin(pending ? WaveGetLaneIndex() : 0xFFFFFFFFu);
+        uint leaderPage = WaveReadLaneAt(pageId, leader);
+        bool match = pending && (pageId == leaderPage);
+        uint maxPriority = WaveActiveMax(match ? priority : 0u);
+
+        if (WaveGetLaneIndex() == leader && maxPriority > 0u)
+        {
+            uint dummyReq;
+            InterlockedMax(ClusterPageRequests[leaderPage], maxPriority, dummyReq);
+        }
+
+        pending = pending && !match;
+    }
+}
+
 [numthreads(32, 1, 1)]
 void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
@@ -85,6 +105,10 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint rawInstanceIdx = queueItem.x;
     uint instanceIdx = rawInstanceIdx & 0x7FFFFFFFu;
     bool instanceWasVisible = (rawInstanceIdx & 0x80000000u) != 0u;
+#ifdef PHASE2_PREV_HIZ
+    if (instanceWasVisible && (prevOccPyrWidth == 0u || prevOccPyrHeight == 0u || prevOccMipCount == 0u))
+        return;
+#endif
     uint nodeIdx = queueItem.y;
     ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
 
@@ -130,96 +154,105 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         GeometryCluster cluster = (GeometryCluster)0;
         float3 aabbMin = float3(0.0, 0.0, 0.0);
         float3 aabbMax = float3(0.0, 0.0, 0.0);
+        uint reqPage0 = PE_CLUSTER_PAGE_INVALID;
+        uint reqPrio0 = 0u;
+        uint reqPage1 = PE_CLUSTER_PAGE_INVALID;
+        uint reqPrio1 = 0u;
 
         if (i < clusterCount)
         {
             cluster = GeometryClusters[clusterOffset + i];
             float coarserErr = PeClusterProjectedError(cluster.coarserBounds, cluster.coarserError, world, scale,
                                                        camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
-            float finerErr = PeClusterProjectedError(cluster.finerBounds, cluster.finerError, world, scale,
-                                                     camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
-            if (cluster.indexCount >= 3u && coarserErr > pc.clusterErrorPixels &&
-                (clusterStreamingEnabled != 0u || finerErr <= pc.clusterErrorPixels))
+            if (cluster.indexCount >= 3u && coarserErr > pc.clusterErrorPixels)
             {
-                float3 center = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;
-                float radius = cluster.bounds.w * scale;
-                aabbMin = center - radius;
-                aabbMax = center + radius;
-                bool visible = pc.enableFrustumCulling == 0u || PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
-#ifdef HIZ_OCCLUSION
-                if (visible && PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
-                                              occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+                float finerErr = PeClusterProjectedError(cluster.finerBounds, cluster.finerError, world, scale,
+                                                         camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
+                if (clusterStreamingEnabled != 0u || finerErr <= pc.clusterErrorPixels)
                 {
-                    visible = false;
-                }
-#endif
+                    float3 center = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;
+                    float radius = cluster.bounds.w * scale;
+                    aabbMin = center - radius;
+                    aabbMax = center + radius;
+                    bool visible = pc.enableFrustumCulling == 0u || PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
 #ifdef PHASE2_PREV_HIZ
-                if (visible && instanceWasVisible &&
-                    !PeAABBOccluded(aabbMin, aabbMax, PrevHiZPyramid,
-                                    prevOccViewProj, prevOccPyrWidth, prevOccPyrHeight, prevOccMipCount, prevOccBias))
-                {
-                    visible = false;
-                }
-#endif
-                if (visible)
-                {
-                    if (clusterStreamingEnabled == 0u)
+                    if (visible && instanceWasVisible &&
+                        !PeAABBOccluded(aabbMin, aabbMax, PrevHiZPyramid,
+                                        prevOccViewProj, prevOccPyrWidth, prevOccPyrHeight, prevOccMipCount, prevOccBias))
                     {
-                        resolvedFirstIndex = cluster.firstIndex;
-                        emit = true;
+                        visible = false;
                     }
-                    else
+#endif
+#ifdef HIZ_OCCLUSION
+                    if (visible && PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                                                  occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
                     {
-                        uint2 pageRef = ClusterPageRefs[clusterOffset + i];
-                        uint myPage = pageRef.x;
-                        uint refinedPage = pageRef.y;
-                        uint mySlot = (myPage != PE_CLUSTER_PAGE_INVALID)
-                                          ? ClusterPageTable[myPage]
-                                          : PE_CLUSTER_PAGE_INVALID;
-                        bool myResident = (mySlot != PE_CLUSTER_PAGE_INVALID);
-                        bool refinedExists = (refinedPage != PE_CLUSTER_PAGE_INVALID);
-                        uint refinedSlot = refinedExists
-                                               ? ClusterPageTable[refinedPage]
-                                               : PE_CLUSTER_PAGE_INVALID;
-                        bool refinedResident = (refinedSlot != PE_CLUSTER_PAGE_INVALID);
-                        float priorityErr = max(coarserErr, finerErr);
-                        uint reqPriority = max(1u, (priorityErr > 0.0 && priorityErr < 1e30)
-                                                       ? asuint(priorityErr)
-                                                       : 0x7F7FFFFFu);
+                        visible = false;
+                    }
+#endif
+                    if (visible)
+                    {
+                        if (clusterStreamingEnabled == 0u)
+                        {
+                            resolvedFirstIndex = cluster.firstIndex;
+                            emit = true;
+                        }
+                        else
+                        {
+                            uint2 pageRef = ClusterPageRefs[clusterOffset + i];
+                            uint myPage = pageRef.x;
+                            uint refinedPage = pageRef.y;
+                            uint mySlot = (myPage != PE_CLUSTER_PAGE_INVALID)
+                                              ? ClusterPageTable[myPage]
+                                              : PE_CLUSTER_PAGE_INVALID;
+                            bool myResident = (mySlot != PE_CLUSTER_PAGE_INVALID);
+                            bool refinedExists = (refinedPage != PE_CLUSTER_PAGE_INVALID);
+                            uint refinedSlot = refinedExists
+                                                   ? ClusterPageTable[refinedPage]
+                                                   : PE_CLUSTER_PAGE_INVALID;
+                            bool refinedResident = (refinedSlot != PE_CLUSTER_PAGE_INVALID);
+                            float priorityErr = max(coarserErr, finerErr);
+                            uint reqPriority = max(1u, (priorityErr > 0.0 && priorityErr < 1e30)
+                                                           ? asuint(priorityErr)
+                                                           : 0x7F7FFFFFu);
 
-                        if (!myResident)
-                        {
-                            if (myPage != PE_CLUSTER_PAGE_INVALID)
+                            if (!myResident)
                             {
-                                uint dummyReq;
-                                InterlockedMax(ClusterPageRequests[myPage], reqPriority, dummyReq);
+                                reqPage0 = myPage;
+                                reqPrio0 = reqPriority;
                             }
-                        }
-                        else if (finerErr <= pc.clusterErrorPixels)
-                        {
-                            // Ideal cut is resident: touch LRU and emit!
-                            uint dummyTouch;
-                            InterlockedMax(ClusterPageRequests[myPage], reqPriority, dummyTouch);
-                            resolvedFirstIndex = clusterPagePoolIndexBase +
-                                                 mySlot * PE_CLUSTER_PAGE_INDICES +
-                                                 cluster.firstIndex;
-                            emit = true;
-                        }
-                        else if (refinedExists && !refinedResident)
-                        {
-                            // Finer page not resident yet: request finer page, keep myPage hot, and emit as crack-free fallback!
-                            uint dummyReq;
-                            InterlockedMax(ClusterPageRequests[refinedPage], reqPriority, dummyReq);
-                            uint dummyTouch;
-                            InterlockedMax(ClusterPageRequests[myPage], reqPriority, dummyTouch);
-                            resolvedFirstIndex = clusterPagePoolIndexBase +
-                                                 mySlot * PE_CLUSTER_PAGE_INDICES +
-                                                 cluster.firstIndex;
-                            emit = true;
+                            else if (finerErr <= pc.clusterErrorPixels)
+                            {
+                                // Ideal cut is resident: touch LRU and emit!
+                                reqPage0 = myPage;
+                                reqPrio0 = reqPriority;
+                                resolvedFirstIndex = clusterPagePoolIndexBase +
+                                                     mySlot * PE_CLUSTER_PAGE_INDICES +
+                                                     cluster.firstIndex;
+                                emit = true;
+                            }
+                            else if (refinedExists && !refinedResident)
+                            {
+                                // Finer page not resident yet: request finer page, keep myPage hot, and emit as crack-free fallback!
+                                reqPage0 = myPage;
+                                reqPrio0 = reqPriority;
+                                reqPage1 = refinedPage;
+                                reqPrio1 = reqPriority;
+                                resolvedFirstIndex = clusterPagePoolIndexBase +
+                                                     mySlot * PE_CLUSTER_PAGE_INDICES +
+                                                     cluster.firstIndex;
+                                emit = true;
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if (clusterStreamingEnabled != 0u)
+        {
+            PeWaveMaxPageRequest(reqPage0, reqPrio0);
+            PeWaveMaxPageRequest(reqPage1, reqPrio1);
         }
 
 #ifdef SHADOW
@@ -256,35 +289,45 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             bool routeSw = false;
             if (swRoutingEnabled && cluster.indexCount <= 384u)
             {
-                float3 corners[8] = {
-                    float3(aabbMin.x, aabbMin.y, aabbMin.z), float3(aabbMax.x, aabbMin.y, aabbMin.z),
-                    float3(aabbMin.x, aabbMax.y, aabbMin.z), float3(aabbMax.x, aabbMax.y, aabbMin.z),
-                    float3(aabbMin.x, aabbMin.y, aabbMax.z), float3(aabbMax.x, aabbMin.y, aabbMax.z),
-                    float3(aabbMin.x, aabbMax.y, aabbMax.z), float3(aabbMax.x, aabbMax.y, aabbMax.z)};
+                float3 ext = aabbMax - aabbMin;
+                float4 c000 = mul(float4(aabbMin, 1.0), viewProj);
+                float4 dx = viewProj[0] * ext.x;
+                float4 dy = viewProj[1] * ext.y;
+                float4 dz = viewProj[2] * ext.z;
 
-                float2 ndcMin = float2(1e30, 1e30);
-                float2 ndcMax = float2(-1e30, -1e30);
-                bool allInFront = true;
+                float4 c100 = c000 + dx;
+                float4 c010 = c000 + dy;
+                float4 c110 = c100 + dy;
+                float4 c001 = c000 + dz;
+                float4 c101 = c100 + dz;
+                float4 c011 = c010 + dz;
+                float4 c111 = c110 + dz;
 
-                [unroll] for (int c = 0; c < 8; ++c)
+                float minW = min(min(min(c000.w, c100.w), min(c010.w, c110.w)),
+                                 min(min(c001.w, c101.w), min(c011.w, c111.w)));
+                if (minW > 0.001)
                 {
-                    float4 clip = mul(float4(corners[c], 1.0), viewProj);
-                    if (clip.w <= 0.001)
-                    {
-                        allInFront = false;
-                        break;
-                    }
+                    float2 n000 = c000.xy / c000.w;
+                    float2 n100 = c100.xy / c100.w;
+                    float2 n010 = c010.xy / c010.w;
+                    float2 n110 = c110.xy / c110.w;
+                    float2 n001 = c001.xy / c001.w;
+                    float2 n101 = c101.xy / c101.w;
+                    float2 n011 = c011.xy / c011.w;
+                    float2 n111 = c111.xy / c111.w;
 
-                    float2 ndc = clip.xy / clip.w;
-                    ndcMin = min(ndcMin, ndc);
-                    ndcMax = max(ndcMax, ndc);
-                }
+                    float2 ndcMin = min(min(min(n000, n100), min(n010, n110)),
+                                        min(min(n001, n101), min(n011, n111)));
+                    float2 ndcMax = max(max(max(n000, n100), max(n010, n110)),
+                                        max(max(n001, n101), max(n011, n111)));
 
-                if (allInFront)
-                {
                     float pxW = (ndcMax.x - ndcMin.x) * 0.5 * float(clusterViewportWidth);
                     float pxH = (ndcMax.y - ndcMin.y) * 0.5 * float(clusterViewportHeight);
-                    routeSw = max(pxW, pxH) <= PE_CLUSTER_SW_MAX_PIXELS;
+                    float maxPx = max(pxW, pxH);
+                    uint triCount = cluster.indexCount / 3u;
+                    routeSw = (maxPx <= PE_CLUSTER_SW_TINY_PIXELS) ||
+                              (maxPx <= PE_CLUSTER_SW_MAX_PIXELS &&
+                               (pxW * pxH) <= PE_CLUSTER_SW_MAX_PIXELS_PER_TRI * float(triCount));
                 }
             }
 

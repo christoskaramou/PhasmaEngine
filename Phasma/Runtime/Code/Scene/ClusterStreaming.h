@@ -141,6 +141,7 @@ namespace pe
         std::vector<uint32_t> m_freeSlots;
         std::vector<uint32_t> m_activeGroupReservedSlots;
         uint32_t m_activeMultiPageGroup = kClusterPageInvalid;
+        uint32_t m_pendingMultiPageGroup = kClusterPageInvalid;
         std::vector<RetiredSlot> m_retiredSlots;
         std::deque<ReadyPage> m_readyQueue;
         std::vector<uint8_t> m_pagePublished;

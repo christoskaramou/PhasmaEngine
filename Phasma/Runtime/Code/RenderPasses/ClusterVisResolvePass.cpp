@@ -234,16 +234,7 @@ namespace pe
             {
                 Buffer *swQueue = gs.occlusion_culling ? scene->GetClusterSwQueueA(frame)
                                                        : scene->GetClusterSwQueue(frame);
-                Buffer *swVisBuffer = scene->GetClusterSwVisBuffer();
-                if (scene->IsClusterSwRasterActive() &&
-                    m_visibility &&
-                    m_visibility->GetWidth() > 0 &&
-                    m_visibility->GetHeight() > 0)
-                {
-                    swVisBuffer = scene->EnsureClusterSwVisBuffer(m_visibility->GetWidth(), m_visibility->GetHeight());
-                }
-
-                bindBufferOrFallback(6, swVisBuffer);
+                bindBufferOrFallback(6, scene->GetClusterSwVisBuffer());
                 bindBufferOrFallback(7, swQueue);
                 bindBufferOrFallback(8, scene->GetClusterBvhBuffer());
                 bindBufferOrFallback(9, scene->GetClusterBuffer());
@@ -300,6 +291,28 @@ namespace pe
         pc.errorThresholdPx = gs.cluster_error_pixels;
 
         PassInfo *activeInfo = m_preparedPassInfo;
+        if (debugMode != 0u && swRasterReady)
+        {
+            Buffer *swVisBuffer = m_scene->GetClusterSwVisBuffer();
+            const auto &sets = activeInfo->GetDescriptors(RHII.GetFrameIndex());
+            if (swVisBuffer && !sets.empty() && sets[0] && sets[0]->HasBinding(6))
+            {
+                const auto &bound = sets[0]->GetBoundResources();
+                const bool alreadyBound = std::any_of(bound.begin(),
+                                                      bound.end(),
+                                                      [swVisBuffer](const auto &info)
+                                                      {
+                                                          return info.binding == 6 &&
+                                                                 !info.buffers.empty() &&
+                                                                 info.buffers[0] == swVisBuffer;
+                                                      });
+                if (!alreadyBound)
+                {
+                    sets[0]->SetBuffer(6, swVisBuffer);
+                    sets[0]->Update();
+                }
+            }
+        }
 
         cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "ClusterVisResolvePass");
         cmd->SetViewport(0.f, 0.f, m_visibility->GetWidth_f(), m_visibility->GetHeight_f());

@@ -60,6 +60,5 @@ namespace pe
         std::unique_ptr<PassInfo> m_clusterTraversePassInfo;
         std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
         std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
-        bool m_prevHiZValid = false;
     };
 } // namespace pe

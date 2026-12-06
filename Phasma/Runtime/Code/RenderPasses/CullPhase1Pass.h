@@ -58,6 +58,5 @@ namespace pe
         std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
         Image *m_prevHiZ = nullptr;
         std::vector<Buffer *> m_prevOcclusionUniforms;
-        bool m_prevHiZValid = false;
     };
 } // namespace pe

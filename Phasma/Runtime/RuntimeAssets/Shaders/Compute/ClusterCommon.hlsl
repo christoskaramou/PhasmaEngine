@@ -56,7 +56,9 @@ static const uint PE_CLUSTER_LEAF_CTRL = 32u;
 static const uint PE_CLUSTER_OVERFLOW_OFFSET = 48u;
 static const uint PE_CLUSTER_PAYLOAD_OFFSET = 64u;
 
-static const float PE_CLUSTER_SW_MAX_PIXELS = 32.0;
+static const float PE_CLUSTER_SW_MAX_PIXELS = 64.0;
+static const float PE_CLUSTER_SW_MAX_PIXELS_PER_TRI = 32.0;
+static const float PE_CLUSTER_SW_TINY_PIXELS = 16.0;
 static const uint PE_CLUSTER_SW_PAYLOAD_OFFSET = 16u;
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u; // Mesh_Constants.editorFlags bit 10
 static const uint PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES = 2048u;     // Mesh_Constants.editorFlags bit 11
@@ -128,12 +130,13 @@ float PeMatrixMaxScale(float4x4 world)
 
 bool PeAABBInFrustum(float3 aabbMin, float3 aabbMax, float4 planes[6])
 {
+    float3 center = aabbMin * 0.5 + aabbMax * 0.5;
+    float3 halfSize = aabbMax * 0.5 - aabbMin * 0.5;
+
     for (int i = 0; i < 6; ++i)
     {
         float3 normal = planes[i].xyz;
         float d = planes[i].w;
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 halfSize = (aabbMax - aabbMin) * 0.5;
         float dist = dot(normal, center) + d;
         float radius = dot(abs(normal), halfSize);
         if (dist < -radius)
@@ -149,27 +152,43 @@ bool PeAABBOccluded(float3 aabbMin, float3 aabbMax, Texture2D<float> hiZPyramid,
     if (occPyrWidth == 0u || occPyrHeight == 0u || occMipCount == 0u)
         return false;
 
-    float3 corners[8] = {
-        float3(aabbMin.x, aabbMin.y, aabbMin.z), float3(aabbMax.x, aabbMin.y, aabbMin.z),
-        float3(aabbMin.x, aabbMax.y, aabbMin.z), float3(aabbMax.x, aabbMax.y, aabbMin.z),
-        float3(aabbMin.x, aabbMin.y, aabbMax.z), float3(aabbMax.x, aabbMin.y, aabbMax.z),
-        float3(aabbMin.x, aabbMax.y, aabbMax.z), float3(aabbMax.x, aabbMax.y, aabbMax.z)};
+    float3 ext = aabbMax - aabbMin;
+    if (!all(isfinite(ext)))
+        return false;
 
-    float2 ndcMin = float2(1e30, 1e30);
-    float2 ndcMax = float2(-1e30, -1e30);
-    float nearestZ = 0.0; // reverse-Z: nearest corner = max device depth
+    float4 c000 = mul(float4(aabbMin, 1.0), occViewProj);
+    float4 dx = occViewProj[0] * ext.x;
+    float4 dy = occViewProj[1] * ext.y;
+    float4 dz = occViewProj[2] * ext.z;
 
-    [unroll] for (int i = 0; i < 8; ++i)
-    {
-        float4 clip = mul(float4(corners[i], 1.0), occViewProj);
-        if (clip.w <= 0.0)
-            return false; // crosses/behind the near plane -> conservatively keep visible
+    float4 c100 = c000 + dx;
+    float4 c010 = c000 + dy;
+    float4 c110 = c100 + dy;
+    float4 c001 = c000 + dz;
+    float4 c101 = c100 + dz;
+    float4 c011 = c010 + dz;
+    float4 c111 = c110 + dz;
 
-        float3 ndc = clip.xyz / clip.w;
-        ndcMin = min(ndcMin, ndc.xy);
-        ndcMax = max(ndcMax, ndc.xy);
-        nearestZ = max(nearestZ, ndc.z);
-    }
+    float minW = min(min(min(c000.w, c100.w), min(c010.w, c110.w)),
+                     min(min(c001.w, c101.w), min(c011.w, c111.w)));
+    if (minW <= 0.0)
+        return false; // crosses/behind the near plane -> conservatively keep visible
+
+    float3 n000 = c000.xyz / c000.w;
+    float3 n100 = c100.xyz / c100.w;
+    float3 n010 = c010.xyz / c010.w;
+    float3 n110 = c110.xyz / c110.w;
+    float3 n001 = c001.xyz / c001.w;
+    float3 n101 = c101.xyz / c101.w;
+    float3 n011 = c011.xyz / c011.w;
+    float3 n111 = c111.xyz / c111.w;
+
+    float2 ndcMin = min(min(min(n000.xy, n100.xy), min(n010.xy, n110.xy)),
+                        min(min(n001.xy, n101.xy), min(n011.xy, n111.xy)));
+    float2 ndcMax = max(max(max(n000.xy, n100.xy), max(n010.xy, n110.xy)),
+                        max(max(n001.xy, n101.xy), max(n011.xy, n111.xy)));
+    float nearestZ = max(max(max(n000.z, n100.z), max(n010.z, n110.z)),
+                         max(max(n001.z, n101.z), max(n011.z, n111.z)));
 
     if (ndcMin.x < -1.0 || ndcMin.y < -1.0 || ndcMax.x > 1.0 || ndcMax.y > 1.0)
         return false;
@@ -225,22 +244,22 @@ bool PeClusterNodePassesLodAndFrustum(ClusterBvhNode node, float4x4 world, float
     aabbMin = float3(0.0, 0.0, 0.0);
     aabbMax = float3(0.0, 0.0, 0.0);
 
-    if (PeClusterProjectedError(node.bounds, node.maxCoarserError, world, scale,
-                                camPos, projScale, orthographic) <= errorPixels)
-    {
-        return false;
-    }
-
-    if (allowFinerPrune &&
-        node.minFinerError > 0.0 &&
-        PeClusterMinProjectedError(node.bounds, node.minFinerError, world, scale,
-                                   camPos, projScale, orthographic) > errorPixels)
-    {
-        return false;
-    }
-
     float3 center = mul(float4(node.bounds.xyz, 1.0), world).xyz;
     float radius = node.bounds.w * scale;
+    float camDist = orthographic != 0u ? 1.0 : distance(center, camPos);
+    float scaleProj = scale * projScale;
+
+    float coarserDist = orthographic != 0u ? 1.0 : max(camDist - radius, 0.01);
+    if (node.maxCoarserError * scaleProj / coarserDist <= errorPixels)
+        return false;
+
+    if (allowFinerPrune && node.minFinerError > 0.0)
+    {
+        float finerDist = orthographic != 0u ? 1.0 : max(camDist + radius, 0.01);
+        if (node.minFinerError * scaleProj / finerDist > errorPixels)
+            return false;
+    }
+
     aabbMin = center - radius;
     aabbMax = center + radius;
 
@@ -279,8 +298,10 @@ void PeWaveAppendClusterQueue(RWByteAddressBuffer workQueue, uint ctrlOffset, ui
             uint gy = (groups - 1u) / 65535u + 1u;
             uint dummyMax;
             workQueue.InterlockedMax(ctrlOffset + 4u, gx, dummyMax);
-            workQueue.InterlockedMax(ctrlOffset + 8u, gy, dummyMax);
-            workQueue.InterlockedMax(ctrlOffset + 12u, 1u, dummyMax);
+            if (base == 0u || gy > 1u)
+                workQueue.InterlockedMax(ctrlOffset + 8u, gy, dummyMax);
+            if (base == 0u)
+                workQueue.InterlockedMax(ctrlOffset + 12u, 1u, dummyMax);
         }
     }
 
@@ -319,8 +340,10 @@ bool PeWaveAppendSwQueue(RWByteAddressBuffer swQueue, uint capacity, bool emit, 
             uint gy = (newCount - 1u) / 65535u + 1u;
             uint dummyMax;
             swQueue.InterlockedMax(4u, gx, dummyMax);
-            swQueue.InterlockedMax(8u, gy, dummyMax);
-            swQueue.InterlockedMax(12u, 1u, dummyMax);
+            if (base == 0u || gy > 1u)
+                swQueue.InterlockedMax(8u, gy, dummyMax);
+            if (base == 0u)
+                swQueue.InterlockedMax(12u, 1u, dummyMax);
         }
     }
 

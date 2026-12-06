@@ -103,6 +103,28 @@ void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
 };
 #endif
 
+#ifndef PE_WEB_PROFILE
+// Wave-coalesced append into a counter-addressed buffer. The lanes of this wave with `emit==true`
+// reserve a contiguous slot range with a SINGLE InterlockedAdd issued by the first active lane
+// (waveCount==0 skips the atomic entirely); every lane then returns its own slot = base + (number
+// of earlier active emit-lanes in the wave). Replaces the per-lane InterlockedAdd on the hot opaque
+// buckets: same-address atomics are warp-coalesced on NVIDIA SPIR-V but serialize on DXIL/DX12, the
+// sole cause of the ~55x CullingPass GPU-time gap at 50k draws. All active lanes must call this
+// uniformly so the wave ballot sees the full set; `emit` selects which of them actually reserve.
+uint WaveAppend(uint counterIndex, bool emit)
+{
+    uint laneSlot = WavePrefixCountBits(emit);
+    uint waveCount = WaveActiveCountBits(emit);
+    uint base = 0;
+
+    if (waveCount > 0 && WaveIsFirstLane())
+        InterlockedAdd(Counters[counterIndex], waveCount, base);
+
+    base = WaveReadLaneFirst(base);
+    return base + laneSlot;
+}
+#endif
+
 #if defined(PHASE1) || defined(PHASE2)
 // Two-phase temporal Hi-Z occlusion culling. Per-draw visibility flag carried from the
 // previous frame's phase 2. Phase 1 draws last-frame-visible opaque objects (set A) to seed
@@ -114,6 +136,7 @@ void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
 // Emit a passing OPAQUE draw into the phase output set (descriptor binds set A or B + its
 // counter). Transparents/selected are never occlusion-culled — the frustum Culling pass owns
 // those — so the phase variants only handle renderType 1/2 (opaque / alpha-cut, SS + DS).
+// All active lanes reaching EmitOpaque must execute uniformly across WaveAppend.
 void EmitOpaque(DrawIndexedIndirectCommand cmd, uint type, bool doubleSided, bool skinned, bool emitDraw)
 {
     uint bucket = (type == 2u ? 1u : 0u) + (doubleSided ? 5u : 0u);
@@ -124,20 +147,30 @@ void EmitOpaque(DrawIndexedIndirectCommand cmd, uint type, bool doubleSided, boo
 #endif
     bool eligible = emitDraw && skinnedInstancing != 0u && skinned && (type == 1u || type == 2u);
     bool emit = BatchInstances(cmd, cmd.firstInstance, bucket, eligible, instanceBase, 9u);
-    if (!emitDraw || !emit)
-        return;
+    bool shouldEmit = emitDraw && emit;
 
-    uint offset = 0;
-    if (type == 1)
-    {
-        if (doubleSided) { InterlockedAdd(Counters[5], 1, offset); IndirectOpaqueDS[offset] = cmd; }
-        else { InterlockedAdd(Counters[0], 1, offset); IndirectOpaqueSS[offset] = cmd; }
-    }
-    else if (type == 2)
-    {
-        if (doubleSided) { InterlockedAdd(Counters[6], 1, offset); IndirectAlphaCutDS[offset] = cmd; }
-        else { InterlockedAdd(Counters[1], 1, offset); IndirectAlphaCutSS[offset] = cmd; }
-    }
+    bool emitOpaqueSS = shouldEmit && (type == 1u) && !doubleSided;
+    bool emitOpaqueDS = shouldEmit && (type == 1u) && doubleSided;
+    bool emitAlphaCutSS = shouldEmit && (type == 2u) && !doubleSided;
+    bool emitAlphaCutDS = shouldEmit && (type == 2u) && doubleSided;
+
+    uint slot;
+
+    slot = WaveAppend(0u, emitOpaqueSS);
+    if (emitOpaqueSS)
+        IndirectOpaqueSS[slot] = cmd;
+
+    slot = WaveAppend(5u, emitOpaqueDS);
+    if (emitOpaqueDS)
+        IndirectOpaqueDS[slot] = cmd;
+
+    slot = WaveAppend(1u, emitAlphaCutSS);
+    if (emitAlphaCutSS)
+        IndirectAlphaCutSS[slot] = cmd;
+
+    slot = WaveAppend(6u, emitAlphaCutDS);
+    if (emitAlphaCutDS)
+        IndirectAlphaCutDS[slot] = cmd;
 }
 #endif
 
@@ -169,6 +202,11 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
     if (idx >= pc.maxDrawCount)
         return;
 
+#if defined(PHASE1)
+    if (Visibility[idx] == 0u)
+        return;
+#endif
+
     DrawIndexedIndirectCommand cmd = IndirectCommandsIn[idx];
     Mesh_Constants constants = MeshConstants[idx];
     uint2 nodeVisibility = NodeData.Load2(constants.meshDataOffset + 128u);
@@ -193,25 +231,6 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
     IndirectOpaqueSS[idx] = cmd;
 }
 #else
-#if !defined(PHASE1) && !defined(PHASE2)
-// Wave-coalesced append into a counter-addressed buffer. The lanes of this wave with `emit==true`
-// reserve a contiguous slot range with a SINGLE InterlockedAdd issued by the first active lane
-// (waveCount==0 skips the atomic entirely); every lane then returns its own slot = base + (number
-// of earlier active emit-lanes in the wave). Replaces the per-lane InterlockedAdd on the hot opaque
-// buckets: same-address atomics are warp-coalesced on NVIDIA SPIR-V but serialize on DXIL/DX12, the
-// sole cause of the ~55x CullingPass GPU-time gap at 50k draws. All active lanes must call this
-// uniformly so the wave ballot sees the full set; `emit` selects which of them actually reserve.
-uint WaveAppend(uint counterIndex, bool emit)
-{
-    uint laneSlot = WavePrefixCountBits(emit);
-    uint waveCount = WaveActiveCountBits(emit);
-    uint base = 0;
-    if (waveCount > 0 && WaveIsFirstLane())
-        InterlockedAdd(Counters[counterIndex], waveCount, base);
-    base = WaveReadLaneFirst(base);
-    return base + laneSlot;
-}
-#endif
 
 void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_Constants constants, float4x4 worldMatrix)
 {
@@ -280,6 +299,11 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     if (idx >= pc.maxDrawCount)
         return;
 
+#if defined(PHASE1)
+    if (Visibility[idx] == 0u)
+        return;
+#endif
+
     DrawIndexedIndirectCommand cmd = IndirectCommandsIn[idx];
 
     if (cmd.indexCount == 0 || cmd.instanceCount == 0)
@@ -323,8 +347,6 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
         return; // voxels/terrain use their frustum-only buckets, not the standard-pbr Hi-Z buckets.
     // Two-phase Hi-Z, phase 1: draw last-frame-visible opaque objects only (set A).
     if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
-        return;
-    if (Visibility[idx] == 0u)
         return;
 
     cmd.firstInstance = idx;

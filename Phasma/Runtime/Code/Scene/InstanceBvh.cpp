@@ -1,6 +1,7 @@
 #include "Scene/InstanceBvh.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 
 namespace pe
@@ -42,10 +43,58 @@ namespace pe
             uint32_t count = 0u;
         };
 
-        float HalfArea(const vec3 &mn, const vec3 &mx)
+        double HalfAreaD(const vec3 &mn, const vec3 &mx)
         {
-            const vec3 e = glm::max(mx - mn, vec3(0.0f));
+            const glm::dvec3 e = glm::max(glm::dvec3(mx) - glm::dvec3(mn), glm::dvec3(0.0));
             return e.x * e.y + e.y * e.z + e.z * e.x;
+        }
+
+        void SanitizeAabb(const vec3 &inMin, const vec3 &inMax, vec3 &outMin, vec3 &outMax)
+        {
+            const bool finiteMin =
+                std::isfinite(inMin.x) && std::isfinite(inMin.y) && std::isfinite(inMin.z);
+            const bool finiteMax =
+                std::isfinite(inMax.x) && std::isfinite(inMax.y) && std::isfinite(inMax.z);
+
+            if (!finiteMin || !finiteMax)
+            {
+                outMin = vec3(0.0f);
+                outMax = vec3(0.0f);
+                return;
+            }
+
+            constexpr float kEmptySentinel = std::numeric_limits<float>::max() * 0.5f;
+            const bool emptySentinel =
+                (inMin.x >= kEmptySentinel && inMax.x <= -kEmptySentinel) ||
+                (inMin.y >= kEmptySentinel && inMax.y <= -kEmptySentinel) ||
+                (inMin.z >= kEmptySentinel && inMax.z <= -kEmptySentinel);
+
+            if (emptySentinel)
+            {
+                outMin = vec3(0.0f);
+                outMax = vec3(0.0f);
+                return;
+            }
+
+            const vec3 mn = glm::min(inMin, inMax);
+            const vec3 mx = glm::max(inMin, inMax);
+            const glm::dvec3 extent = glm::dvec3(mx) - glm::dvec3(mn);
+            const vec3 centroid = mn * 0.5f + mx * 0.5f;
+
+            const bool finiteExtent =
+                std::isfinite(extent.x) && std::isfinite(extent.y) && std::isfinite(extent.z);
+            const bool finiteCentroid =
+                std::isfinite(centroid.x) && std::isfinite(centroid.y) && std::isfinite(centroid.z);
+
+            if (!finiteExtent || !finiteCentroid || !std::isfinite(HalfAreaD(mn, mx)))
+            {
+                outMin = vec3(0.0f);
+                outMax = vec3(0.0f);
+                return;
+            }
+
+            outMin = mn;
+            outMax = mx;
         }
 
         void WriteNodeBounds(InstanceBvhNodeGPU &node, const vec3 &mn, const vec3 &mx)
@@ -68,7 +117,7 @@ namespace pe
                    node.aabbMax[2] == mx.z;
         }
 
-        int LongestAxis(const vec3 &extent)
+        int LongestAxis(const glm::dvec3 &extent)
         {
             int axis = 0;
 
@@ -106,9 +155,9 @@ namespace pe
 
         void EvaluateAxisSahSplit(std::span<const SahBin, kNumSahBins> bins,
                                   int axis,
-                                  float axisMin,
-                                  float axisExtent,
-                                  float &bestCost,
+                                  double axisMin,
+                                  double axisExtent,
+                                  double &bestCost,
                                   int &bestAxis,
                                   float &bestSplitPos,
                                   bool &found)
@@ -141,7 +190,7 @@ namespace pe
             curMax = vec3(-std::numeric_limits<float>::max());
             curCount = 0u;
 
-            const float binWidth = axisExtent / static_cast<float>(kNumSahBins);
+            const double binWidth = axisExtent / static_cast<double>(kNumSahBins);
 
             for (uint32_t i = 0u; i < kNumSahBins - 1u; ++i)
             {
@@ -157,15 +206,16 @@ namespace pe
                 if (curCount == 0u || rightCount[i] == 0u)
                     continue;
 
-                const float cost =
-                    HalfArea(curMin, curMax) * static_cast<float>(curCount) +
-                    HalfArea(rightMin[i], rightMax[i]) * static_cast<float>(rightCount[i]);
+                const double cost =
+                    HalfAreaD(curMin, curMax) * static_cast<double>(curCount) +
+                    HalfAreaD(rightMin[i], rightMax[i]) * static_cast<double>(rightCount[i]);
+                const float splitPos = static_cast<float>(axisMin + binWidth * static_cast<double>(i + 1u));
 
-                if (cost < bestCost)
+                if (std::isfinite(cost) && std::isfinite(splitPos) && cost < bestCost)
                 {
                     bestCost = cost;
                     bestAxis = axis;
-                    bestSplitPos = axisMin + binWidth * static_cast<float>(i + 1u);
+                    bestSplitPos = splitPos;
                     found = true;
                 }
             }
@@ -179,21 +229,23 @@ namespace pe
                               int &outAxis,
                               float &outSplitPos)
         {
-            const vec3 extent = cMax - cMin;
+            const glm::dvec3 cMinD(cMin);
+            const glm::dvec3 cMaxD(cMax);
+            const glm::dvec3 extentD = cMaxD - cMinD;
             std::array<std::array<SahBin, kNumSahBins>, 3> axisBins{};
             std::array<bool, 3> axisValid{
-                extent.x > 1e-6f,
-                extent.y > 1e-6f,
-                extent.z > 1e-6f,
+                std::isfinite(extentD.x) && extentD.x > 1e-6,
+                std::isfinite(extentD.y) && extentD.y > 1e-6,
+                std::isfinite(extentD.z) && extentD.z > 1e-6,
             };
 
             if (!axisValid[0] && !axisValid[1] && !axisValid[2])
                 return false;
 
-            const vec3 scale(
-                axisValid[0] ? static_cast<float>(kNumSahBins) / extent.x : 0.0f,
-                axisValid[1] ? static_cast<float>(kNumSahBins) / extent.y : 0.0f,
-                axisValid[2] ? static_cast<float>(kNumSahBins) / extent.z : 0.0f);
+            const glm::dvec3 scaleD(
+                axisValid[0] ? static_cast<double>(kNumSahBins) / extentD.x : 0.0,
+                axisValid[1] ? static_cast<double>(kNumSahBins) / extentD.y : 0.0,
+                axisValid[2] ? static_cast<double>(kNumSahBins) / extentD.z : 0.0);
 
             for (uint32_t i = begin; i < end; ++i)
             {
@@ -204,7 +256,8 @@ namespace pe
                     if (!axisValid[a])
                         continue;
 
-                    int binIdx = static_cast<int>((item.centroid[a] - cMin[a]) * scale[a]);
+                    const double binCoord = (static_cast<double>(item.centroid[a]) - cMinD[a]) * scaleD[a];
+                    int binIdx = std::isfinite(binCoord) ? static_cast<int>(binCoord) : 0;
                     binIdx = std::clamp(binIdx, 0, static_cast<int>(kNumSahBins) - 1);
 
                     SahBin &bin = axisBins[a][binIdx];
@@ -214,13 +267,13 @@ namespace pe
                 }
             }
 
-            float bestCost = std::numeric_limits<float>::max();
+            double bestCost = std::numeric_limits<double>::max();
             bool found = false;
 
             for (int a = 0; a < 3; ++a)
             {
                 if (axisValid[a])
-                    EvaluateAxisSahSplit(axisBins[a], a, cMin[a], extent[a], bestCost, outAxis, outSplitPos, found);
+                    EvaluateAxisSahSplit(axisBins[a], a, cMinD[a], extentD[a], bestCost, outAxis, outSplitPos, found);
             }
 
             return found;
@@ -260,10 +313,10 @@ namespace pe
                 }
             }
 
-            const vec3 extent = cMax - cMin;
-            const int axis = LongestAxis(extent);
+            const glm::dvec3 extentD = glm::dvec3(cMax) - glm::dvec3(cMin);
+            const int axis = LongestAxis(extentD);
 
-            if (extent[axis] > 1e-6f)
+            if (std::isfinite(extentD[axis]) && extentD[axis] > 1e-6)
             {
                 std::nth_element(
                     items.begin() + begin,
@@ -339,7 +392,7 @@ namespace pe
             while (childCount < kInstanceBvhNodeWidth)
             {
                 uint32_t bestPos = UINT32_MAX;
-                float bestArea = -1.0f;
+                double bestArea = -1.0;
 
                 for (uint32_t i = 0u; i < childCount; ++i)
                 {
@@ -348,9 +401,9 @@ namespace pe
                     if (child.isLeaf)
                         continue;
 
-                    const float area = HalfArea(child.aabbMin, child.aabbMax);
+                    const double area = HalfAreaD(child.aabbMin, child.aabbMax);
 
-                    if (area > bestArea)
+                    if (std::isfinite(area) && area > bestArea)
                     {
                         bestArea = area;
                         bestPos = i;
@@ -467,15 +520,16 @@ namespace pe
         for (size_t i = 0u; i < instances.size(); ++i)
         {
             const InstanceBvhInput &src = instances[i];
-            const vec3 mn = glm::min(src.aabbMin, src.aabbMax);
-            const vec3 mx = glm::max(src.aabbMin, src.aabbMax);
+            vec3 mn{};
+            vec3 mx{};
+            SanitizeAabb(src.aabbMin, src.aabbMax, mn, mx);
 
             m_slotMin[src.instanceSlot] = mn;
             m_slotMax[src.instanceSlot] = mx;
 
             items[i].aabbMin = mn;
             items[i].aabbMax = mx;
-            items[i].centroid = (mn + mx) * 0.5f;
+            items[i].centroid = mn * 0.5f + mx * 0.5f;
             items[i].slot = src.instanceSlot;
         }
 
@@ -494,8 +548,9 @@ namespace pe
         if (leafIdx == UINT32_MAX || leafIdx >= m_nodes.size())
             return false;
 
-        const vec3 mn = glm::min(worldMin, worldMax);
-        const vec3 mx = glm::max(worldMin, worldMax);
+        vec3 mn{};
+        vec3 mx{};
+        SanitizeAabb(worldMin, worldMax, mn, mx);
 
         if (m_slotMin[instanceSlot] == mn && m_slotMax[instanceSlot] == mx)
             return false;

@@ -15,6 +15,9 @@ struct PushConstants_ClusterSwResolve
 
 float4 mainVS(uint vid : SV_VertexID) : SV_Position
 {
+    if (ClusterSwQueue.Load(0u) == 0u)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
     float2 pos = float2((vid == 2u) ? 3.0 : -1.0, (vid == 1u) ? 3.0 : -1.0);
     return float4(pos, 0.0, 1.0);
 }

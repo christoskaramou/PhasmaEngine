@@ -477,6 +477,8 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
 
     float3x3 worldRotation = remove_scale3x3((float3x3)world);
     float3 N = SafeNormalize(mul(v0.normal * b.x + v1.normal * b.y + v2.normal * b.z, worldRotation));
+    if (dot(N, N) < 1e-12f)
+        N = float3(0.0f, 0.0f, 1.0f);
 
 #ifdef CLUSTER_DEBUG_VIEW
     if (debugMode != 0u)
@@ -549,13 +551,15 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
         }
 
         T -= N * dot(N, T);
-        if (dot(T, T) < 1e-12)
-            T = abs(N.x) < 0.9 ? cross(N, float3(1.0, 0.0, 0.0)) : cross(N, float3(0.0, 1.0, 0.0));
+        if (dot(T, T) < 1e-12f)
+            T = abs(N.x) < 0.9f ? cross(N, float3(1.0f, 0.0f, 0.0f)) : cross(N, float3(0.0f, 1.0f, 0.0f));
 
-        T = normalize(T);
-        float3 B = cross(N, T) * (sign < 0.0 ? -1.0 : 1.0);
+        T = SafeNormalize(T);
+        float3 B = cross(N, T) * (sign < 0.0f ? -1.0f : 1.0f);
         float3x3 TBN = float3x3(T, B, N);
-        normalWS = normalize(mul(tangentNormal * 2.0 - 1.0, TBN));
+        normalWS = SafeNormalize(mul(tangentNormal * 2.0f - 1.0f, TBN));
+        if (dot(normalWS, normalWS) < 1e-12f)
+            normalWS = N;
     }
 
     float metallic = mat.pbrParams.x;

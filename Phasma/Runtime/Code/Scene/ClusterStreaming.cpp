@@ -109,6 +109,7 @@ namespace pe
         m_freeSlots.clear();
         m_activeGroupReservedSlots.clear();
         m_activeMultiPageGroup = kClusterPageInvalid;
+        m_pendingMultiPageGroup = kClusterPageInvalid;
         m_retiredSlots.clear();
         m_readyQueue.clear();
         m_pagePublished.clear();
@@ -416,6 +417,19 @@ namespace pe
                     {
                         m_pages[parentId].pinned = true;
                         changed = true;
+
+                        const uint32_t mg = m_pages[parentId].multiPageGroup;
+                        if (mg != kClusterPageInvalid)
+                        {
+                            for (uint32_t sib : m_multiPageGroups[mg])
+                            {
+                                if (!m_pages[sib].pinned)
+                                {
+                                    m_pages[sib].pinned = true;
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -685,6 +699,7 @@ namespace pe
                             m_pages[parentId].residentChildCount--;
                     }
                     m_retiredSlots.push_back({freedSlot, frameCounter + static_cast<uint64_t>(swapCount) + 1ull});
+                    m_evictionsTotal++;
                     outPageTableDirty = true;
                 }
             }
@@ -763,6 +778,51 @@ namespace pe
             TouchAncestors(pid, frameCounter, m_pages[pid].lastPriority);
         }
 
+        // Validate any multi-page group waiting on slot cooldowns so Step 4 only consumes
+        // surplus free slots (or yields to strictly higher-priority single pages).
+        uint64_t pendingGroupLastUsed = 0u;
+        uint32_t pendingGroupPriority = 0u;
+        size_t pendingGroupNeededSlots = 0u;
+        if (m_pendingMultiPageGroup != kClusterPageInvalid)
+        {
+            if (m_activeMultiPageGroup != kClusterPageInvalid ||
+                m_pendingMultiPageGroup >= m_multiPageGroups.size())
+            {
+                m_pendingMultiPageGroup = kClusterPageInvalid;
+            }
+            else
+            {
+                bool allValid = true;
+                for (uint32_t sib : m_multiPageGroups[m_pendingMultiPageGroup])
+                {
+                    const PageRecord &rec = m_pages[sib];
+                    if (rec.lastUsedFrame > pendingGroupLastUsed)
+                    {
+                        pendingGroupLastUsed = rec.lastUsedFrame;
+                        pendingGroupPriority = rec.lastPriority;
+                    }
+                    else if (rec.lastUsedFrame == pendingGroupLastUsed)
+                    {
+                        pendingGroupPriority = std::max(pendingGroupPriority, rec.lastPriority);
+                    }
+
+                    if (!rec.resident)
+                        ++pendingGroupNeededSlots;
+                    if (!CanStreamPageOrGroup(sib) || !AllParentsResident(sib))
+                        allValid = false;
+                }
+
+                const bool stale = frameCounter > pendingGroupLastUsed + staleWindow;
+                const bool sufficientPool =
+                    m_freeSlots.size() + m_retiredSlots.size() >= pendingGroupNeededSlots;
+                if (pendingGroupNeededSlots == 0u || !allValid || stale || !sufficientPool)
+                {
+                    m_pendingMultiPageGroup = kClusterPageInvalid;
+                    pendingGroupNeededSlots = 0u;
+                }
+            }
+        }
+
         // 4. Upload ready pages strictly capped at kMaxUploadsPerFrame. Single pages use m_freeSlots;
         // siblings of m_activeMultiPageGroup upload incrementally into m_activeGroupReservedSlots and
         // publish atomically once the final sibling completes.
@@ -790,6 +850,18 @@ namespace pe
             {
                 ++qi;
                 continue;
+            }
+
+            if (!isActiveGroupPage && m_pendingMultiPageGroup != kClusterPageInvalid)
+            {
+                const bool singleOutranksPending =
+                    (page.lastUsedFrame > pendingGroupLastUsed) ||
+                    (page.lastUsedFrame == pendingGroupLastUsed && page.lastPriority > pendingGroupPriority);
+                if (!singleOutranksPending && m_freeSlots.size() <= pendingGroupNeededSlots)
+                {
+                    ++qi;
+                    continue;
+                }
             }
 
             ReadyPage ready = std::move(m_readyQueue[qi]);
@@ -923,7 +995,8 @@ namespace pe
                   });
 
         std::vector<uint32_t> candidates;
-        std::vector<uint8_t> queuedCandidate(m_pages.size(), 0);
+        std::vector<uint8_t> examinedCandidate(m_pages.size(), 0);
+        std::vector<uint8_t> scheduledCandidate(m_pages.size(), 0);
 
         // If a multi-page group is already active, prioritize its remaining siblings first so it
         // finishes without interference from unrelated groups.
@@ -935,23 +1008,48 @@ namespace pe
                 if (!rec.resident && !rec.ioPending && !IsInReadyQueue(sib) &&
                     AllParentsResident(sib) && CanStreamPageOrGroup(sib))
                 {
-                    queuedCandidate[sib] = 1;
+                    examinedCandidate[sib] = 1;
+                    scheduledCandidate[sib] = 1;
                     candidates.push_back(sib);
                 }
             }
         }
 
+        auto activateMultiPageGroup = [&](uint32_t mg, size_t neededSlots)
+        {
+            m_activeMultiPageGroup = mg;
+            m_pendingMultiPageGroup = kClusterPageInvalid;
+            m_activeGroupReservedSlots.reserve(neededSlots);
+            for (size_t s = 0; s < neededSlots; ++s)
+            {
+                m_activeGroupReservedSlots.push_back(m_freeSlots.back());
+                m_freeSlots.pop_back();
+            }
+            for (uint32_t sib : m_multiPageGroups[mg])
+            {
+                const PageRecord &rec = m_pages[sib];
+                if (!rec.resident && !rec.ioPending && !IsInReadyQueue(sib) && !scheduledCandidate[sib])
+                {
+                    examinedCandidate[sib] = 1;
+                    scheduledCandidate[sib] = 1;
+                    candidates.push_back(sib);
+                }
+            }
+        };
+
         size_t groupEvictionTarget = 0u;
+        size_t groupEvictionNeededSlots = 0u;
         uint32_t groupEvictionPageId = kClusterPageInvalid;
+        uint32_t groupEvictionMg = kClusterPageInvalid;
         uint32_t groupEvictionPriority = 0u;
         bool groupEvictionAllowSameFrame = false;
         for (const auto &entry : rawCandidates)
         {
             const uint32_t pageId = entry.second;
-            if (queuedCandidate[pageId] != 0)
+            if (examinedCandidate[pageId] != 0 || scheduledCandidate[pageId] != 0)
                 continue;
 
-            queuedCandidate[pageId] = 1;
+            examinedCandidate[pageId] = 1;
             const PageRecord &page = m_pages[pageId];
             if (page.resident || page.ioPending || IsInReadyQueue(pageId) ||
                 !AllParentsResident(pageId) || !CanStreamPageOrGroup(pageId))
@@ -962,6 +1060,7 @@ namespace pe
             const uint32_t mg = page.multiPageGroup;
             if (mg == kClusterPageInvalid)
             {
+                scheduledCandidate[pageId] = 1;
                 candidates.push_back(pageId);
                 continue;
             }
@@ -983,29 +1082,30 @@ namespace pe
                 if (!parentsPublished || neededSlots == 0u)
                     continue;
 
-                if (m_freeSlots.size() >= neededSlots)
+                const bool blockedByPending =
+                    m_pendingMultiPageGroup != kClusterPageInvalid &&
+                    mg != m_pendingMultiPageGroup &&
+                    entry.first <= pendingGroupPriority &&
+                    m_freeSlots.size() < neededSlots + pendingGroupNeededSlots;
+
+                const bool blockedByCurrentEviction =
+                    groupEvictionMg != kClusterPageInvalid &&
+                    mg != groupEvictionMg &&
+                    entry.first <= groupEvictionPriority &&
+                    m_freeSlots.size() < neededSlots + groupEvictionNeededSlots;
+
+                const bool blocked = blockedByPending || blockedByCurrentEviction;
+
+                if (!blocked && m_freeSlots.size() >= neededSlots)
                 {
-                    m_activeMultiPageGroup = mg;
-                    m_activeGroupReservedSlots.reserve(neededSlots);
-                    for (size_t s = 0; s < neededSlots; ++s)
-                    {
-                        m_activeGroupReservedSlots.push_back(m_freeSlots.back());
-                        m_freeSlots.pop_back();
-                    }
-                    for (uint32_t sib : group)
-                    {
-                        const PageRecord &rec = m_pages[sib];
-                        if (!rec.resident && !rec.ioPending && !IsInReadyQueue(sib))
-                        {
-                            queuedCandidate[sib] = 1;
-                            candidates.push_back(sib);
-                        }
-                    }
+                    activateMultiPageGroup(mg, neededSlots);
                 }
-                else if (groupEvictionPageId == kClusterPageInvalid)
+                else if (groupEvictionPageId == kClusterPageInvalid && !blocked)
                 {
-                    groupEvictionTarget = neededSlots - m_freeSlots.size();
+                    groupEvictionTarget = neededSlots - std::min(neededSlots, m_freeSlots.size());
+                    groupEvictionNeededSlots = neededSlots;
                     groupEvictionPageId = pageId;
+                    groupEvictionMg = mg;
                     groupEvictionPriority = entry.first;
                     groupEvictionAllowSameFrame = page.lastUsedFrame >= frameCounter;
                 }
@@ -1026,6 +1126,26 @@ namespace pe
                 }
                 outPageTableDirty = true;
             }
+
+            m_pendingMultiPageGroup =
+                (m_retiredSlots.size() >= groupEvictionTarget) ? groupEvictionMg : kClusterPageInvalid;
+        }
+        else if (m_activeMultiPageGroup == kClusterPageInvalid && m_pendingMultiPageGroup != kClusterPageInvalid)
+        {
+            size_t neededSlots = 0u;
+            bool allValid = true;
+            for (uint32_t sib : m_multiPageGroups[m_pendingMultiPageGroup])
+            {
+                if (!m_pages[sib].resident)
+                    ++neededSlots;
+                if (!CanStreamPageOrGroup(sib) || !AllParentsResident(sib))
+                    allValid = false;
+            }
+
+            if (!allValid || neededSlots == 0u || m_freeSlots.size() + m_retiredSlots.size() < neededSlots)
+                m_pendingMultiPageGroup = kClusterPageInvalid;
+            else if (m_freeSlots.size() >= neededSlots)
+                activateMultiPageGroup(m_pendingMultiPageGroup, neededSlots);
         }
 
         for (uint32_t pageId : candidates)

@@ -336,8 +336,11 @@ namespace pe
 
         Classify(cmd);
 
+        const bool clusterDebugOverlay = SceneUsesClusterVisBuffer() &&
+                                         Settings::Get<SceneSettings>().cluster_debug_mode > 0;
+
         PushConstants_MaterialThin pc{};
-        pc.cameraPosition = vec4(scene->GetActiveCamera()->GetPosition(), 1.0f);
+        pc.cameraPosition = vec4(scene->GetActiveCamera()->GetPosition(), clusterDebugOverlay ? 1.0f : 0.0f);
         pc.verticesOffset = static_cast<uint32_t>(scene->GetVerticesOffset());
 
         cmd->BeginDebugRegion("MaterialThinPass");
