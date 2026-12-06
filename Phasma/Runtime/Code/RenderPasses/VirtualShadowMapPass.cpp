@@ -1,5 +1,6 @@
 #include "VirtualShadowMapPass.h"
 #include "ShadowPass.h"
+#include <cstring>
 #include "API/Buffer.h"
 #include "API/Command.h"
 #include "API/Descriptor.h"
@@ -141,9 +142,11 @@ namespace pe
 
         m_cpuPageTable.assign(kVsmTotalVirtualPages, 0u);
         m_prevUploadedPageTable.clear();
+        m_lastExecuteFrameCounter = ~0ull;
         m_cacheInitialized = false;
         m_atlasNeedsFullClear = true;
         m_pageTableUploadedOnce = false;
+        m_cpuPageTableDirty = true;
         m_stats = {};
         m_stats.physicalPages = kVsmPhysicalPageCount;
         m_scene = nullptr;
@@ -524,6 +527,10 @@ namespace pe
         m_ubo.vsmCameraPos = vec4(camera->GetPosition(), gs.shadow_distance);
         m_ubo.vsmInvViewProj = camera->GetInvViewProjection();
 
+        const vec3 forwardDir = camera->GetFront();
+        const float forwardLen = glm::length(forwardDir);
+        m_ubo.vsmCamForward = vec4(forwardLen > 1e-6f ? (forwardDir / forwardLen) : vec3(0.0f, 0.0f, 1.0f), 0.0f);
+
         for (uint32_t level = 0; level < kVsmClipmapCount; ++level)
         {
             const float levelWidth = level0Width * static_cast<float>(1u << level);
@@ -534,8 +541,12 @@ namespace pe
 
             const int32_t originPageX = static_cast<int32_t>(std::floor(camLight.x / pageWorldSize)) - 32;
             const int32_t originPageY = static_cast<int32_t>(std::floor(camLight.y / pageWorldSize)) - 32;
-            m_originPageX[level] = originPageX;
-            m_originPageY[level] = originPageY;
+            if (originPageX != m_originPageX[level] || originPageY != m_originPageY[level])
+            {
+                m_originPageX[level] = originPageX;
+                m_originPageY[level] = originPageY;
+                m_cpuPageTableDirty = true;
+            }
 
             const float centerX = static_cast<float>(originPageX + 32) * pageWorldSize;
             const float centerY = static_cast<float>(originPageY + 32) * pageWorldSize;
@@ -638,6 +649,7 @@ namespace pe
         m_lastTransformVersion = transformVersion;
         m_cacheInitialized = true;
         m_atlasNeedsFullClear = true;
+        m_cpuPageTableDirty = true;
         ++m_stats.invalidations;
     }
 
@@ -733,7 +745,10 @@ namespace pe
         }
 
         if (invalidatedAny)
+        {
             ++m_stats.invalidations;
+            m_cpuPageTableDirty = true;
+        }
     }
 
     uint32_t VirtualShadowMapPass::AllocateOrEvictSlot(bool allowEvictFallback)
@@ -786,14 +801,15 @@ namespace pe
         return bestSlot;
     }
 
-    void VirtualShadowMapPass::ProcessPageRequests(
-        uint32_t frame,
-        bool invalidate,
-        std::array<std::vector<DirtyPage>, kVsmClipmapCount> &dirtyPagesByLevel)
+    void VirtualShadowMapPass::ProcessPageRequests(uint32_t frame, bool invalidate)
     {
+        m_pendingMisses.clear();
+        if (!m_queuedMissKeys.empty())
+            m_queuedMissKeys.clear();
+        for (std::vector<DirtyPage> &levelPages : m_dirtyPagesByLevel)
+            levelPages.clear();
+
         uint32_t cachedHits = 0u;
-        std::vector<RequestedMiss> misses;
-        std::unordered_map<WorldPageKey, size_t, WorldPageKeyHash> queuedMissKeys;
 
         auto enqueueRequest = [&](uint32_t level, uint32_t localX, uint32_t localY, bool fallbackOnly)
         {
@@ -820,11 +836,11 @@ namespace pe
                 return;
             }
 
-            const auto [missIt, inserted] = queuedMissKeys.emplace(key, misses.size());
+            const auto [missIt, inserted] = m_queuedMissKeys.emplace(key, m_pendingMisses.size());
             if (inserted)
-                misses.push_back({level, localX, localY, key.worldX, key.worldY, fallbackOnly});
+                m_pendingMisses.push_back({level, localX, localY, key.worldX, key.worldY, fallbackOnly});
             else if (!fallbackOnly)
-                misses[missIt->second].fallbackOnly = false;
+                m_pendingMisses[missIt->second].fallbackOnly = false;
         };
 
         // Keep the coarsest center 4x4 pages (L5) LRU-pinned around the camera as fallback coverage.
@@ -854,102 +870,134 @@ namespace pe
                                   m_pageRequestsReadback[frame]->Data();
         if (slotRecorded && bufferMapped)
         {
+            static_assert(kVsmPagesPerAxis % 8u == 0u,
+                          "kVsmPagesPerAxis must be a multiple of 8 for chunked readback scan");
+
             const uint32_t *req = static_cast<const uint32_t *>(m_pageRequestsReadback[frame]->Data());
             const auto &recOriginX = m_recordedOriginX[frame];
             const auto &recOriginY = m_recordedOriginY[frame];
+            const int32_t pagesPerAxis = static_cast<int32_t>(kVsmPagesPerAxis);
+
             for (uint32_t level = 0; level < kVsmClipmapCount; ++level)
             {
-                const uint32_t levelBase = level * kVsmPagesPerLevel;
                 const int32_t deltaOriginX = recOriginX[level] - m_originPageX[level];
+                if (deltaOriginX <= -pagesPerAxis || deltaOriginX >= pagesPerAxis)
+                    continue;
+
+                const uint32_t levelBase = level * kVsmPagesPerLevel;
                 const int32_t deltaOriginY = recOriginY[level] - m_originPageY[level];
+
                 for (uint32_t py = 0; py < kVsmPagesPerAxis; ++py)
                 {
                     const int32_t curLocalY = static_cast<int32_t>(py) + deltaOriginY;
-                    if (curLocalY < 0 || curLocalY >= static_cast<int32_t>(kVsmPagesPerAxis))
+                    if (curLocalY < 0 || curLocalY >= pagesPerAxis)
                         continue;
 
-                    const uint32_t rowBase = levelBase + py * kVsmPagesPerAxis;
-                    for (uint32_t px = 0; px < kVsmPagesPerAxis; ++px)
+                    const uint32_t *row = req + levelBase + py * kVsmPagesPerAxis;
+                    for (uint32_t px = 0u; px < kVsmPagesPerAxis; px += 8u)
                     {
-                        const uint32_t reqBits = req[rowBase + px];
-                        if (reqBits == 0u)
+                        uint64_t chunk[4]{};
+                        std::memcpy(chunk, row + px, sizeof(chunk));
+                        if ((chunk[0] | chunk[1] | chunk[2] | chunk[3]) == 0ull)
                             continue;
 
-                        const int32_t curLocalX = static_cast<int32_t>(px) + deltaOriginX;
-                        if (curLocalX < 0 || curLocalX >= static_cast<int32_t>(kVsmPagesPerAxis))
-                            continue;
+                        for (uint32_t c = 0u; c < 4u; ++c)
+                        {
+                            if (chunk[c] == 0ull)
+                                continue;
 
-                        const bool fallbackOnly = (reqBits & 1u) == 0u;
-                        enqueueRequest(level,
-                                       static_cast<uint32_t>(curLocalX),
-                                       static_cast<uint32_t>(curLocalY),
-                                       fallbackOnly);
+                            uint32_t words[2]{};
+                            std::memcpy(words, &chunk[c], sizeof(words));
+
+                            for (uint32_t sub = 0u; sub < 2u; ++sub)
+                            {
+                                const uint32_t reqBits = words[sub];
+                                if (reqBits == 0u)
+                                    continue;
+
+                                const int32_t curLocalX = static_cast<int32_t>(px + c * 2u + sub) + deltaOriginX;
+                                if (curLocalX < 0 || curLocalX >= pagesPerAxis)
+                                    continue;
+
+                                const bool fallbackOnly = (reqBits & 1u) == 0u;
+                                enqueueRequest(level,
+                                               static_cast<uint32_t>(curLocalX),
+                                               static_cast<uint32_t>(curLocalY),
+                                               fallbackOnly);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Direct receiver requests always take priority over coarse L5 fallback pages so fallback
-        // pages can never starve visible receivers. Within each tier, coarsest fills first.
-        std::stable_sort(misses.begin(), misses.end(), [](const RequestedMiss &a, const RequestedMiss &b)
-                         {
-                             if (a.fallbackOnly != b.fallbackOnly)
-                                 return !a.fallbackOnly;
-                             return a.level > b.level; });
-
-        constexpr uint32_t kMaxFallbackOnlyPages = 128u;
-        uint32_t fallbackOnlyCount = 0u;
-        for (const PhysicalPageSlot &slot : m_physicalSlots)
-        {
-            if (slot.occupied && slot.fallbackOnly)
-                ++fallbackOnlyCount;
-        }
-
         uint32_t dirtyCount = 0u;
-        for (const RequestedMiss &miss : misses)
+        if (!m_pendingMisses.empty())
         {
-            if (dirtyCount >= kMaxDirtyPagesPerFrame)
-                break;
+            // Direct receiver requests always take priority over coarse L5 fallback pages so fallback
+            // pages can never starve visible receivers. Within each tier, coarsest fills first.
+            std::stable_sort(m_pendingMisses.begin(), m_pendingMisses.end(), [](const RequestedMiss &a, const RequestedMiss &b)
+                             {
+                if (a.fallbackOnly != b.fallbackOnly)
+                    return !a.fallbackOnly;
+                return a.level > b.level; });
 
-            uint32_t physSlot = UINT32_MAX;
-            if (miss.fallbackOnly && fallbackOnlyCount >= kMaxFallbackOnlyPages)
+            constexpr uint32_t kMaxFallbackOnlyPages = 128u;
+            uint32_t fallbackOnlyCount = 0u;
+            for (const PhysicalPageSlot &slot : m_physicalSlots)
             {
-                physSlot = AllocateOldestFallbackSlot();
-                if (physSlot == UINT32_MAX)
-                    continue;
+                if (slot.occupied && slot.fallbackOnly)
+                    ++fallbackOnlyCount;
             }
-            else
+
+            for (const RequestedMiss &miss : m_pendingMisses)
             {
-                physSlot = AllocateOrEvictSlot(!miss.fallbackOnly);
-                if (physSlot == UINT32_MAX)
+                if (dirtyCount >= kMaxDirtyPagesPerFrame)
                     break;
+
+                uint32_t physSlot = UINT32_MAX;
+                if (miss.fallbackOnly && fallbackOnlyCount >= kMaxFallbackOnlyPages)
+                {
+                    physSlot = AllocateOldestFallbackSlot();
+                    if (physSlot == UINT32_MAX)
+                        continue;
+                }
+                else
+                {
+                    physSlot = AllocateOrEvictSlot(!miss.fallbackOnly);
+                    if (physSlot == UINT32_MAX)
+                        break;
+                }
+
+                PhysicalPageSlot &slot = m_physicalSlots[physSlot];
+                if (slot.occupied)
+                {
+                    if (slot.fallbackOnly && fallbackOnlyCount > 0u)
+                        --fallbackOnlyCount;
+                    m_worldKeyToSlot.erase(WorldPageKey{slot.level, slot.worldPageX, slot.worldPageY});
+                }
+
+                slot.occupied = true;
+                slot.fallbackOnly = miss.fallbackOnly;
+                slot.level = miss.level;
+                slot.worldPageX = miss.worldX;
+                slot.worldPageY = miss.worldY;
+                slot.lastUsedFrame = m_frameCounter;
+                if (miss.fallbackOnly)
+                    ++fallbackOnlyCount;
+                m_worldKeyToSlot[WorldPageKey{miss.level, miss.worldX, miss.worldY}] = physSlot;
+
+                DirtyPage dp{};
+                dp.localX = miss.localX;
+                dp.localY = miss.localY;
+                dp.physX = physSlot % kVsmAtlasPagesPerAxis;
+                dp.physY = physSlot / kVsmAtlasPagesPerAxis;
+                m_dirtyPagesByLevel[miss.level].push_back(dp);
+                ++dirtyCount;
             }
 
-            PhysicalPageSlot &slot = m_physicalSlots[physSlot];
-            if (slot.occupied)
-            {
-                if (slot.fallbackOnly && fallbackOnlyCount > 0u)
-                    --fallbackOnlyCount;
-                m_worldKeyToSlot.erase(WorldPageKey{slot.level, slot.worldPageX, slot.worldPageY});
-            }
-
-            slot.occupied = true;
-            slot.fallbackOnly = miss.fallbackOnly;
-            slot.level = miss.level;
-            slot.worldPageX = miss.worldX;
-            slot.worldPageY = miss.worldY;
-            slot.lastUsedFrame = m_frameCounter;
-            if (miss.fallbackOnly)
-                ++fallbackOnlyCount;
-            m_worldKeyToSlot[WorldPageKey{miss.level, miss.worldX, miss.worldY}] = physSlot;
-
-            DirtyPage dp{};
-            dp.localX = miss.localX;
-            dp.localY = miss.localY;
-            dp.physX = physSlot % kVsmAtlasPagesPerAxis;
-            dp.physY = physSlot / kVsmAtlasPagesPerAxis;
-            dirtyPagesByLevel[miss.level].push_back(dp);
-            ++dirtyCount;
+            if (dirtyCount > 0u)
+                m_cpuPageTableDirty = true;
         }
 
         m_stats.dirtyPagesLastFrame = dirtyCount;
@@ -1293,6 +1341,17 @@ namespace pe
         cmd->BufferBarrier(readBarrier);
 
         cmd->CopyBuffer(reqBuf, readbackBuf, reqBytes, 0, 0);
+
+        readbackBuf->GetTrackInfo().stageMask = PE_STAGE_TRANSFER;
+        readbackBuf->GetTrackInfo().accessMask = PE_ACCESS_TRANSFER_WRITE;
+        BufferBarrierInfo hostRead{};
+        hostRead.buffer = readbackBuf;
+        hostRead.stageMask = PE_STAGE_HOST;
+        hostRead.accessMask = PE_ACCESS_MEMORY_READ;
+        hostRead.size = reqBytes;
+        hostRead.queueFamilyIndex = readbackBuf->GetTrackInfo().queueFamilyIndex;
+        cmd->BufferBarrier(hostRead);
+
         m_requestsRecorded[frame] = true;
         if (frame < m_recordedGridGeneration.size())
             m_recordedGridGeneration[frame] = m_gridGeneration;
@@ -1312,6 +1371,14 @@ namespace pe
             m_scene = nullptr;
             return;
         }
+
+        const uint64_t rhiFrame = RHII.GetFrameCounter();
+        if (m_lastExecuteFrameCounter != ~0ull && rhiFrame != m_lastExecuteFrameCounter + 1u)
+        {
+            std::fill(m_requestsRecorded.begin(), m_requestsRecorded.end(), false);
+            ++m_gridGeneration;
+        }
+        m_lastExecuteFrameCounter = rhiFrame;
 
         ++m_frameCounter;
         m_stats.enabled = true;
@@ -1361,6 +1428,7 @@ namespace pe
             m_stats.allocatedPages = 0u;
             m_stats.dirtyPagesLastFrame = 0u;
             m_stats.cachedHitsLastFrame = 0u;
+            m_cpuPageTableDirty = true;
             UploadPageTableIfDirty(cmd);
 
             if (m_atlasNeedsFullClear)
@@ -1377,10 +1445,17 @@ namespace pe
             return;
         }
 
-        std::array<std::vector<DirtyPage>, kVsmClipmapCount> dirtyPagesByLevel;
-        ProcessPageRequests(frame, invalidate, dirtyPagesByLevel);
-        RebuildCpuPageTable();
-        UploadPageTableIfDirty(cmd);
+        ProcessPageRequests(frame, invalidate);
+
+        const bool tableChanged = m_cpuPageTableDirty || !m_pageTableUploadedOnce;
+        if (m_cpuPageTableDirty)
+        {
+            RebuildCpuPageTable();
+            m_cpuPageTableDirty = false;
+        }
+
+        if (tableChanged)
+            UploadPageTableIfDirty(cmd);
 
         if (m_atlasNeedsFullClear)
         {
@@ -1400,10 +1475,10 @@ namespace pe
 
         for (uint32_t level = 0; level < kVsmClipmapCount; ++level)
         {
-            if (dirtyPagesByLevel[level].empty())
+            if (m_dirtyPagesByLevel[level].empty())
                 continue;
 
-            RenderDirtyLevelPages(cmd, level, dirtyPagesByLevel[level], frame, regularCount, hasVoxels, voxelCount);
+            RenderDirtyLevelPages(cmd, level, m_dirtyPagesByLevel[level], frame, regularCount, hasVoxels, voxelCount);
         }
 
         RecordPageMarking(cmd, frame);
@@ -1470,8 +1545,17 @@ namespace pe
         m_worldKeyToSlot.clear();
         m_cpuPageTable.clear();
         m_prevUploadedPageTable.clear();
+        m_pendingMisses.clear();
+        m_pendingMisses.shrink_to_fit();
+        m_queuedMissKeys = {};
+        for (std::vector<DirtyPage> &levelPages : m_dirtyPagesByLevel)
+        {
+            levelPages.clear();
+            levelPages.shrink_to_fit();
+        }
 
         m_frameCounter = 0u;
+        m_lastExecuteFrameCounter = ~0ull;
         m_gridGeneration = 0u;
         m_lastFullInvalidationVersion = ~0ull;
         m_lastTransformVersion = ~0ull;
@@ -1494,6 +1578,7 @@ namespace pe
         m_pendingGridChanged = false;
         m_atlasNeedsFullClear = true;
         m_pageTableUploadedOnce = false;
+        m_cpuPageTableDirty = true;
         m_stats = {};
         m_depthStencil = nullptr;
         m_scene = nullptr;

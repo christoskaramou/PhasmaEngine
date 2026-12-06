@@ -38,8 +38,9 @@ namespace pe
         mat4 vsmInvViewProj = mat4(1.f);
         vec4 vsmLevelParams[6]{}; // x = texelSizeWorld, y = levelWorldSize, z = pageWorldSize, w = splitMaxDist
         mat4 vsmViewProj[6]{};    // world -> clip space matching ShadowsVS
+        vec4 vsmCamForward = vec4(0.f);
     };
-    static_assert(sizeof(VsmUniforms) == 576, "VsmUniforms must match VsmCommon.hlsl");
+    static_assert(sizeof(VsmUniforms) == 592, "VsmUniforms must match VsmMarkPagesCS.hlsl and Lighting.hlsl prefix");
 
     struct VsmStats
     {
@@ -146,9 +147,7 @@ namespace pe
                              uint64_t fullInvVersion,
                              uint64_t transformVersion);
         void InvalidatePagesInBounds(const std::vector<AABB> &bounds);
-        void ProcessPageRequests(uint32_t frame,
-                                 bool invalidate,
-                                 std::array<std::vector<DirtyPage>, kVsmClipmapCount> &dirtyPagesByLevel);
+        void ProcessPageRequests(uint32_t frame, bool invalidate);
         uint32_t AllocateOrEvictSlot(bool allowEvictFallback);
         uint32_t AllocateOldestFallbackSlot();
         void RebuildCpuPageTable();
@@ -230,8 +229,12 @@ namespace pe
         std::unordered_map<WorldPageKey, uint32_t, WorldPageKeyHash> m_worldKeyToSlot;
         std::vector<uint32_t> m_cpuPageTable;
         std::vector<uint32_t> m_prevUploadedPageTable;
+        std::vector<RequestedMiss> m_pendingMisses;
+        std::unordered_map<WorldPageKey, size_t, WorldPageKeyHash> m_queuedMissKeys;
+        std::array<std::vector<DirtyPage>, kVsmClipmapCount> m_dirtyPagesByLevel;
 
         uint64_t m_frameCounter = 0;
+        uint64_t m_lastExecuteFrameCounter = ~0ull;
         uint64_t m_gridGeneration = 0;
         uint64_t m_lastFullInvalidationVersion = ~0ull;
         uint64_t m_lastTransformVersion = ~0ull;
@@ -240,5 +243,6 @@ namespace pe
         bool m_pendingGridChanged = false;
         bool m_atlasNeedsFullClear = true;
         bool m_pageTableUploadedOnce = false;
+        bool m_cpuPageTableDirty = true;
     };
 } // namespace pe
