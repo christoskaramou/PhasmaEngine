@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <vector>
@@ -22,6 +23,8 @@ namespace pe
         uint64_t evictionsTotal = 0;
         uint64_t diskReadsTotal = 0;
         uint64_t memoryReadsTotal = 0;
+        uint64_t diskBytesRaw = 0;
+        uint64_t diskBytesCompressed = 0;
     };
 
     struct ClusterPageUpload
@@ -82,10 +85,13 @@ namespace pe
         struct PageRecord
         {
             bool diskBacked = false;
+            bool compressed = false;
             std::filesystem::path diskFile;
-            uint64_t fileByteOffset = 0;
+            uint64_t diskOffset = 0;
+            uint32_t diskBytes = 0;
+            uint32_t rawIndexCount = 0;
+            uint32_t baseVertexIndex = 0;
             uint64_t expectedIndexHash = 0;
-            uint32_t indexCount = 0;
             std::vector<uint32_t> memoryFallback;
 
             bool pinned = false;
@@ -135,6 +141,8 @@ namespace pe
                                     uint64_t frameCounter,
                                     std::vector<uint8_t> &visited,
                                     std::vector<std::pair<uint32_t, uint32_t>> &outCandidates);
+        void CleanupPageCacheFile();
+        void FinalizePageCacheWrite();
 
         std::vector<PageRecord> m_pages;
         std::vector<std::vector<uint32_t>> m_multiPageGroups;
@@ -150,6 +158,13 @@ namespace pe
         std::vector<uint32_t> m_gpuPageTable;
         std::shared_ptr<IoState> m_ioState;
         std::atomic<uint64_t> m_generation{1};
+
+        std::filesystem::path m_pageCacheFile;
+        std::ofstream m_pageCacheOut;
+        uint64_t m_pageCacheWriteOffset = 0;
+        uint64_t m_diskBytesRaw = 0;
+        uint64_t m_diskBytesCompressed = 0;
+        bool m_pageCacheFinalized = false;
 
         bool m_active = false;
         uint32_t m_poolPages = 0;
