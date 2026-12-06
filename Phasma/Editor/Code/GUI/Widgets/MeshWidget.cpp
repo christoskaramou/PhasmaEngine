@@ -6,6 +6,7 @@
 #include "FileSelector.h"
 #include "GUI/GUI.h"
 #include "GUI/Helpers.h"
+#include "Render/SceneRenderTargets.h"
 #include "Scene/Material.h"
 #include "Scene/MaterialAsset.h"
 #include "Scene/OpenPBRMaterial.h"
@@ -33,6 +34,121 @@ namespace pe
 
     void MeshWidget::Update()
     {
+    }
+
+    static const char *ClusterBypassReason(const Mesh &mesh)
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+
+        if (!mesh.live)
+            return "Mesh is not live";
+
+        if (mesh.renderType == RenderType::AlphaCut && MeshUsesOpenPBR(mesh))
+            return "Alpha-masked OpenPBR (uses generated mask pass)";
+
+        if (mesh.renderType == RenderType::AlphaBlend || mesh.renderType == RenderType::Transmission)
+            return "Transparent (clusters require Opaque or AlphaCut)";
+
+        if (mesh.renderType != RenderType::Opaque && mesh.renderType != RenderType::AlphaCut)
+            return "Non-opaque render type (clusters require Opaque or AlphaCut)";
+
+        if (mesh.material && mesh.material->terrain)
+            return "Terrain (uses dedicated terrain pipeline)";
+
+        if (mesh.indexCount == 0u)
+            return "Empty (0 indices)";
+
+        if (!gs.cluster_geometry)
+            return "Not built (cluster_geometry is Off)";
+
+        if (SceneUsesWebProfile())
+            return "Not built (disabled under Web profile)";
+
+        return "Not built (pending rebuild or exceeded streaming/storage budget)";
+    }
+
+    static void DrawClusterDiagnostics(const Mesh *mesh, NodeId *node)
+    {
+        Scene *scene = GetActiveScene();
+        const bool hasHierarchy = mesh->clusterCount > 0u && mesh->clusterBvhRootCount > 0u;
+        const bool isSprite = scene && node && scene->GetSpriteComponent(node) != nullptr;
+        const bool hasPackedVertices = mesh->clusterVertexOffset != 0xFFFFFFFFu && !isSprite;
+
+        if (!ImGui::BeginTable("ClusterDiagnostics", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg))
+            return;
+
+        ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthFixed, 140.0f);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted("Cluster Hierarchy");
+        ImGui::TableSetColumnIndex(1);
+        if (hasHierarchy)
+            ImGui::TextUnformatted("Yes");
+        else
+            ImGui::TextWrapped("No (%s)", ClusterBypassReason(*mesh));
+
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted("Base Triangles");
+        ImGui::TableSetColumnIndex(1);
+        ImGui::Text("%u", mesh->indexCount / 3u);
+
+        if (hasHierarchy)
+        {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("Total Clusters");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u", mesh->clusterCount);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("Cluster Groups");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u", mesh->clusterGroupCount);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("LOD Levels");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u", mesh->clusterBvhRootCount);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("BVH Nodes");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%u", mesh->clusterBvhNodeCount);
+
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted("Packed Vertices");
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(hasPackedVertices ? "Yes (PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES)"
+                                                     : (mesh->skinned ? "No (Deformed via pe_deformed)" : "No"));
+
+            if (scene && scene->IsClusterStreamingActive())
+            {
+                const ClusterStreamingStats stats = scene->GetClusterStreamingStats();
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted("Streaming Pages");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::Text("Scene active (%u / %u resident)", stats.residentPages, stats.totalPages);
+            }
+
+            if (!SceneUsesClusterVisBuffer())
+            {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted("Vis-Buffer Path");
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("Inactive (GPU/render mode fallback)");
+            }
+        }
+
+        ImGui::EndTable();
     }
 
     void MeshWidget::DrawEmbed(Mesh *mesh, NodeId *node)
@@ -167,6 +283,13 @@ namespace pe
                     }
                 }
             }
+        }
+
+        {
+            const bool clusterOpen = ImGui::CollapsingHeader("Cluster Geometry (Nanite)");
+            ui::ItemTooltip("Inspect Nanite cluster hierarchy, packed vertex status, and streaming eligibility for this mesh.");
+            if (clusterOpen)
+                DrawClusterDiagnostics(mesh, node);
         }
 
         DrawMaterialInfo(mesh, node);

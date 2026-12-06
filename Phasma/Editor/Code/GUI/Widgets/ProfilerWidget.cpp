@@ -842,6 +842,232 @@ namespace pe
 
     // ─── Overview Tab ────────────────────────────────────────────────────────────
 
+    static void DrawClusterGeometryTelemetry(SceneSettings &gs, Scene *scene, GUI *gui)
+    {
+        const bool clusterEnabled = gs.cluster_geometry;
+        const bool clusterVisActive = SceneUsesClusterVisBuffer();
+        const bool swRasterActive = scene && scene->IsClusterSwRasterActive();
+        const bool streamingActive = scene && scene->IsClusterStreamingActive();
+
+        if (!clusterEnabled)
+        {
+            ImGui::TextDisabled("Cluster Geometry: Disabled");
+        }
+        else if (!clusterVisActive)
+        {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f),
+                               "Cluster Geometry: Enabled (inactive — GPU/profile fallback)");
+        }
+        else
+        {
+            ImGui::Text("Cluster Geometry: Active  |  SW Raster: %s  |  Streaming: %s",
+                        swRasterActive ? "On" : "Off",
+                        streamingActive ? "On" : "Off");
+        }
+
+        uint32_t clusterMeshes = 0u;
+        uint32_t totalClusters = 0u;
+        uint32_t totalGroups = 0u;
+        uint32_t totalBvhNodes = 0u;
+
+        if (scene)
+        {
+            for (const Mesh &mesh : scene->GetMeshes())
+            {
+                if (!mesh.live || mesh.clusterCount == 0u)
+                    continue;
+
+                clusterMeshes++;
+                totalClusters += mesh.clusterCount;
+                totalGroups += mesh.clusterGroupCount;
+                totalBvhNodes += mesh.clusterBvhNodeCount;
+            }
+        }
+
+        ImGui::Text("Meshes: %u  |  Clusters: %u  |  Groups: %u  |  BVH Nodes: %u",
+                    clusterMeshes,
+                    totalClusters,
+                    totalGroups,
+                    totalBvhNodes);
+
+        ImGui::BeginDisabled(!clusterEnabled);
+
+        float errorPx = std::clamp(gs.cluster_error_pixels, 0.25f, 8.0f);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderFloat(ui::LabelAbove("Cluster Error (px)##nanite_err"),
+                               &errorPx,
+                               0.25f,
+                               8.0f,
+                               "%.2f px"))
+        {
+            gs.cluster_error_pixels = errorPx;
+            if (gui)
+                gui->NotifyChange();
+        }
+        ui::ItemTooltip("Maximum screen-space geometric error in pixels before a cluster refines to finer detail.",
+                        ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+
+        static constexpr const char *kClusterDebugModes[] = {
+            "0: Off",
+            "1: Triangles",
+            "2: Clusters",
+            "3: HW vs SW Raster",
+            "4: Triangle Density (LOD)",
+            "5: Streaming Pages",
+        };
+        int clusterDebugMode = std::clamp(gs.cluster_debug_mode, 0, 5);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo(ui::LabelAbove("Cluster Debug Mode##nanite_dbg"),
+                         &clusterDebugMode,
+                         kClusterDebugModes,
+                         IM_ARRAYSIZE(kClusterDebugModes)))
+        {
+            gs.cluster_debug_mode = clusterDebugMode;
+            if (gui)
+                gui->NotifyChange();
+        }
+        ui::ItemTooltip("ClusterVisResolve.hlsl debug overlay: 0=Off, 1=Triangles (+wireframe), "
+                        "2=Clusters (meshlets), 3=HW (Blue) vs SW (Green) Raster, "
+                        "4=Triangle Density (pixel area heat map), 5=Streaming Pages (pool slot / coarse fallback).",
+                        ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+
+        ImGui::EndDisabled();
+    }
+
+    static void DrawClusterStreamingHud(SceneSettings &gs, Scene *scene, GUI *gui)
+    {
+        const ClusterStreamingStats stats = scene ? scene->GetClusterStreamingStats() : ClusterStreamingStats{};
+        if (!gs.cluster_streaming && !stats.enabled && stats.totalPages == 0u)
+            return;
+
+        ImGui::SeparatorText("Cluster Streaming Pool");
+
+        const uint32_t freeSlots = (stats.poolPages > stats.residentPages)
+                                       ? (stats.poolPages - stats.residentPages)
+                                       : 0u;
+        const float poolFrac = (stats.poolPages > 0u)
+                                   ? static_cast<float>(stats.residentPages) / static_cast<float>(stats.poolPages)
+                                   : 0.0f;
+        constexpr float kMbPerPage =
+            static_cast<float>(kClusterPageIndices * sizeof(uint32_t)) / (1024.0f * 1024.0f);
+        const float residentMb = static_cast<float>(stats.residentPages) * kMbPerPage;
+        const float poolBudgetMb = static_cast<float>(std::clamp(gs.cluster_page_pool_mb, 1u, 1024u));
+
+        char overlay[96];
+        snprintf(overlay,
+                 sizeof(overlay),
+                 "%u / %u slots (%.1f / %.0f MiB)",
+                 stats.residentPages,
+                 stats.poolPages,
+                 residentMb,
+                 poolBudgetMb);
+        ImGui::ProgressBar(ui::Clamp01(poolFrac), ImVec2(-FLT_MIN, 0.0f), overlay);
+
+        ImGui::Text("Resident: %u / %u total  |  Pinned: %u  |  Free: %u",
+                    stats.residentPages,
+                    stats.totalPages,
+                    stats.pinnedPages,
+                    freeSlots);
+        ImGui::Text("Pending I/O: %u  |  Uploads: %llu  |  Evictions: %llu",
+                    stats.pendingIo,
+                    static_cast<unsigned long long>(stats.uploadsTotal),
+                    static_cast<unsigned long long>(stats.evictionsTotal));
+        ImGui::Text("Disk Reads: %llu  |  Memory Reads: %llu",
+                    static_cast<unsigned long long>(stats.diskReadsTotal),
+                    static_cast<unsigned long long>(stats.memoryReadsTotal));
+
+        int poolMb = static_cast<int>(std::clamp(gs.cluster_page_pool_mb, 1u, 1024u));
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::SliderInt(ui::LabelAbove("Page Pool Budget (MiB)##nanite_pool"), &poolMb, 1, 1024, "%d MiB"))
+        {
+            gs.cluster_page_pool_mb = static_cast<uint32_t>(std::clamp(poolMb, 1, 1024));
+            if (gui)
+                gui->NotifyChange();
+        }
+        ui::ItemTooltip("VRAM budget in MiB for the streamed 64 KiB cluster index page pool (1 to 1024 MiB).");
+    }
+
+    static void DrawVsmHud(SceneSettings &gs, GUI *gui)
+    {
+        VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
+        const VsmStats stats = vsm ? vsm->GetStats() : VsmStats{};
+        if (!gs.virtual_shadow_maps && !stats.enabled)
+            return;
+
+        ImGui::SeparatorText("Virtual Shadow Maps (VSM)");
+
+        if (!stats.enabled)
+            ImGui::TextDisabled("VSM inactive (requires Raster/Hybrid mode & live VSM resources).");
+
+        const float atlasFrac = (stats.physicalPages > 0u)
+                                    ? static_cast<float>(stats.allocatedPages) / static_cast<float>(stats.physicalPages)
+                                    : 0.0f;
+        char overlay[64];
+        snprintf(overlay,
+                 sizeof(overlay),
+                 "%u / %u physical pages (%.0f%%)",
+                 stats.allocatedPages,
+                 stats.physicalPages,
+                 atlasFrac * 100.0f);
+        ImGui::ProgressBar(ui::Clamp01(atlasFrac), ImVec2(-FLT_MIN, 0.0f), overlay);
+
+        const uint64_t totalLookups = static_cast<uint64_t>(stats.cachedHitsLastFrame) +
+                                      static_cast<uint64_t>(stats.dirtyPagesLastFrame);
+
+        ImGui::Text("Allocated: %u / %u  |  Cached: %u  |  Rendered: %u",
+                    stats.allocatedPages,
+                    stats.physicalPages,
+                    stats.cachedHitsLastFrame,
+                    stats.dirtyPagesLastFrame);
+
+        if (totalLookups > 0ull)
+        {
+            const float hitRatioPct =
+                (static_cast<float>(stats.cachedHitsLastFrame) / static_cast<float>(totalLookups)) * 100.0f;
+            ImGui::Text("Cache Hit Ratio: %.1f%%  |  Invalidations: %llu  |  Total Renders: %llu",
+                        hitRatioPct,
+                        static_cast<unsigned long long>(stats.invalidations),
+                        static_cast<unsigned long long>(stats.totalPageRenders));
+        }
+        else
+        {
+            ImGui::Text("Cache Hit Ratio: --  |  Invalidations: %llu  |  Total Renders: %llu",
+                        static_cast<unsigned long long>(stats.invalidations),
+                        static_cast<unsigned long long>(stats.totalPageRenders));
+        }
+
+        static constexpr const char *kShadowDebugModes[] = {
+            "0: Off",
+            "1: Cascades / VSM Clipmaps",
+            "2: Raw Shadow",
+            "3: VSM Page Grid & Residency",
+        };
+        int shadowDebugMode = std::clamp(gs.shadow_debug_mode, 0, 3);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo(ui::LabelAbove("Shadow Debug Mode##vsm_dbg"),
+                         &shadowDebugMode,
+                         kShadowDebugModes,
+                         IM_ARRAYSIZE(kShadowDebugModes)))
+        {
+            gs.shadow_debug_mode = shadowDebugMode;
+            if (gui)
+                gui->NotifyChange();
+        }
+        ui::ItemTooltip("LightingPS.hlsl / Lighting.hlsl debug view: 0=Off, "
+                        "1=VSM Clipmaps (or Shadow Cascades), 2=Raw Shadow Visibility, "
+                        "3=VSM Page Grid & Residency (physical atlas slot / coarse fallback / unmapped magenta).");
+    }
+
+    static void DrawNaniteAndVsmOverview(GUI *gui)
+    {
+        auto &gs = Settings::Get<SceneSettings>();
+        Scene *scene = GetActiveScene();
+
+        DrawClusterGeometryTelemetry(gs, scene, gui);
+        DrawClusterStreamingHud(gs, scene, gui);
+        DrawVsmHud(gs, gui);
+    }
+
     void ProfilerWidget::DrawOverviewTab()
     {
         // Frame time graph
@@ -872,6 +1098,11 @@ namespace pe
                            std::max<uint64_t>(m_data.gpu.host.budget, 1));
             ImGui::PopStyleVar();
         }
+
+        const bool naniteVsmOpen = ImGui::CollapsingHeader("Nanite & Virtual Shadow Maps");
+        ui::ItemTooltip("Inspect live Nanite cluster LOD, streaming pool residency, and VSM page cache telemetry.");
+        if (naniteVsmOpen)
+            DrawNaniteAndVsmOverview(m_gui);
     }
 
     void ProfilerWidget::DrawCountersTab()
