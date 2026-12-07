@@ -116,6 +116,13 @@ uint WaveAppend(uint counterIndex, bool emit)
         aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
     }
 
+    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        float wpoPad = abs(constants.wpoAmplitude);
+        aabbMin -= wpoPad;
+        aabbMax += wpoPad;
+    }
+
     visible = visible && PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
     if (lodEnabled != 0u && constants.lodMeshEnabled != 0u && constants.lodCount > 1u && pc.shadowLodBias > 0.0)
     {
@@ -166,12 +173,28 @@ uint WaveAppend(uint counterIndex, bool emit)
         aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
     }
 
+    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        float wpoPad = abs(constants.wpoAmplitude);
+        aabbMin -= wpoPad;
+        aabbMax += wpoPad;
+    }
+
     if (!PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
         return;
 
     const bool isVoxel = idx >= pc.arenaSlotBase;
     const bool isMask = !isVoxel && (pc.generatedMasks & 1u) != 0u && PeUsesGeneratedMask(constants);
     const bool isTint = !isVoxel && constants.renderType == 4u; // RenderType::Transmission
+#ifdef VSM_ALPHA_CUT
+    const bool isAlphaCut = !isVoxel && !isTint &&
+                            (constants.renderType == 2u ||
+                             constants.alphaCut > 0.0f ||
+                             constants.baseColorAlpha <= 0.0f ||
+                             (constants.editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u);
+#else
+    const bool isAlphaCut = false;
+#endif
     const bool isClustered = !isVoxel && !isMask && !isTint &&
                              (constants.renderType == 1u || constants.renderType == 2u) &&
                              (constants.editorFlags & 272u) == 0u && clustersEnabled != 0u &&
@@ -205,11 +228,11 @@ uint WaveAppend(uint counterIndex, bool emit)
         cmd.indexCount = constants.lodIndexCount[lod];
     }
 
-    const uint bucket = isTint ? 2u : (isMask ? 1u : 0u);
+    const uint bucket = isTint ? 2u : ((isMask || isAlphaCut) ? 1u : 0u);
     const bool eligible = !isClustered && skinnedInstancing != 0u && skinBoundsOffset != 0u && !isVoxel;
     const bool batchLeader = BatchInstances(cmd, idx, bucket, eligible, drawCapacity * 4u, 2u);
-    const bool emitRegular = !isVoxel && !isMask && !isTint && !isClustered && batchLeader;
-    const bool emitMask = isMask && batchLeader;
+    const bool emitRegular = !isVoxel && !isMask && !isTint && !isAlphaCut && !isClustered && batchLeader;
+    const bool emitMask = (isMask || (isAlphaCut && !isClustered)) && batchLeader;
     const bool emitTint = isTint && batchLeader;
     const bool emitVoxel = isVoxel;
 
@@ -248,13 +271,15 @@ uint WaveAppend(uint counterIndex, bool emit)
         {
             nodeIdx = constants.clusterBvhRootOffset + r;
             ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
+            float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
             float3 nodeMin;
             float3 nodeMax;
-            if (PeClusterNodePassesLodAndFrustum(node, worldMatrix, scale, pc.cameraPos,
-                                                 pc.shadowClusterProjScale, 1u,
-                                                 clusterErrorPixels, 1u, pc.frustumPlanes,
-                                                 clusterStreamingEnabled == 0u,
-                                                 nodeMin, nodeMax))
+            if (PeClusterNodePassesLodAndFrustumPadded(node, worldMatrix, scale, pc.cameraPos,
+                                                       pc.shadowClusterProjScale, 1u,
+                                                       clusterErrorPixels, 1u, pc.frustumPlanes,
+                                                       clusterStreamingEnabled == 0u,
+                                                       wpoPad,
+                                                       nodeMin, nodeMax))
             {
                 bool isLeaf = (node.childCount & PE_CLUSTER_BVH_LEAF_BIT) != 0u;
                 emitLeaf = isLeaf;

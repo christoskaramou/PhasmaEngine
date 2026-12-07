@@ -31,6 +31,10 @@ namespace pe
         uint32_t clusterBvhRootOffset;
         uint32_t clusterBvhRootCount;
         int32_t clusterVertexDelta;
+        float wpoAmplitude;
+        float wpoFrequency;
+        float wpoSpeed;
+        uint32_t wpoMode;
     };
-    static_assert(sizeof(Mesh_Constants) == 136);
+    static_assert(sizeof(Mesh_Constants) == 152);
 } // namespace pe

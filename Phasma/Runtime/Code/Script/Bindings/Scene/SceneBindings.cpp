@@ -4,7 +4,11 @@
 #include "Scene/SceneHost.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneNodeHandle.h"
+#include "Scene/Material.h"
 #include "Scene/Primitives.h"
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
 #include "Camera/Camera.h"
 #include "Script/ScriptRuntimeHooks.h"
 #include "Render/SceneRendererHost.h"
@@ -491,6 +495,9 @@ namespace pe
                     tbl["evictions_total"] = stats.evictionsTotal;
                     tbl["disk_reads_total"] = stats.diskReadsTotal;
                     tbl["memory_reads_total"] = stats.memoryReadsTotal;
+                    tbl["vertex_pool_stride"] = stats.vertexPoolStride;
+                    tbl["vertex_pool_bytes"] = stats.vertexPoolBytes;
+                    tbl["streamed_vertex_pages"] = stats.streamedVertexPages;
                     return tbl;
                 });
 
@@ -507,6 +514,131 @@ namespace pe
                     tbl["total_page_renders"] = stats.totalPageRenders;
                     tbl["invalidations"] = stats.invalidations;
                     return tbl;
+                });
+
+                auto applyWpoByMaterialSubstring = [](Scene *sc,
+                                                      const std::string &needleRaw,
+                                                      float amplitude,
+                                                      sol::optional<float> frequencyOpt,
+                                                      sol::optional<float> speedOpt,
+                                                      sol::optional<uint32_t> modeOpt) -> int {
+                    if (!sc)
+                        return 0;
+
+                    auto toLower = [](std::string s) {
+                        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        return s;
+                    };
+                    const std::string needle = toLower(needleRaw);
+                    const float freq = frequencyOpt.value_or(2.0f);
+                    const float speed = speedOpt.value_or(1.5f);
+                    const uint32_t mode = modeOpt.value_or(std::abs(amplitude) > 1e-6f ? 1u : 0u);
+
+                    std::unordered_set<Material *> updatedShared;
+                    int touchedMeshes = 0;
+                    const uint32_t totalMeshes = static_cast<uint32_t>(sc->GetMeshes().size());
+
+                    for (uint32_t i = 0; i < totalMeshes; ++i)
+                    {
+                        if (!sc->IsValidMeshIndex(static_cast<int>(i)))
+                            continue;
+
+                        Mesh &mesh = sc->GetMesh(static_cast<int>(i));
+                        Material *mat = mesh.materialInstance ? mesh.materialInstance->GetParent() : mesh.material;
+                        if (!mat)
+                            continue;
+
+                        if (!needle.empty() && toLower(mat->name).find(needle) == std::string::npos)
+                            continue;
+
+                        bool changed = false;
+                        if (mesh.materialInstance)
+                        {
+                            changed = mesh.materialInstance->SetWpo(amplitude, freq, speed, mode);
+                        }
+                        else if (updatedShared.insert(mat).second)
+                        {
+                            if (mat->wpoAmplitude != amplitude || mat->wpoFrequency != freq ||
+                                mat->wpoSpeed != speed || mat->wpoMode != mode)
+                            {
+                                mat->wpoAmplitude = amplitude;
+                                mat->wpoFrequency = freq;
+                                mat->wpoSpeed = speed;
+                                mat->wpoMode = mode;
+                                mat->SyncParamsFromLegacy();
+                                mat->dirty = true;
+                                changed = true;
+                            }
+                        }
+
+                        if (changed)
+                            sc->SetMaterialDirty();
+                        ++touchedMeshes;
+                    }
+
+                    return touchedMeshes;
+                };
+
+                scene.set_function("set_material_wpo", sol::overload(
+                    [](int meshIdx,
+                       float amplitude,
+                       sol::optional<float> frequencyOpt,
+                       sol::optional<float> speedOpt,
+                       sol::optional<uint32_t> modeOpt) -> bool {
+                        Scene *sc = GetActiveScene();
+                        if (!sc || !sc->IsValidMeshIndex(meshIdx))
+                            return false;
+
+                        Mesh &mesh = sc->GetMesh(meshIdx);
+                        if (!mesh.material)
+                            return false;
+
+                        MaterialInstance *inst = mesh.materialInstance ? mesh.materialInstance : sc->CreateMaterialInstance(mesh);
+                        if (!inst)
+                            return false;
+
+                        const float freq = frequencyOpt.value_or(inst->GetWpoFrequency());
+                        const float speed = speedOpt.value_or(inst->GetWpoSpeed());
+                        const uint32_t mode = modeOpt.value_or(std::abs(amplitude) > 1e-6f ? 1u : 0u);
+                        if (inst->SetWpo(amplitude, freq, speed, mode))
+                            sc->SetMaterialDirty();
+                        return true;
+                    },
+                    [applyWpoByMaterialSubstring](const std::string &materialNameSubstring,
+                                                  float amplitude,
+                                                  sol::optional<float> frequencyOpt,
+                                                  sol::optional<float> speedOpt,
+                                                  sol::optional<uint32_t> modeOpt) -> int {
+                        return applyWpoByMaterialSubstring(GetActiveScene(),
+                                                           materialNameSubstring,
+                                                           amplitude,
+                                                           frequencyOpt,
+                                                           speedOpt,
+                                                           modeOpt);
+                    }));
+
+                scene.set_function("set_mesh_wpo_by_material",
+                    [applyWpoByMaterialSubstring](const std::string &materialNameSubstring,
+                                                  float amplitude,
+                                                  sol::optional<float> frequencyOpt,
+                                                  sol::optional<float> speedOpt,
+                                                  sol::optional<uint32_t> modeOpt) -> int {
+                        return applyWpoByMaterialSubstring(GetActiveScene(),
+                                                           materialNameSubstring,
+                                                           amplitude,
+                                                           frequencyOpt,
+                                                           speedOpt,
+                                                           modeOpt);
+                    });
+
+                scene.set_function("set_wind_direction", [](float x, float z) {
+                    if (Scene *sc = GetActiveScene())
+                        sc->SetWindDirection(vec2(x, z));
+                });
+
+                scene.set_function("get_wind_direction", []() -> vec2 {
+                    Scene *sc = GetActiveScene();
+                    return sc ? sc->GetWindDirection() : vec2(0.8f, 0.6f);
                 });
 
                 // Keep legacy global functions for backwards compatibility

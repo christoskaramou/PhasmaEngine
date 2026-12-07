@@ -36,7 +36,7 @@ namespace pe
             uint32_t maxInputDraws;
             uint32_t maxDrawsPerPage;
             uint32_t dispatchStride;
-            uint32_t pad0;
+            uint32_t counterIndex;
             uint32_t pad1;
             uint32_t pad2;
         };
@@ -100,14 +100,27 @@ namespace pe
 
         void ConfigureShadowRasterPassInfo(PassInfo &info,
                                            const std::string &name,
-                                           const std::string &shaderPath)
+                                           const std::string &shaderPath,
+                                           const std::vector<Define> &vertDefines = {},
+                                           const std::string &fragShaderPath = {})
         {
             const auto &gs = Settings::Get<SceneSettings>();
             info.name = name;
             info.pVertShader = Shader::Create({.sourcePath = shaderPath,
                                                .entryPoint = "mainVS",
                                                .stage = PE_SHADER_STAGE_VERTEX,
-                                               .defines = std::vector<Define>{}});
+                                               .defines = vertDefines});
+            if (!fragShaderPath.empty())
+            {
+                info.pFragShader = Shader::Create({.sourcePath = fragShaderPath,
+                                                   .entryPoint = "mainPS",
+                                                   .stage = PE_SHADER_STAGE_FRAGMENT,
+                                                   .defines = std::vector<Define>{}});
+            }
+            else
+            {
+                info.pFragShader = nullptr;
+            }
             info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_DEPTH_BIAS};
             info.cullMode = PE_CULL_MODE_NONE;
             info.depthFormat = RHII.GetDepthFormat();
@@ -118,6 +131,50 @@ namespace pe
             info.depthBiasClamp = gs.depth_bias[1];
             info.depthBiasSlopeFactor = gs.depth_bias[2];
             info.Update();
+        }
+
+        bool IsMeshVsmAlphaCut(const Mesh &mesh)
+        {
+            if (mesh.renderType == RenderType::AlphaCut)
+                return true;
+
+            const int baseSlot = static_cast<int>(TextureType::BaseColor);
+            const float baseAlpha = mesh.materialInstance
+                                        ? mesh.materialInstance->GetBaseColorFactor().a
+                                        : (mesh.material ? mesh.material->baseColorFactor.a : 1.0f);
+            Image *baseImg = mesh.materialInstance
+                                 ? mesh.materialInstance->GetTexture(baseSlot)
+                                 : (mesh.material ? mesh.material->textures[baseSlot].get() : nullptr);
+            const bool zeroAlpha = baseImg && baseImg->HasZeroAlpha();
+
+            return baseAlpha <= 0.0f || zeroAlpha;
+        }
+
+        float MeshWpoPad(const Mesh &mesh)
+        {
+            const uint32_t mode = mesh.materialInstance
+                                      ? mesh.materialInstance->GetWpoMode()
+                                      : (mesh.material ? mesh.material->wpoMode : 0u);
+            if (mode == 0u)
+                return 0.0f;
+
+            const float amp = mesh.materialInstance
+                                  ? mesh.materialInstance->GetWpoAmplitude()
+                                  : (mesh.material ? mesh.material->wpoAmplitude : 0.0f);
+            return (std::abs(amp) > 1e-6f) ? std::abs(amp) : 0.0f;
+        }
+
+        float NodeWpoPad(const Scene &scene, const NodeId *node)
+        {
+            float pad = 0.0f;
+            for (int meshIdx : scene.GetMeshRefs(node))
+            {
+                if (!scene.IsValidMeshIndex(meshIdx))
+                    continue;
+
+                pad = std::max(pad, MeshWpoPad(scene.GetMesh(meshIdx)));
+            }
+            return pad;
         }
 
         bool IsValidAabb(const AABB &box)
@@ -293,6 +350,16 @@ namespace pe
         m_lastReqScanHits = 0u;
         m_spotCache = {};
         m_pendingSpotInvalidate.fill(false);
+        m_pointCache = {};
+        m_pendingPointInvalidate.fill(false);
+        m_alphaCutPresenceGeoVersion = ~0ull;
+        m_alphaCutPresenceFullInvVersion = ~0ull;
+        m_hasAlphaCutCasters = false;
+        m_pointCache = {};
+        m_pendingPointInvalidate.fill(false);
+        m_alphaCutPresenceGeoVersion = ~0ull;
+        m_alphaCutPresenceFullInvVersion = ~0ull;
+        m_hasAlphaCutCasters = false;
         m_cacheInitialized = false;
         m_atlasNeedsFullClear = true;
         m_pageTableUploadedOnce = false;
@@ -308,12 +375,46 @@ namespace pe
                                       "vsm_shadows_pipeline",
                                       Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl");
 
+        if (!SceneUsesWebProfile())
+        {
+            if (!m_clusterPullPassInfo)
+                m_clusterPullPassInfo = std::make_shared<PassInfo>();
+
+            ConfigureShadowRasterPassInfo(*m_clusterPullPassInfo,
+                                          "vsm_shadows_cluster_pull_pipeline",
+                                          Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
+                                          {Define{"PE_CLUSTER_VERTEX_PULL", "1"}});
+        }
+        else if (m_clusterPullPassInfo)
+        {
+            Shader::Destroy(m_clusterPullPassInfo->pVertShader);
+            m_clusterPullPassInfo.reset();
+        }
+
+        if (!m_alphaCutPassInfo)
+            m_alphaCutPassInfo = std::make_shared<PassInfo>();
+
+        ConfigureShadowRasterPassInfo(*m_alphaCutPassInfo,
+                                      "vsm_alphacut_shadows_pipeline",
+                                      Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
+                                      {Define{"PE_VSM_ALPHA_CUT", "1"}},
+                                      Path::RuntimeAssets + "Shaders/Shadows/VsmAlphaCutPS.hlsl");
+
         if (!m_dynamicPassInfo)
             m_dynamicPassInfo = std::make_shared<PassInfo>();
 
         ConfigureShadowRasterPassInfo(*m_dynamicPassInfo,
                                       "vsm_dynamic_shadows_pipeline",
                                       Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl");
+
+        if (!m_dynamicAlphaCutPassInfo)
+            m_dynamicAlphaCutPassInfo = std::make_shared<PassInfo>();
+
+        ConfigureShadowRasterPassInfo(*m_dynamicAlphaCutPassInfo,
+                                      "vsm_dynamic_alphacut_shadows_pipeline",
+                                      Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
+                                      {Define{"PE_VSM_ALPHA_CUT", "1"}},
+                                      Path::RuntimeAssets + "Shaders/Shadows/VsmAlphaCutPS.hlsl");
 
         if (!m_copyTilePassInfo)
             m_copyTilePassInfo = std::make_shared<PassInfo>();
@@ -375,7 +476,7 @@ namespace pe
         m_cullPassInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ShadowCullCS.hlsl",
                                                       .entryPoint = "mainCS",
                                                       .stage = PE_SHADER_STAGE_COMPUTE,
-                                                      .defines = std::vector<Define>{}});
+                                                      .defines = std::vector<Define>{Define{"VSM_ALPHA_CUT", "1"}}});
         m_cullPassInfo->Update();
 
         if (!m_binPassInfo)
@@ -405,7 +506,7 @@ namespace pe
         m_clusterEmitPassInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ClusterEmitCS.hlsl",
                                                              .entryPoint = "mainCS",
                                                              .stage = PE_SHADER_STAGE_COMPUTE,
-                                                             .defines = std::vector<Define>{Define{"SHADOW", "1"}}});
+                                                             .defines = std::vector<Define>{Define{"SHADOW", "1"}, Define{"VSM_ALPHA_CUT", "1"}}});
         m_clusterEmitPassInfo->Update();
     }
 
@@ -431,6 +532,7 @@ namespace pe
         m_recordedOriginX.assign(swapCount, {});
         m_recordedOriginY.assign(swapCount, {});
         m_recordedSpotGenerations.assign(swapCount, {});
+        m_recordedPointGenerations.assign(swapCount, {});
 
         for (uint32_t i = 0; i < swapCount; ++i)
         {
@@ -487,7 +589,9 @@ namespace pe
             }
         }
         DestroyBinBuffers();
+        DestroyAlphaCutBinBuffers();
         DestroyStaticMeshConstants();
+        DestroyDynamicMeshConstants();
         m_pageRequestsReadback.clear();
         m_requestsRecorded.clear();
         m_recordedGridGeneration.clear();
@@ -495,6 +599,7 @@ namespace pe
         m_recordedOriginX.clear();
         m_recordedOriginY.clear();
         m_recordedSpotGenerations.clear();
+        m_recordedPointGenerations.clear();
     }
 
     void VirtualShadowMapPass::DestroyStaticMeshConstants()
@@ -504,6 +609,15 @@ namespace pe
 
         m_staticMeshConstants.clear();
         m_staticMcSyncedVersion.clear();
+    }
+
+    void VirtualShadowMapPass::DestroyDynamicMeshConstants()
+    {
+        for (Buffer *&buf : m_dynamicMeshConstants)
+            Buffer::Destroy(buf);
+
+        m_dynamicMeshConstants.clear();
+        m_dynamicMcSyncedVersion.clear();
     }
 
     void VirtualShadowMapPass::EnsureBinBuffers()
@@ -518,8 +632,10 @@ namespace pe
 
         DestroyBinBuffers();
 
+        // Reserve two halves: [0..kVsmClipmapCount) for static pages and [kVsmClipmapCount..2*kVsmClipmapCount)
+        // for dynamic composite pages so CPU uploads never clobber an in-flight static bin dispatch.
         const size_t dirtyPagesBytes =
-            static_cast<size_t>(kVsmClipmapCount) * kVsmMaxDirtyPagesPerLevel * sizeof(DirtyPage);
+            2u * static_cast<size_t>(kVsmClipmapCount) * kVsmMaxDirtyPagesPerLevel * sizeof(DirtyPage);
         const size_t countersBytes = 2u * static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) * sizeof(uint32_t);
         const size_t indirectBytes = static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) *
                                      kVsmMaxDrawsPerPage *
@@ -584,6 +700,57 @@ namespace pe
         m_binIndirect.clear();
     }
 
+    void VirtualShadowMapPass::EnsureAlphaCutBinBuffers()
+    {
+        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        if (m_binAlphaCutCounters.size() == swapCount && m_binAlphaCutIndirect.size() == swapCount)
+            return;
+
+        DestroyAlphaCutBinBuffers();
+
+        const size_t countersBytes = 2u * static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) * sizeof(uint32_t);
+        const size_t indirectBytes = static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) *
+                                     kVsmMaxAlphaCutDrawsPerPage *
+                                     PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+
+        m_binAlphaCutCounters.resize(swapCount, nullptr);
+        m_binAlphaCutIndirect.resize(swapCount, nullptr);
+
+        for (uint32_t i = 0; i < swapCount; ++i)
+        {
+            m_binAlphaCutCounters[i] = Buffer::Create({
+                .size = countersBytes,
+                .usage = PE_BUFFER_USAGE_STORAGE_BUFFER |
+                         PE_BUFFER_USAGE_INDIRECT_BUFFER |
+                         PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "VsmBinAlphaCutCounters_" + std::to_string(i),
+            });
+
+            m_binAlphaCutIndirect[i] = Buffer::Create({
+                .size = indirectBytes,
+                .usage = PE_BUFFER_USAGE_STORAGE_BUFFER |
+                         PE_BUFFER_USAGE_INDIRECT_BUFFER |
+                         PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "VsmBinAlphaCutIndirect_" + std::to_string(i),
+            });
+        }
+    }
+
+    void VirtualShadowMapPass::DestroyAlphaCutBinBuffers()
+    {
+        for (Buffer *&counters : m_binAlphaCutCounters)
+            Buffer::Destroy(counters);
+
+        m_binAlphaCutCounters.clear();
+
+        for (Buffer *&indirect : m_binAlphaCutIndirect)
+            Buffer::Destroy(indirect);
+
+        m_binAlphaCutIndirect.clear();
+    }
+
     void VirtualShadowMapPass::CreateUniforms(CommandBuffer *cmd)
     {
         (void)cmd;
@@ -593,8 +760,14 @@ namespace pe
     std::vector<PassInfo *> VirtualShadowMapPass::GetPassInfos() noexcept
     {
         std::vector<PassInfo *> passInfos{m_passInfo.get()};
+        if (m_clusterPullPassInfo)
+            passInfos.push_back(m_clusterPullPassInfo.get());
+        if (m_alphaCutPassInfo)
+            passInfos.push_back(m_alphaCutPassInfo.get());
         if (m_dynamicPassInfo)
             passInfos.push_back(m_dynamicPassInfo.get());
+        if (m_dynamicAlphaCutPassInfo)
+            passInfos.push_back(m_dynamicAlphaCutPassInfo.get());
         if (m_copyTilePassInfo)
             passInfos.push_back(m_copyTilePassInfo.get());
         if (m_voxelPassInfo)
@@ -651,6 +824,18 @@ namespace pe
             set->SetBuffer(2, scene.GetIndirectAll());
         if (set->HasBinding(3))
             set->SetBuffer(3, scene.GetOpenPBRSkinningBinding(frame));
+        Buffer *fallback = scene.GetBuffer();
+        if (set->HasBinding(5))
+            set->SetBuffer(5, fallback);
+        if (set->HasBinding(6))
+            set->SetBuffer(6, scene.GetClusterPositionBuffer() ? scene.GetClusterPositionBuffer() : fallback);
+        if (set->HasBinding(7))
+            set->SetBuffer(7, scene.GetClusterAttributeBuffer() ? scene.GetClusterAttributeBuffer() : fallback);
+        if (set->HasBinding(8))
+        {
+            if (Buffer *lodUbo = scene.UpdateLodUniforms(frame))
+                set->SetBuffer(8, lodUbo);
+        }
         set->Update();
     }
 
@@ -767,17 +952,32 @@ namespace pe
         if (level < kVsmClipmapCount)
             return m_ubo.vsmViewProj[level];
 
-        return m_ubo.vsmSpotViewProj[level - kVsmClipmapCount];
+        if (level < kVsmPointLevelBase)
+            return m_ubo.vsmSpotViewProj[level - kVsmSpotLevelBase];
+
+        return m_ubo.vsmPointFaceViewProj[level - kVsmPointLevelBase];
     }
 
     uint32_t VirtualShadowMapPass::LevelPagesPerAxis(uint32_t level) const
     {
-        return level < kVsmClipmapCount ? kVsmPagesPerAxis : kVsmSpotPagesPerAxis;
+        if (level < kVsmClipmapCount)
+            return kVsmPagesPerAxis;
+
+        if (level < kVsmPointLevelBase)
+            return kVsmSpotPagesPerAxis;
+
+        return kVsmPointPagesPerAxis;
     }
 
     uint32_t VirtualShadowMapPass::LevelVirtualSize(uint32_t level) const
     {
-        return level < kVsmClipmapCount ? kVsmVirtualSize : kVsmSpotVirtualSize;
+        if (level < kVsmClipmapCount)
+            return kVsmVirtualSize;
+
+        if (level < kVsmPointLevelBase)
+            return kVsmSpotVirtualSize;
+
+        return kVsmPointVirtualSize;
     }
 
     uint32_t VirtualShadowMapPass::LevelPageTableOffset(uint32_t level) const
@@ -785,7 +985,10 @@ namespace pe
         if (level < kVsmClipmapCount)
             return level * kVsmPagesPerLevel;
 
-        return kVsmTotalVirtualPages + (level - kVsmClipmapCount) * kVsmSpotPagesPerLevel;
+        if (level < kVsmPointLevelBase)
+            return kVsmTotalVirtualPages + (level - kVsmSpotLevelBase) * kVsmSpotPagesPerLevel;
+
+        return kVsmPointPageTableOffset + (level - kVsmPointLevelBase) * kVsmPointPagesPerLevel;
     }
 
     int32_t VirtualShadowMapPass::LevelOriginX(uint32_t level) const
@@ -803,7 +1006,11 @@ namespace pe
         if (level < kVsmClipmapCount)
             return m_ubo.vsmLevelParams[level].x;
 
-        return m_spotCache[level - kVsmClipmapCount].texelSizeWorld;
+        if (level < kVsmPointLevelBase)
+            return m_spotCache[level - kVsmSpotLevelBase].texelSizeWorld;
+
+        const uint32_t pointSlot = (level - kVsmPointLevelBase) / kVsmPointFacesPerLight;
+        return m_pointCache[pointSlot].texelSizeWorld;
     }
 
     void VirtualShadowMapPass::CalculateSpotLights(Scene *scene)
@@ -929,6 +1136,236 @@ namespace pe
         }
     }
 
+    void VirtualShadowMapPass::CalculatePointLights(Scene *scene, Camera *camera)
+    {
+        static const std::array<vec3, kVsmPointFacesPerLight> kCubeDirs = {
+            vec3(1.0f, 0.0f, 0.0f),
+            vec3(-1.0f, 0.0f, 0.0f),
+            vec3(0.0f, 1.0f, 0.0f),
+            vec3(0.0f, -1.0f, 0.0f),
+            vec3(0.0f, 0.0f, 1.0f),
+            vec3(0.0f, 0.0f, -1.0f),
+        };
+        static const std::array<vec3, kVsmPointFacesPerLight> kCubeUps = {
+            vec3(0.0f, 1.0f, 0.0f),
+            vec3(0.0f, 1.0f, 0.0f),
+            vec3(0.0f, 0.0f, -1.0f),
+            vec3(0.0f, 0.0f, 1.0f),
+            vec3(0.0f, 1.0f, 0.0f),
+            vec3(0.0f, 1.0f, 0.0f),
+        };
+
+        struct PointCandidate
+        {
+            uint32_t gpuIndex = 0u;
+            vec3 position = vec3(0.f);
+            float range = 0.f;
+            float distSq = 0.f;
+        };
+
+        std::vector<PointCandidate> candidates;
+        if (scene)
+        {
+            const vec3 camPos = camera ? camera->GetPosition() : vec3(0.f);
+            uint32_t gpuPointIndex = 0u;
+
+            for (const ScenePointLight &pl : scene->GetPointLights())
+            {
+                if (pl.nodeId && !scene->IsNodeHierarchyEnabled(pl.nodeId))
+                    continue;
+
+                const uint32_t currentGpuIndex = gpuPointIndex++;
+                const float intensity = pl.color.w;
+                const float range = pl.position.w;
+                if (intensity <= 0.0f || range <= 1e-3f)
+                    continue;
+
+                const vec3 pos = vec3(pl.position);
+                const vec3 diff = pos - camPos;
+                candidates.push_back({currentGpuIndex, pos, range, glm::dot(diff, diff)});
+            }
+        }
+
+        std::sort(candidates.begin(),
+                  candidates.end(),
+                  [](const PointCandidate &a, const PointCandidate &b)
+                  {
+                      if (a.distSq != b.distSq)
+                          return a.distSq < b.distSq;
+
+                      return a.gpuIndex < b.gpuIndex;
+                  });
+
+        if (candidates.size() > kVsmMaxPointLights)
+            candidates.resize(kVsmMaxPointLights);
+
+        std::array<PointLightCacheState, kVsmMaxPointLights> nextStates{};
+        std::array<float, kVsmMaxPointLights> nextBiasScales{};
+        std::array<bool, kVsmMaxPointLights> slotTaken{};
+        std::vector<size_t> unassignedCandidates;
+
+        // Keep existing point lights pinned to their previous slots to prevent cache churn when distances cross.
+        for (size_t c = 0; c < candidates.size(); ++c)
+        {
+            bool matched = false;
+            for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+            {
+                if (!slotTaken[p] && m_pointCache[p].active && m_pointCache[p].gpuPointIndex == candidates[c].gpuIndex)
+                {
+                    slotTaken[p] = true;
+                    nextStates[p].active = true;
+                    nextStates[p].gpuPointIndex = candidates[c].gpuIndex;
+                    nextStates[p].position = candidates[c].position;
+                    nextStates[p].range = candidates[c].range;
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (!matched)
+                unassignedCandidates.push_back(c);
+        }
+
+        for (size_t c : unassignedCandidates)
+        {
+            for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+            {
+                if (slotTaken[p])
+                    continue;
+
+                slotTaken[p] = true;
+                nextStates[p].active = true;
+                nextStates[p].gpuPointIndex = candidates[c].gpuIndex;
+                nextStates[p].position = candidates[c].position;
+                nextStates[p].range = candidates[c].range;
+                break;
+            }
+        }
+
+        uint32_t activeSlotBound = 0u;
+        for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+        {
+            PointLightCacheState &dst = nextStates[p];
+            if (dst.active)
+            {
+                const float nearPlane = std::min(std::clamp(dst.range * 0.005f, 0.02f, 0.25f), dst.range * 0.5f);
+                const mat4 faceProj = perspective(glm::radians(90.0f), 1.0f, nearPlane, dst.range);
+                for (uint32_t f = 0u; f < kVsmPointFacesPerLight; ++f)
+                {
+                    const mat4 faceView = lookAt(dst.position, dst.position + kCubeDirs[f], kCubeUps[f]);
+                    dst.faceViewProj[f] = faceProj * faceView;
+                }
+
+                dst.texelSizeWorld = dst.range / static_cast<float>(kVsmPointVirtualSize);
+                nextBiasScales[p] = std::max(dst.texelSizeWorld, 0.002f);
+                activeSlotBound = p + 1u;
+            }
+
+            PointLightCacheState &prev = m_pointCache[p];
+            const bool changed = (dst.active != prev.active) ||
+                                 (dst.active &&
+                                  (dst.gpuPointIndex != prev.gpuPointIndex ||
+                                   glm::length(dst.position - prev.position) > 1e-4f ||
+                                   std::abs(dst.range - prev.range) > 1e-4f));
+
+            if (changed)
+            {
+                m_pendingPointInvalidate[p] = true;
+                const uint64_t nextGen = prev.generation + 1ull;
+                prev = dst;
+                prev.generation = nextGen;
+            }
+            else if (dst.active)
+            {
+                prev.faceViewProj = dst.faceViewProj;
+                prev.texelSizeWorld = dst.texelSizeWorld;
+            }
+
+            if (dst.active)
+            {
+                m_ubo.vsmPointPosRange[p] = vec4(dst.position, dst.range);
+                m_ubo.vsmPointParams[p] = vec4(static_cast<float>(dst.gpuPointIndex),
+                                               nextBiasScales[p],
+                                               1.0f,
+                                               0.0f);
+                for (uint32_t f = 0u; f < kVsmPointFacesPerLight; ++f)
+                    m_ubo.vsmPointFaceViewProj[p * kVsmPointFacesPerLight + f] = dst.faceViewProj[f];
+            }
+            else
+            {
+                m_ubo.vsmPointPosRange[p] = vec4(0.0f);
+                m_ubo.vsmPointParams[p] = vec4(0.0f);
+                for (uint32_t f = 0u; f < kVsmPointFacesPerLight; ++f)
+                    m_ubo.vsmPointFaceViewProj[p * kVsmPointFacesPerLight + f] = mat4(1.0f);
+            }
+        }
+
+        m_ubo.vsmPointLightCount = activeSlotBound;
+    }
+
+    void VirtualShadowMapPass::InvalidatePointSlot(uint32_t pointSlot)
+    {
+        const uint32_t faceBegin = kVsmPointLevelBase + pointSlot * kVsmPointFacesPerLight;
+        const uint32_t faceEnd = faceBegin + kVsmPointFacesPerLight;
+        bool erasedAny = false;
+
+        for (uint32_t i = 0u; i < kVsmPhysicalPageCount; ++i)
+        {
+            PhysicalPageSlot &slot = m_physicalSlots[i];
+            if (!slot.occupied || slot.level < faceBegin || slot.level >= faceEnd)
+                continue;
+
+            m_worldKeyToSlot.erase(WorldPageKey{slot.level, slot.worldPageX, slot.worldPageY});
+            slot = {};
+            erasedAny = true;
+        }
+
+        if (erasedAny)
+        {
+            ++m_stats.invalidations;
+            ++m_pageRemovalVersion;
+            m_cpuPageTableDirty = true;
+        }
+    }
+
+    void VirtualShadowMapPass::RefreshAlphaCutCasterPresence()
+    {
+        if (!m_scene)
+        {
+            m_hasAlphaCutCasters = false;
+            return;
+        }
+
+        const uint64_t geoVersion = m_scene->GetGeometryVersion();
+        const uint64_t fullInvVersion = m_scene->GetShadowFullInvalidationVersion();
+        if (geoVersion == m_alphaCutPresenceGeoVersion &&
+            fullInvVersion == m_alphaCutPresenceFullInvVersion)
+        {
+            return;
+        }
+
+        m_alphaCutPresenceGeoVersion = geoVersion;
+        m_alphaCutPresenceFullInvVersion = fullInvVersion;
+        m_hasAlphaCutCasters = false;
+
+        const uint32_t meshCount = m_scene->GetMeshCount();
+        for (uint32_t i = 0u; i < meshCount; ++i)
+        {
+            const Mesh &mesh = m_scene->GetMesh(i);
+            if (!mesh.live || mesh.indexCount == 0u || !IsShadowCasterRenderType(mesh.renderType))
+                continue;
+
+            if (mesh.material && !mesh.material->castShadows)
+                continue;
+
+            if (IsMeshVsmAlphaCut(mesh))
+            {
+                m_hasAlphaCutCasters = true;
+                break;
+            }
+        }
+    }
+
     void VirtualShadowMapPass::Update()
     {
         Scene *scene = GetActiveScene();
@@ -939,6 +1376,7 @@ namespace pe
         EnsurePerFrameBuffers();
         CalculateClipmaps(camera);
         CalculateSpotLights(scene);
+        CalculatePointLights(scene, camera);
 
         const uint32_t frame = RHII.GetFrameIndex();
         BufferRange range{};
@@ -951,6 +1389,17 @@ namespace pe
         {
             if (m_dynamicPassInfo && m_dynamicPassInfo->pVertShader)
                 BindScene(*m_dynamicPassInfo, *scene, frame, scene->GetMeshConstants());
+            if (m_dynamicAlphaCutPassInfo && m_dynamicAlphaCutPassInfo->pVertShader)
+            {
+                BindScene(*m_dynamicAlphaCutPassInfo, *scene, frame, scene->GetMeshConstants());
+                const auto &sets = m_dynamicAlphaCutPassInfo->GetDescriptors(frame);
+                if (sets.size() > 1 && sets[1])
+                {
+                    sets[1]->SetBuffer(0, scene->GetMeshConstants());
+                    sets[1]->SetSampler(1, scene->GetDefaultSampler());
+                    sets[1]->Update();
+                }
+            }
             if (m_voxelPassInfo && m_voxelPassInfo->pVertShader)
                 BindScene(*m_voxelPassInfo, *scene, frame, scene->GetMeshConstants());
         }
@@ -1034,6 +1483,8 @@ namespace pe
         m_lastReqScanHits = 0u;
         for (SpotLightCacheState &spot : m_spotCache)
             ++spot.generation;
+        for (PointLightCacheState &point : m_pointCache)
+            ++point.generation;
         m_cacheInitialized = true;
         m_atlasNeedsFullClear = true;
         m_cpuPageTableDirty = true;
@@ -1060,10 +1511,18 @@ namespace pe
             if (rt.gpuPending)
                 continue;
 
-            m_nodePrevVisible[ni] = rt.gpuData.renderVisible != 0u ? 1u : 0u;
-            m_nodeLastAabb[ni] = rt.worldAABB;
+            const float wpoPad = NodeWpoPad(*m_scene, node);
+            AABB paddedAabb = rt.worldAABB;
+            if (wpoPad > 0.0f && IsValidAabb(paddedAabb))
+            {
+                paddedAabb.min -= vec3(wpoPad);
+                paddedAabb.max += vec3(wpoPad);
+            }
 
-            bool isDynamic = (rt.gpuData.worldMatrix != rt.gpuData.previousWorldMatrix);
+            m_nodePrevVisible[ni] = rt.gpuData.renderVisible != 0u ? 1u : 0u;
+            m_nodeLastAabb[ni] = paddedAabb;
+
+            bool isDynamic = (rt.gpuData.worldMatrix != rt.gpuData.previousWorldMatrix) || (wpoPad > 0.0f);
             if (!isDynamic)
             {
                 for (int meshIdx : m_scene->GetMeshRefs(node))
@@ -1160,16 +1619,25 @@ namespace pe
             }
 
             const NodeRuntime &rt = m_scene->GetNodeRuntime(node);
+            const float wpoPad = NodeWpoPad(*m_scene, node);
+            const bool hasWpo = (wpoPad > 0.0f);
+            AABB curAabb = rt.worldAABB;
+            if (hasWpo && IsValidAabb(curAabb))
+            {
+                curAabb.min -= vec3(wpoPad);
+                curAabb.max += vec3(wpoPad);
+            }
+
             const bool moved = (rt.gpuData.worldMatrix != rt.gpuData.previousWorldMatrix);
             const uint8_t vis = rt.gpuData.renderVisible != 0u ? 1u : 0u;
             const bool visChanged = (vis != m_nodePrevVisible[ni]);
-            const bool aabbValid = IsValidAabb(rt.worldAABB);
+            const bool aabbValid = IsValidAabb(curAabb);
             const bool prevAabbValid = IsValidAabb(m_nodeLastAabb[ni]);
-            const bool aabbChanged = aabbValid && (!prevAabbValid || !AabbApproxEqual(rt.worldAABB, m_nodeLastAabb[ni]));
+            const bool aabbChanged = aabbValid && (!prevAabbValid || !AabbApproxEqual(curAabb, m_nodeLastAabb[ni]));
 
             if (m_nodeIsDynamic[ni] == 0u)
             {
-                if (!moved && !visChanged)
+                if (!moved && !visChanged && !hasWpo)
                     continue;
 
                 m_nodeIsDynamic[ni] = 1u;
@@ -1182,12 +1650,12 @@ namespace pe
                 }
                 if (aabbValid)
                 {
-                    staticInvalidationBounds.push_back(rt.worldAABB);
-                    matchedDynamicBounds.push_back(rt.worldAABB);
+                    staticInvalidationBounds.push_back(curAabb);
+                    matchedDynamicBounds.push_back(curAabb);
                 }
 
                 m_nodePrevVisible[ni] = vis;
-                m_nodeLastAabb[ni] = rt.worldAABB;
+                m_nodeLastAabb[ni] = curAabb;
             }
             else if (moved || visChanged || aabbChanged)
             {
@@ -1198,12 +1666,12 @@ namespace pe
                 }
                 if (aabbValid)
                 {
-                    dynamicInvalidationBounds.push_back(rt.worldAABB);
-                    matchedDynamicBounds.push_back(rt.worldAABB);
+                    dynamicInvalidationBounds.push_back(curAabb);
+                    matchedDynamicBounds.push_back(curAabb);
                 }
 
                 m_nodePrevVisible[ni] = vis;
-                m_nodeLastAabb[ni] = rt.worldAABB;
+                m_nodeLastAabb[ni] = curAabb;
             }
         }
 
@@ -1228,6 +1696,115 @@ namespace pe
 
         if (dynamicSetChanged)
             RebuildDynamicSlots();
+    }
+
+    void VirtualShadowMapPass::InvalidateWpoDynamicPages()
+    {
+        if (!m_scene || m_dynamicNodeIndices.empty())
+            return;
+
+        struct WpoEntry
+        {
+            AABB bounds;
+            float pad = 0.0f;
+        };
+
+        std::vector<WpoEntry> wpoEntries;
+        for (uint32_t ni : m_dynamicNodeIndices)
+        {
+            const NodeId *node = m_scene->GetNodeId(ni);
+            if (!node || !m_scene->IsNodeHierarchyEnabled(node))
+                continue;
+
+            const NodeRuntime &rt = m_scene->GetNodeRuntime(node);
+            if (rt.gpuPending || rt.gpuData.renderVisible == 0u)
+                continue;
+
+            const float wpoPad = NodeWpoPad(*m_scene, node);
+            if (wpoPad <= 0.0f || !IsValidAabb(rt.worldAABB))
+                continue;
+
+            AABB padded = rt.worldAABB;
+            padded.min -= vec3(wpoPad);
+            padded.max += vec3(wpoPad);
+            wpoEntries.push_back({padded, wpoPad});
+        }
+
+        if (wpoEntries.empty())
+            return;
+
+        std::array<std::vector<uint32_t>, kVsmTotalLevels> occupiedPerLevel;
+        for (uint32_t i = 0u; i < kVsmPhysicalPageCount; ++i)
+        {
+            const PhysicalPageSlot &slot = m_physicalSlots[i];
+            if (slot.occupied && slot.staticValid && !slot.dynamicDirty && slot.level < kVsmTotalLevels)
+                occupiedPerLevel[slot.level].push_back(i);
+        }
+
+        for (uint32_t level = 0u; level < kVsmTotalLevels; ++level)
+        {
+            std::vector<uint32_t> &levelSlots = occupiedPerLevel[level];
+            if (levelSlots.empty())
+                continue;
+
+            // Keep near clipmaps (L0/L1) animating every frame; stagger coarser clipmaps where world texels
+            // are large so animated foliage/curtains stay smooth without redundant full-atlas re-composites.
+            if (level < kVsmClipmapCount && level >= 2u)
+            {
+                const uint32_t stride = 1u << (level - 1u);
+                if ((m_frameCounter & (stride - 1u)) != 0u)
+                    continue;
+            }
+
+            const uint32_t pagesPerAxis = LevelPagesPerAxis(level);
+            const uint32_t virtualSize = LevelVirtualSize(level);
+            const bool isPerspective = (level >= kVsmClipmapCount);
+            const float minResolvablePad = isPerspective ? 0.0f : (LevelTexelSizeWorld(level) * 0.5f);
+            const int64_t originX = static_cast<int64_t>(LevelOriginX(level));
+            const int64_t originY = static_cast<int64_t>(LevelOriginY(level));
+
+            for (const WpoEntry &entry : wpoEntries)
+            {
+                if (entry.pad < minResolvablePad)
+                    continue;
+
+                uint32_t localMinPx = 0u;
+                uint32_t localMaxPx = 0u;
+                uint32_t localMinPy = 0u;
+                uint32_t localMaxPy = 0u;
+                if (!ComputeCasterLevelPageRange(entry.bounds,
+                                                 LevelViewProj(level),
+                                                 pagesPerAxis,
+                                                 virtualSize,
+                                                 isPerspective,
+                                                 localMinPx,
+                                                 localMaxPx,
+                                                 localMinPy,
+                                                 localMaxPy))
+                {
+                    continue;
+                }
+
+                const int64_t worldMinPx = originX + static_cast<int64_t>(localMinPx);
+                const int64_t worldMaxPx = originX + static_cast<int64_t>(localMaxPx);
+                const int64_t worldMinPy = originY + static_cast<int64_t>(localMinPy);
+                const int64_t worldMaxPy = originY + static_cast<int64_t>(localMaxPy);
+
+                for (size_t idx = levelSlots.size(); idx > 0; --idx)
+                {
+                    const uint32_t slotIndex = levelSlots[idx - 1u];
+                    PhysicalPageSlot &slot = m_physicalSlots[slotIndex];
+                    const int64_t wx = static_cast<int64_t>(slot.worldPageX);
+                    const int64_t wy = static_cast<int64_t>(slot.worldPageY);
+                    if (wx < worldMinPx || wx > worldMaxPx || wy < worldMinPy || wy > worldMaxPy)
+                        continue;
+
+                    slot.dynamicDirty = true;
+                    levelSlots[idx - 1u] = levelSlots.back();
+                    levelSlots.pop_back();
+                }
+            }
+        }
     }
 
     void VirtualShadowMapPass::InvalidatePagesInBounds(const std::vector<AABB> &bounds, bool staticInvalidate)
@@ -1472,6 +2049,8 @@ namespace pe
                           "kVsmPagesPerAxis must be a multiple of 8 for chunked readback scan");
             static_assert(kVsmSpotPagesPerLevel % 2u == 0u,
                           "kVsmSpotPagesPerLevel must be a multiple of 2 for 64-bit chunk scan");
+            static_assert(kVsmPointPagesPerLevel % 2u == 0u,
+                          "kVsmPointPagesPerLevel must be a multiple of 2 for 64-bit chunk scan");
 
             const uint32_t *req = static_cast<const uint32_t *>(m_pageRequestsReadback[frame]->Data());
             const uint32_t summary = req[kVsmRequestSummarySlot];
@@ -1497,12 +2076,30 @@ namespace pe
                 }
             }
 
+            bool pointGenerationsMatch = frame < m_recordedPointGenerations.size();
+            if (pointGenerationsMatch)
+            {
+                for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+                {
+                    if (m_recordedPointGenerations[frame][p] != m_pointCache[p].generation)
+                    {
+                        pointGenerationsMatch = false;
+                        break;
+                    }
+                }
+            }
+
             if (!anyRequest)
             {
                 m_lastReqScanHits = 0u;
                 m_lastActiveSlots.clear();
             }
-            else if (!anyMiss && !invalidate && originsMatch && removalVersionMatch && spotGenerationsMatch)
+            else if (!anyMiss &&
+                     !invalidate &&
+                     originsMatch &&
+                     removalVersionMatch &&
+                     spotGenerationsMatch &&
+                     pointGenerationsMatch)
             {
                 for (uint32_t slotIdx : m_lastActiveSlots)
                 {
@@ -1612,6 +2209,48 @@ namespace pe
                     }
                 }
 
+                for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+                {
+                    if (!m_pointCache[p].active)
+                        continue;
+
+                    if (frame >= m_recordedPointGenerations.size() ||
+                        m_recordedPointGenerations[frame][p] != m_pointCache[p].generation)
+                    {
+                        continue;
+                    }
+
+                    for (uint32_t face = 0u; face < kVsmPointFacesPerLight; ++face)
+                    {
+                        const uint32_t faceIndex = p * kVsmPointFacesPerLight + face;
+                        const uint32_t pointLevel = kVsmPointLevelBase + faceIndex;
+                        const uint32_t pointBase = kVsmPointPageTableOffset + faceIndex * kVsmPointPagesPerLevel;
+                        const uint32_t *pointReq = req + pointBase;
+
+                        for (uint32_t i = 0u; i < kVsmPointPagesPerLevel; i += 2u)
+                        {
+                            uint64_t pair = 0ull;
+                            std::memcpy(&pair, pointReq + i, sizeof(pair));
+                            if (pair == 0ull)
+                                continue;
+
+                            uint32_t words[2]{};
+                            std::memcpy(words, &pair, sizeof(words));
+                            for (uint32_t sub = 0u; sub < 2u; ++sub)
+                            {
+                                if (words[sub] == 0u)
+                                    continue;
+
+                                const uint32_t idx = i + sub;
+                                const uint32_t px = idx % kVsmPointPagesPerAxis;
+                                const uint32_t py = idx / kVsmPointPagesPerAxis;
+                                if (enqueueRequest(pointLevel, px, py, false))
+                                    ++scanHits;
+                            }
+                        }
+                    }
+                }
+
                 m_lastReqScanHits = scanHits;
             }
         }
@@ -1619,11 +2258,22 @@ namespace pe
         uint32_t dirtyCount = 0u;
         if (!m_pendingMisses.empty())
         {
-            // Always fill coarsest clipmap levels first so L5/L4 fallback shadow coverage is ready on
-            // frame 1 (preventing unshadowed square pop-in) before finer levels sharpen on top.
-            // Within the same level, direct receiver requests take priority over fallback-only requests.
+            // Fill coarsest clipmap levels (L5/L4) first so fallback directional coverage is ready on frame 1,
+            // then local light (spot/point) receiver requests, then finer clipmaps (L3..L0).
             std::stable_sort(m_pendingMisses.begin(), m_pendingMisses.end(), [](const RequestedMiss &a, const RequestedMiss &b)
                              {
+                auto rank = [](uint32_t level) -> uint32_t
+                {
+                    if (level == 5u || level == 4u)
+                        return 2u;
+                    if (level >= kVsmClipmapCount)
+                        return 1u;
+                    return 0u;
+                };
+                const uint32_t rankA = rank(a.level);
+                const uint32_t rankB = rank(b.level);
+                if (rankA != rankB)
+                    return rankA > rankB;
                 if (a.level != b.level)
                     return a.level > b.level;
                 if (a.fallbackOnly != b.fallbackOnly)
@@ -1715,6 +2365,12 @@ namespace pe
             if (!inBounds)
                 continue;
 
+            if (m_dynamicDirtyPagesByLevel[slot.level].size() + m_dirtyPagesByLevel[slot.level].size() >=
+                kVsmMaxDirtyPagesPerLevel)
+            {
+                continue;
+            }
+
             DirtyPage dp{};
             dp.localX = static_cast<uint32_t>(localX);
             dp.localY = static_cast<uint32_t>(localY);
@@ -1799,29 +2455,32 @@ namespace pe
                                                       uint32_t level,
                                                       const std::vector<DirtyPage> &dirtyPages,
                                                       uint32_t frame,
-                                                      Buffer *regularIndirect,
-                                                      Buffer *counters)
+                                                      Buffer *srcIndirect,
+                                                      Buffer *srcCounters,
+                                                      Buffer *dstCounters,
+                                                      Buffer *dstIndirect,
+                                                      bool uploadDirtyPages,
+                                                      uint32_t dirtyPageSlotOffset)
     {
         EnsureBinBuffers();
 
-        if (frame >= m_binDirtyPages.size() || !m_binDirtyPages[frame] ||
-            frame >= m_binCounters.size() || !m_binCounters[frame] ||
-            frame >= m_binIndirect.size() || !m_binIndirect[frame])
-        {
+        if (frame >= m_binDirtyPages.size() || !m_binDirtyPages[frame] || !dstCounters || !dstIndirect)
             return false;
+
+        if (uploadDirtyPages)
+        {
+            const uint32_t dirtyCount =
+                std::min<uint32_t>(static_cast<uint32_t>(dirtyPages.size()), kVsmMaxDirtyPagesPerLevel);
+
+            BufferRange dirtyRange{};
+            dirtyRange.data = const_cast<DirtyPage *>(dirtyPages.data());
+            dirtyRange.size = static_cast<size_t>(dirtyCount) * sizeof(DirtyPage);
+            dirtyRange.offset = static_cast<size_t>(dirtyPageSlotOffset) * sizeof(DirtyPage);
+            m_binDirtyPages[frame]->Copy(1, &dirtyRange, true);
+            m_binDirtyPages[frame]->Flush(dirtyRange.size, dirtyRange.offset);
         }
 
-        const uint32_t dirtyCount =
-            std::min<uint32_t>(static_cast<uint32_t>(dirtyPages.size()), kVsmMaxDirtyPagesPerLevel);
-
-        BufferRange dirtyRange{};
-        dirtyRange.data = const_cast<DirtyPage *>(dirtyPages.data());
-        dirtyRange.size = static_cast<size_t>(dirtyCount) * sizeof(DirtyPage);
-        dirtyRange.offset = static_cast<size_t>(level) * kVsmMaxDirtyPagesPerLevel * sizeof(DirtyPage);
-        m_binDirtyPages[frame]->Copy(1, &dirtyRange, true);
-        m_binDirtyPages[frame]->Flush(dirtyRange.size, dirtyRange.offset);
-
-        cmd->FillBuffer(m_binCounters[frame],
+        cmd->FillBuffer(dstCounters,
                         0,
                         2u * static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) * sizeof(uint32_t),
                         0);
@@ -1830,47 +2489,64 @@ namespace pe
         const PeBarrierAccess compRW = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
 
         std::vector<BufferBarrierInfo> preBarriers{
-            {regularIndirect, PE_STAGE_COMPUTE_SHADER, compRead, PE_QUEUE_FAMILY_IGNORED, 0, regularIndirect->Size()},
-            {counters, PE_STAGE_COMPUTE_SHADER, compRead, PE_QUEUE_FAMILY_IGNORED, 0, counters->Size()},
-            {m_binCounters[frame], PE_STAGE_COMPUTE_SHADER, compRW, PE_QUEUE_FAMILY_IGNORED, 0, m_binCounters[frame]->Size()},
-            {m_binIndirect[frame], PE_STAGE_COMPUTE_SHADER, compRW, PE_QUEUE_FAMILY_IGNORED, 0, m_binIndirect[frame]->Size()},
+            {srcIndirect, PE_STAGE_COMPUTE_SHADER, compRead, PE_QUEUE_FAMILY_IGNORED, 0, srcIndirect->Size()},
+            {srcCounters, PE_STAGE_COMPUTE_SHADER, compRead, PE_QUEUE_FAMILY_IGNORED, 0, srcCounters->Size()},
+            {dstCounters, PE_STAGE_COMPUTE_SHADER, compRW, PE_QUEUE_FAMILY_IGNORED, 0, dstCounters->Size()},
+            {dstIndirect, PE_STAGE_COMPUTE_SHADER, compRW, PE_QUEUE_FAMILY_IGNORED, 0, dstIndirect->Size()},
         };
         cmd->BufferBarriers(preBarriers);
         return true;
     }
 
-    bool VirtualShadowMapPass::BinLevelDraws(CommandBuffer *cmd,
-                                             uint32_t level,
-                                             const std::vector<DirtyPage> &dirtyPages,
-                                             uint32_t frame,
-                                             Buffer *regularIndirect,
-                                             Buffer *counters,
-                                             bool barrierCountersForVoxels)
+    bool VirtualShadowMapPass::BinBucketDraws(CommandBuffer *cmd,
+                                              uint32_t level,
+                                              const std::vector<DirtyPage> &dirtyPages,
+                                              uint32_t frame,
+                                              Buffer *srcIndirect,
+                                              Buffer *srcCounters,
+                                              uint32_t srcCounterIndex,
+                                              uint32_t maxInputDraws,
+                                              Buffer *dstCounters,
+                                              Buffer *dstIndirect,
+                                              uint32_t maxDrawsPerPage,
+                                              bool uploadDirtyPages,
+                                              Buffer *meshConstantsOverride,
+                                              uint32_t dirtyPageSlotOffset)
     {
         if (!m_binPassInfo || !m_binPassInfo->pCompShader)
             return false;
 
-        const uint32_t maxInputDraws = m_scene->GetIndirectCapacity();
-        if (maxInputDraws == 0u || !regularIndirect || !counters)
+        if (maxInputDraws == 0u || !srcIndirect || !srcCounters || !dstCounters || !dstIndirect)
             return false;
 
         const auto &sets = m_binPassInfo->GetDescriptors(frame);
         if (sets.empty() || !sets[0])
             return false;
 
-        if (!PrepareBinLevelBuffers(cmd, level, dirtyPages, frame, regularIndirect, counters))
+        if (!PrepareBinLevelBuffers(cmd,
+                                    level,
+                                    dirtyPages,
+                                    frame,
+                                    srcIndirect,
+                                    srcCounters,
+                                    dstCounters,
+                                    dstIndirect,
+                                    uploadDirtyPages,
+                                    dirtyPageSlotOffset))
+        {
             return false;
+        }
 
         cmd->BindPipeline(*m_binPassInfo, false);
 
         Descriptor *set = sets[0];
-        set->SetBuffer(0, regularIndirect);
-        set->SetBuffer(1, counters);
-        set->SetBuffer(2, m_scene->GetMeshConstants());
+        set->SetBuffer(0, srcIndirect);
+        set->SetBuffer(1, srcCounters);
+        set->SetBuffer(2, meshConstantsOverride ? meshConstantsOverride : m_scene->GetMeshConstants());
         set->SetBuffer(3, m_scene->GetUniforms(frame));
         set->SetBuffer(4, m_binDirtyPages[frame]);
-        set->SetBuffer(5, m_binCounters[frame]);
-        set->SetBuffer(6, m_binIndirect[frame]);
+        set->SetBuffer(5, dstCounters);
+        set->SetBuffer(6, dstIndirect);
         set->Update();
         cmd->BindDescriptors(1, &set);
 
@@ -1880,28 +2556,28 @@ namespace pe
 
         PushConstants_VsmBinDraws binPc{};
         binPc.levelViewProj = m_ubo.vsmViewProj[level];
-        binPc.dirtyPageOffset = level * kVsmMaxDirtyPagesPerLevel;
+        binPc.dirtyPageOffset = dirtyPageSlotOffset;
         binPc.dirtyPageCount = dirtyCount;
         binPc.maxInputDraws = maxInputDraws;
-        binPc.maxDrawsPerPage = kVsmMaxDrawsPerPage;
+        binPc.maxDrawsPerPage = maxDrawsPerPage;
         binPc.dispatchStride = groupCount * 64u;
+        binPc.counterIndex = srcCounterIndex;
 
         cmd->SetConstants(binPc);
         cmd->PushConstants();
         cmd->Dispatch(groupCount, 1u, 1u);
 
-        m_binCounters[frame]->GetTrackInfo().stageMask = PE_STAGE_COMPUTE_SHADER;
-        m_binCounters[frame]->GetTrackInfo().accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
-        m_binIndirect[frame]->GetTrackInfo().stageMask = PE_STAGE_COMPUTE_SHADER;
-        m_binIndirect[frame]->GetTrackInfo().accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
+        dstCounters->GetTrackInfo().stageMask = PE_STAGE_COMPUTE_SHADER;
+        dstCounters->GetTrackInfo().accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
+        dstIndirect->GetTrackInfo().stageMask = PE_STAGE_COMPUTE_SHADER;
+        dstIndirect->GetTrackInfo().accessMask = PE_ACCESS_SHADER_STORAGE_WRITE;
 
         std::vector<BufferBarrierInfo> postBarriers{
-            {regularIndirect, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, regularIndirect->Size()},
-            {m_binIndirect[frame], PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, m_binIndirect[frame]->Size()},
-            {m_binCounters[frame], PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, m_binCounters[frame]->Size()},
+            {srcIndirect, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, srcIndirect->Size()},
+            {dstIndirect, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, dstIndirect->Size()},
+            {dstCounters, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, dstCounters->Size()},
+            {srcCounters, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, srcCounters->Size()},
         };
-        if (barrierCountersForVoxels)
-            postBarriers.push_back({counters, PE_STAGE_DRAW_INDIRECT, PE_ACCESS_INDIRECT_COMMAND_READ, PE_QUEUE_FAMILY_IGNORED, 0, counters->Size()});
 
         cmd->BufferBarriers(postBarriers);
         return true;
@@ -1913,7 +2589,8 @@ namespace pe
                                                      uint32_t frame,
                                                      uint32_t regularCount,
                                                      bool hasVoxels,
-                                                     uint32_t voxelCount)
+                                                     uint32_t voxelCount,
+                                                     Buffer *staticMc)
     {
         const uint32_t pagesPerAxis = LevelPagesPerAxis(level);
         uint32_t minPx = pagesPerAxis;
@@ -1948,7 +2625,8 @@ namespace pe
                                     false,
                                     LevelTexelSizeWorld(level),
                                     {m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()},
-                                    true);
+                                    true,
+                                    staticMc);
 
         Attachment atlasAtt{};
         atlasAtt.image = m_staticPhysicalAtlas;
@@ -1956,16 +2634,65 @@ namespace pe
         atlasAtt.storeOp = PE_STORE_OP_STORE;
 
         Buffer *regularIndirect = m_scene->GetShadowIndirectRegular(frame);
+        Buffer *alphaCutIndirect = m_scene->GetShadowIndirectMask(frame);
         Buffer *voxelIndirect = m_scene->GetShadowIndirectVoxels(frame);
         Buffer *counters = m_scene->GetShadowCullCounters(frame);
 
         const bool drawVoxels = hasVoxels && voxelCount > 0u;
+        const bool drawAlphaCut = m_hasAlphaCutCasters &&
+                                  alphaCutIndirect &&
+                                  m_alphaCutPassInfo &&
+                                  m_alphaCutPassInfo->pVertShader &&
+                                  m_alphaCutPassInfo->pFragShader;
         const bool canBin = (level < kVsmClipmapCount);
-        const bool useBinning = canBin &&
-                                RHII.GetCaps().indirectCount &&
-                                regularCount > 0u &&
-                                dirtyPages.size() > 1u &&
-                                BinLevelDraws(cmd, level, dirtyPages, frame, regularIndirect, counters, drawVoxels);
+        const bool wantBinning = canBin && RHII.GetCaps().indirectCount && regularCount > 0u && dirtyPages.size() > 1u;
+
+        const uint32_t staticDirtySlotBase = level * kVsmMaxDirtyPagesPerLevel;
+        bool useRegularBinning = false;
+        if (wantBinning)
+        {
+            EnsureBinBuffers();
+            if (frame < m_binCounters.size() && frame < m_binIndirect.size())
+            {
+                useRegularBinning = BinBucketDraws(cmd,
+                                                   level,
+                                                   dirtyPages,
+                                                   frame,
+                                                   regularIndirect,
+                                                   counters,
+                                                   0u,
+                                                   m_scene->GetIndirectCapacity(),
+                                                   m_binCounters[frame],
+                                                   m_binIndirect[frame],
+                                                   kVsmMaxDrawsPerPage,
+                                                   true,
+                                                   staticMc,
+                                                   staticDirtySlotBase);
+            }
+        }
+
+        bool useAlphaCutBinning = false;
+        if (wantBinning && drawAlphaCut)
+        {
+            EnsureAlphaCutBinBuffers();
+            if (frame < m_binAlphaCutCounters.size() && frame < m_binAlphaCutIndirect.size())
+            {
+                useAlphaCutBinning = BinBucketDraws(cmd,
+                                                    level,
+                                                    dirtyPages,
+                                                    frame,
+                                                    alphaCutIndirect,
+                                                    counters,
+                                                    3u,
+                                                    m_scene->GetIndirectCapacity(),
+                                                    m_binAlphaCutCounters[frame],
+                                                    m_binAlphaCutIndirect[frame],
+                                                    kVsmMaxAlphaCutDrawsPerPage,
+                                                    !useRegularBinning,
+                                                    staticMc,
+                                                    staticDirtySlotBase);
+            }
+        }
 
         cmd->BeginPass(1, &atlasAtt, "VSM_Static_Level_" + std::to_string(level));
         for (uint32_t p = 0u; p < dirtyPages.size(); ++p)
@@ -1992,17 +2719,21 @@ namespace pe
             pc.vp = pageCrop * levelVP;
             pc.jointsCount = static_cast<uint32_t>(m_scene->GetMaxJointCount());
 
-            cmd->BindPipeline(*m_passInfo);
+            const bool useClusterPull = m_scene->HasClusterStreamedVertices() &&
+                                        m_clusterPullPassInfo &&
+                                        m_clusterPullPassInfo->pVertShader;
+            cmd->BindPipeline(useClusterPull ? *m_clusterPullPassInfo : *m_passInfo);
             cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
             cmd->SetConstants(pc);
             cmd->PushConstants();
             cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+            if (!useClusterPull)
+                cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
             m_scene->BindDrawIdBuffer(cmd);
 
             if (regularCount > 0u)
             {
-                if (useBinning && p < kVsmMaxDirtyPagesPerLevel)
+                if (useRegularBinning && p < kVsmMaxDirtyPagesPerLevel)
                 {
                     cmd->DrawIndexedIndirectCount(
                         m_binIndirect[frame],
@@ -2020,6 +2751,40 @@ namespace pe
                 else
                 {
                     cmd->DrawIndexedIndirectCount(regularIndirect, 0, counters, 0, m_scene->GetIndirectCapacity());
+                }
+            }
+
+            if (drawAlphaCut)
+            {
+                cmd->BindPipeline(*m_alphaCutPassInfo);
+                cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
+                if (useClusterPull)
+                    cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                cmd->SetConstants(pc);
+                cmd->PushConstants();
+
+                if (useAlphaCutBinning && p < kVsmMaxDirtyPagesPerLevel)
+                {
+                    cmd->DrawIndexedIndirectCount(
+                        m_binAlphaCutIndirect[frame],
+                        static_cast<size_t>(p) * kVsmMaxAlphaCutDrawsPerPage * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE,
+                        m_binAlphaCutCounters[frame],
+                        static_cast<size_t>(p) * sizeof(uint32_t),
+                        kVsmMaxAlphaCutDrawsPerPage);
+                    cmd->DrawIndexedIndirectCount(
+                        alphaCutIndirect,
+                        0,
+                        m_binAlphaCutCounters[frame],
+                        static_cast<size_t>(kVsmMaxDirtyPagesPerLevel + p) * sizeof(uint32_t),
+                        m_scene->GetIndirectCapacity());
+                }
+                else
+                {
+                    cmd->DrawIndexedIndirectCount(alphaCutIndirect,
+                                                  0,
+                                                  counters,
+                                                  3u * sizeof(uint32_t),
+                                                  m_scene->GetIndirectCapacity());
                 }
             }
 
@@ -2114,7 +2879,12 @@ namespace pe
         }
 
         std::vector<BufferBarrierInfo> postBarriers{
-            {dstMc, PE_STAGE_VERTEX_SHADER, PE_ACCESS_SHADER_STORAGE_READ, PE_QUEUE_FAMILY_IGNORED, 0, dstMc->Size()},
+            {dstMc,
+             PE_STAGE_COMPUTE_SHADER | PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER,
+             PE_ACCESS_SHADER_STORAGE_READ,
+             PE_QUEUE_FAMILY_IGNORED,
+             0,
+             dstMc->Size()},
             {srcMc,
              PE_STAGE_COMPUTE_SHADER | PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER,
              PE_ACCESS_SHADER_STORAGE_READ,
@@ -2125,6 +2895,106 @@ namespace pe
         cmd->BufferBarriers(postBarriers);
 
         m_staticMcSyncedVersion[frame] = m_staticMaskVersion;
+        return dstMc;
+    }
+
+    Buffer *VirtualShadowMapPass::SyncDynamicMeshConstants(CommandBuffer *cmd, uint32_t frame)
+    {
+        Buffer *srcMc = m_scene ? m_scene->GetMeshConstants() : nullptr;
+        if (!srcMc || m_dynamicSlotList.empty())
+            return nullptr;
+
+        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        if (m_dynamicMeshConstants.size() != swapCount || m_dynamicMcSyncedVersion.size() != swapCount)
+        {
+            DestroyDynamicMeshConstants();
+            m_dynamicMeshConstants.assign(swapCount, nullptr);
+            m_dynamicMcSyncedVersion.assign(swapCount, 0ull);
+        }
+
+        const size_t mcBytes = srcMc->Size();
+        if (mcBytes == 0u)
+            return nullptr;
+
+        if (!m_dynamicMeshConstants[frame] || m_dynamicMeshConstants[frame]->Size() < mcBytes)
+        {
+            if (m_dynamicMeshConstants[frame])
+            {
+                RHII.AddToDeletionQueue([b = m_dynamicMeshConstants[frame]]()
+                                        {
+                                            Buffer *buf = b;
+                                            Buffer::Destroy(buf); });
+                m_dynamicMeshConstants[frame] = nullptr;
+            }
+
+            m_dynamicMeshConstants[frame] = Buffer::Create({
+                .size = mcBytes,
+                .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "VsmDynamicMeshConstants_" + std::to_string(frame),
+            });
+            m_dynamicMcSyncedVersion[frame] = 0ull;
+        }
+
+        Buffer *dstMc = m_dynamicMeshConstants[frame];
+        if (m_dynamicMcSyncedVersion[frame] == m_staticMaskVersion)
+            return dstMc;
+
+        std::vector<BufferBarrierInfo> preBarriers;
+        preBarriers.push_back({srcMc, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ, PE_QUEUE_FAMILY_IGNORED, 0, srcMc->Size()});
+        if (dstMc->GetTrackInfo().stageMask != PE_STAGE_NONE)
+            preBarriers.push_back({dstMc, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE, PE_QUEUE_FAMILY_IGNORED, 0, dstMc->Size()});
+
+        cmd->BufferBarriers(preBarriers);
+        cmd->CopyBuffer(srcMc, dstMc, mcBytes, 0, 0);
+
+        BufferBarrierInfo midBarrier{
+            dstMc,
+            PE_STAGE_TRANSFER,
+            PE_ACCESS_TRANSFER_WRITE,
+            PE_QUEUE_FAMILY_IGNORED,
+            0,
+            dstMc->Size(),
+        };
+        cmd->BufferBarrier(midBarrier);
+
+        const uint32_t meshCount = m_scene->GetMeshCount();
+        std::vector<uint8_t> isDynamic(meshCount, 0u);
+        for (uint32_t slot : m_dynamicSlotList)
+        {
+            if (slot < meshCount)
+                isDynamic[slot] = 1u;
+        }
+
+        uint32_t noShadowFlags = 256u;
+        for (uint32_t slot = 0u; slot < meshCount; ++slot)
+        {
+            if (isDynamic[slot] != 0u)
+                continue;
+
+            const size_t offset = static_cast<size_t>(slot) * sizeof(Mesh_Constants) +
+                                  offsetof(Mesh_Constants, editorFlags);
+            if (offset + sizeof(uint32_t) <= dstMc->Size())
+                cmd->CopyBufferStaged(dstMc, &noShadowFlags, sizeof(uint32_t), offset);
+        }
+
+        std::vector<BufferBarrierInfo> postBarriers{
+            {dstMc,
+             PE_STAGE_COMPUTE_SHADER | PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER,
+             PE_ACCESS_SHADER_STORAGE_READ,
+             PE_QUEUE_FAMILY_IGNORED,
+             0,
+             dstMc->Size()},
+            {srcMc,
+             PE_STAGE_COMPUTE_SHADER | PE_STAGE_VERTEX_SHADER | PE_STAGE_FRAGMENT_SHADER,
+             PE_ACCESS_SHADER_STORAGE_READ,
+             PE_QUEUE_FAMILY_IGNORED,
+             0,
+             srcMc->Size()},
+        };
+        cmd->BufferBarriers(postBarriers);
+
+        m_dynamicMcSyncedVersion[frame] = m_staticMaskVersion;
         return dstMc;
     }
 
@@ -2173,6 +3043,13 @@ namespace pe
                 else
                     continue;
 
+                const float wpoPad = MeshWpoPad(mesh);
+                if (wpoPad > 0.0f && IsValidAabb(worldAabb))
+                {
+                    worldAabb.min -= vec3(wpoPad);
+                    worldAabb.max += vec3(wpoPad);
+                }
+
                 DynamicDrawItem item{};
                 item.slot = slot;
                 item.indexCount = mesh.indexCount;
@@ -2181,6 +3058,7 @@ namespace pe
                 item.lodCount = mesh.lodCount;
                 item.lodShift = mesh.lodShift;
                 item.lodEnabled = mesh.lodEnabled;
+                item.isAlphaCut = IsMeshVsmAlphaCut(mesh);
                 item.lodBias = mesh.lodBias;
                 for (uint32_t l = 0u; l < Mesh::kMaxLods; ++l)
                 {
@@ -2287,14 +3165,370 @@ namespace pe
             }
         }
 
+        const bool useGpuDynamicClusterPath =
+            anyDynamicCaster &&
+            RHII.GetCaps().indirectCount &&
+            m_cullPassInfo &&
+            m_cullPassInfo->pCompShader &&
+            m_dynamicPassInfo &&
+            m_dynamicPassInfo->pVertShader;
+
+        if (useGpuDynamicClusterPath)
+        {
+            cmd->EndPass();
+
+            bool anyDynamicAlphaCut = false;
+            for (const DynamicDrawItem &item : m_dynamicDrawItems)
+            {
+                if (item.isAlphaCut)
+                {
+                    anyDynamicAlphaCut = true;
+                    break;
+                }
+            }
+
+            Buffer *alphaCutIndirect = m_scene->GetShadowIndirectMask(frame);
+            const bool alphaCutPipelineReady = m_dynamicAlphaCutPassInfo &&
+                                               m_dynamicAlphaCutPassInfo->pVertShader &&
+                                               m_dynamicAlphaCutPassInfo->pFragShader;
+            const bool drawDynamicAlphaCut = anyDynamicAlphaCut &&
+                                             alphaCutIndirect &&
+                                             alphaCutPipelineReady;
+
+            struct DynLevelBatch
+            {
+                std::vector<DirtyPage> pages;
+                std::vector<uint8_t> hasOpaque;
+                std::vector<uint8_t> hasAlphaCut;
+                bool anyOpaque = false;
+                bool anyAlphaCut = false;
+            };
+
+            std::array<DynLevelBatch, kVsmTotalLevels> dynBatches;
+            bool anyDynBatch = false;
+            bool anyBatchOpaque = false;
+            bool anyBatchAlphaCut = false;
+
+            for (uint32_t level = 0u; level < kVsmTotalLevels; ++level)
+            {
+                const auto &candidates = levelItemBounds[level];
+                const auto &levelPages = compositePagesByLevel[level];
+                if (candidates.empty() || levelPages.empty())
+                    continue;
+
+                DynLevelBatch &batch = dynBatches[level];
+                for (const DirtyPage &dp : levelPages)
+                {
+                    bool pageHasOpaque = false;
+                    bool pageHasAlphaCut = false;
+                    for (const auto &[itemIdx, bounds] : candidates)
+                    {
+                        if (dp.localX < bounds[0] ||
+                            dp.localX > bounds[1] ||
+                            dp.localY < bounds[2] ||
+                            dp.localY > bounds[3])
+                        {
+                            continue;
+                        }
+
+                        if (m_dynamicDrawItems[itemIdx].isAlphaCut)
+                        {
+                            if (drawDynamicAlphaCut)
+                                pageHasAlphaCut = true;
+                        }
+                        else
+                        {
+                            pageHasOpaque = true;
+                        }
+
+                        if (pageHasOpaque && (pageHasAlphaCut || !drawDynamicAlphaCut))
+                            break;
+                    }
+
+                    if (!pageHasOpaque && !pageHasAlphaCut)
+                        continue;
+
+                    batch.pages.push_back(dp);
+                    batch.hasOpaque.push_back(pageHasOpaque ? 1u : 0u);
+                    batch.hasAlphaCut.push_back(pageHasAlphaCut ? 1u : 0u);
+                    batch.anyOpaque |= pageHasOpaque;
+                    batch.anyAlphaCut |= pageHasAlphaCut;
+                }
+
+                if (!batch.pages.empty())
+                {
+                    anyDynBatch = true;
+                    anyBatchOpaque |= batch.anyOpaque;
+                    anyBatchAlphaCut |= batch.anyAlphaCut;
+                }
+            }
+
+            if (!anyDynBatch)
+                return;
+
+            Buffer *dynamicMc = SyncDynamicMeshConstants(cmd, frame);
+            if (!dynamicMc)
+                return;
+
+            const bool useClusterPull = m_scene->HasClusterStreamedVertices() &&
+                                        m_clusterPullPassInfo &&
+                                        m_clusterPullPassInfo->pVertShader;
+            PassInfo &dynOpaquePipeline = useClusterPull ? *m_clusterPullPassInfo : *m_dynamicPassInfo;
+            if (anyBatchOpaque)
+                BindScene(dynOpaquePipeline, *m_scene, frame, dynamicMc);
+
+            if (drawDynamicAlphaCut && anyBatchAlphaCut)
+            {
+                BindScene(*m_dynamicAlphaCutPassInfo, *m_scene, frame, dynamicMc);
+                const auto &sets = m_dynamicAlphaCutPassInfo->GetDescriptors(frame);
+                if (sets.size() > 1 && sets[1])
+                {
+                    sets[1]->SetBuffer(0, dynamicMc);
+                    sets[1]->SetSampler(1, m_scene->GetDefaultSampler());
+                    sets[1]->Update();
+                }
+            }
+
+            Buffer *regularIndirect = m_scene->GetShadowIndirectRegular(frame);
+            Buffer *counters = m_scene->GetShadowCullCounters(frame);
+
+            std::array<vec4, 6> keepAll{};
+            keepAll.fill(vec4(0.0f, 0.0f, 0.0f, 1.0f));
+
+            for (uint32_t level = 0u; level < kVsmTotalLevels; ++level)
+            {
+                const DynLevelBatch &batch = dynBatches[level];
+                if (batch.pages.empty())
+                    continue;
+
+                const uint32_t pagesPerAxis = LevelPagesPerAxis(level);
+                uint32_t minPx = pagesPerAxis;
+                uint32_t minPy = pagesPerAxis;
+                uint32_t maxPx = 0u;
+                uint32_t maxPy = 0u;
+                for (const DirtyPage &dp : batch.pages)
+                {
+                    minPx = std::min(minPx, dp.localX);
+                    minPy = std::min(minPy, dp.localY);
+                    maxPx = std::max(maxPx, dp.localX);
+                    maxPy = std::max(maxPy, dp.localY);
+                }
+
+                const float invPages = 1.0f / static_cast<float>(pagesPerAxis);
+                const mat4 &levelVP = LevelViewProj(level);
+                const mat4 subCrop = MakeCropMatrix(static_cast<float>(minPx) * invPages,
+                                                    static_cast<float>(maxPx + 1u) * invPages,
+                                                    static_cast<float>(minPy) * invPages,
+                                                    static_cast<float>(maxPy + 1u) * invPages);
+                const std::array<vec4, 6> subPlanes = ExtractFrustumPlanes(subCrop * levelVP);
+                const vec4 *planes = gs.frustum_culling ? subPlanes.data() : keepAll.data();
+
+                m_scene->DispatchShadowCull(cmd,
+                                            m_cullPassInfo.get(),
+                                            planes,
+                                            false,
+                                            LevelTexelSizeWorld(level) * 2.0f,
+                                            {m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()},
+                                            true,
+                                            dynamicMc);
+
+                const bool canBin = (level < kVsmClipmapCount) && (batch.pages.size() > 1u);
+                const uint32_t dynDirtySlotBase = (kVsmClipmapCount + level) * kVsmMaxDirtyPagesPerLevel;
+                bool dirtyPagesUploaded = false;
+                bool useRegularBinning = false;
+                if (canBin && batch.anyOpaque)
+                {
+                    EnsureBinBuffers();
+                    if (frame < m_binCounters.size() && frame < m_binIndirect.size())
+                    {
+                        useRegularBinning = BinBucketDraws(cmd,
+                                                           level,
+                                                           batch.pages,
+                                                           frame,
+                                                           regularIndirect,
+                                                           counters,
+                                                           0u,
+                                                           m_scene->GetIndirectCapacity(),
+                                                           m_binCounters[frame],
+                                                           m_binIndirect[frame],
+                                                           kVsmMaxDrawsPerPage,
+                                                           true,
+                                                           dynamicMc,
+                                                           dynDirtySlotBase);
+                        dirtyPagesUploaded = useRegularBinning;
+                    }
+                }
+
+                bool useAlphaCutBinning = false;
+                if (canBin && drawDynamicAlphaCut && batch.anyAlphaCut)
+                {
+                    EnsureAlphaCutBinBuffers();
+                    if (frame < m_binAlphaCutCounters.size() && frame < m_binAlphaCutIndirect.size())
+                    {
+                        useAlphaCutBinning = BinBucketDraws(cmd,
+                                                            level,
+                                                            batch.pages,
+                                                            frame,
+                                                            alphaCutIndirect,
+                                                            counters,
+                                                            3u,
+                                                            m_scene->GetIndirectCapacity(),
+                                                            m_binAlphaCutCounters[frame],
+                                                            m_binAlphaCutIndirect[frame],
+                                                            kVsmMaxAlphaCutDrawsPerPage,
+                                                            !dirtyPagesUploaded,
+                                                            dynamicMc,
+                                                            dynDirtySlotBase);
+                    }
+                }
+
+                auto setupPageDraw = [&](const DirtyPage &dp)
+                {
+                    const float vx = static_cast<float>(dp.physX * kVsmPageSize);
+                    const float vy = static_cast<float>(dp.physY * kVsmPageSize);
+                    cmd->SetViewport(vx, vy, static_cast<float>(kVsmPageSize), static_cast<float>(kVsmPageSize));
+                    cmd->SetScissor(static_cast<int>(dp.physX * kVsmPageSize),
+                                    static_cast<int>(dp.physY * kVsmPageSize),
+                                    kVsmPageSize,
+                                    kVsmPageSize);
+
+                    const mat4 pageCrop = MakeCropMatrix(static_cast<float>(dp.localX) * invPages,
+                                                         static_cast<float>(dp.localX + 1u) * invPages,
+                                                         static_cast<float>(dp.localY) * invPages,
+                                                         static_cast<float>(dp.localY + 1u) * invPages);
+
+                    PushConstants_Shadows pc{};
+                    pc.vp = pageCrop * levelVP;
+                    pc.jointsCount = maxJoints;
+                    cmd->SetConstants(pc);
+                    cmd->PushConstants();
+                };
+
+                cmd->BeginPass(1, &atlasAtt, "VSM_Dynamic_Level_" + std::to_string(level));
+
+                if (batch.anyOpaque)
+                {
+                    cmd->BindPipeline(dynOpaquePipeline);
+                    cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
+                    cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+                    if (!useClusterPull)
+                        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                    m_scene->BindDrawIdBuffer(cmd);
+
+                    for (uint32_t p = 0u; p < batch.pages.size(); ++p)
+                    {
+                        if (batch.hasOpaque[p] == 0u)
+                            continue;
+
+                        setupPageDraw(batch.pages[p]);
+
+                        if (useRegularBinning && p < kVsmMaxDirtyPagesPerLevel)
+                        {
+                            cmd->DrawIndexedIndirectCount(
+                                m_binIndirect[frame],
+                                static_cast<size_t>(p) * kVsmMaxDrawsPerPage * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE,
+                                m_binCounters[frame],
+                                static_cast<size_t>(p) * sizeof(uint32_t),
+                                kVsmMaxDrawsPerPage);
+                            cmd->DrawIndexedIndirectCount(
+                                regularIndirect,
+                                0,
+                                m_binCounters[frame],
+                                static_cast<size_t>(kVsmMaxDirtyPagesPerLevel + p) * sizeof(uint32_t),
+                                m_scene->GetIndirectCapacity());
+                        }
+                        else
+                        {
+                            cmd->DrawIndexedIndirectCount(regularIndirect,
+                                                          0,
+                                                          counters,
+                                                          0,
+                                                          m_scene->GetIndirectCapacity());
+                        }
+                    }
+                }
+
+                if (drawDynamicAlphaCut && batch.anyAlphaCut)
+                {
+                    cmd->BindPipeline(*m_dynamicAlphaCutPassInfo);
+                    cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
+                    cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+                    cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                    m_scene->BindDrawIdBuffer(cmd);
+
+                    for (uint32_t p = 0u; p < batch.pages.size(); ++p)
+                    {
+                        if (batch.hasAlphaCut[p] == 0u)
+                            continue;
+
+                        setupPageDraw(batch.pages[p]);
+
+                        if (useAlphaCutBinning && p < kVsmMaxDirtyPagesPerLevel)
+                        {
+                            cmd->DrawIndexedIndirectCount(
+                                m_binAlphaCutIndirect[frame],
+                                static_cast<size_t>(p) * kVsmMaxAlphaCutDrawsPerPage *
+                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE,
+                                m_binAlphaCutCounters[frame],
+                                static_cast<size_t>(p) * sizeof(uint32_t),
+                                kVsmMaxAlphaCutDrawsPerPage);
+                            cmd->DrawIndexedIndirectCount(
+                                alphaCutIndirect,
+                                0,
+                                m_binAlphaCutCounters[frame],
+                                static_cast<size_t>(kVsmMaxDirtyPagesPerLevel + p) * sizeof(uint32_t),
+                                m_scene->GetIndirectCapacity());
+                        }
+                        else
+                        {
+                            cmd->DrawIndexedIndirectCount(alphaCutIndirect,
+                                                          0,
+                                                          counters,
+                                                          3u * sizeof(uint32_t),
+                                                          m_scene->GetIndirectCapacity());
+                        }
+                    }
+                }
+
+                for (const DirtyPage &dp : batch.pages)
+                {
+                    const uint32_t physSlot = dp.physY * kVsmAtlasPagesPerAxis + dp.physX;
+                    if (physSlot < kVsmPhysicalPageCount)
+                        m_physicalSlots[physSlot].hasDynamicOverlay = true;
+                }
+
+                cmd->EndPass();
+            }
+
+            return;
+        }
+
         if (anyDynamicCaster && m_dynamicPassInfo && m_dynamicPassInfo->pVertShader)
         {
             (void)frame;
-            cmd->BindPipeline(*m_dynamicPassInfo);
-            cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
-            cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
-            m_scene->BindDrawIdBuffer(cmd);
+            const bool hasDynamicAlphaCutPipeline =
+                m_dynamicAlphaCutPassInfo && m_dynamicAlphaCutPassInfo->pVertShader && m_dynamicAlphaCutPassInfo->pFragShader;
+            PassInfo *boundDynamicPipeline = nullptr;
+            bool buffersBound = false;
+
+            auto ensureDynamicPipeline = [&](PassInfo *pipeline, const PushConstants_Shadows &pc)
+            {
+                if (boundDynamicPipeline != pipeline)
+                {
+                    cmd->BindPipeline(*pipeline);
+                    cmd->SetDepthBias(gs.depth_bias[0], gs.depth_bias[1], gs.depth_bias[2]);
+                    boundDynamicPipeline = pipeline;
+                    if (!buffersBound)
+                    {
+                        cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+                        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                        m_scene->BindDrawIdBuffer(cmd);
+                        buffersBound = true;
+                    }
+                    cmd->SetConstants(pc);
+                    cmd->PushConstants();
+                }
+            };
 
             for (uint32_t level = 0u; level < kVsmTotalLevels; ++level)
             {
@@ -2338,7 +3572,34 @@ namespace pe
 
                 for (const DirtyPage &dp : compositePagesByLevel[level])
                 {
+                    bool pageSetupDone = false;
+                    bool pageHasAlphaCut = false;
                     bool drewAny = false;
+                    PushConstants_Shadows pc{};
+
+                    auto beginPageIfNeeded = [&]()
+                    {
+                        if (pageSetupDone)
+                            return;
+
+                        const float vx = static_cast<float>(dp.physX * kVsmPageSize);
+                        const float vy = static_cast<float>(dp.physY * kVsmPageSize);
+                        cmd->SetViewport(vx, vy, static_cast<float>(kVsmPageSize), static_cast<float>(kVsmPageSize));
+                        cmd->SetScissor(static_cast<int>(dp.physX * kVsmPageSize),
+                                        static_cast<int>(dp.physY * kVsmPageSize),
+                                        kVsmPageSize,
+                                        kVsmPageSize);
+
+                        const mat4 pageCrop = MakeCropMatrix(static_cast<float>(dp.localX) * invPages,
+                                                             static_cast<float>(dp.localX + 1u) * invPages,
+                                                             static_cast<float>(dp.localY) * invPages,
+                                                             static_cast<float>(dp.localY + 1u) * invPages);
+
+                        pc.vp = pageCrop * levelVP;
+                        pc.jointsCount = maxJoints;
+                        pageSetupDone = true;
+                    };
+
                     for (const auto &[itemIdx, bounds] : candidates)
                     {
                         if (dp.localX < bounds[0] || dp.localX > bounds[1] ||
@@ -2347,35 +3608,60 @@ namespace pe
                             continue;
                         }
 
-                        if (!drewAny)
+                        const DynamicDrawItem &item = m_dynamicDrawItems[itemIdx];
+                        if (item.isAlphaCut && hasDynamicAlphaCutPipeline)
                         {
-                            const float vx = static_cast<float>(dp.physX * kVsmPageSize);
-                            const float vy = static_cast<float>(dp.physY * kVsmPageSize);
-                            cmd->SetViewport(vx, vy, static_cast<float>(kVsmPageSize), static_cast<float>(kVsmPageSize));
-                            cmd->SetScissor(static_cast<int>(dp.physX * kVsmPageSize),
-                                            static_cast<int>(dp.physY * kVsmPageSize),
-                                            kVsmPageSize,
-                                            kVsmPageSize);
-
-                            const mat4 pageCrop = MakeCropMatrix(static_cast<float>(dp.localX) * invPages,
-                                                                 static_cast<float>(dp.localX + 1u) * invPages,
-                                                                 static_cast<float>(dp.localY) * invPages,
-                                                                 static_cast<float>(dp.localY + 1u) * invPages);
-
-                            PushConstants_Shadows pc{};
-                            pc.vp = pageCrop * levelVP;
-                            pc.jointsCount = maxJoints;
-                            cmd->SetConstants(pc);
-                            cmd->PushConstants();
-                            drewAny = true;
+                            pageHasAlphaCut = true;
+                            continue;
                         }
 
-                        const DynamicDrawItem &item = m_dynamicDrawItems[itemIdx];
+                        beginPageIfNeeded();
+                        if (boundDynamicPipeline == m_dynamicPassInfo.get() && !drewAny)
+                        {
+                            cmd->SetConstants(pc);
+                            cmd->PushConstants();
+                        }
+                        ensureDynamicPipeline(m_dynamicPassInfo.get(), pc);
+                        drewAny = true;
+
                         cmd->DrawIndexed(levelIndexCount[itemIdx],
                                          1u,
                                          levelFirstIndex[itemIdx],
                                          item.vertexOffset,
                                          item.slot);
+                    }
+
+                    if (pageHasAlphaCut)
+                    {
+                        bool alphaPushedThisPage = false;
+                        for (const auto &[itemIdx, bounds] : candidates)
+                        {
+                            if (dp.localX < bounds[0] || dp.localX > bounds[1] ||
+                                dp.localY < bounds[2] || dp.localY > bounds[3])
+                            {
+                                continue;
+                            }
+
+                            const DynamicDrawItem &item = m_dynamicDrawItems[itemIdx];
+                            if (!item.isAlphaCut)
+                                continue;
+
+                            beginPageIfNeeded();
+                            if (boundDynamicPipeline == m_dynamicAlphaCutPassInfo.get() && !alphaPushedThisPage)
+                            {
+                                cmd->SetConstants(pc);
+                                cmd->PushConstants();
+                            }
+                            ensureDynamicPipeline(m_dynamicAlphaCutPassInfo.get(), pc);
+                            alphaPushedThisPage = true;
+                            drewAny = true;
+
+                            cmd->DrawIndexed(levelIndexCount[itemIdx],
+                                             1u,
+                                             levelFirstIndex[itemIdx],
+                                             item.vertexOffset,
+                                             item.slot);
+                        }
                     }
 
                     if (drewAny)
@@ -2455,6 +3741,11 @@ namespace pe
             for (uint32_t s = 0u; s < kVsmMaxSpotLights; ++s)
                 m_recordedSpotGenerations[frame][s] = m_spotCache[s].generation;
         }
+        if (frame < m_recordedPointGenerations.size())
+        {
+            for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+                m_recordedPointGenerations[frame][p] = m_pointCache[p].generation;
+        }
     }
 
     void VirtualShadowMapPass::ExecutePass(CommandBuffer *cmd)
@@ -2507,6 +3798,7 @@ namespace pe
                             transformVersion);
             RebuildDynamicNodeTracking();
             m_pendingSpotInvalidate.fill(false);
+            m_pendingPointInvalidate.fill(false);
         }
         else
         {
@@ -2519,11 +3811,22 @@ namespace pe
                 }
             }
 
+            for (uint32_t p = 0u; p < kVsmMaxPointLights; ++p)
+            {
+                if (m_pendingPointInvalidate[p])
+                {
+                    InvalidatePointSlot(p);
+                    m_pendingPointInvalidate[p] = false;
+                }
+            }
+
             if (transformVersion != m_lastTransformVersion)
             {
                 ProcessTransformUpdates();
                 m_lastTransformVersion = transformVersion;
             }
+
+            InvalidateWpoDynamicPages();
         }
 
         const bool invalidate = fullInvalidate;
@@ -2596,16 +3899,30 @@ namespace pe
 
         if (anyStaticDirty)
         {
+            RefreshAlphaCutCasterPresence();
             Buffer *staticMc = SyncStaticMeshConstants(cmd, frame);
-            if (m_passInfo && m_passInfo->pVertShader)
+            if (m_scene->HasClusterStreamedVertices() && m_clusterPullPassInfo && m_clusterPullPassInfo->pVertShader)
+                BindScene(*m_clusterPullPassInfo, *m_scene, frame, staticMc);
+            else if (m_passInfo && m_passInfo->pVertShader)
                 BindScene(*m_passInfo, *m_scene, frame, staticMc);
+            if (m_hasAlphaCutCasters && m_alphaCutPassInfo && m_alphaCutPassInfo->pVertShader)
+            {
+                BindScene(*m_alphaCutPassInfo, *m_scene, frame, staticMc);
+                const auto &sets = m_alphaCutPassInfo->GetDescriptors(frame);
+                if (sets.size() > 1 && sets[1])
+                {
+                    sets[1]->SetBuffer(0, staticMc ? staticMc : m_scene->GetMeshConstants());
+                    sets[1]->SetSampler(1, m_scene->GetDefaultSampler());
+                    sets[1]->Update();
+                }
+            }
 
             for (uint32_t level = 0; level < kVsmTotalLevels; ++level)
             {
                 if (m_dirtyPagesByLevel[level].empty())
                     continue;
 
-                RenderDirtyLevelPages(cmd, level, m_dirtyPagesByLevel[level], frame, regularCount, hasVoxels, voxelCount);
+                RenderDirtyLevelPages(cmd, level, m_dirtyPagesByLevel[level], frame, regularCount, hasVoxels, voxelCount, staticMc);
             }
         }
 
@@ -2679,10 +3996,28 @@ namespace pe
         if (m_passInfo)
             m_passInfo->DestroyShaders();
 
+        if (m_clusterPullPassInfo)
+        {
+            Shader::Destroy(m_clusterPullPassInfo->pVertShader);
+            m_clusterPullPassInfo.reset();
+        }
+
+        if (m_alphaCutPassInfo)
+        {
+            m_alphaCutPassInfo->DestroyShaders();
+            m_alphaCutPassInfo.reset();
+        }
+
         if (m_dynamicPassInfo)
         {
             Shader::Destroy(m_dynamicPassInfo->pVertShader);
             m_dynamicPassInfo.reset();
+        }
+
+        if (m_dynamicAlphaCutPassInfo)
+        {
+            m_dynamicAlphaCutPassInfo->DestroyShaders();
+            m_dynamicAlphaCutPassInfo.reset();
         }
 
         if (m_copyTilePassInfo)
@@ -2744,6 +4079,11 @@ namespace pe
         m_lastReqScanHits = 0u;
         m_spotCache = {};
         m_pendingSpotInvalidate.fill(false);
+        m_pointCache = {};
+        m_pendingPointInvalidate.fill(false);
+        m_alphaCutPresenceGeoVersion = ~0ull;
+        m_alphaCutPresenceFullInvVersion = ~0ull;
+        m_hasAlphaCutCasters = false;
         m_lastFullInvalidationVersion = ~0ull;
         m_lastTransformVersion = ~0ull;
         m_cachedDepthBias = {0.0f, 0.0f, 0.0f};

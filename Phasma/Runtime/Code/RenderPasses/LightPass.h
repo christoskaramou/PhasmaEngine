@@ -3,6 +3,7 @@
 #include "GlobalIlluminationPass.h"
 #include "RenderPasses/ModulePipelines.h"
 #include "ShadowPass.h"
+#include <array>
 #include <filesystem>
 
 namespace pe
@@ -38,6 +39,23 @@ namespace pe
     class Sampler;
     struct Define;
 
+    struct ClusterVisShadeTarget
+    {
+        void Reset() noexcept;
+
+        std::shared_ptr<PassInfo> passInfo;
+        std::vector<ImageView *> shadowFallbackViews;
+        std::vector<Image *> boundAO;
+        std::vector<Buffer *> boundLightStorage;
+        std::vector<Buffer *> boundTileLists;
+        std::vector<bool> boundShadowsAvailable;
+        std::vector<bool> boundVsmAvailable;
+        std::vector<Image *> boundVsmAtlas;
+        std::vector<uint8_t> shadowSetValid;
+        bool boundForwardPlusEnabled = true;
+        bool descriptorsBound = false;
+    };
+
     struct StagedLightingShadowVariant
     {
         StagedLightingShadowVariant() = default;
@@ -72,6 +90,7 @@ namespace pe
         std::vector<uint8_t> clusterVisShadeShadowSetValid;
         bool clusterVisShadeBoundForwardPlusEnabled = true;
         bool clusterVisShadeDescriptorsBound = false;
+        std::array<ClusterVisShadeTarget, 3> clusterVisShadeBuckets;
     };
 
     class LightOpaquePass : public IRenderPassComponent
@@ -108,9 +127,52 @@ namespace pe
         friend class MaterialShadePass; // reads m_uniforms (written only in Init)
 
         void UpdateDescriptorSetsForCascades(uint32_t cascades);
+        void EnsureClusterTileBuffers();
         void EnsureClusterVisShadePassInfo();
+        void EnsureClusterClassifyPassInfos();
+        void EnsureClusterTileBucketPassInfos();
+        void BindClusterClassifyDescriptorSets();
+        void BindClusterVisShadeTarget(ClusterVisShadeTarget &target, uint32_t cascades, const char *namePrefix);
         void BindClusterVisShadeDescriptorSets(uint32_t cascades);
         bool HasNonClusteredOpaqueMeshes(Scene *scene);
+        void UpdateClusterClassifyFrame(uint32_t frame, uint32_t swapCount, Scene *scene);
+        void UpdateClusterVisShadeTargetShadowSet(ClusterVisShadeTarget &target,
+                                                  uint32_t frame,
+                                                  uint32_t swapCount,
+                                                  uint32_t cascadeCount,
+                                                  const ShadowPass &shadows,
+                                                  bool shadowsAvailable,
+                                                  const VirtualShadowMapPass *vsm,
+                                                  bool vsmAvailable,
+                                                  Image *vsmAtlas,
+                                                  const char *namePrefix);
+        void UpdateClusterVisShadeTargetSceneSet(ClusterVisShadeTarget &target,
+                                                 uint32_t frame,
+                                                 uint32_t swapCount,
+                                                 Image *aoRT,
+                                                 Scene *scene);
+        void UpdateClusterVisShadeTargetFrame(ClusterVisShadeTarget &target,
+                                              uint32_t frame,
+                                              uint32_t swapCount,
+                                              uint32_t cascadeCount,
+                                              const ShadowPass &shadows,
+                                              bool shadowsAvailable,
+                                              const VirtualShadowMapPass *vsm,
+                                              bool vsmAvailable,
+                                              Image *vsmAtlas,
+                                              Image *aoRT,
+                                              bool forwardPlusEnabled,
+                                              bool lightStorageMoved,
+                                              Image *screenIrradiance,
+                                              Image *reflections,
+                                              Scene *scene,
+                                              const char *namePrefix);
+        void ExecuteClusterMaterialClassify(CommandBuffer *cmd,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint32_t tilesX,
+                                            uint32_t maxTilesPerBucket,
+                                            bool skipLightingPass);
         void UpdateClusterVisShadeShadowSet(uint32_t frame,
                                             uint32_t swapCount,
                                             uint32_t cascadeCount,
@@ -158,6 +220,17 @@ namespace pe
         std::vector<Buffer *> m_clusterVisShadeBoundLightStorage;
         bool m_clusterVisShadeBoundForwardPlusEnabled = true;
         bool m_clusterVisShadeDescriptorsBound = false;
+        std::shared_ptr<PassInfo> m_clusterClassifyResetPassInfo;
+        std::shared_ptr<PassInfo> m_clusterClassifyPassInfo;
+        std::array<ClusterVisShadeTarget, 3> m_clusterVisShadeBuckets;
+        Buffer *m_clusterTileIndirectBuffer = nullptr;
+        Buffer *m_clusterTileListBuffer = nullptr;
+        uint32_t m_clusterTileListCapacity = 0u;
+        std::vector<Image *> m_clusterClassifyBoundVisibility;
+        std::vector<Buffer *> m_clusterClassifyBoundMeshConstants;
+        std::vector<Buffer *> m_clusterClassifyBoundTileList;
+        bool m_clusterClassifyDescriptorsBound = false;
+        bool m_clusterTileBucketsReady = false;
         bool m_preparedClusterVisShade = false;
         bool m_preparedProbeLighting = false;
         bool m_preparedShadowsAvailable = false;

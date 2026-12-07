@@ -491,6 +491,8 @@ namespace pe
         bool HasPendingRenderUpdate() const;
         void SetMaterialDirty() { m_materialDirty = true; }
         void SetTexturesDirty() { m_texturesDirty = true; }
+        void SetWindDirection(const vec2 &dir);
+        vec2 GetWindDirection() const { return m_windDir; }
         void FlushPendingGpuWork();
         // GPU side of an instance-only rebuild (indirect commands, visibility seed, DX12 mesh-constants
         // mirror), recorded at the front of the frame command buffer instead of a Submit+Wait.
@@ -526,7 +528,8 @@ namespace pe
         void DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks,
                                 float texelSizeWorld = 0.0f,
                                 const ClusterCullPipelines &clusterPipelines = {},
-                                bool cameraIndependentLod = false);
+                                bool cameraIndependentLod = false,
+                                Buffer *meshConstantsOverride = nullptr);
         void DispatchClusterSwRaster(CommandBuffer *cmd,
                                      PassInfo *swRasterPassInfo,
                                      PassInfo *swResolvePassInfo,
@@ -592,6 +595,18 @@ namespace pe
         Buffer *GetClusterPageRefsBuffer() const { return m_clusterPageRefsBuffer; }
         void CopyClusterPageRequestsReadback(CommandBuffer *cmd);
         bool IsClusterStreamingActive() const { return m_clusterStreaming && m_clusterStreaming->IsActive(); }
+        bool HasClusterStreamedVertices() const
+        {
+            return m_clusterStreaming &&
+                   m_clusterStreaming->IsActive() &&
+                   m_clusterStreaming->HasStreamedVertices();
+        }
+        bool IsMeshClusterVertexStreamed(int meshIndex) const
+        {
+            return meshIndex >= 0 &&
+                   static_cast<size_t>(meshIndex) < m_meshClusterStreamedVertices.size() &&
+                   m_meshClusterStreamedVertices[static_cast<size_t>(meshIndex)] != 0u;
+        }
         uint32_t GetClusterPagePoolIndexBase() const { return m_uploadedOrdinaryIndexCount; }
         uint32_t GetClusterPageCount() const { return m_clusterStreaming ? m_clusterStreaming->GetPageCount() : 0u; }
         ClusterStreamingStats GetClusterStreamingStats() const;
@@ -853,7 +868,11 @@ namespace pe
             mat4 previousViewProjection;
             mat4 invView;
             mat4 invProjection;
+            vec4 wpoTime;
+            vec4 wpoPad[3];
         };
+        static_assert(sizeof(PerFrameData) == 320);
+        static_assert(offsetof(PerFrameData, wpoTime) == 256);
 
         struct SceneSource
         {
@@ -966,7 +985,8 @@ namespace pe
                                          const PushConstants_ClusterCull &basePushConstants,
                                          Buffer *swQueue = nullptr,
                                          Image *prevHiZPyramid = nullptr,
-                                         Buffer *prevOcclusionData = nullptr);
+                                         Buffer *prevOcclusionData = nullptr,
+                                         Buffer *meshConstantsOverride = nullptr);
         void RebuildRasterInstances(CommandBuffer *cmd); // rebuild instance data without geometry buffer; cmd may be null (GPU work deferred)
         bool RtBuildsWanted() const;                     // RT caps present and render_mode uses ray tracing
 
@@ -1330,6 +1350,8 @@ namespace pe
         std::vector<Buffer *> m_clusterPageRequestsReadback;
         std::vector<bool> m_clusterPageRequestsRecorded;
         bool m_clusterPageRequestsDirty = false;
+        std::vector<uint8_t> m_meshClusterStreamedVertices;
+        uint32_t m_residentClusterVertexCount = 0u;
         bool m_clusterStreamingEnabled = false;
         uint32_t m_clusterPagePoolMb = 128u;
         uint64_t m_lastClusterStreamFrame = UINT64_MAX;
@@ -1365,6 +1387,9 @@ namespace pe
         std::vector<NodeId *> m_nodesMoved;
         uint32_t m_motionRollFrame = UINT32_MAX;  // Frame the previousWorldMatrix roll last ran on
         uint32_t m_timeAdvanceFrame = UINT32_MAX; // Frame Scene::Update last advanced time on (late catch-up repeats it)
+        float m_wpoTime = 0.0f;
+        float m_wpoPrevTime = 0.0f;
+        vec2 m_windDir = vec2(0.8f, 0.6f);
 
         // Scratch for ResolvePostProcessProfile() when volumes are blended: holds the composited
         // profile so the renderer's active-profile pointer can target it for the frame.

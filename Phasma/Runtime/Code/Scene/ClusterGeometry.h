@@ -23,17 +23,67 @@ namespace pe
 
     static_assert(sizeof(ClusterGroup) == 20 && sizeof(GeometryCluster) == 32);
 
+    constexpr uint32_t kBakedPageFlagCompressed = 1u << 0;
+    constexpr uint32_t kBakedPageFlagHasVertices = 1u << 1;
+    constexpr uint32_t kBakedPageFlagPinned = 1u << 2;
+
+    struct BakedClusterPage
+    {
+        uint64_t payloadOffset = 0; // byte offset relative to start of .pemesh within diskFile
+        uint32_t diskBytes = 0;
+        uint32_t rawIndexCount = 0;
+        uint32_t baseVertexIndex = 0;
+        uint32_t flags = 0;
+        uint64_t indexHash = 0;
+        uint32_t firstClusterInOrder = 0;
+        uint32_t clusterCount = 0;
+        uint32_t groupDepth = 0;
+        uint64_t vertexPayloadOffset = 0; // byte offset relative to start of .pemesh within diskFile
+        uint32_t vertexPayloadBytes = 0;
+        uint32_t uniqueVertexCount = 0;
+
+        bool IsCompressed() const { return (flags & kBakedPageFlagCompressed) != 0u; }
+        bool HasBakedVertices() const { return (flags & kBakedPageFlagHasVertices) != 0u; }
+        bool IsPinned() const { return (flags & kBakedPageFlagPinned) != 0u; }
+    };
+
     struct ClusterGeometry
     {
         std::vector<ClusterGroup> groups;
         std::vector<GeometryCluster> clusters;
         std::vector<uint32_t> indices;
         std::filesystem::path diskFile;
+        uint64_t diskBaseOffset = 0;    // byte offset of .pemesh start within diskFile (0 if loose)
         uint64_t indicesFileOffset = 0; // byte offset of raw uint32_t indices array in diskFile (0 if memory-only)
+        std::vector<BakedClusterPage> bakedPages;
     };
 
     constexpr uint32_t kClusterPageIndices = 16384u; // 64 KiB of uint32_t indices per streaming page
     constexpr uint32_t kClusterPageInvalid = 0xFFFFFFFFu;
+
+    struct PlannedClusterPage
+    {
+        uint32_t firstClusterInOrder = 0;
+        uint32_t clusterCount = 0;
+        uint32_t rawIndexCount = 0;
+        uint32_t groupDepth = 0;
+        bool pinned = false;
+        bool contiguousSource = false;
+        uint32_t sourceStartIndex = 0;
+        uint32_t multiPageGroup = kClusterPageInvalid;
+        std::vector<uint32_t> parentPages;
+        std::vector<uint32_t> childPages;
+    };
+
+    struct ClusterPageLayout
+    {
+        std::vector<PlannedClusterPage> pages;
+        std::vector<std::vector<uint32_t>> multiPageGroups;
+        std::vector<uint32_t> groupPage;
+        std::vector<std::vector<uint32_t>> groupPages;
+        std::vector<uint32_t> clusterPage;
+        std::vector<uint32_t> clusterLocalOffset;
+    };
 
     struct ClusterPageRefGPU
     {
@@ -117,4 +167,15 @@ namespace pe
     bool ValidateClusterGeometry(const ClusterGeometry &geometry, size_t vertexCount);
     ClusterGeometry BuildClusterGeometry(std::span<const Vertex> vertices, std::span<const uint32_t> indices);
     ClusterBvhBuildResult BuildClusterBvh(const ClusterGeometry &geometry);
+
+    ClusterPageLayout BuildClusterPageLayout(const ClusterGeometry &geometry,
+                                             const ClusterBvhBuildResult &bvh,
+                                             bool requireContiguousSource = false);
+
+    uint64_t HashClusterIndices(std::span<const uint32_t> indices, uint64_t seed = 14695981039346656037ull);
+
+    void EncodeClusterPageIndices(std::span<const uint32_t> indices,
+                                  std::vector<uint8_t> &outPayload,
+                                  uint32_t &outBaseVertexIndex,
+                                  bool &outCompressed);
 } // namespace pe

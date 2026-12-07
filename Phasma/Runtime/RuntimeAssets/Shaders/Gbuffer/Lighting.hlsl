@@ -98,6 +98,14 @@ static const uint VSM_SPOT_PAGES_PER_AXIS = 4u;
 static const uint VSM_SPOT_PAGES_PER_LEVEL = 16u;
 static const uint VSM_SPOT_VIRTUAL_SIZE = 512u;
 static const uint VSM_SPOT_PAGE_TABLE_OFFSET = VSM_TOTAL_VIRTUAL_PAGES;
+static const uint VSM_MAX_POINT_LIGHTS = 4u;
+static const uint VSM_POINT_FACES_PER_LIGHT = 6u;
+static const uint VSM_POINT_MAX_FACES = VSM_MAX_POINT_LIGHTS * VSM_POINT_FACES_PER_LIGHT;
+static const uint VSM_POINT_PAGES_PER_AXIS = 4u;
+static const uint VSM_POINT_PAGES_PER_LEVEL = 16u;
+static const uint VSM_POINT_VIRTUAL_SIZE = 512u;
+static const uint VSM_POINT_PAGE_TABLE_OFFSET =
+    VSM_SPOT_PAGE_TABLE_OFFSET + VSM_MAX_SPOT_LIGHTS * VSM_SPOT_PAGES_PER_LEVEL;
 
 [[vk::binding(11, 1)]] cbuffer vsm_buffer
 {
@@ -111,11 +119,14 @@ static const uint VSM_SPOT_PAGE_TABLE_OFFSET = VSM_TOTAL_VIRTUAL_PAGES;
     float4x4 vsmViewProj[VSM_CLIPMAP_COUNT];
     float4 vsmCamForward;
     uint vsmSpotCount;
-    uint vsmPad0;
+    uint vsmPointLightCount;
     uint vsmPad1;
     uint vsmPad2;
     float4 vsmSpotParams[VSM_MAX_SPOT_LIGHTS];
     float4x4 vsmSpotViewProj[VSM_MAX_SPOT_LIGHTS];
+    float4 vsmPointPosRange[VSM_MAX_POINT_LIGHTS];
+    float4 vsmPointParams[VSM_MAX_POINT_LIGHTS];
+    float4x4 vsmPointFaceViewProj[VSM_POINT_MAX_FACES];
 };
 [[vk::binding(12, 1)]] StructuredBuffer<uint> VsmPageTable;
 [[vk::binding(13, 1)]] Texture2D VsmPhysicalAtlas;
@@ -552,6 +563,119 @@ float SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
     return sum / max(validCount, 1.0f);
 }
 
+uint VsmSelectPointFace(float3 d)
+{
+    float3 ad = abs(d);
+    if (ad.x >= ad.y && ad.x >= ad.z)
+        return d.x >= 0.0f ? 0u : 1u;
+    if (ad.y >= ad.z)
+        return d.y >= 0.0f ? 2u : 3u;
+    return d.z >= 0.0f ? 4u : 5u;
+}
+
+float VsmSamplePointTexelCmp(uint faceLevel, float2 vTexel, float cmpDepth)
+{
+    float2 clamped = clamp(vTexel,
+                           float2(0.0f, 0.0f),
+                           float2(float(VSM_POINT_VIRTUAL_SIZE) - 1e-3f, float(VSM_POINT_VIRTUAL_SIZE) - 1e-3f));
+    uint2 texelInt = uint2(floor(clamped));
+    uint2 page = texelInt / VSM_PAGE_SIZE;
+    uint entry = VsmPageTable[VSM_POINT_PAGE_TABLE_OFFSET +
+                              faceLevel * VSM_POINT_PAGES_PER_LEVEL +
+                              page.y * VSM_POINT_PAGES_PER_AXIS +
+                              page.x];
+    if (!VsmPageIsValid(entry))
+        return -1.0f;
+
+    float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
+                         float2(0.5f, 0.5f),
+                         float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
+    uint physX = VsmPagePhysX(entry);
+    uint physY = VsmPagePhysY(entry);
+    float2 atlasUV = (float2(physX * VSM_PAGE_SIZE, physY * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
+    return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
+}
+
+float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNormal)
+{
+    if (cb_shadows == 0u || vsmEnabled == 0u || vsmPointLightCount == 0u || pointLightIdx < 0)
+        return 1.0f;
+
+    uint count = min(vsmPointLightCount, VSM_MAX_POINT_LIGHTS);
+    int matchedSlot = -1;
+    for (uint k = 0u; k < count; ++k)
+    {
+        if (vsmPointParams[k].z > 0.5f && uint(vsmPointParams[k].x + 0.5f) == uint(pointLightIdx))
+        {
+            matchedSlot = int(k);
+            break;
+        }
+    }
+
+    if (matchedSlot < 0)
+        return 1.0f;
+
+    uint slot = uint(matchedSlot);
+    float3 lightToPixel = worldPos - vsmPointPosRange[slot].xyz;
+    float range = vsmPointPosRange[slot].w;
+    float dist = length(lightToPixel);
+    if (dist <= 1e-4f || dist > range)
+        return 1.0f;
+
+    uint face = VsmSelectPointFace(lightToPixel);
+    uint faceLevel = slot * VSM_POINT_FACES_PER_LIGHT + face;
+    float3 biasedPos = worldPos + worldNormal * pc.shadow_normal_bias * vsmPointParams[slot].y;
+    float4 clip = mul(float4(biasedPos, 1.0f), vsmPointFaceViewProj[faceLevel]);
+    if (clip.w <= 1e-5f)
+        return 1.0f;
+
+    float3 ndc = clip.xyz / clip.w;
+    float3 proj = float3(ndc.xy * 0.5f + 0.5f, ndc.z);
+    if (proj.z < 0.0f || proj.z > 1.0f)
+        return 1.0f;
+
+    float2 centerTexelF = clamp(proj.xy, 0.0f, 1.0f) * float(VSM_POINT_VIRTUAL_SIZE);
+    uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
+                                    int2(0, 0),
+                                    int2(int(VSM_POINT_VIRTUAL_SIZE) - 1, int(VSM_POINT_VIRTUAL_SIZE) - 1)));
+    uint2 centerPage = centerTexel / VSM_PAGE_SIZE;
+    uint centerEntry = VsmPageTable[VSM_POINT_PAGE_TABLE_OFFSET +
+                                    faceLevel * VSM_POINT_PAGES_PER_LEVEL +
+                                    centerPage.y * VSM_POINT_PAGES_PER_AXIS +
+                                    centerPage.x];
+    if (!VsmPageIsValid(centerEntry))
+        return 1.0f;
+
+    float zBias = max(proj.z * 0.005f, 1e-6f);
+    float cmpDepth = saturate(proj.z + zBias);
+    float filterRadius = max(pc.shadow_filter_radius, 0.0f);
+    if (filterRadius <= 0.0f)
+    {
+        float tap = VsmSamplePointTexelCmp(faceLevel, centerTexelF, cmpDepth);
+        return tap >= 0.0f ? tap : 1.0f;
+    }
+
+    float sum = 0.0f;
+    float validCount = 0.0f;
+
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll] for (int dx = -1; dx <= 1; ++dx)
+        {
+            float tap = VsmSamplePointTexelCmp(faceLevel,
+                                               centerTexelF + float2(float(dx), float(dy)) * filterRadius,
+                                               cmpDepth);
+            if (tap >= 0.0f)
+            {
+                sum += tap;
+                validCount += 1.0f;
+            }
+        }
+    }
+
+    return sum / max(validCount, 1.0f);
+}
+
 float3 VsmDebugLevelColor(uint level)
 {
     if (level == 0u)
@@ -801,7 +925,12 @@ float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, flo
     float3 reflectedLight   = specRef;
     float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
 
-    return pointColor * (reflectedLight + diffuseLight);
+    float pointShadow = 1.0f;
+#ifndef PE_WEB_PROFILE
+    pointShadow = SampleVsmPointShadow(lightIndex, worldPos, materialNormal);
+#endif
+
+    return pointColor * (reflectedLight + diffuseLight) * pointShadow;
 }
 
 float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)

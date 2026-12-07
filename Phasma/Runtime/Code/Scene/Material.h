@@ -94,6 +94,12 @@ namespace pe
         // Micro-polygon heightmap displacement amplitude (world/object scale). 0 = disabled.
         float displacementScale = 0.f;
 
+        // World-Position-Offset (WPO) vertex animation parameters.
+        float wpoAmplitude = 0.0f; // max world-space offset in metres; <= 0 = disabled
+        float wpoFrequency = 2.0f; // spatial frequency
+        float wpoSpeed = 1.5f;     // temporal speed
+        uint32_t wpoMode = 0u;     // 0 = None, 1 = FoliageWind
+
         // --- Render state ---
         RenderType renderType = RenderType::Opaque;
         bool doubleSided = false;
@@ -206,6 +212,11 @@ namespace pe
         bool SetIor(float v);
         bool SetAttenuationColor(const vec3 &v);
         bool SetDisplacementScale(float v);
+        bool SetWpoAmplitude(float v);
+        bool SetWpoFrequency(float v);
+        bool SetWpoSpeed(float v);
+        bool SetWpoMode(uint32_t v);
+        bool SetWpo(float amplitude, float frequency, float speed, uint32_t mode);
         void SetRenderType(RenderType type);
         void SetTexture(TextureType slot, ResourceHandle<Image> img);
         void SetTextureMask(uint32_t mask);
@@ -237,6 +248,10 @@ namespace pe
         float GetIor() const { return m_iorOverride.value_or(m_parent->ior); }
         vec3 GetAttenuationColor() const { return m_attenuationColorOverride.value_or(m_parent->attenuationColor); }
         float GetDisplacementScale() const { return m_displacementScaleOverride.value_or(m_parent->displacementScale); }
+        float GetWpoAmplitude() const { return m_wpoAmplitudeOverride.value_or(m_parent->wpoAmplitude); }
+        float GetWpoFrequency() const { return m_wpoFrequencyOverride.value_or(m_parent->wpoFrequency); }
+        float GetWpoSpeed() const { return m_wpoSpeedOverride.value_or(m_parent->wpoSpeed); }
+        uint32_t GetWpoMode() const { return m_wpoModeOverride.value_or(m_parent->wpoMode); }
         uint32_t GetTextureMask() const { return m_textureMaskOverride.value_or(m_parent->textureMask); }
 
         // Build GPU data without a full Material copy
@@ -318,6 +333,10 @@ namespace pe
         std::optional<float> m_iorOverride;
         std::optional<vec3> m_attenuationColorOverride;
         std::optional<float> m_displacementScaleOverride;
+        std::optional<float> m_wpoAmplitudeOverride;
+        std::optional<float> m_wpoFrequencyOverride;
+        std::optional<float> m_wpoSpeedOverride;
+        std::optional<uint32_t> m_wpoModeOverride;
         std::optional<RenderType> m_renderTypeOverride;
         std::optional<uint32_t> m_textureMaskOverride;
         bool m_openpbr = false;

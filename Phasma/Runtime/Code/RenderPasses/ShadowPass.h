@@ -79,6 +79,8 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
+            if (m_clusterPullPassInfo)
+                passInfos.push_back(m_clusterPullPassInfo.get());
             if (m_voxelPassInfo)
                 passInfos.push_back(m_voxelPassInfo.get());
             if (m_hingePassInfo)
@@ -146,6 +148,7 @@ namespace pe
         Attachment m_tintAttachment{};
         Sampler *m_sampler = nullptr;
         Scene *m_scene = nullptr;
+        std::shared_ptr<PassInfo> m_clusterPullPassInfo;
         std::shared_ptr<PassInfo> m_voxelPassInfo; // packed-voxel shadow caster pipeline
         std::shared_ptr<PassInfo> m_hingePassInfo; // the hinge field's boxes (no vertex buffer)
         std::shared_ptr<PassInfo> m_cullPassInfo;  // per-cascade light-frustum compact

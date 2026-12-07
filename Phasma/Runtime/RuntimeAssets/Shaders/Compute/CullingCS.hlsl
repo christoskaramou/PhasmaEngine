@@ -223,6 +223,13 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
         aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
     }
 
+    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        float wpoPad = abs(constants.wpoAmplitude);
+        aabbMin -= wpoPad;
+        aabbMax += wpoPad;
+    }
+
     if (pc.enableFrustumCulling != 0u)
         visible = visible && PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
 
@@ -256,13 +263,15 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
             ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
             bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
             uint frustumEnable = isDeformed ? 0u : pc.enableFrustumCulling;
+            float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
             float3 nodeMin;
             float3 nodeMax;
-            bool pass = PeClusterNodePassesLodAndFrustum(node, worldMatrix, scale, camPos,
-                                                         clusterProjectionScale, clusterOrthographic,
-                                                         clusterErrorPixels, frustumEnable,
-                                                         pc.frustumPlanes, clusterStreamingEnabled == 0u,
-                                                         nodeMin, nodeMax);
+            bool pass = PeClusterNodePassesLodAndFrustumPadded(node, worldMatrix, scale, camPos,
+                                                               clusterProjectionScale, clusterOrthographic,
+                                                               clusterErrorPixels, frustumEnable,
+                                                               pc.frustumPlanes, clusterStreamingEnabled == 0u,
+                                                               wpoPad,
+                                                               nodeMin, nodeMax);
 #if defined(HIZ_OCCLUSION) || defined(PHASE2)
             if (pass && !isDeformed && PeAABBOccluded(nodeMin, nodeMax, HiZPyramid,
                                                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
@@ -344,6 +353,13 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     {
         aabbMin = asfloat(NodeData.Load3(skinBoundsOffset));
         aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
+    }
+
+    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        float wpoPad = abs(constants.wpoAmplitude);
+        aabbMin -= wpoPad;
+        aabbMax += wpoPad;
     }
 
 #if defined(PHASE1)

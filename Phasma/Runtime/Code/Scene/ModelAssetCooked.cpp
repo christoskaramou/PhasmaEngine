@@ -9,6 +9,8 @@
 #include "API/Queue.h"
 #include "API/RHI.h"
 #include "API/Vertex.h"
+#include "Base/GamePack.h"
+#include "Base/Path.h"
 
 namespace pe
 {
@@ -25,7 +27,8 @@ namespace pe
         constexpr uint32_t kPlanarSplineVersion = 7;
         constexpr uint32_t kClusterVersion = 8;
         constexpr uint32_t kMaterialDocumentVersion = 9;
-        constexpr uint32_t kVersion = kMaterialDocumentVersion;
+        constexpr uint32_t kClusterPagesVersion = 10;
+        constexpr uint32_t kVersion = kClusterPagesVersion;
         constexpr int kTextureSlotCount = 5;
 
         bool ValidSkeletonHierarchy(const Skeleton &skeleton)
@@ -117,9 +120,27 @@ namespace pe
             uint8_t doubleSided;
             uint32_t textureMask;
         };
+
+        struct BakedPageDiskRecord
+        {
+            uint64_t payloadOffset;
+            uint64_t indexHash;
+            uint64_t vertexPayloadOffset;
+            uint32_t diskBytes;
+            uint32_t rawIndexCount;
+            uint32_t baseVertexIndex;
+            uint32_t flags;
+            uint32_t firstClusterInOrder;
+            uint32_t clusterCount;
+            uint32_t groupDepth;
+            uint32_t vertexPayloadBytes;
+            uint32_t uniqueVertexCount;
+            uint32_t reserved;
+        };
 #pragma pack(pop)
 
         static_assert(sizeof(MaterialScalarRecord) == 85);
+        static_assert(sizeof(BakedPageDiskRecord) == 64);
 
         struct CookedMaterialRecord
         {
@@ -576,6 +597,445 @@ namespace pe
             mat->SyncParamsFromLegacy();
             return mat;
         }
+
+        struct GamePackSlice
+        {
+            std::filesystem::path packFile;
+            uint64_t offset = 0;
+        };
+
+        std::string CanonicalPackRoot(const std::string &root)
+        {
+            if (root.empty())
+                return {};
+
+            std::error_code ec;
+            const std::filesystem::path canonical = std::filesystem::weakly_canonical(root, ec);
+            std::string value = (ec ? std::filesystem::path(root).lexically_normal() : canonical.lexically_normal())
+                                    .generic_string();
+
+            if (!value.empty() && value.back() != '/')
+                value.push_back('/');
+
+            return value;
+        }
+
+        std::string NormalizePackRelativePath(std::string path)
+        {
+            std::replace(path.begin(), path.end(), '\\', '/');
+
+            while (path.starts_with("./"))
+                path.erase(0, 2);
+
+            if (path.starts_with("Assets/"))
+                path.erase(0, 7);
+
+            const std::filesystem::path normalized = std::filesystem::path(path).lexically_normal();
+            if (normalized.empty() || normalized.is_absolute())
+                return {};
+
+            for (const auto &part : normalized)
+            {
+                if (part == "..")
+                    return {};
+            }
+
+            return normalized.generic_string();
+        }
+
+        bool StripPackRootPrefix(const std::string &value, const std::string &root, std::string &out)
+        {
+            if (root.empty() || value.size() <= root.size())
+                return false;
+
+            for (size_t i = 0; i < root.size(); ++i)
+            {
+                char a = value[i];
+                char b = root[i];
+#if defined(PE_WIN32)
+                a = static_cast<char>(std::tolower(static_cast<unsigned char>(a)));
+                b = static_cast<char>(std::tolower(static_cast<unsigned char>(b)));
+#endif
+                if (a != b)
+                    return false;
+            }
+
+            out = value.substr(root.size());
+            return true;
+        }
+
+        std::string ResolvePackEntryKey(const std::filesystem::path &path)
+        {
+            if (path.empty())
+                return {};
+
+            const std::filesystem::path normalizedPath = path.lexically_normal();
+            if (!normalizedPath.is_absolute())
+                return NormalizePackRelativePath(normalizedPath.generic_string());
+
+            std::error_code ec;
+            const std::filesystem::path canonical = std::filesystem::weakly_canonical(normalizedPath, ec);
+            const std::string value = (ec ? normalizedPath : canonical.lexically_normal()).generic_string();
+
+            std::string remainder;
+            const std::string assetsRoot = CanonicalPackRoot(Path::Assets);
+            if (StripPackRootPrefix(value, assetsRoot, remainder))
+            {
+                const std::string normalized = NormalizePackRelativePath(remainder);
+                if (!normalized.empty())
+                    return normalized;
+            }
+
+            const std::string runtimeRoot = CanonicalPackRoot(Path::RuntimeAssets);
+            if (StripPackRootPrefix(value, runtimeRoot, remainder))
+            {
+                const std::string normalized = NormalizePackRelativePath(remainder);
+                if (!normalized.empty())
+                    return "RuntimeAssets/" + normalized;
+            }
+
+            return {};
+        }
+
+        struct PackEntrySpan
+        {
+            uint64_t offset = 0;
+            uint64_t size = 0;
+        };
+
+        bool ReadGamePackDirectory(const std::filesystem::path &gamePackPath,
+                                   uint64_t packFileSize,
+                                   std::unordered_map<std::string, PackEntrySpan> &outEntries)
+        {
+            outEntries.clear();
+
+            std::ifstream in(gamePackPath, std::ios::binary);
+            if (!in.is_open())
+                return false;
+
+            constexpr std::array<char, 8> kPackMagic = {'P', 'E', 'P', 'A', 'K', '0', '1', '\0'};
+            constexpr uint32_t kPackVersion = 1;
+            constexpr uint32_t kPackMaxEntries = 100000;
+            constexpr uint32_t kPackMaxPathLength = 4096;
+
+            std::array<char, 8> magic{};
+            uint32_t version = 0;
+            uint32_t count = 0;
+            const bool headerOk =
+                in.read(magic.data(), magic.size()) &&
+                in.read(reinterpret_cast<char *>(&version), sizeof(version)) &&
+                in.read(reinterpret_cast<char *>(&count), sizeof(count)) &&
+                magic == kPackMagic &&
+                version == kPackVersion &&
+                count <= kPackMaxEntries;
+
+            if (!headerOk)
+                return false;
+
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                uint32_t pathLen = 0;
+                uint64_t dataSize = 0;
+                uint64_t expectedHash = 0;
+                if (!in.read(reinterpret_cast<char *>(&pathLen), sizeof(pathLen)) ||
+                    !in.read(reinterpret_cast<char *>(&dataSize), sizeof(dataSize)) ||
+                    !in.read(reinterpret_cast<char *>(&expectedHash), sizeof(expectedHash)) ||
+                    pathLen == 0 ||
+                    pathLen > kPackMaxPathLength)
+                {
+                    outEntries.clear();
+                    return false;
+                }
+
+                std::string entryPath(pathLen, '\0');
+                if (!in.read(entryPath.data(), pathLen))
+                {
+                    outEntries.clear();
+                    return false;
+                }
+
+                entryPath = NormalizePackRelativePath(std::move(entryPath));
+                const std::streamoff dataOffset = in.tellg();
+                if (entryPath.empty() ||
+                    dataOffset < 0 ||
+                    static_cast<uint64_t>(dataOffset) > packFileSize ||
+                    dataSize > packFileSize - static_cast<uint64_t>(dataOffset) ||
+                    dataSize > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+                {
+                    outEntries.clear();
+                    return false;
+                }
+
+                outEntries.emplace(entryPath, PackEntrySpan{static_cast<uint64_t>(dataOffset), dataSize});
+                in.seekg(static_cast<std::streamoff>(dataSize), std::ios::cur);
+                if (!in)
+                {
+                    outEntries.clear();
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool ResolveGamePackSlice(const std::filesystem::path &assetPath,
+                                  std::span<const uint8_t> expectedBlob,
+                                  GamePackSlice &outSlice)
+        {
+            outSlice = {};
+
+            if (!HasGamePack() || !IsGamePackManagedAsset(assetPath) || expectedBlob.size() < sizeof(Header))
+                return false;
+
+            const std::filesystem::path gamePackPath = std::filesystem::path(Path::Executable) / kGamePackFileName;
+            std::error_code ec;
+            const uint64_t packFileSize = std::filesystem::file_size(gamePackPath, ec);
+            if (ec || packFileSize == 0ull)
+                return false;
+
+            struct PackIndexCache
+            {
+                std::mutex mutex;
+                std::filesystem::path packPath;
+                uint64_t packSize = 0;
+                std::unordered_map<std::string, PackEntrySpan> entries;
+            };
+
+            static PackIndexCache s_cache;
+
+            const std::string key = ResolvePackEntryKey(assetPath);
+            if (key.empty())
+                return false;
+
+            PackEntrySpan found{};
+            bool hasEntry = false;
+
+            {
+                std::lock_guard<std::mutex> lock(s_cache.mutex);
+
+                if (s_cache.packPath != gamePackPath || s_cache.packSize != packFileSize)
+                {
+                    s_cache.packPath = gamePackPath;
+                    s_cache.packSize = packFileSize;
+                    ReadGamePackDirectory(gamePackPath, packFileSize, s_cache.entries);
+                }
+
+                const auto it = s_cache.entries.find(key);
+                if (it != s_cache.entries.end())
+                {
+                    found = it->second;
+                    hasEntry = true;
+                }
+            }
+
+            // ponytail: if a future .pepack version compresses entries as a whole (size != expectedBlob.size()),
+            // fall back cleanly to memoryFallback rather than failing load.
+            if (!hasEntry || found.size != expectedBlob.size() ||
+                found.offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            {
+                return false;
+            }
+
+            std::ifstream verifyIn(gamePackPath, std::ios::binary);
+            if (!verifyIn.is_open())
+                return false;
+
+            verifyIn.seekg(static_cast<std::streamoff>(found.offset), std::ios::beg);
+            Header packHeader{};
+            if (!verifyIn.read(reinterpret_cast<char *>(&packHeader), sizeof(packHeader)) ||
+                std::memcmp(&packHeader, expectedBlob.data(), sizeof(Header)) != 0)
+            {
+                return false;
+            }
+
+            outSlice.packFile = gamePackPath;
+            outSlice.offset = found.offset;
+            return true;
+        }
+
+        struct PageVertexPackScratch
+        {
+            std::vector<uint32_t> visitedStamp;
+            uint32_t stamp = 0u;
+            std::vector<uint32_t> uniqueVertices;
+            std::vector<ClusterPositionGPU> positions;
+            std::vector<ClusterAttributeGPU> attributes;
+        };
+
+        bool AppendPageVertexPayload(const MeshInfo &mesh,
+                                     std::span<const Vertex> vertices,
+                                     std::span<const uint32_t> pageIndices,
+                                     PageVertexPackScratch &scratch,
+                                     std::vector<uint8_t> &outPayload,
+                                     uint64_t &outRelOffset,
+                                     uint32_t &outPayloadBytes,
+                                     uint32_t &outUniqueCount)
+        {
+            outRelOffset = 0ull;
+            outPayloadBytes = 0u;
+            outUniqueCount = 0u;
+
+            if (scratch.stamp == UINT32_MAX)
+            {
+                std::fill(scratch.visitedStamp.begin(), scratch.visitedStamp.end(), 0u);
+                scratch.stamp = 0u;
+            }
+            ++scratch.stamp;
+
+            scratch.uniqueVertices.clear();
+            for (uint32_t idx : pageIndices)
+            {
+                if (idx >= mesh.verticesCount)
+                    return false;
+
+                if (scratch.visitedStamp[idx] != scratch.stamp)
+                {
+                    scratch.visitedStamp[idx] = scratch.stamp;
+                    scratch.uniqueVertices.push_back(idx);
+                }
+            }
+
+            if (scratch.uniqueVertices.empty())
+                return true;
+
+            std::sort(scratch.uniqueVertices.begin(), scratch.uniqueVertices.end());
+
+            const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
+            const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
+
+            scratch.positions.clear();
+            scratch.attributes.clear();
+            scratch.positions.reserve(scratch.uniqueVertices.size());
+            scratch.attributes.reserve(scratch.uniqueVertices.size());
+
+            for (uint32_t vIdx : scratch.uniqueVertices)
+            {
+                const Vertex &v = vertices[mesh.vertexOffset + vIdx];
+                scratch.positions.push_back(PackClusterPosition(v.position, v.tangent[3], aabbMin, aabbMax));
+                scratch.attributes.push_back(PackClusterAttribute(v));
+            }
+
+            const size_t posBytes = scratch.positions.size() * sizeof(ClusterPositionGPU);
+            const size_t attrBytes = scratch.attributes.size() * sizeof(ClusterAttributeGPU);
+            const size_t idxMapBytes = scratch.uniqueVertices.size() * sizeof(uint32_t);
+            const uint64_t totalBytes = static_cast<uint64_t>(posBytes + attrBytes + idxMapBytes);
+
+            if (totalBytes > UINT32_MAX)
+                return false;
+
+            outRelOffset = static_cast<uint64_t>(outPayload.size());
+            outPayloadBytes = static_cast<uint32_t>(totalBytes);
+            outUniqueCount = static_cast<uint32_t>(scratch.uniqueVertices.size());
+
+            const uint8_t *posPtr = reinterpret_cast<const uint8_t *>(scratch.positions.data());
+            const uint8_t *attrPtr = reinterpret_cast<const uint8_t *>(scratch.attributes.data());
+            const uint8_t *mapPtr = reinterpret_cast<const uint8_t *>(scratch.uniqueVertices.data());
+            outPayload.insert(outPayload.end(), posPtr, posPtr + posBytes);
+            outPayload.insert(outPayload.end(), attrPtr, attrPtr + attrBytes);
+            outPayload.insert(outPayload.end(), mapPtr, mapPtr + idxMapBytes);
+            return true;
+        }
+
+        bool BakeMeshClusterPages(const MeshInfo &mesh,
+                                  std::span<const Vertex> vertices,
+                                  const ClusterGeometry &clusters,
+                                  std::vector<BakedPageDiskRecord> &outRecords,
+                                  std::vector<uint8_t> &outPayload)
+        {
+            outRecords.clear();
+            outPayload.clear();
+
+            if (clusters.clusters.empty())
+                return true;
+
+            if (mesh.vertexOffset > vertices.size() || mesh.verticesCount > vertices.size() - mesh.vertexOffset)
+                return false;
+
+            const ClusterBvhBuildResult bvh = BuildClusterBvh(clusters);
+            if (bvh.clusterOrder.empty())
+                return false;
+
+            const ClusterPageLayout layout = BuildClusterPageLayout(clusters, bvh, false);
+            if (layout.pages.empty())
+                return false;
+
+            std::vector<uint32_t> pageIndices;
+            std::vector<uint8_t> encodedIndices;
+            PageVertexPackScratch vtxScratch{};
+            vtxScratch.visitedStamp.assign(mesh.verticesCount, 0u);
+
+            outRecords.reserve(layout.pages.size());
+
+            for (const PlannedClusterPage &planned : layout.pages)
+            {
+                pageIndices.clear();
+                pageIndices.reserve(planned.rawIndexCount);
+
+                for (uint32_t k = 0; k < planned.clusterCount; ++k)
+                {
+                    const uint32_t ci = bvh.clusterOrder[planned.firstClusterInOrder + k];
+                    const GeometryCluster &cluster = clusters.clusters[ci];
+                    pageIndices.insert(
+                        pageIndices.end(),
+                        clusters.indices.begin() + static_cast<std::ptrdiff_t>(cluster.indexOffset),
+                        clusters.indices.begin() + static_cast<std::ptrdiff_t>(cluster.indexOffset + cluster.indexCount));
+                }
+
+                const uint64_t indexHash = HashClusterIndices(pageIndices);
+                uint32_t baseVertexIndex = 0u;
+                bool compressed = false;
+                EncodeClusterPageIndices(pageIndices, encodedIndices, baseVertexIndex, compressed);
+
+                if (encodedIndices.size() > UINT32_MAX)
+                    return false;
+
+                const uint64_t indexRelOffset = static_cast<uint64_t>(outPayload.size());
+                outPayload.insert(outPayload.end(), encodedIndices.begin(), encodedIndices.end());
+
+                uint64_t vertexRelOffset = 0ull;
+                uint32_t vertexPayloadBytes = 0u;
+                uint32_t uniqueVertexCount = 0u;
+
+                if (!AppendPageVertexPayload(mesh,
+                                             vertices,
+                                             pageIndices,
+                                             vtxScratch,
+                                             outPayload,
+                                             vertexRelOffset,
+                                             vertexPayloadBytes,
+                                             uniqueVertexCount))
+                {
+                    return false;
+                }
+
+                uint32_t flags = 0u;
+                if (compressed)
+                    flags |= kBakedPageFlagCompressed;
+                if (uniqueVertexCount > 0u)
+                    flags |= kBakedPageFlagHasVertices;
+                if (planned.pinned)
+                    flags |= kBakedPageFlagPinned;
+
+                BakedPageDiskRecord rec{};
+                rec.payloadOffset = indexRelOffset;
+                rec.indexHash = indexHash;
+                rec.vertexPayloadOffset = vertexRelOffset;
+                rec.diskBytes = static_cast<uint32_t>(encodedIndices.size());
+                rec.rawIndexCount = planned.rawIndexCount;
+                rec.baseVertexIndex = baseVertexIndex;
+                rec.flags = flags;
+                rec.firstClusterInOrder = planned.firstClusterInOrder;
+                rec.clusterCount = planned.clusterCount;
+                rec.groupDepth = planned.groupDepth;
+                rec.vertexPayloadBytes = vertexPayloadBytes;
+                rec.uniqueVertexCount = uniqueVertexCount;
+                rec.reserved = 0u;
+
+                outRecords.push_back(rec);
+            }
+
+            return true;
+        }
     } // namespace
 
     bool ModelAssetCooked::IsCookedPath(const std::filesystem::path &file)
@@ -647,7 +1107,11 @@ namespace pe
             if (mesh.skinned || mesh.renderType != RenderType::Opaque || !mesh.indicesCount)
                 continue;
             if (mesh.clusters && ValidateClusterGeometry(*mesh.clusters, mesh.verticesCount))
-                clusters[i] = *mesh.clusters;
+            {
+                clusters[i].groups = mesh.clusters->groups;
+                clusters[i].clusters = mesh.clusters->clusters;
+                clusters[i].indices = mesh.clusters->indices;
+            }
             else if (buildClusters && mesh.vertexOffset <= vertices.size() && mesh.verticesCount <= vertices.size() - mesh.vertexOffset &&
                      mesh.indexOffset <= indices.size() && mesh.indicesCount <= indices.size() - mesh.indexOffset)
                 clusters[i] = BuildClusterGeometry({vertices.data() + mesh.vertexOffset, mesh.verticesCount},
@@ -815,6 +1279,45 @@ namespace pe
                 WriteClusterArray(w, meshClusters.clusters);
                 WriteClusterArray(w, meshClusters.indices);
             }
+
+        if (header.version >= kClusterPagesVersion)
+        {
+            for (size_t i = 0; i < meshInfos.size(); ++i)
+            {
+                std::vector<BakedPageDiskRecord> pageRecords;
+                std::vector<uint8_t> pagePayload;
+
+                if (!clusters[i].clusters.empty() &&
+                    !BakeMeshClusterPages(meshInfos[i], vertices, clusters[i], pageRecords, pagePayload))
+                {
+                    return false;
+                }
+
+                const uint32_t pageCount = static_cast<uint32_t>(pageRecords.size());
+                w.Pod(pageCount);
+
+                if (pageCount == 0u)
+                    continue;
+
+                const uint64_t payloadBlobBytes = static_cast<uint64_t>(pagePayload.size());
+                w.Pod(payloadBlobBytes);
+
+                const uint64_t blobFileOffset =
+                    static_cast<uint64_t>(w.bytes.size()) +
+                    static_cast<uint64_t>(pageCount) * sizeof(BakedPageDiskRecord);
+
+                for (BakedPageDiskRecord &rec : pageRecords)
+                {
+                    rec.payloadOffset += blobFileOffset;
+                    if ((rec.flags & kBakedPageFlagHasVertices) != 0u)
+                        rec.vertexPayloadOffset += blobFileOffset;
+                }
+
+                w.Raw(pageRecords.data(), pageRecords.size() * sizeof(BakedPageDiskRecord));
+                if (!pagePayload.empty())
+                    w.Raw(pagePayload.data(), pagePayload.size());
+            }
+        }
 
         auto pathU8 = path.u8string();
         std::string pathStr(reinterpret_cast<const char *>(pathU8.c_str()));
@@ -1163,6 +1666,23 @@ namespace pe
 
         if (header.version >= kClusterVersion)
         {
+            std::filesystem::path clusterDiskFile;
+            uint64_t clusterDiskBaseOffset = 0ull;
+
+            if (!fromPack && !file.empty())
+            {
+                clusterDiskFile = file;
+            }
+            else if (fromPack)
+            {
+                GamePackSlice packSlice{};
+                if (ResolveGamePackSlice(file, blob, packSlice))
+                {
+                    clusterDiskFile = std::move(packSlice.packFile);
+                    clusterDiskBaseOffset = packSlice.offset;
+                }
+            }
+
             for (MeshInfo &mesh : model->m_meshInfos)
             {
                 auto clusters = std::make_shared<ClusterGeometry>();
@@ -1184,13 +1704,118 @@ namespace pe
 
                 if (!clusters->clusters.empty())
                 {
-                    if (!fromPack && !file.empty() && !clusters->indices.empty())
+                    if (!clusterDiskFile.empty() && !clusters->indices.empty())
                     {
-                        clusters->diskFile = file;
-                        clusters->indicesFileOffset = indicesPayloadOffset;
+                        clusters->diskFile = clusterDiskFile;
+                        clusters->diskBaseOffset = clusterDiskBaseOffset;
+                        clusters->indicesFileOffset = clusterDiskBaseOffset + indicesPayloadOffset;
                     }
 
                     mesh.clusters = std::move(clusters);
+                }
+            }
+
+            if (header.version >= kClusterPagesVersion)
+            {
+                for (MeshInfo &mesh : model->m_meshInfos)
+                {
+                    uint32_t pageCount = 0u;
+                    if (!r.Pod(pageCount))
+                    {
+                        PE_WARN("[ModelAssetCooked] Truncated cluster page count: %s", pathStr.c_str());
+                        delete model;
+                        return nullptr;
+                    }
+
+                    if (pageCount == 0u)
+                        continue;
+
+                    if (!mesh.clusters || mesh.clusters->clusters.empty())
+                    {
+                        PE_WARN("[ModelAssetCooked] Cluster pages present without cluster geometry: %s", pathStr.c_str());
+                        delete model;
+                        return nullptr;
+                    }
+
+                    uint64_t payloadBlobBytes = 0ull;
+                    if (!r.Pod(payloadBlobBytes) ||
+                        pageCount > (r.size - r.cursor) / sizeof(BakedPageDiskRecord))
+                    {
+                        PE_WARN("[ModelAssetCooked] Truncated cluster page directory: %s", pathStr.c_str());
+                        delete model;
+                        return nullptr;
+                    }
+
+                    std::vector<BakedPageDiskRecord> diskRecords(pageCount);
+                    if (!r.Raw(diskRecords.data(), static_cast<size_t>(pageCount) * sizeof(BakedPageDiskRecord)))
+                    {
+                        PE_WARN("[ModelAssetCooked] Truncated cluster page records: %s", pathStr.c_str());
+                        delete model;
+                        return nullptr;
+                    }
+
+                    const uint64_t blobStartOffset = static_cast<uint64_t>(r.cursor);
+                    if (payloadBlobBytes > static_cast<uint64_t>(r.size - r.cursor) ||
+                        payloadBlobBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+                        !r.View(static_cast<size_t>(payloadBlobBytes)))
+                    {
+                        PE_WARN("[ModelAssetCooked] Truncated cluster page payload blob: %s", pathStr.c_str());
+                        delete model;
+                        return nullptr;
+                    }
+
+                    const uint64_t blobEndOffset = static_cast<uint64_t>(r.cursor);
+                    const uint32_t totalClusters = static_cast<uint32_t>(mesh.clusters->clusters.size());
+                    std::vector<BakedClusterPage> bakedPages;
+                    bakedPages.reserve(pageCount);
+
+                    for (const BakedPageDiskRecord &rec : diskRecords)
+                    {
+                        const bool validIndexSpan =
+                            rec.diskBytes > 0u &&
+                            rec.rawIndexCount > 0u &&
+                            rec.rawIndexCount <= kClusterPageIndices &&
+                            rec.payloadOffset >= blobStartOffset &&
+                            rec.payloadOffset <= blobEndOffset &&
+                            rec.diskBytes <= blobEndOffset - rec.payloadOffset;
+                        const bool hasVertices = (rec.flags & kBakedPageFlagHasVertices) != 0u;
+                        const bool validVertexSpan =
+                            !hasVertices ||
+                            (rec.uniqueVertexCount > 0u &&
+                             rec.vertexPayloadBytes > 0u &&
+                             rec.vertexPayloadOffset >= blobStartOffset &&
+                             rec.vertexPayloadOffset <= blobEndOffset &&
+                             rec.vertexPayloadBytes <= blobEndOffset - rec.vertexPayloadOffset);
+                        const bool validClusterSpan =
+                            rec.clusterCount > 0u &&
+                            rec.firstClusterInOrder <= totalClusters &&
+                            rec.clusterCount <= totalClusters - rec.firstClusterInOrder;
+
+                        if (!validIndexSpan || !validVertexSpan || !validClusterSpan)
+                        {
+                            PE_WARN("[ModelAssetCooked] Invalid baked cluster page record: %s", pathStr.c_str());
+                            delete model;
+                            return nullptr;
+                        }
+
+                        BakedClusterPage page{};
+                        page.payloadOffset = rec.payloadOffset;
+                        page.diskBytes = rec.diskBytes;
+                        page.rawIndexCount = rec.rawIndexCount;
+                        page.baseVertexIndex = rec.baseVertexIndex;
+                        page.flags = rec.flags;
+                        page.indexHash = rec.indexHash;
+                        page.firstClusterInOrder = rec.firstClusterInOrder;
+                        page.clusterCount = rec.clusterCount;
+                        page.groupDepth = rec.groupDepth;
+                        page.vertexPayloadOffset = hasVertices ? rec.vertexPayloadOffset : 0ull;
+                        page.vertexPayloadBytes = hasVertices ? rec.vertexPayloadBytes : 0u;
+                        page.uniqueVertexCount = hasVertices ? rec.uniqueVertexCount : 0u;
+                        bakedPages.push_back(page);
+                    }
+
+                    if (!mesh.clusters->diskFile.empty())
+                        mesh.clusters->bakedPages = std::move(bakedPages);
                 }
             }
         }

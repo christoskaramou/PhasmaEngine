@@ -19,6 +19,7 @@ namespace pe
     //
     // The format is stream based so new vertex layouts (PBR gbuffer, shadow/depth, GUI, ...) are just
     // new stream ids; each stream is a raw, directly-uploadable byte blob with an explicit stride.
+    // v10 adds baked, compressed 64 KiB cluster index/vertex pages for zero-copy runtime streaming.
     class ModelAssetCooked
     {
     public:

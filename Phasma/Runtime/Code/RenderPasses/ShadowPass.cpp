@@ -343,6 +343,32 @@ namespace pe
         m_passInfo->depthBiasSlopeFactor = Settings::Get<SceneSettings>().depth_bias[2];
         m_passInfo->Update();
 
+        if (!SceneUsesWebProfile())
+        {
+            if (!m_clusterPullPassInfo)
+                m_clusterPullPassInfo = std::make_shared<PassInfo>();
+            std::vector<Define> pullDefines = defines;
+            pullDefines.push_back(Define{"PE_CLUSTER_VERTEX_PULL", "1"});
+            m_clusterPullPassInfo->name = "shadows_cluster_pull_pipeline";
+            m_clusterPullPassInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
+                                                                 .entryPoint = "mainVS",
+                                                                 .stage = PE_SHADER_STAGE_VERTEX,
+                                                                 .defines = pullDefines});
+            m_clusterPullPassInfo->dynamicStates = m_passInfo->dynamicStates;
+            m_clusterPullPassInfo->cullMode = m_passInfo->cullMode;
+            m_clusterPullPassInfo->depthFormat = m_passInfo->depthFormat;
+            m_clusterPullPassInfo->depthBiasEnable = m_passInfo->depthBiasEnable;
+            m_clusterPullPassInfo->depthBiasConstantFactor = m_passInfo->depthBiasConstantFactor;
+            m_clusterPullPassInfo->depthBiasClamp = m_passInfo->depthBiasClamp;
+            m_clusterPullPassInfo->depthBiasSlopeFactor = m_passInfo->depthBiasSlopeFactor;
+            m_clusterPullPassInfo->Update();
+        }
+        else if (m_clusterPullPassInfo)
+        {
+            Shader::Destroy(m_clusterPullPassInfo->pVertShader);
+            m_clusterPullPassInfo.reset();
+        }
+
         // Packed-voxel shadow caster: same depth-only state, but its VS unpacks position from the
         // packed voxel vertex stream (the stock ShadowsVS expects PositionUvVertex and cannot read it).
         if (!m_voxelPassInfo)
@@ -513,6 +539,18 @@ namespace pe
             set->SetBuffer(3, scene.GetOpenPBRSkinningBinding(frame));
         if (set->HasBinding(4))
             set->SetBuffer(4, scene.GetMaterialTable());
+        Buffer *fallback = scene.GetBuffer();
+        if (set->HasBinding(5))
+            set->SetBuffer(5, fallback);
+        if (set->HasBinding(6))
+            set->SetBuffer(6, scene.GetClusterPositionBuffer() ? scene.GetClusterPositionBuffer() : fallback);
+        if (set->HasBinding(7))
+            set->SetBuffer(7, scene.GetClusterAttributeBuffer() ? scene.GetClusterAttributeBuffer() : fallback);
+        if (set->HasBinding(8))
+        {
+            if (Buffer *lodUbo = scene.UpdateLodUniforms(frame))
+                set->SetBuffer(8, lodUbo);
+        }
         set->Update();
     }
 
@@ -998,7 +1036,7 @@ namespace pe
             m_masks.Update(scene);
             if (scene.GetMeshCount() > 0)
             {
-                for (PassInfo *info : {m_passInfo.get(), m_voxelPassInfo.get(), m_fallbackPassInfo.get(), m_tintPassInfo.get()})
+                for (PassInfo *info : {m_passInfo.get(), m_clusterPullPassInfo.get(), m_voxelPassInfo.get(), m_fallbackPassInfo.get(), m_tintPassInfo.get()})
                 {
                     if (info && info->pVertShader)
                         BindScene(*info, scene);
@@ -1248,9 +1286,15 @@ namespace pe
                                                 {m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()});
                 }
 
+                const bool useClusterPull = shadowCull &&
+                                            !web &&
+                                            m_scene->HasClusterStreamedVertices() &&
+                                            m_clusterPullPassInfo &&
+                                            m_clusterPullPassInfo->pVertShader;
+
                 pushConstants.vp = m_cascades[i];
 
-                PassInfo &passInfo = *m_passInfo;
+                PassInfo &passInfo = useClusterPull ? *m_clusterPullPassInfo : *m_passInfo;
                 Attachment &attachment = m_attachments[0];
                 attachment.image = m_textures[i];
 
@@ -1269,7 +1313,8 @@ namespace pe
                     Buffer *counters = m_scene->GetShadowCullCounters(frame);
 
                     cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-                    cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                    if (!useClusterPull)
+                        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
                     m_scene->BindDrawIdBuffer(cmd);
                     if (web)
                         m_scene->DrawWebShadowCasters(cmd, false);
@@ -1459,6 +1504,11 @@ namespace pe
     void ShadowPass::Destroy()
     {
         DestroyResources();
+        if (m_clusterPullPassInfo)
+        {
+            Shader::Destroy(m_clusterPullPassInfo->pVertShader);
+            m_clusterPullPassInfo.reset();
+        }
         if (m_clusterTraversePassInfo)
         {
             Shader::Destroy(m_clusterTraversePassInfo->pCompShader);

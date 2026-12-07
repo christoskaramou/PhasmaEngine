@@ -1,5 +1,8 @@
 #include "Scene/ClusterGeometry.h"
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <meshoptimizer.h>
 #define CLUSTERLOD_IMPLEMENTATION
@@ -458,5 +461,341 @@ namespace pe
         }
 
         return result;
+    }
+
+    namespace
+    {
+        void DeduplicatePageEdges(std::vector<uint32_t> &edges)
+        {
+            std::sort(edges.begin(), edges.end());
+            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+        }
+
+        void BuildClusterPageEdges(const ClusterGeometry &geometry,
+                                   const ClusterBvhBuildResult &bvh,
+                                   ClusterPageLayout &layout)
+        {
+            for (size_t orderIdx = 0; orderIdx < bvh.clusterOrder.size(); ++orderIdx)
+            {
+                const uint32_t ci = bvh.clusterOrder[orderIdx];
+                const GeometryCluster &cluster = geometry.clusters[ci];
+                if (cluster.refinedGroup < 0)
+                    continue;
+
+                const uint32_t myPageId = layout.clusterPage[orderIdx];
+                for (uint32_t childPageId : layout.groupPages[static_cast<size_t>(cluster.refinedGroup)])
+                {
+                    if (childPageId == kClusterPageInvalid || myPageId == childPageId)
+                        continue;
+
+                    layout.pages[myPageId].childPages.push_back(childPageId);
+                    layout.pages[childPageId].parentPages.push_back(myPageId);
+                }
+            }
+
+            for (PlannedClusterPage &page : layout.pages)
+            {
+                DeduplicatePageEdges(page.parentPages);
+                DeduplicatePageEdges(page.childPages);
+            }
+        }
+
+        void PropagatePinnedToParents(ClusterPageLayout &layout)
+        {
+            bool changed = true;
+
+            while (changed)
+            {
+                changed = false;
+
+                for (size_t p = 0; p < layout.pages.size(); ++p)
+                {
+                    if (!layout.pages[p].pinned)
+                        continue;
+
+                    for (uint32_t parentId : layout.pages[p].parentPages)
+                    {
+                        if (!layout.pages[parentId].pinned)
+                        {
+                            layout.pages[parentId].pinned = true;
+                            changed = true;
+                        }
+
+                        const uint32_t mg = layout.pages[parentId].multiPageGroup;
+                        if (mg == kClusterPageInvalid)
+                            continue;
+
+                        for (uint32_t sib : layout.multiPageGroups[mg])
+                        {
+                            if (!layout.pages[sib].pinned)
+                            {
+                                layout.pages[sib].pinned = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } // namespace
+
+    ClusterPageLayout BuildClusterPageLayout(const ClusterGeometry &geometry,
+                                             const ClusterBvhBuildResult &bvh,
+                                             bool requireContiguousSource)
+    {
+        ClusterPageLayout layout;
+
+        if (geometry.clusters.empty() || geometry.groups.empty() || bvh.clusterOrder.empty())
+            return layout;
+
+        const size_t groupCount = geometry.groups.size();
+        std::vector<uint32_t> groupFirstInOrder(groupCount, 0);
+        std::vector<uint32_t> groupClusterCount(groupCount, 0);
+
+        for (uint32_t idx = 0; idx < static_cast<uint32_t>(bvh.clusterOrder.size()); ++idx)
+        {
+            const uint32_t g = geometry.clusters[bvh.clusterOrder[idx]].group;
+            if (groupClusterCount[g] == 0)
+                groupFirstInOrder[g] = idx;
+
+            groupClusterCount[g]++;
+        }
+
+        std::vector<uint32_t> rawDepth(groupCount, 0);
+        std::vector<uint8_t> isRefinedChild(groupCount, 0);
+        uint32_t maxRawDepth = 0;
+
+        for (size_t g = 0; g < groupCount; ++g)
+        {
+            const uint32_t first = groupFirstInOrder[g];
+            const uint32_t count = groupClusterCount[g];
+
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                const int32_t refined = geometry.clusters[bvh.clusterOrder[first + k]].refinedGroup;
+                if (refined >= 0)
+                {
+                    isRefinedChild[static_cast<size_t>(refined)] = 1;
+                    rawDepth[g] = std::max(rawDepth[g], rawDepth[static_cast<size_t>(refined)] + 1u);
+                }
+            }
+
+            maxRawDepth = std::max(maxRawDepth, rawDepth[g]);
+        }
+
+        layout.groupPage.assign(groupCount, kClusterPageInvalid);
+        layout.groupPages.resize(groupCount);
+        layout.clusterPage.assign(bvh.clusterOrder.size(), kClusterPageInvalid);
+        layout.clusterLocalOffset.assign(bvh.clusterOrder.size(), 0);
+
+        bool hasOpenPage = false;
+        uint32_t openPageEndIndexOffset = 0;
+
+        auto openPage = [&](uint32_t firstOrder,
+                            uint32_t startIdx,
+                            bool pinned,
+                            uint32_t depth,
+                            bool contiguous)
+        {
+            PlannedClusterPage page{};
+            page.firstClusterInOrder = firstOrder;
+            page.sourceStartIndex = startIdx;
+            page.pinned = pinned;
+            page.groupDepth = depth;
+            page.contiguousSource = contiguous;
+            layout.pages.push_back(std::move(page));
+            hasOpenPage = true;
+            openPageEndIndexOffset = startIdx;
+        };
+
+        for (size_t g = 0; g < groupCount; ++g)
+        {
+            const uint32_t first = groupFirstInOrder[g];
+            const uint32_t count = groupClusterCount[g];
+
+            if (count == 0)
+                continue;
+
+            const bool isRootGroup =
+                (rawDepth[g] == maxRawDepth) ||
+                (geometry.groups[g].error == FLT_MAX) ||
+                (isRefinedChild[g] == 0);
+
+            uint32_t groupIndexCount = 0;
+            const uint32_t groupStart = geometry.clusters[bvh.clusterOrder[first]].indexOffset;
+            uint32_t expectedOffset = groupStart;
+            bool groupContiguous = true;
+
+            for (uint32_t k = 0; k < count; ++k)
+            {
+                const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[first + k]];
+
+                if (cluster.indexOffset != expectedOffset)
+                    groupContiguous = false;
+
+                expectedOffset += cluster.indexCount;
+                groupIndexCount += cluster.indexCount;
+            }
+
+            if (groupIndexCount <= kClusterPageIndices)
+            {
+                const bool canExtend =
+                    hasOpenPage &&
+                    layout.pages.back().pinned == isRootGroup &&
+                    (!requireContiguousSource ||
+                     (layout.pages.back().contiguousSource == groupContiguous &&
+                      (!groupContiguous || openPageEndIndexOffset == groupStart))) &&
+                    layout.pages.back().rawIndexCount + groupIndexCount <= kClusterPageIndices;
+
+                if (!canExtend)
+                {
+                    openPage(first, groupStart, isRootGroup, rawDepth[g], groupContiguous);
+                }
+                else
+                {
+                    layout.pages.back().groupDepth = std::max(layout.pages.back().groupDepth, rawDepth[g]);
+                    if (!groupContiguous || openPageEndIndexOffset != groupStart)
+                        layout.pages.back().contiguousSource = false;
+                }
+
+                const uint32_t pageId = static_cast<uint32_t>(layout.pages.size() - 1);
+                PlannedClusterPage &page = layout.pages.back();
+                layout.groupPage[g] = pageId;
+                layout.groupPages[g].push_back(pageId);
+
+                for (uint32_t k = 0; k < count; ++k)
+                {
+                    const uint32_t orderIdx = first + k;
+                    const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[orderIdx]];
+                    layout.clusterPage[orderIdx] = pageId;
+                    layout.clusterLocalOffset[orderIdx] = page.rawIndexCount;
+                    page.clusterCount++;
+                    page.rawIndexCount += cluster.indexCount;
+                }
+
+                openPageEndIndexOffset = groupStart + groupIndexCount;
+            }
+            else
+            {
+                hasOpenPage = false;
+
+                for (uint32_t k = 0; k < count; ++k)
+                {
+                    const uint32_t orderIdx = first + k;
+                    const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[orderIdx]];
+                    const bool canExtend =
+                        hasOpenPage &&
+                        layout.pages.back().pinned == isRootGroup &&
+                        (!requireContiguousSource || openPageEndIndexOffset == cluster.indexOffset) &&
+                        layout.pages.back().rawIndexCount + cluster.indexCount <= kClusterPageIndices;
+
+                    if (!canExtend)
+                    {
+                        openPage(orderIdx, cluster.indexOffset, isRootGroup, rawDepth[g], true);
+                    }
+                    else if (openPageEndIndexOffset != cluster.indexOffset)
+                    {
+                        layout.pages.back().contiguousSource = false;
+                    }
+
+                    const uint32_t pageId = static_cast<uint32_t>(layout.pages.size() - 1);
+                    PlannedClusterPage &page = layout.pages.back();
+
+                    if (layout.groupPage[g] == kClusterPageInvalid)
+                        layout.groupPage[g] = pageId;
+
+                    if (layout.groupPages[g].empty() || layout.groupPages[g].back() != pageId)
+                        layout.groupPages[g].push_back(pageId);
+
+                    layout.clusterPage[orderIdx] = pageId;
+                    layout.clusterLocalOffset[orderIdx] = page.rawIndexCount;
+                    page.clusterCount++;
+                    page.rawIndexCount += cluster.indexCount;
+                    openPageEndIndexOffset = cluster.indexOffset + cluster.indexCount;
+                }
+
+                hasOpenPage = false;
+
+                if (layout.groupPages[g].size() > 1)
+                {
+                    DeduplicatePageEdges(layout.groupPages[g]);
+                    const uint32_t mgIdx = static_cast<uint32_t>(layout.multiPageGroups.size());
+                    layout.multiPageGroups.push_back(layout.groupPages[g]);
+
+                    for (uint32_t pid : layout.groupPages[g])
+                        layout.pages[pid].multiPageGroup = mgIdx;
+                }
+            }
+        }
+
+        BuildClusterPageEdges(geometry, bvh, layout);
+        PropagatePinnedToParents(layout);
+
+        return layout;
+    }
+
+    uint64_t HashClusterIndices(std::span<const uint32_t> indices, uint64_t seed)
+    {
+        constexpr uint64_t kFnv1aPrime = 1099511628211ull;
+        uint64_t hash = seed;
+
+        for (uint32_t idx : indices)
+        {
+            hash ^= static_cast<uint64_t>(idx);
+            hash *= kFnv1aPrime;
+        }
+
+        return hash;
+    }
+
+    void EncodeClusterPageIndices(std::span<const uint32_t> indices,
+                                  std::vector<uint8_t> &outPayload,
+                                  uint32_t &outBaseVertexIndex,
+                                  bool &outCompressed)
+    {
+        outPayload.clear();
+        outBaseVertexIndex = 0u;
+        outCompressed = false;
+
+        if (indices.empty())
+            return;
+
+        const uint64_t rawBytes = static_cast<uint64_t>(indices.size()) * sizeof(uint32_t);
+        uint32_t minIdx = UINT32_MAX;
+        uint32_t maxIdx = 0u;
+
+        for (uint32_t idx : indices)
+        {
+            minIdx = std::min(minIdx, idx);
+            maxIdx = std::max(maxIdx, idx);
+        }
+
+        std::vector<uint32_t> rebased(indices.size());
+        for (size_t i = 0; i < indices.size(); ++i)
+            rebased[i] = indices[i] - minIdx;
+
+        const uint64_t vertexSpan = static_cast<uint64_t>(maxIdx) - static_cast<uint64_t>(minIdx) + 1ull;
+        const size_t clampedVertexCount = static_cast<size_t>(std::min<uint64_t>(vertexSpan, SIZE_MAX));
+        const size_t bound = meshopt_encodeIndexSequenceBound(rebased.size(), clampedVertexCount);
+
+        outPayload.resize(bound);
+        const size_t encodedSize = meshopt_encodeIndexSequence(
+            outPayload.data(),
+            bound,
+            rebased.data(),
+            rebased.size());
+
+        if (encodedSize > 0 && encodedSize < rawBytes)
+        {
+            outPayload.resize(encodedSize);
+            outBaseVertexIndex = minIdx;
+            outCompressed = true;
+            return;
+        }
+
+        outPayload.resize(static_cast<size_t>(rawBytes));
+        std::memcpy(outPayload.data(), indices.data(), static_cast<size_t>(rawBytes));
+        outBaseVertexIndex = 0u;
+        outCompressed = false;
     }
 } // namespace pe

@@ -165,6 +165,7 @@ namespace pe
             uint32_t indicesCount = 0;
             std::span<const GeometryClusterGPU> clusters;
             std::span<const ClusterPageRefGPU> pageRefs;
+            std::span<const uint8_t> streamedClusterVertices;
         };
 
         bool CollectRootClusterSlices(const BlasProxyContext &ctx,
@@ -297,6 +298,7 @@ namespace pe
         }
 
         BlasIndexSlice ResolveBlasIndexSlice(const BlasProxyContext &ctx,
+                                             int meshIndex,
                                              const Mesh &mesh,
                                              std::vector<std::pair<uint64_t, uint32_t>> &scratchSlices)
         {
@@ -320,9 +322,14 @@ namespace pe
                 return base;
 
             BlasIndexSlice proxy{};
+            const bool streamedVertices = meshIndex >= 0 &&
+                                          static_cast<size_t>(meshIndex) < ctx.streamedClusterVertices.size() &&
+                                          ctx.streamedClusterVertices[static_cast<size_t>(meshIndex)] != 0u;
             const bool clusterProxyRenderType = mesh.renderType == RenderType::Opaque ||
                                                 mesh.renderType == RenderType::AlphaCut;
-            if (clusterProxyRenderType && mesh.clusterCount > 0u &&
+            if (!streamedVertices &&
+                clusterProxyRenderType &&
+                mesh.clusterCount > 0u &&
                 TryResolveRootClusterSlice(ctx, mesh, scratchSlices, proxy))
             {
                 return proxy;
@@ -573,6 +580,7 @@ namespace pe
             .indicesCount = m_indicesCount,
             .clusters = m_clusterStore,
             .pageRefs = m_clusterPageRefStore,
+            .streamedClusterVertices = m_meshClusterStreamedVertices,
         };
         std::vector<std::pair<uint64_t, uint32_t>> scratchSlices;
         uint64_t totalBaseTris = 0;
@@ -593,7 +601,7 @@ namespace pe
             BlasBuildReq req{};
             req.meshIndex = meshIndex;
 
-            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, mesh, scratchSlices);
+            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, meshIndex, mesh, scratchSlices);
             const bool isTransparent = RtTransparent(mesh.renderType);
             const auto geometryKey = std::make_tuple(mesh.vertexOffset,
                                                      mesh.vertexCount,
@@ -954,6 +962,7 @@ namespace pe
             .indicesCount = m_indicesCount,
             .clusters = m_clusterStore,
             .pageRefs = m_clusterPageRefStore,
+            .streamedClusterVertices = m_meshClusterStreamedVertices,
         };
         std::vector<std::pair<uint64_t, uint32_t>> scratchSlices;
 
@@ -964,7 +973,7 @@ namespace pe
 
             const Mesh &mesh = m_meshes[record.meshIndex];
             const MeshRuntime &meshRt = m_meshRuntimes[record.meshIndex];
-            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, mesh, scratchSlices);
+            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, record.meshIndex, mesh, scratchSlices);
 
             meshInfoGPU.indexOffset = static_cast<uint32_t>(slice.indexByteOffset);
             meshInfoGPU.vertexOffset =

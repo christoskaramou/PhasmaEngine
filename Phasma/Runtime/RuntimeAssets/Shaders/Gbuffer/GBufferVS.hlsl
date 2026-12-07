@@ -1,5 +1,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
+#include "../Common/Wpo.hlsl"
 #ifdef PE_DEFORMED_VERTEX
 #include "../Common/DeformedGeometry.hlsl"
 [[vk::binding(3, 0)]] ByteAddressBuffer pe_deformed;
@@ -135,15 +136,34 @@ VS_OUTPUT_Gbuffer mainVS(VS_INPUT_Gbuffer input)
     }
 
     // World space and clip space positions
-    float4 inPos            = float4(input.position, 1.0f);
+    Mesh_Constants mcGbuf = constants[id];
+    float4 inPos = float4(input.position, 1.0f);
     float4x4 worldTransform = mul(boneTransform, GetMeshMatrix(id));
-    output.positionWS       = mul(inPos, worldTransform);
-    // DepthVS's exact maths, precise: this pass depth-tests EQUAL against the depth prepass, and a skinned mesh
-    // multiplied in another order (J*(M*VP)) rounded apart from it and failed the test in speckles on DX12.
-    precise float4 positionCS = mul(inPos, mul(worldTransform, GetViewProjection()));
-    output.positionCS       = positionCS;
-    output.prevPositionCS   = mul(inPos, mul(prevBoneTransform, mul(GetMeshPreviousMatrix(id), GetPreviousViewProjection())));
-    output.position         = ApplyViewportYConvention(output.positionCS);
+    float4x4 prevWorldTransform = mul(prevBoneTransform, GetMeshPreviousMatrix(id));
+    float3 worldPos = mul(inPos, worldTransform).xyz;
+    float3 prevWorldPos = mul(inPos, prevWorldTransform).xyz;
+
+    if (!spriteFrameBlend && (mcGbuf.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        float4 wpoTime = PeLoadWpoTime(data);
+        worldPos += PeEvaluateWpoOffset(worldPos, input.position, mcGbuf, wpoTime.x, wpoTime.zw);
+        prevWorldPos += PeEvaluateWpoOffset(prevWorldPos, input.position, mcGbuf, wpoTime.y, wpoTime.zw);
+        output.positionWS = float4(worldPos, 1.0f);
+        // DepthVS's exact maths, precise: this pass depth-tests EQUAL against the depth prepass.
+        precise float4 positionCS = mul(float4(worldPos, 1.0f), GetViewProjection());
+        output.positionCS = positionCS;
+        output.prevPositionCS = mul(float4(prevWorldPos, 1.0f), GetPreviousViewProjection());
+    }
+    else
+    {
+        output.positionWS = float4(worldPos, 1.0f);
+        // DepthVS's exact maths, precise: this pass depth-tests EQUAL against the depth prepass, and a skinned mesh
+        // multiplied in another order (J*(M*VP)) rounded apart from it and failed the test in speckles on DX12.
+        precise float4 positionCS = mul(inPos, mul(worldTransform, GetViewProjection()));
+        output.positionCS = positionCS;
+        output.prevPositionCS = mul(inPos, mul(prevBoneTransform, mul(GetMeshPreviousMatrix(id), GetPreviousViewProjection())));
+    }
+    output.position = ApplyViewportYConvention(output.positionCS);
     
     // Normal
     float3x3 worldRotationScale3x3  = (float3x3)worldTransform;                       // remove translation

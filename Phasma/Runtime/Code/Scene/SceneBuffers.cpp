@@ -68,7 +68,11 @@ namespace pe
         return baseColorImage && baseColorImage->HasZeroAlpha();
     }
 
-    static uint32_t ComputeMeshEditorFlags(const Mesh &mesh, const NodeGpuData &node, bool selected, bool isSprite)
+    static uint32_t ComputeMeshEditorFlags(const Mesh &mesh,
+                                           const NodeGpuData &node,
+                                           bool selected,
+                                           bool isSprite,
+                                           bool streamedClusterVertices)
     {
         uint32_t flags = 0u;
 
@@ -90,8 +94,10 @@ namespace pe
             flags |= 64u; // draw-local pre-deformation when the visibility renderer is active
         if (BaseColorHasZeroAlpha(mesh))
             flags |= 1024u; // PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA
-        if (mesh.clusterVertexOffset != 0xFFFFFFFFu && !isSprite)
+        if ((mesh.clusterVertexOffset != 0xFFFFFFFFu || streamedClusterVertices) && !isSprite)
             flags |= 2048u; // PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES
+        if (streamedClusterVertices && !isSprite)
+            flags |= 8192u; // PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES
 
         const float displacementScale = mesh.materialInstance
                                             ? mesh.materialInstance->GetDisplacementScale()
@@ -99,7 +105,33 @@ namespace pe
         if (std::abs(displacementScale) > 1e-6f)
             flags |= 4096u; // PE_EDITOR_FLAG_DISPLACED
 
+        const uint32_t wpoMode = mesh.materialInstance
+                                     ? mesh.materialInstance->GetWpoMode()
+                                     : (mesh.material ? mesh.material->wpoMode : 0u);
+        const float wpoAmplitude = mesh.materialInstance
+                                       ? mesh.materialInstance->GetWpoAmplitude()
+                                       : (mesh.material ? mesh.material->wpoAmplitude : 0.0f);
+        if (!isSprite && (flags & 64u) == 0u && wpoMode != 0u && std::abs(wpoAmplitude) > 1e-6f)
+            flags |= 16384u; // PE_EDITOR_FLAG_WPO
+
         return flags;
+    }
+
+    static float MeshWpoWorldPad(const Mesh &mesh, const NodeGpuData &node, bool isSprite)
+    {
+        if (isSprite || IsOpenPBRSkinningMesh(mesh, node))
+            return 0.0f;
+
+        const uint32_t wpoMode = mesh.materialInstance
+                                     ? mesh.materialInstance->GetWpoMode()
+                                     : (mesh.material ? mesh.material->wpoMode : 0u);
+        if (wpoMode == 0u)
+            return 0.0f;
+
+        const float amp = mesh.materialInstance
+                              ? mesh.materialInstance->GetWpoAmplitude()
+                              : (mesh.material ? mesh.material->wpoAmplitude : 0.0f);
+        return (std::abs(amp) > 1e-6f) ? std::abs(amp) : 0.0f;
     }
 
     static bool OpenPBRRecordsChanged(const Scene &scene)
@@ -244,7 +276,11 @@ namespace pe
                     continue;
 
                 const bool isSprite = m_nodeComponentCache[i].sprite != nullptr;
-                uint32_t flags = ComputeMeshEditorFlags(mesh, node.gpuData, selected, isSprite);
+                uint32_t flags = ComputeMeshEditorFlags(mesh,
+                                                        node.gpuData,
+                                                        selected,
+                                                        isSprite,
+                                                        IsMeshClusterVertexStreamed(meshIdx));
                 if (selected)
                 {
                     anySelected = true;
@@ -449,37 +485,74 @@ namespace pe
             cmd->BufferBarrier(barrier);
         }
 
+        const size_t streamedVertexCount =
+            streamingActive ? static_cast<size_t>(m_clusterStreaming->GetPoolVertexCapacity()) : 0u;
+        const size_t totalClusterVertexCount =
+            static_cast<size_t>(m_residentClusterVertexCount) + streamedVertexCount;
+
         m_clusterPositionBuffer = EnsureBuffer(m_clusterPositionBuffer, {
-                                                                            .size = std::max(sizeof(ClusterPositionGPU), m_clusterPositionStore.size() * sizeof(ClusterPositionGPU)),
+                                                                            .size = std::max(sizeof(ClusterPositionGPU), totalClusterVertexCount * sizeof(ClusterPositionGPU)),
                                                                             .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
                                                                             .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
                                                                             .name = "ClusterPositions",
                                                                         });
+        m_clusterAttributeBuffer = EnsureBuffer(m_clusterAttributeBuffer, {
+                                                                              .size = std::max(sizeof(ClusterAttributeGPU), totalClusterVertexCount * sizeof(ClusterAttributeGPU)),
+                                                                              .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
+                                                                              .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                                                                              .name = "ClusterAttributes",
+                                                                          });
+        bool uploadedClusterPositions = false;
+        bool uploadedClusterAttributes = false;
         if (!m_clusterPositionStore.empty())
         {
             cmd->CopyBufferStaged(m_clusterPositionBuffer,
                                   m_clusterPositionStore.data(),
                                   m_clusterPositionStore.size() * sizeof(ClusterPositionGPU),
                                   0);
-            BufferBarrierInfo barrier{};
-            barrier.buffer = m_clusterPositionBuffer;
-            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
-            barrier.accessMask = PE_ACCESS_SHADER_READ;
-            cmd->BufferBarrier(barrier);
+            uploadedClusterPositions = true;
         }
-
-        m_clusterAttributeBuffer = EnsureBuffer(m_clusterAttributeBuffer, {
-                                                                              .size = std::max(sizeof(ClusterAttributeGPU), m_clusterAttributeStore.size() * sizeof(ClusterAttributeGPU)),
-                                                                              .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
-                                                                              .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
-                                                                              .name = "ClusterAttributes",
-                                                                          });
         if (!m_clusterAttributeStore.empty())
         {
             cmd->CopyBufferStaged(m_clusterAttributeBuffer,
                                   m_clusterAttributeStore.data(),
                                   m_clusterAttributeStore.size() * sizeof(ClusterAttributeGPU),
                                   0);
+            uploadedClusterAttributes = true;
+        }
+        if (streamingActive && m_clusterStreaming->HasStreamedVertices())
+        {
+            const uint32_t vtxStride = m_clusterStreaming->GetVertexPoolStride();
+            const uint32_t vtxBase = m_clusterStreaming->GetResidentVertexBase();
+            for (const ClusterPageUpload &u : m_pendingPinnedPageUploads)
+            {
+                if (!u.hasStreamedVertices || u.positions.empty())
+                    continue;
+
+                const size_t dstVertexIndex =
+                    static_cast<size_t>(vtxBase) + static_cast<size_t>(u.physicalSlot) * vtxStride;
+                cmd->CopyBufferStaged(m_clusterPositionBuffer,
+                                      const_cast<ClusterPositionGPU *>(u.positions.data()),
+                                      u.positions.size() * sizeof(ClusterPositionGPU),
+                                      dstVertexIndex * sizeof(ClusterPositionGPU));
+                cmd->CopyBufferStaged(m_clusterAttributeBuffer,
+                                      const_cast<ClusterAttributeGPU *>(u.attributes.data()),
+                                      u.attributes.size() * sizeof(ClusterAttributeGPU),
+                                      dstVertexIndex * sizeof(ClusterAttributeGPU));
+                uploadedClusterPositions = true;
+                uploadedClusterAttributes = true;
+            }
+        }
+        if (uploadedClusterPositions)
+        {
+            BufferBarrierInfo barrier{};
+            barrier.buffer = m_clusterPositionBuffer;
+            barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
+            barrier.accessMask = PE_ACCESS_SHADER_READ;
+            cmd->BufferBarrier(barrier);
+        }
+        if (uploadedClusterAttributes)
+        {
             BufferBarrierInfo barrier{};
             barrier.buffer = m_clusterAttributeBuffer;
             barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
@@ -1023,6 +1096,13 @@ namespace pe
                     if (!isValidAabb(worldAabb))
                         worldAabb = {vec3(0.0f), vec3(0.0f)};
 
+                    const float wpoPad = MeshWpoWorldPad(mesh, nodeRt.gpuData, m_nodeComponentCache[i].sprite != nullptr);
+                    if (wpoPad > 0.0f)
+                    {
+                        worldAabb.min -= vec3(wpoPad);
+                        worldAabb.max += vec3(wpoPad);
+                    }
+
                     instanceBvhInputs.push_back({indirectCount, worldAabb.min, worldAabb.max});
                 }
 
@@ -1118,7 +1198,7 @@ namespace pe
         EnsureBufferRing(m_indirectTerrain, swapCount, "indirect_Terrain_", meshIndirectBytes, indirectUsage);
         EnsureBufferRing(m_shadowIndirectRegular, swapCount, "shadow_indirect_regular_", indirectBytes, indirectUsage);
         EnsureBufferRing(m_shadowIndirectVoxels, swapCount, "shadow_indirect_voxels_", meshIndirectBytes, indirectUsage);
-        EnsureBufferRing(m_shadowIndirectMask, swapCount, "shadow_indirect_mask_", meshIndirectBytes, indirectUsage);
+        EnsureBufferRing(m_shadowIndirectMask, swapCount, "shadow_indirect_mask_", indirectBytes, indirectUsage);
         EnsureBufferRing(m_shadowIndirectTint, swapCount, "shadow_indirect_tint_", meshIndirectBytes, indirectUsage);
         EnsureBufferRing(m_shadowCullCounters, swapCount, "shadow_cull_counters_", 5 * sizeof(uint32_t), counterUsage);
 
@@ -1515,6 +1595,76 @@ namespace pe
             idxBarrier.offset = 0;
             idxBarrier.size = m_buffer->Size();
             cmd->BufferBarrier(idxBarrier);
+
+            bool anyStreamedVerts = false;
+            if (m_clusterStreaming->HasStreamedVertices() && m_clusterPositionBuffer && m_clusterAttributeBuffer)
+            {
+                for (const ClusterPageUpload &u : uploads)
+                {
+                    if (u.hasStreamedVertices && !u.positions.empty())
+                    {
+                        anyStreamedVerts = true;
+                        break;
+                    }
+                }
+            }
+
+            if (anyStreamedVerts)
+            {
+                auto preClusterVertexBarrier = [&](Buffer *buf)
+                {
+                    BufferTrackInfo &track = buf->GetTrackInfo();
+                    if (track.stageMask == PE_STAGE_NONE)
+                    {
+                        track.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
+                        track.accessMask = PE_ACCESS_SHADER_READ;
+                    }
+
+                    BufferBarrierInfo pre{};
+                    pre.buffer = buf;
+                    pre.stageMask = PE_STAGE_TRANSFER;
+                    pre.accessMask = PE_ACCESS_TRANSFER_WRITE;
+                    pre.offset = 0;
+                    pre.size = buf->Size();
+                    cmd->BufferBarrier(pre);
+                };
+
+                preClusterVertexBarrier(m_clusterPositionBuffer);
+                preClusterVertexBarrier(m_clusterAttributeBuffer);
+
+                const uint32_t vtxStride = m_clusterStreaming->GetVertexPoolStride();
+                const uint32_t vtxBase = m_clusterStreaming->GetResidentVertexBase();
+                for (const ClusterPageUpload &u : uploads)
+                {
+                    if (!u.hasStreamedVertices || u.positions.empty())
+                        continue;
+
+                    const size_t dstVertexIndex =
+                        static_cast<size_t>(vtxBase) + static_cast<size_t>(u.physicalSlot) * vtxStride;
+                    cmd->CopyBufferStaged(m_clusterPositionBuffer,
+                                          const_cast<ClusterPositionGPU *>(u.positions.data()),
+                                          u.positions.size() * sizeof(ClusterPositionGPU),
+                                          dstVertexIndex * sizeof(ClusterPositionGPU));
+                    cmd->CopyBufferStaged(m_clusterAttributeBuffer,
+                                          const_cast<ClusterAttributeGPU *>(u.attributes.data()),
+                                          u.attributes.size() * sizeof(ClusterAttributeGPU),
+                                          dstVertexIndex * sizeof(ClusterAttributeGPU));
+                }
+
+                auto postClusterVertexBarrier = [&](Buffer *buf)
+                {
+                    BufferBarrierInfo post{};
+                    post.buffer = buf;
+                    post.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
+                    post.accessMask = PE_ACCESS_SHADER_READ;
+                    post.offset = 0;
+                    post.size = buf->Size();
+                    cmd->BufferBarrier(post);
+                };
+
+                postClusterVertexBarrier(m_clusterPositionBuffer);
+                postClusterVertexBarrier(m_clusterAttributeBuffer);
+            }
         }
 
         if (pageTableDirty && m_clusterPageTableBuffer)
@@ -2447,7 +2597,11 @@ namespace pe
             const bool alphaChanged = std::memcmp(mapped + slotOffset, &constants, alphaSize) != 0;
             const size_t flagsOffset = slotOffset + offsetof(Mesh_Constants, editorFlags);
             const bool flagsChanged = std::memcmp(mapped + flagsOffset, &constants.editorFlags, sizeof(constants.editorFlags)) != 0;
-            if (!alphaChanged && !flagsChanged)
+            const size_t wpoFieldOffset = offsetof(Mesh_Constants, wpoAmplitude);
+            const size_t wpoOffset = slotOffset + wpoFieldOffset;
+            const size_t wpoSize = sizeof(Mesh_Constants) - wpoFieldOffset;
+            const bool wpoChanged = std::memcmp(mapped + wpoOffset, &constants.wpoAmplitude, wpoSize) != 0;
+            if (!alphaChanged && !flagsChanged && !wpoChanged)
                 return;
 
             if (alphaChanged)
@@ -2470,6 +2624,16 @@ namespace pe
                 m_meshConstants->Flush(range.size, range.offset);
             }
 
+            if (wpoChanged)
+            {
+                BufferRange range{};
+                range.data = &constants.wpoAmplitude;
+                range.offset = wpoOffset;
+                range.size = wpoSize;
+                m_meshConstants->Copy(1, &range, true);
+                m_meshConstants->Flush(range.size, range.offset);
+            }
+
             if (m_meshConstantsDevice)
             {
                 m_pendingMeshConstantsMirror = true;
@@ -2483,10 +2647,37 @@ namespace pe
                     m_meshConstantsMirrorBegin = std::min(m_meshConstantsMirrorBegin, flagsOffset);
                     m_meshConstantsMirrorEnd = std::max(m_meshConstantsMirrorEnd, flagsOffset + sizeof(constants.editorFlags));
                 }
+                if (wpoChanged)
+                {
+                    m_meshConstantsMirrorBegin = std::min(m_meshConstantsMirrorBegin, wpoOffset);
+                    m_meshConstantsMirrorEnd = std::max(m_meshConstantsMirrorEnd, wpoOffset + wpoSize);
+                }
             }
             anyDirty = true;
             ++m_transformVersion;
-            RecordDirtyShadowBounds(m_nodeRuntime[nodeIndex].worldAABB);
+            AABB shadowBounds = m_nodeRuntime[nodeIndex].worldAABB;
+            if ((constants.editorFlags & 16384u) != 0u && shadowBounds.min.x <= shadowBounds.max.x)
+            {
+                const float pad = std::abs(constants.wpoAmplitude);
+                shadowBounds.min -= vec3(pad);
+                shadowBounds.max += vec3(pad);
+            }
+            RecordDirtyShadowBounds(shadowBounds);
+            if (!m_instanceBvh.IsEmpty() && (flagsChanged || wpoChanged))
+            {
+                const Mesh &mesh = m_meshes[meshIndex];
+                if (mesh.boundingBox.min.x <= mesh.boundingBox.max.x)
+                {
+                    AABB bvhBounds = TransformAabb(mesh.boundingBox, m_nodeRuntime[nodeIndex].gpuData.worldMatrix);
+                    if ((constants.editorFlags & 16384u) != 0u)
+                    {
+                        const float pad = std::abs(constants.wpoAmplitude);
+                        bvhBounds.min -= vec3(pad);
+                        bvhBounds.max += vec3(pad);
+                    }
+                    m_instanceBvh.RefitInstance(indirectSlot, bvhBounds.min, bvhBounds.max);
+                }
+            }
         };
 
         for (auto &mat : m_ownedMaterials)
@@ -3298,8 +3489,6 @@ namespace pe
                                 PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newMeshCap);
                 growIndirectVec(m_shadowIndirectVoxels, "shadow_indirect_voxels_", indFlags,
                                 PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newMeshCap);
-                growIndirectVec(m_shadowIndirectMask, "shadow_indirect_mask_", indFlags,
-                                PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newMeshCap);
                 growIndirectVec(m_shadowIndirectTint, "shadow_indirect_tint_", indFlags,
                                 PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newMeshCap);
                 growIndirectVec(m_sortKeysAlphaBlend, "sortKeys_AlphaBlend_", sortFlags,
@@ -3400,6 +3589,8 @@ namespace pe
                     }
                 }
                 growIndirectVec(m_shadowIndirectRegular, "shadow_indirect_regular_", indFlags,
+                                PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                growIndirectVec(m_shadowIndirectMask, "shadow_indirect_mask_", indFlags,
                                 PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
 
                 m_indirectCapacity = newClusterCap;
@@ -4170,10 +4361,12 @@ namespace pe
         else
             constants.materialByteOffset = 0xFFFFFFFF;
 
+        const bool streamedClusterVerts = IsMeshClusterVertexStreamed(meshIndex);
         const uint32_t flags = ComputeMeshEditorFlags(mesh,
                                                       m_nodeRuntime[nodeIndex].gpuData,
                                                       IsSelectedInHierarchy(m_nodeIds[nodeIndex]),
-                                                      m_nodeComponentCache[nodeIndex].sprite != nullptr);
+                                                      m_nodeComponentCache[nodeIndex].sprite != nullptr,
+                                                      streamedClusterVerts);
         constants.editorFlags = flags;
         constants.renderType = static_cast<uint32_t>(mesh.renderType);
 
@@ -4195,9 +4388,23 @@ namespace pe
         constants.lodMeshBias = mesh.lodBias;
         constants.clusterBvhRootOffset = mesh.clusterBvhRootOffset;
         constants.clusterBvhRootCount = mesh.clusterBvhRootCount;
-        constants.clusterVertexDelta = (mesh.clusterVertexOffset != 0xFFFFFFFFu)
+        constants.clusterVertexDelta = (!streamedClusterVerts && mesh.clusterVertexOffset != 0xFFFFFFFFu)
                                            ? static_cast<int32_t>(mesh.clusterVertexOffset) - static_cast<int32_t>(mesh.vertexOffset)
                                            : 0;
+        if (mesh.materialInstance)
+        {
+            constants.wpoAmplitude = mesh.materialInstance->GetWpoAmplitude();
+            constants.wpoFrequency = mesh.materialInstance->GetWpoFrequency();
+            constants.wpoSpeed = mesh.materialInstance->GetWpoSpeed();
+            constants.wpoMode = mesh.materialInstance->GetWpoMode();
+        }
+        else if (mesh.material)
+        {
+            constants.wpoAmplitude = mesh.material->wpoAmplitude;
+            constants.wpoFrequency = mesh.material->wpoFrequency;
+            constants.wpoSpeed = mesh.material->wpoSpeed;
+            constants.wpoMode = mesh.material->wpoMode;
+        }
         return constants;
     }
 
@@ -4582,6 +4789,8 @@ namespace pe
                     other.clusterVertexOffset = 0xFFFFFFFFu;
                     other.clusterGroupCount = 0u;
                     other.clusterBvhNodeCount = 0u;
+                    if (mi < m_meshClusterStreamedVertices.size())
+                        m_meshClusterStreamedVertices[mi] = 0u;
                 }
             }
         }

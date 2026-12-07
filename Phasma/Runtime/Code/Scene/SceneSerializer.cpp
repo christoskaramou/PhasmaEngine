@@ -68,6 +68,31 @@ namespace pe
                 f1[0][1] = std::numeric_limits<float>::infinity();
         }
 
+        void WriteMaterialWpoToJson(const Material &mat,
+                                    rapidjson::Value &meshObj,
+                                    rapidjson::Document::AllocatorType &allocator)
+        {
+            if (mat.wpoMode == 0u && std::abs(mat.wpoAmplitude) <= 1e-6f)
+                return;
+
+            meshObj.AddMember("wpo_amplitude", mat.wpoAmplitude, allocator);
+            meshObj.AddMember("wpo_frequency", mat.wpoFrequency, allocator);
+            meshObj.AddMember("wpo_speed", mat.wpoSpeed, allocator);
+            meshObj.AddMember("wpo_mode", mat.wpoMode, allocator);
+        }
+
+        void ReadMaterialWpoFromJson(const rapidjson::Value &mVal, Material &mat)
+        {
+            if (mVal.HasMember("wpo_amplitude") && mVal["wpo_amplitude"].IsNumber())
+                mat.wpoAmplitude = mVal["wpo_amplitude"].GetFloat();
+            if (mVal.HasMember("wpo_frequency") && mVal["wpo_frequency"].IsNumber())
+                mat.wpoFrequency = mVal["wpo_frequency"].GetFloat();
+            if (mVal.HasMember("wpo_speed") && mVal["wpo_speed"].IsNumber())
+                mat.wpoSpeed = mVal["wpo_speed"].GetFloat();
+            if (mVal.HasMember("wpo_mode") && mVal["wpo_mode"].IsUint())
+                mat.wpoMode = mVal["wpo_mode"].GetUint();
+        }
+
         ModelAsset *CreatePrimitiveModelFromSource(const std::string &ptype, const vec4 &params, uint32_t paramCount)
         {
             auto intParam = [&](uint32_t index, int fallback, int minValue, int maxValue) -> int
@@ -2226,7 +2251,10 @@ namespace pe
 
                 mat4 factors[2] = {mat4(1.f), mat4(1.f)};
                 if (saveMat)
+                {
                     saveMat->PackLegacyFactors(factors);
+                    WriteMaterialWpoToJson(*saveMat, meshObj, allocator);
+                }
                 EncodeMaterialFactorsForPersistence(mesh.renderType, factors[0], factors[1]);
 
                 rapidjson::Value factorsArr(rapidjson::kArrayType);
@@ -3547,6 +3575,8 @@ namespace pe
                             DecodeMaterialFactorsFromPersistence(mesh.renderType, factors[0], factors[1]);
                             loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                         }
+                        if (loadTarget)
+                            ReadMaterialWpoFromJson(mVal, *loadTarget);
 
                         if (mVal.HasMember("textures"))
                         {
@@ -3905,6 +3935,8 @@ namespace pe
                                 DecodeMaterialFactorsFromPersistence(mi->renderType, factors[0], factors[1]);
                                 mi->material->UnpackLegacyFactors(factors, mi->material->textureMask);
                             }
+                            if (mi->material)
+                                ReadMaterialWpoFromJson(mVal, *mi->material);
 
                             bool hasTextureMask = mVal.HasMember("texture_mask");
                             if (hasTextureMask && mi->material)
@@ -4364,6 +4396,7 @@ namespace pe
                         DecodeMaterialFactorsFromPersistence(mesh.renderType, factors[0], factors[1]);
                         loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                     }
+                    ReadMaterialWpoFromJson(mVal, *loadTarget);
                     RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, &prefabDir);
 
                     if (!isInstanced && target)
@@ -4965,6 +4998,7 @@ namespace pe
                                 DecodeMaterialFactorsFromPersistence(mesh.renderType, factors[0], factors[1]);
                                 loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                             }
+                            ReadMaterialWpoFromJson(mVal, *loadTarget);
                             RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr);
 
                             if (!isInstanced && target)
@@ -5366,6 +5400,7 @@ namespace pe
                                 DecodeMaterialFactorsFromPersistence(mesh.renderType, factors[0], factors[1]);
                                 loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                             }
+                            ReadMaterialWpoFromJson(mVal, *loadTarget);
                             RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr);
 
                             if (!isInstanced && target)

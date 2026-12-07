@@ -652,6 +652,15 @@ namespace pe
         UpdateAudioZones();
         UpdatePhysicsZones(advanceTime);
 
+        if (advanceTime)
+        {
+            const float rawDt = static_cast<float>(FrameTimer::Instance().GetDelta());
+            const float clampedDt = std::clamp(rawDt, 0.0f, 0.1f);
+            const float scaledDt = clampedDt * std::max(0.0f, Settings::Get<SceneSettings>().time_scale);
+            m_wpoPrevTime = m_wpoTime;
+            m_wpoTime += scaledDt;
+        }
+
         UpdateSpriteAnimations(std::max(0.0f, static_cast<float>(FrameTimer::Instance().GetDelta()) *
                                                   Settings::Get<SceneSettings>().time_scale),
                                advanceTime);
@@ -1212,6 +1221,12 @@ namespace pe
         }
     }
 
+    void Scene::SetWindDirection(const vec2 &dir)
+    {
+        const float len2 = glm::dot(dir, dir);
+        m_windDir = (len2 > 1e-6f) ? (dir * glm::inversesqrt(len2)) : vec2(0.8f, 0.6f);
+    }
+
     void Scene::UpdateUniformData()
     {
         uint32_t frame = RHII.GetFrameIndex();
@@ -1223,6 +1238,8 @@ namespace pe
             m_frameData.invView = m_cameras[0]->GetInvView();
             m_frameData.invProjection = m_cameras[0]->GetInvProjection();
         }
+
+        m_frameData.wpoTime = vec4(m_wpoTime, m_wpoPrevTime, m_windDir.x, m_windDir.y);
 
         BufferRange range{};
         range.data = &m_frameData;
@@ -1434,7 +1451,7 @@ namespace pe
         ubo.clusterStreamingEnabled = (m_clusterStreaming && m_clusterStreaming->IsActive()) ? 1u : 0u;
         ubo.clusterPageCount = ubo.clusterStreamingEnabled ? m_clusterStreaming->GetPageCount() : 0u;
         ubo.clusterPagePoolIndexBase = GetClusterPagePoolIndexBase();
-        ubo.clusterPad1 = 0u;
+        ubo.clusterPad1 = static_cast<uint32_t>(m_positionsOffset);
         ubo.clusterPad2 = 0u;
 
         BufferRange range{};
@@ -1707,8 +1724,10 @@ namespace pe
                                             const PushConstants_ClusterCull &basePushConstants,
                                             Buffer *swQueue,
                                             Image *prevHiZPyramid,
-                                            Buffer *prevOcclusionData)
+                                            Buffer *prevOcclusionData,
+                                            Buffer *meshConstantsOverride)
     {
+        Buffer *meshConstants = meshConstantsOverride ? meshConstantsOverride : GetMeshConstants();
         Buffer *workQueue = m_clusterWorkQueue[frame];
         Buffer *indirectArgs = m_clusterIndirectArgs[frame];
         const uint64_t workQueueSize = workQueue->Size();
@@ -1743,7 +1762,7 @@ namespace pe
         {
             const auto &traverseSets = clusterPipelines.traverse->GetDescriptors(frame);
             Descriptor *traverseSet = traverseSets[0];
-            traverseSet->SetBuffer(0, GetMeshConstants());
+            traverseSet->SetBuffer(0, meshConstants);
             traverseSet->SetBuffer(1, GetUniforms(frame));
             traverseSet->SetBuffer(2, m_clusterBvhBuffer);
             traverseSet->SetBuffer(3, workQueue);
@@ -1849,7 +1868,7 @@ namespace pe
         cmd->BufferBarriers(emitBarriers);
 
         emitSet->SetBuffer(0, m_indirectAll);
-        emitSet->SetBuffer(1, GetMeshConstants());
+        emitSet->SetBuffer(1, meshConstants);
         emitSet->SetBuffer(2, GetUniforms(frame));
         emitSet->SetBuffer(3, m_clusterBvhBuffer);
         emitSet->SetBuffer(4, m_clusterBuffer);
@@ -3066,10 +3085,12 @@ namespace pe
 
     void Scene::DispatchShadowCull(CommandBuffer *cmd, PassInfo *passInfo, const vec4 frustumPlanes[6], bool generatedMasks,
                                    float texelSizeWorld, const ClusterCullPipelines &clusterPipelines,
-                                   bool cameraIndependentLod)
+                                   bool cameraIndependentLod, Buffer *meshConstantsOverride)
     {
         if (!passInfo || !m_indirectAll || m_meshCount == 0)
             return;
+
+        Buffer *meshConstants = meshConstantsOverride ? meshConstantsOverride : GetMeshConstants();
 
         const uint32_t frame = RHII.GetFrameIndex();
         const bool needsIndirectCountFallback = !RHII.GetCaps().indirectCount;
@@ -3143,7 +3164,7 @@ namespace pe
             const auto &sets = passInfo->GetDescriptors(frame);
             set = sets[0];
             set->SetBuffer(0, m_indirectAll);
-            set->SetBuffer(1, GetMeshConstants());
+            set->SetBuffer(1, meshConstants);
             set->SetBuffer(3, m_shadowIndirectRegular[frame]);
             // The web variant has one output, written per slot (WebGPU RHI spec decision 9).
             if (set->HasBinding(2))
@@ -3244,11 +3265,15 @@ namespace pe
                                         clusterPipelines,
                                         m_shadowCullCounters[frame],
                                         m_shadowIndirectRegular[frame],
-                                        nullptr,
+                                        m_shadowIndirectMask[frame],
                                         lodUbo,
                                         nullptr,
                                         nullptr,
-                                        clusterPc);
+                                        clusterPc,
+                                        nullptr,
+                                        nullptr,
+                                        nullptr,
+                                        meshConstants);
         }
 
         {
@@ -3497,6 +3522,8 @@ namespace pe
         m_clusterMeshletTriangleStore.clear();
         m_clusterMeshletsValid = false;
         m_clusterBvhMaxDepth = 0;
+        m_meshClusterStreamedVertices.assign(m_meshes.size(), 0u);
+        m_residentClusterVertexCount = 0u;
         for (Mesh &mesh : m_meshes)
         {
             mesh.clusterOffset = 0;
@@ -3539,6 +3566,7 @@ namespace pe
             uint32_t clusterVertexOffset;
             uint32_t groupCount;
             uint32_t bvhNodeCount;
+            bool streamedVertices;
         };
         std::map<std::array<uint32_t, 5>, UploadedClusterRange> uploaded;
         std::vector<ClusterPositionGPU> packedPositions;
@@ -3573,6 +3601,7 @@ namespace pe
                 mesh.clusterVertexOffset = shared->second.clusterVertexOffset;
                 mesh.clusterGroupCount = shared->second.groupCount;
                 mesh.clusterBvhNodeCount = shared->second.bvhNodeCount;
+                m_meshClusterStreamedVertices[i] = shared->second.streamedVertices ? 1u : 0u;
                 continue;
             }
             const std::array<uint32_t, 4> range{mesh.vertexOffset, mesh.vertexCount, mesh.indexOffset, mesh.indexCount};
@@ -3632,39 +3661,21 @@ namespace pe
             const uint32_t clusterBase = static_cast<uint32_t>(m_clusterStore.size());
             const uint32_t nodeBase = static_cast<uint32_t>(m_clusterBvhStore.size());
             uint32_t basePosIndex = 0xFFFFFFFFu;
-
-            if (!mesh.skinned)
-            {
-                basePosIndex = static_cast<uint32_t>(m_clusterPositionStore.size());
-                const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
-                const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
-                PackClusterVertices({m_vertexStore.data() + mesh.vertexOffset, mesh.vertexCount},
-                                    aabbMin,
-                                    aabbMax,
-                                    packedPositions,
-                                    packedAttributes);
-                m_clusterPositionStore.insert(m_clusterPositionStore.end(), packedPositions.begin(), packedPositions.end());
-                m_clusterAttributeStore.insert(m_clusterAttributeStore.end(), packedAttributes.begin(), packedAttributes.end());
-            }
-
-            mesh.clusterOffset = clusterBase;
-            mesh.clusterCount = static_cast<uint32_t>(bvh.clusterOrder.size());
-            mesh.clusterBvhRootOffset = bvh.rootCount > 0 ? nodeBase : 0u;
-            mesh.clusterBvhRootCount = bvh.rootCount;
-            mesh.clusterVertexOffset = basePosIndex;
-            mesh.clusterGroupCount = static_cast<uint32_t>(geometry->groups.size());
-            mesh.clusterBvhNodeCount = static_cast<uint32_t>(bvh.nodes.size());
+            bool meshStreamedVertices = false;
 
             if (streaming)
             {
                 if (!m_clusterStreaming)
                     m_clusterStreaming = std::make_unique<ClusterStreamingManager>();
-                (void)m_clusterStreaming->RegisterMesh(*geometry,
-                                                       bvh,
-                                                       clusterBase,
-                                                       nodeBase,
-                                                       m_clusterStore,
-                                                       m_clusterPageRefStore);
+                const ClusterMeshPageRange pageRange =
+                    m_clusterStreaming->RegisterMesh(*geometry,
+                                                     bvh,
+                                                     clusterBase,
+                                                     nodeBase,
+                                                     m_clusterStore,
+                                                     m_clusterPageRefStore,
+                                                     !mesh.skinned);
+                meshStreamedVertices = pageRange.streamedVertices;
             }
             else
             {
@@ -3686,13 +3697,39 @@ namespace pe
                 }
             }
 
+            if (!mesh.skinned && !meshStreamedVertices)
+            {
+                PE_ERROR_IF(m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX,
+                            "Cluster vertex capacity overflow");
+                basePosIndex = static_cast<uint32_t>(m_clusterPositionStore.size());
+                const float aabbMin[3] = {mesh.boundingBox.min.x, mesh.boundingBox.min.y, mesh.boundingBox.min.z};
+                const float aabbMax[3] = {mesh.boundingBox.max.x, mesh.boundingBox.max.y, mesh.boundingBox.max.z};
+                PackClusterVertices({m_vertexStore.data() + mesh.vertexOffset, mesh.vertexCount},
+                                    aabbMin,
+                                    aabbMax,
+                                    packedPositions,
+                                    packedAttributes);
+                m_clusterPositionStore.insert(m_clusterPositionStore.end(), packedPositions.begin(), packedPositions.end());
+                m_clusterAttributeStore.insert(m_clusterAttributeStore.end(), packedAttributes.begin(), packedAttributes.end());
+            }
+
+            mesh.clusterOffset = clusterBase;
+            mesh.clusterCount = static_cast<uint32_t>(bvh.clusterOrder.size());
+            mesh.clusterBvhRootOffset = bvh.rootCount > 0 ? nodeBase : 0u;
+            mesh.clusterBvhRootCount = bvh.rootCount;
+            mesh.clusterVertexOffset = basePosIndex;
+            mesh.clusterGroupCount = static_cast<uint32_t>(geometry->groups.size());
+            mesh.clusterBvhNodeCount = static_cast<uint32_t>(bvh.nodes.size());
+            m_meshClusterStreamedVertices[i] = meshStreamedVertices ? 1u : 0u;
+
             uploaded[cacheKey] = {mesh.clusterOffset,
                                   mesh.clusterCount,
                                   mesh.clusterBvhRootOffset,
                                   mesh.clusterBvhRootCount,
                                   mesh.clusterVertexOffset,
                                   mesh.clusterGroupCount,
-                                  mesh.clusterBvhNodeCount};
+                                  mesh.clusterBvhNodeCount,
+                                  meshStreamedVertices};
 
             for (ClusterBvhNodeGPU node : bvh.nodes)
             {
@@ -3731,9 +3768,13 @@ namespace pe
             m_clusterPageRefStore.clear();
             m_pendingPinnedPageUploads.clear();
             m_clusterBvhMaxDepth = 0u;
+            m_meshClusterStreamedVertices.assign(m_meshes.size(), 0u);
+            m_residentClusterVertexCount = 0u;
             if (m_clusterStreaming)
                 m_clusterStreaming->Reset();
         };
+
+        m_residentClusterVertexCount = static_cast<uint32_t>(m_clusterPositionStore.size());
 
         // Compute remaining storage-buffer byte budget after ordinary geometry and alignment so
         // cluster index pools never push the combined geometry buffer over GetMaxStorageBufferSize().
@@ -3761,12 +3802,18 @@ namespace pe
             m_clusterMeshletVertexStore.shrink_to_fit();
             m_clusterMeshletTriangleStore.shrink_to_fit();
             m_clusterMeshletsValid = false;
+            const uint64_t residentAttrBytes =
+                static_cast<uint64_t>(m_residentClusterVertexCount) * sizeof(ClusterAttributeGPU);
+            const uint64_t maxAttrPoolBytes =
+                (residentAttrBytes < maxAlignedStorageBytes) ? (maxAlignedStorageBytes - residentAttrBytes) : 0ull;
             m_pendingPinnedPageUploads =
                 m_clusterStreaming->FinalizeAndPinRoots(m_clusterPagePoolMb,
                                                         maxClusterIndexBytes,
                                                         RHII.GetSwapchainImageCount(),
                                                         m_clusterBvhStore,
-                                                        m_clusterPageRefStore);
+                                                        m_clusterPageRefStore,
+                                                        m_residentClusterVertexCount,
+                                                        maxAttrPoolBytes);
             if (!m_clusterStreaming->IsActive())
             {
                 clearAllClustersForFallback();

@@ -37,7 +37,7 @@
 
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint> Counters;
 [[vk::binding(8, 0)]] RWByteAddressBuffer IndirectOut0;
-#ifndef SHADOW
+#if !defined(SHADOW) || defined(VSM_ALPHA_CUT)
 [[vk::binding(9, 0)]] RWByteAddressBuffer IndirectOut1;
 #endif
 #ifdef HIZ_OCCLUSION
@@ -128,30 +128,39 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     baseCmd.firstInstance = instanceIdx;
 
     Mesh_Constants constants = MeshConstants[instanceIdx];
+    bool streamedVerts = (constants.editorFlags & PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES) != 0u;
+    int emitVertexOffset = streamedVerts ? 0 : baseCmd.vertexOffset;
     float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
     float scale = PeMatrixMaxScale(world);
     float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
     bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
-    float dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale;
+    float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
+    float dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale + wpoPad;
 
 #ifdef SHADOW
+#ifdef VSM_ALPHA_CUT
+    bool isAlphaCutShadow = constants.renderType == 2u ||
+                            constants.alphaCut > 0.0f ||
+                            constants.baseColorAlpha <= 0.0f ||
+                            (constants.editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u;
+    uint counterIdx = isAlphaCutShadow ? 3u : 0u;
+#else
+    bool isAlphaCutShadow = false;
     uint counterIdx = 0u;
+#endif
 #else
     bool doubleSided = (constants.editorFlags & 2u) != 0u;
     uint counterIdx = (clusterVisBufferEnabled != 0u) ? (doubleSided ? 11u : 10u) : (doubleSided ? 5u : 0u);
 
-    // AlphaCut (renderType == 2) and zero-alpha opaque meshes must always use HW raster so pixel
-    // alpha cutout runs; SW raster has no texture alpha-discard path.
-    bool canSwAlphaDiscard = constants.renderType == 2u ||
-                             (constants.editorFlags & PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA) != 0u ||
-                             constants.baseColorAlpha <= 0.0f ||
-                             constants.alphaCut > 0.0f;
+    // Keep zero-alpha-factor, cutaway, and OpenPBR generated-mask meshes on HW raster;
+    // standard AlphaCut / zero-alpha-texture clusters are alpha-tested in ClusterSwRasterCS.
+    bool keepHwAlpha = constants.baseColorAlpha <= 0.0f || PeUsesGeneratedMask(constants);
     bool swRoutingEnabled = clusterVisBufferEnabled != 0u &&
                             clusterSwQueueCapacity > 0u &&
                             clusterViewportWidth > 0u &&
                             clusterViewportHeight > 0u &&
                             (constants.editorFlags & 512u) == 0u &&
-                            !canSwAlphaDiscard;
+                            !keepHwAlpha;
     float4x4 viewProj = swRoutingEnabled ? PeLoadMatrix(NodeData, 0u) : (float4x4)0;
 #endif
 
@@ -306,13 +315,27 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             DrawIndexedIndirectCommand drawCmd = baseCmd;
             drawCmd.firstIndex = resolvedFirstIndex;
             drawCmd.indexCount = cluster.indexCount;
+            drawCmd.vertexOffset = emitVertexOffset;
             uint4 rawCmd = uint4(drawCmd.indexCount,
                                  drawCmd.instanceCount,
                                  drawCmd.firstIndex,
                                  asuint(drawCmd.vertexOffset));
             uint cmdByteOffset = slot * 20u;
+#ifdef VSM_ALPHA_CUT
+            if (isAlphaCutShadow)
+            {
+                IndirectOut1.Store4(cmdByteOffset, rawCmd);
+                IndirectOut1.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
+            }
+            else
+            {
+                IndirectOut0.Store4(cmdByteOffset, rawCmd);
+                IndirectOut0.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
+            }
+#else
             IndirectOut0.Store4(cmdByteOffset, rawCmd);
             IndirectOut0.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
+#endif
         }
 #else
         bool emitSw = false;
@@ -388,7 +411,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 swDraw.instanceIdx = instanceIdx;
                 swDraw.firstIndex = resolvedFirstIndex;
                 swDraw.indexCount = cluster.indexCount;
-                swDraw.vertexOffset = baseCmd.vertexOffset;
+                swDraw.vertexOffset = emitVertexOffset;
             }
             else
             {
@@ -437,6 +460,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             DrawIndexedIndirectCommand drawCmd = baseCmd;
             drawCmd.firstIndex = resolvedFirstIndex;
             drawCmd.indexCount = cluster.indexCount;
+            drawCmd.vertexOffset = emitVertexOffset;
             uint4 rawCmd = uint4(drawCmd.indexCount,
                                  drawCmd.instanceCount,
                                  drawCmd.firstIndex,

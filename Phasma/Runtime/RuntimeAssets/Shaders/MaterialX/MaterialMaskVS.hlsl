@@ -14,6 +14,11 @@ void PeMaskAttributes(VS_INPUT_Depth input, uint vertexId, inout VS_OUTPUT_OpenP
     const float3x3 rotation = remove_scale3x3((float3x3)world);
     // Keep POSITION and UV live: reflected attributes define the packed depth-vertex layout.
     output.worldPosition = mul(float4(input.position, 1.0), world).xyz;
+    if (input.joints.w != SPRITE_FRAME_BLEND_MARKER && (constants[id].editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+    {
+        const float4 wpoTime = PeLoadWpoTime(data);
+        output.worldPosition += PeEvaluateWpoOffset(output.worldPosition, input.position, constants[id], wpoTime.x, wpoTime.zw);
+    }
     output.normal = normalize(mul(source.normal, rotation));
     output.tangent = float4(PeSafeNormalize(mul(source.tangent.xyz, rotation)), source.tangent.w);
     output.color = source.color;

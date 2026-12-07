@@ -476,6 +476,10 @@ namespace pe
                     t["occlusion_strength"] = inst ? inst->GetOcclusionStrength() : mesh.material->occlusionStrength;
                     t["normal_scale"] = inst ? inst->GetNormalScale() : mesh.material->normalScale;
                     t["displacement_scale"] = inst ? inst->GetDisplacementScale() : mesh.material->displacementScale;
+                    t["wpo_amplitude"] = inst ? inst->GetWpoAmplitude() : mesh.material->wpoAmplitude;
+                    t["wpo_frequency"] = inst ? inst->GetWpoFrequency() : mesh.material->wpoFrequency;
+                    t["wpo_speed"] = inst ? inst->GetWpoSpeed() : mesh.material->wpoSpeed;
+                    t["wpo_mode"] = inst ? inst->GetWpoMode() : mesh.material->wpoMode;
                     t["ior"] = inst ? inst->GetIor() : mesh.material->ior;
                     t["thickness_factor"] = inst ? inst->GetThicknessFactor() : mesh.material->thicknessFactor;
                     t["attenuation_distance"] = inst ? inst->GetAttenuationDistance() : mesh.material->attenuationDistance;
@@ -548,6 +552,14 @@ namespace pe
                         changed = inst->SetNormalScale(value);
                     else if (prop == "displacement_scale")
                         changed = inst->SetDisplacementScale(value);
+                    else if (prop == "wpo_amplitude")
+                        changed = inst->SetWpoAmplitude(value);
+                    else if (prop == "wpo_frequency")
+                        changed = inst->SetWpoFrequency(value);
+                    else if (prop == "wpo_speed")
+                        changed = inst->SetWpoSpeed(value);
+                    else if (prop == "wpo_mode")
+                        changed = inst->SetWpoMode(static_cast<uint32_t>(std::max(0.0f, value)));
                     else if (prop == "ior")
                         changed = inst->SetIor(value);
                     else if (prop == "thickness_factor")
@@ -593,6 +605,34 @@ namespace pe
                     [setFloat](SceneNodeHandle &h, int slot, const std::string &prop, float value) {
                         Scene *s = GetScene();
                         setFloat(s, h.nodeId, ResolveMeshIdx(s, h, slot), prop, value);
+                    }));
+
+                auto setWpoImpl = [ensureInstance](Scene *s,
+                                                   int meshIdx,
+                                                   float amplitude,
+                                                   sol::optional<float> frequencyOpt,
+                                                   sol::optional<float> speedOpt,
+                                                   sol::optional<uint32_t> modeOpt) {
+                    if (meshIdx < 0) return;
+                    Mesh &mesh = s->GetMesh(meshIdx);
+                    if (!mesh.material) return;
+                    MaterialInstance *inst = ensureInstance(s, mesh);
+                    if (!inst) return;
+                    const float freq = frequencyOpt.value_or(inst->GetWpoFrequency());
+                    const float speed = speedOpt.value_or(inst->GetWpoSpeed());
+                    const uint32_t mode = modeOpt.value_or(std::abs(amplitude) > 1e-6f ? 1u : 0u);
+                    if (inst->SetWpo(amplitude, freq, speed, mode))
+                        s->SetMaterialDirty();
+                };
+
+                mat.set_function("set_wpo", sol::overload(
+                    [setWpoImpl](SceneNodeHandle &h, float amplitude, sol::optional<float> freq, sol::optional<float> speed, sol::optional<uint32_t> mode) {
+                        Scene *s = GetScene();
+                        setWpoImpl(s, ResolveMeshIdx(s, h), amplitude, freq, speed, mode);
+                    },
+                    [setWpoImpl](SceneNodeHandle &h, int slot, float amplitude, sol::optional<float> freq, sol::optional<float> speed, sol::optional<uint32_t> mode) {
+                        Scene *s = GetScene();
+                        setWpoImpl(s, ResolveMeshIdx(s, h, slot), amplitude, freq, speed, mode);
                     }));
 
                 // OpenPBR via MaterialX (desktop, setting openpbr): a per-mesh switch to the default module, use_mtlx for a

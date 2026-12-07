@@ -1878,6 +1878,21 @@ namespace pe
                             worldAabb.max = max(worldAabb.max, wp);
                         }
                     }
+                    if (m_nodeComponentCache[nodeIdx].sprite == nullptr)
+                    {
+                        const uint32_t wpoMode = mesh.materialInstance
+                                                     ? mesh.materialInstance->GetWpoMode()
+                                                     : (mesh.material ? mesh.material->wpoMode : 0u);
+                        const float wpoAmp = mesh.materialInstance
+                                                 ? mesh.materialInstance->GetWpoAmplitude()
+                                                 : (mesh.material ? mesh.material->wpoAmplitude : 0.0f);
+                        if (wpoMode != 0u && std::abs(wpoAmp) > 1e-6f)
+                        {
+                            const float pad = std::abs(wpoAmp);
+                            worldAabb.min -= vec3(pad);
+                            worldAabb.max += vec3(pad);
+                        }
+                    }
                     m_instanceBvh.RefitInstance(indirectSlot, worldAabb.min, worldAabb.max);
                 }
             }

@@ -26,11 +26,12 @@ namespace pe
             uint64_t generation = 0;
             uint32_t pageId = 0;
             bool fromDisk = false;
+            bool hasStreamedVertices = false;
             std::vector<uint32_t> indices;
+            std::vector<ClusterPositionGPU> positions;
+            std::vector<ClusterAttributeGPU> attributes;
         };
 
-        constexpr uint64_t kFnv1aOffsetBasis = 14695981039346656037ull;
-        constexpr uint64_t kFnv1aPrime = 1099511628211ull;
         constexpr uint64_t kMinActiveResidencyFrames = 30ull;
         constexpr float kPriorityEvictHysteresis = 1.5f;
 
@@ -49,16 +50,6 @@ namespace pe
             return (std::isfinite(val) && val > 0.0f) ? val : static_cast<float>(prio);
         }
 
-        uint64_t HashIndicesContinue(uint64_t hash, std::span<const uint32_t> indices)
-        {
-            for (uint32_t idx : indices)
-            {
-                hash ^= static_cast<uint64_t>(idx);
-                hash *= kFnv1aPrime;
-            }
-            return hash;
-        }
-
         std::vector<uint32_t> ReadDiskPageIndices(const std::filesystem::path &file,
                                                   uint64_t diskOffset,
                                                   uint32_t diskBytes,
@@ -68,6 +59,9 @@ namespace pe
                                                   uint64_t expectedIndexHash)
         {
             if (file.empty() || rawIndexCount == 0 || diskBytes == 0)
+                return {};
+
+            if (diskOffset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
                 return {};
 
             std::ifstream in(file, std::ios::binary);
@@ -113,16 +107,34 @@ namespace pe
                     return {};
             }
 
-            if (HashIndicesContinue(kFnv1aOffsetBasis, indices) != expectedIndexHash)
+            if (HashClusterIndices(indices) != expectedIndexHash)
                 return {};
 
             return indices;
         }
 
-        void DeduplicateEdges(std::vector<uint32_t> &edges)
+        bool RemapPageIndicesToLocal(std::vector<uint32_t> &indices,
+                                     const std::vector<uint32_t> &sourceVertexIndices)
         {
-            std::sort(edges.begin(), edges.end());
-            edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+            if (sourceVertexIndices.empty())
+                return false;
+
+            for (size_t i = 1; i < sourceVertexIndices.size(); ++i)
+            {
+                if (sourceVertexIndices[i] <= sourceVertexIndices[i - 1])
+                    return false;
+            }
+
+            for (uint32_t &idx : indices)
+            {
+                const auto it = std::lower_bound(sourceVertexIndices.begin(), sourceVertexIndices.end(), idx);
+                if (it == sourceVertexIndices.end() || *it != idx)
+                    return false;
+
+                idx = static_cast<uint32_t>(it - sourceVertexIndices.begin());
+            }
+
+            return true;
         }
     } // namespace
 
@@ -223,6 +235,9 @@ namespace pe
         m_active = false;
         m_poolPages = 0;
         m_pinnedPages = 0;
+        m_vertexPoolStride = 0;
+        m_residentVertexBase = 0;
+        m_streamedVertexPageCount = 0;
         m_uploadsTotal = 0;
         m_evictionsTotal = 0;
         m_diskReadsTotal = 0;
@@ -230,12 +245,85 @@ namespace pe
         m_viewGeneration = 1;
     }
 
+    bool ClusterStreamingManager::ReadDiskPageVertices(const std::filesystem::path &file,
+                                                       uint64_t vertexDiskOffset,
+                                                       uint32_t vertexDiskBytes,
+                                                       uint32_t uniqueVertexCount,
+                                                       ClusterPageVertexData &outVertices)
+    {
+        outVertices = {};
+
+        if (file.empty() || vertexDiskBytes == 0u || uniqueVertexCount == 0u)
+            return false;
+
+        if (vertexDiskOffset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()))
+            return false;
+
+        const uint64_t posBytes = static_cast<uint64_t>(uniqueVertexCount) * sizeof(ClusterPositionGPU);
+        const uint64_t attrBytes = static_cast<uint64_t>(uniqueVertexCount) * sizeof(ClusterAttributeGPU);
+        const uint64_t idxMapBytes = static_cast<uint64_t>(uniqueVertexCount) * sizeof(uint32_t);
+        const bool hasIndexMap = (vertexDiskBytes == posBytes + attrBytes + idxMapBytes);
+
+        if (!hasIndexMap && vertexDiskBytes != posBytes + attrBytes)
+            return false;
+
+        std::ifstream in(file, std::ios::binary);
+        if (!in.is_open())
+            return false;
+
+        in.seekg(static_cast<std::streamoff>(vertexDiskOffset), std::ios::beg);
+        if (!in)
+            return false;
+
+        outVertices.positions.resize(uniqueVertexCount);
+        outVertices.attributes.resize(uniqueVertexCount);
+
+        if (!in.read(reinterpret_cast<char *>(outVertices.positions.data()), static_cast<std::streamsize>(posBytes)) ||
+            !in.read(reinterpret_cast<char *>(outVertices.attributes.data()), static_cast<std::streamsize>(attrBytes)))
+        {
+            outVertices = {};
+            return false;
+        }
+
+        if (hasIndexMap)
+        {
+            outVertices.sourceVertexIndices.resize(uniqueVertexCount);
+            if (!in.read(reinterpret_cast<char *>(outVertices.sourceVertexIndices.data()),
+                         static_cast<std::streamsize>(idxMapBytes)))
+            {
+                outVertices = {};
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool ClusterStreamingManager::ReadPageVertices(uint32_t pageId, ClusterPageVertexData &outVertices) const
+    {
+        outVertices = {};
+
+        if (pageId >= m_pages.size())
+            return false;
+
+        const PageRecord &page = m_pages[pageId];
+        if (!page.diskBacked || page.vertexDiskBytes == 0u || page.uniqueVertexCount == 0u)
+            return false;
+
+        return ReadDiskPageVertices(page.diskFile,
+                                    page.vertexDiskOffset,
+                                    page.vertexDiskBytes,
+                                    page.uniqueVertexCount,
+                                    outVertices);
+    }
+
     ClusterMeshPageRange ClusterStreamingManager::RegisterMesh(const ClusterGeometry &geometry,
                                                                const ClusterBvhBuildResult &bvh,
                                                                uint32_t clusterBase,
                                                                uint32_t bvhNodeBase,
                                                                std::vector<GeometryClusterGPU> &outClusters,
-                                                               std::vector<ClusterPageRefGPU> &outPageRefs)
+                                                               std::vector<ClusterPageRefGPU> &outPageRefs,
+                                                               bool allowStreamedVertices)
     {
         (void)clusterBase;
         (void)bvhNodeBase;
@@ -243,58 +331,27 @@ namespace pe
         const uint32_t pageBase = static_cast<uint32_t>(m_pages.size());
 
         if (geometry.clusters.empty() || geometry.groups.empty() || bvh.clusterOrder.empty())
-            return {pageBase, 0u};
+            return {pageBase, 0u, false};
 
-        const size_t groupCount = geometry.groups.size();
-        std::vector<uint32_t> groupFirstInOrder(groupCount, 0);
-        std::vector<uint32_t> groupClusterCount(groupCount, 0);
+        bool hasReadableFile = false;
+        uint64_t fileSize = 0ull;
 
-        for (uint32_t idx = 0; idx < static_cast<uint32_t>(bvh.clusterOrder.size()); ++idx)
-        {
-            const uint32_t g = geometry.clusters[bvh.clusterOrder[idx]].group;
-
-            if (groupClusterCount[g] == 0)
-                groupFirstInOrder[g] = idx;
-
-            groupClusterCount[g]++;
-        }
-
-        std::vector<uint32_t> rawDepth(groupCount, 0);
-        std::vector<uint8_t> isRefinedChild(groupCount, 0);
-        uint32_t maxRawDepth = 0;
-
-        for (size_t g = 0; g < groupCount; ++g)
-        {
-            const uint32_t first = groupFirstInOrder[g];
-            const uint32_t count = groupClusterCount[g];
-
-            for (uint32_t k = 0; k < count; ++k)
-            {
-                const int32_t refined = geometry.clusters[bvh.clusterOrder[first + k]].refinedGroup;
-
-                if (refined >= 0)
-                {
-                    isRefinedChild[static_cast<size_t>(refined)] = 1;
-                    rawDepth[g] = std::max(rawDepth[g], rawDepth[static_cast<size_t>(refined)] + 1u);
-                }
-            }
-
-            maxRawDepth = std::max(maxRawDepth, rawDepth[g]);
-        }
-
-        std::vector<uint32_t> groupPage(groupCount, kClusterPageInvalid);
-        std::vector<std::vector<uint32_t>> groupPages(groupCount);
-        std::vector<uint32_t> clusterPage(bvh.clusterOrder.size(), kClusterPageInvalid);
-        std::vector<uint32_t> clusterLocalOffset(bvh.clusterOrder.size(), 0);
-
-        bool sourceDiskValid = false;
-        if (!geometry.diskFile.empty() && !geometry.indices.empty())
+        if (!geometry.diskFile.empty())
         {
             std::error_code ec;
-            const uint64_t fileSize = std::filesystem::file_size(geometry.diskFile, ec);
-            const uint64_t requiredBytes =
-                geometry.indicesFileOffset + static_cast<uint64_t>(geometry.indices.size()) * sizeof(uint32_t);
-            sourceDiskValid = !ec && fileSize >= requiredBytes;
+            fileSize = std::filesystem::file_size(geometry.diskFile, ec);
+            hasReadableFile = !ec && fileSize > 0ull;
+        }
+
+        const bool tryBakedPages = !geometry.bakedPages.empty() && hasReadableFile;
+
+        bool sourceDiskValid = false;
+        if (!tryBakedPages && hasReadableFile && !geometry.indices.empty())
+        {
+            const uint64_t rawArrayBytes = static_cast<uint64_t>(geometry.indices.size()) * sizeof(uint32_t);
+            sourceDiskValid =
+                geometry.indicesFileOffset <= fileSize &&
+                rawArrayBytes <= fileSize - geometry.indicesFileOffset;
         }
 
         if (sourceDiskValid && !m_pageCacheFinalized && !m_pageCacheOut.is_open())
@@ -302,352 +359,215 @@ namespace pe
             static std::atomic<uint64_t> s_cacheSeq{0};
             std::error_code tempEc;
             const std::filesystem::path tempDir = std::filesystem::temp_directory_path(tempEc);
+
             if (!tempEc && !tempDir.empty())
             {
                 const uint64_t seq = s_cacheSeq.fetch_add(1, std::memory_order_relaxed);
                 m_pageCacheFile = tempDir / ("phasma_cluster_pages_" + std::to_string(seq) + ".pepages");
                 m_pageCacheOut.open(m_pageCacheFile, std::ios::binary | std::ios::trunc);
+
                 if (!m_pageCacheOut.is_open())
                     m_pageCacheFile.clear();
             }
         }
 
         bool usePageCache = sourceDiskValid && m_pageCacheOut.is_open();
+        const bool requireContiguousSource = !tryBakedPages && sourceDiskValid && !usePageCache;
+        const ClusterPageLayout layout = BuildClusterPageLayout(geometry, bvh, requireContiguousSource);
 
-        bool hasOpenPage = false;
-        uint32_t openPageEndIndexOffset = 0;
-        std::vector<uint32_t> openPageIndices;
-        std::vector<uint32_t> rebasedIndices;
-        std::vector<unsigned char> encodeBuffer;
-        uint64_t openPageFallbackOffset = 0;
-        bool openPageFallbackValid = false;
+        if (layout.pages.empty())
+            return {pageBase, 0u, false};
 
-        auto flushOpenDiskPage = [&]()
+        bool useBakedPages = tryBakedPages && geometry.bakedPages.size() == layout.pages.size();
+        if (useBakedPages)
         {
-            if (m_pages.empty() || !m_pages.back().diskBacked)
+            for (size_t pi = 0; pi < layout.pages.size(); ++pi)
             {
-                openPageIndices.clear();
-                openPageFallbackValid = false;
-                return;
+                const PlannedClusterPage &planned = layout.pages[pi];
+                const BakedClusterPage &baked = geometry.bakedPages[pi];
+                const uint64_t absOffset = geometry.diskBaseOffset + baked.payloadOffset;
+                const uint64_t absVtxOffset = geometry.diskBaseOffset + baked.vertexPayloadOffset;
+                const bool validOffsets =
+                    baked.payloadOffset <= UINT64_MAX - geometry.diskBaseOffset &&
+                    absOffset <= fileSize &&
+                    baked.diskBytes > 0u &&
+                    baked.diskBytes <= fileSize - absOffset;
+                const bool validVertices =
+                    !baked.HasBakedVertices() ||
+                    (baked.uniqueVertexCount > 0u &&
+                     baked.vertexPayloadBytes > 0u &&
+                     baked.vertexPayloadOffset <= UINT64_MAX - geometry.diskBaseOffset &&
+                     absVtxOffset <= fileSize &&
+                     baked.vertexPayloadBytes <= fileSize - absVtxOffset);
+
+                if (baked.rawIndexCount != planned.rawIndexCount ||
+                    baked.firstClusterInOrder != planned.firstClusterInOrder ||
+                    baked.clusterCount != planned.clusterCount ||
+                    baked.IsPinned() != planned.pinned ||
+                    !validOffsets ||
+                    !validVertices)
+                {
+                    useBakedPages = false;
+                    break;
+                }
             }
+        }
 
-            PageRecord &page = m_pages.back();
-
-            if (openPageIndices.empty())
+        bool meshStreamedVertices = false;
+        if (useBakedPages && allowStreamedVertices)
+        {
+            meshStreamedVertices = true;
+            for (const BakedClusterPage &baked : geometry.bakedPages)
             {
+                const uint64_t expectedVertexBytes =
+                    static_cast<uint64_t>(baked.uniqueVertexCount) *
+                    (sizeof(ClusterPositionGPU) + sizeof(ClusterAttributeGPU) + sizeof(uint32_t));
+                if (!baked.HasBakedVertices() ||
+                    baked.uniqueVertexCount == 0u ||
+                    baked.uniqueVertexCount > kClusterPageIndices ||
+                    baked.vertexPayloadBytes != expectedVertexBytes)
+                {
+                    meshStreamedVertices = false;
+                    break;
+                }
+            }
+        }
+
+        const uint32_t mgBase = static_cast<uint32_t>(m_multiPageGroups.size());
+        m_multiPageGroups.reserve(m_multiPageGroups.size() + layout.multiPageGroups.size());
+
+        for (const std::vector<uint32_t> &localGroup : layout.multiPageGroups)
+        {
+            std::vector<uint32_t> globalGroup;
+            globalGroup.reserve(localGroup.size());
+
+            for (uint32_t localPid : localGroup)
+                globalGroup.push_back(pageBase + localPid);
+
+            m_multiPageGroups.push_back(std::move(globalGroup));
+        }
+
+        m_pages.reserve(m_pages.size() + layout.pages.size());
+        std::vector<uint32_t> pageIndices;
+        std::vector<uint8_t> encodedPayload;
+
+        for (size_t pi = 0; pi < layout.pages.size(); ++pi)
+        {
+            const PlannedClusterPage &planned = layout.pages[pi];
+            PageRecord page{};
+            page.rawIndexCount = planned.rawIndexCount;
+            page.pinned = planned.pinned;
+            page.multiPageGroup =
+                planned.multiPageGroup != kClusterPageInvalid ? (mgBase + planned.multiPageGroup) : kClusterPageInvalid;
+
+            page.parentPages.reserve(planned.parentPages.size());
+            for (uint32_t localParent : planned.parentPages)
+                page.parentPages.push_back(pageBase + localParent);
+
+            page.childPages.reserve(planned.childPages.size());
+            for (uint32_t localChild : planned.childPages)
+                page.childPages.push_back(pageBase + localChild);
+
+            if (useBakedPages)
+            {
+                const BakedClusterPage &baked = geometry.bakedPages[pi];
+                page.diskBacked = true;
+                page.compressed = baked.IsCompressed();
+                page.diskFile = geometry.diskFile;
+                page.diskOffset = geometry.diskBaseOffset + baked.payloadOffset;
+                page.diskBytes = baked.diskBytes;
+                page.baseVertexIndex = baked.baseVertexIndex;
+                page.expectedIndexHash = baked.indexHash;
+
+                if (baked.HasBakedVertices())
+                {
+                    page.vertexDiskOffset = geometry.diskBaseOffset + baked.vertexPayloadOffset;
+                    page.vertexDiskBytes = baked.vertexPayloadBytes;
+                    page.uniqueVertexCount = baked.uniqueVertexCount;
+                    page.hasStreamedVertices = meshStreamedVertices;
+                    if (meshStreamedVertices)
+                        ++m_streamedVertexPageCount;
+                }
+
                 m_diskBytesRaw += static_cast<uint64_t>(page.rawIndexCount) * sizeof(uint32_t);
                 m_diskBytesCompressed += page.diskBytes;
-                openPageFallbackValid = false;
-                return;
             }
-
-            const uint64_t rawBytes = static_cast<uint64_t>(openPageIndices.size()) * sizeof(uint32_t);
-            uint32_t minIdx = UINT32_MAX;
-            uint32_t maxIdx = 0u;
-            for (uint32_t idx : openPageIndices)
+            else
             {
-                minIdx = std::min(minIdx, idx);
-                maxIdx = std::max(maxIdx, idx);
-            }
+                pageIndices.clear();
+                pageIndices.reserve(planned.rawIndexCount);
 
-            rebasedIndices.resize(openPageIndices.size());
-            for (size_t i = 0; i < openPageIndices.size(); ++i)
-                rebasedIndices[i] = openPageIndices[i] - minIdx;
-
-            const uint64_t vertexSpan = static_cast<uint64_t>(maxIdx) - static_cast<uint64_t>(minIdx) + 1ull;
-            const size_t clampedVertexCount = static_cast<size_t>(std::min<uint64_t>(vertexSpan, SIZE_MAX));
-            const size_t bound = meshopt_encodeIndexSequenceBound(rebasedIndices.size(), clampedVertexCount);
-            if (encodeBuffer.size() < bound)
-                encodeBuffer.resize(bound);
-
-            const size_t encodedSize = meshopt_encodeIndexSequence(
-                encodeBuffer.data(),
-                bound,
-                rebasedIndices.data(),
-                rebasedIndices.size());
-
-            bool wroteToCache = false;
-            if (usePageCache && m_pageCacheOut.is_open())
-            {
-                if (encodedSize > 0 && encodedSize < rawBytes)
+                for (uint32_t k = 0; k < planned.clusterCount; ++k)
                 {
+                    const uint32_t ci = bvh.clusterOrder[planned.firstClusterInOrder + k];
+                    const GeometryCluster &cluster = geometry.clusters[ci];
+                    pageIndices.insert(
+                        pageIndices.end(),
+                        geometry.indices.begin() + static_cast<std::ptrdiff_t>(cluster.indexOffset),
+                        geometry.indices.begin() + static_cast<std::ptrdiff_t>(cluster.indexOffset + cluster.indexCount));
+                }
+
+                page.expectedIndexHash = HashClusterIndices(pageIndices);
+                const uint64_t rawBytes = static_cast<uint64_t>(pageIndices.size()) * sizeof(uint32_t);
+                bool wroteToCache = false;
+
+                if (usePageCache && m_pageCacheOut.is_open())
+                {
+                    EncodeClusterPageIndices(pageIndices, encodedPayload, page.baseVertexIndex, page.compressed);
                     m_pageCacheOut.write(
-                        reinterpret_cast<const char *>(encodeBuffer.data()),
-                        static_cast<std::streamsize>(encodedSize));
+                        reinterpret_cast<const char *>(encodedPayload.data()),
+                        static_cast<std::streamsize>(encodedPayload.size()));
+
                     if (m_pageCacheOut.good())
                     {
+                        page.diskBacked = true;
                         page.diskFile = m_pageCacheFile;
                         page.diskOffset = m_pageCacheWriteOffset;
-                        page.diskBytes = static_cast<uint32_t>(encodedSize);
-                        page.baseVertexIndex = minIdx;
-                        page.compressed = true;
-                        m_pageCacheWriteOffset += encodedSize;
+                        page.diskBytes = static_cast<uint32_t>(encodedPayload.size());
+                        m_pageCacheWriteOffset += encodedPayload.size();
                         wroteToCache = true;
                     }
-                }
-                else
-                {
-                    m_pageCacheOut.write(
-                        reinterpret_cast<const char *>(openPageIndices.data()),
-                        static_cast<std::streamsize>(rawBytes));
-                    if (m_pageCacheOut.good())
+                    else
                     {
-                        page.diskFile = m_pageCacheFile;
-                        page.diskOffset = m_pageCacheWriteOffset;
-                        page.diskBytes = static_cast<uint32_t>(rawBytes);
-                        page.baseVertexIndex = 0u;
-                        page.compressed = false;
-                        m_pageCacheWriteOffset += rawBytes;
-                        wroteToCache = true;
+                        m_pageCacheOut.clear();
+                        m_pageCacheOut.close();
+                        usePageCache = false;
                     }
                 }
 
                 if (!wroteToCache)
                 {
-                    m_pageCacheOut.clear();
-                    m_pageCacheOut.close();
-                    usePageCache = false;
-                }
-            }
-
-            if (!wroteToCache)
-            {
-                if (openPageFallbackValid)
-                {
-                    page.diskFile = geometry.diskFile;
-                    page.diskOffset = openPageFallbackOffset;
-                    page.diskBytes = static_cast<uint32_t>(rawBytes);
-                    page.baseVertexIndex = 0u;
-                    page.compressed = false;
-                }
-                else
-                {
-                    page.diskBacked = false;
-                    page.diskFile.clear();
-                    page.diskOffset = 0ull;
-                    page.diskBytes = 0u;
-                    page.baseVertexIndex = 0u;
-                    page.compressed = false;
-                    page.memoryFallback = openPageIndices;
-                }
-            }
-
-            if (page.diskBacked)
-            {
-                m_diskBytesRaw += rawBytes;
-                m_diskBytesCompressed += page.diskBytes;
-            }
-
-            openPageIndices.clear();
-            openPageFallbackValid = false;
-        };
-
-        auto openNewPage = [&](bool diskBacked,
-                               const std::filesystem::path &diskFile,
-                               uint32_t startIdx,
-                               bool pinned,
-                               bool contiguousSource)
-        {
-            flushOpenDiskPage();
-
-            PageRecord page{};
-            page.diskBacked = diskBacked;
-            page.compressed = false;
-            page.diskFile = (diskBacked && !usePageCache) ? diskFile : std::filesystem::path{};
-            page.diskOffset =
-                (diskBacked && !usePageCache)
-                    ? geometry.indicesFileOffset + static_cast<uint64_t>(startIdx) * sizeof(uint32_t)
-                    : 0ull;
-            page.expectedIndexHash = kFnv1aOffsetBasis;
-            page.pinned = pinned;
-            m_pages.push_back(std::move(page));
-            hasOpenPage = true;
-            openPageEndIndexOffset = startIdx;
-            openPageFallbackOffset =
-                geometry.indicesFileOffset + static_cast<uint64_t>(startIdx) * sizeof(uint32_t);
-            openPageFallbackValid = diskBacked && contiguousSource;
-        };
-
-        auto appendClusterMemoryIndices = [&](PageRecord &page, const GeometryCluster &cluster)
-        {
-            const size_t begin = cluster.indexOffset;
-            const size_t end = begin + cluster.indexCount;
-            page.memoryFallback.insert(
-                page.memoryFallback.end(),
-                geometry.indices.begin() + static_cast<std::ptrdiff_t>(begin),
-                geometry.indices.begin() + static_cast<std::ptrdiff_t>(end));
-        };
-
-        auto appendClusterDiskIndices = [&](PageRecord &page, const GeometryCluster &cluster)
-        {
-            const std::span<const uint32_t> slice{
-                geometry.indices.data() + cluster.indexOffset,
-                cluster.indexCount};
-            page.expectedIndexHash = HashIndicesContinue(page.expectedIndexHash, slice);
-
-            if (usePageCache)
-            {
-                openPageIndices.insert(openPageIndices.end(), slice.begin(), slice.end());
-            }
-            else
-            {
-                page.diskBytes += static_cast<uint32_t>(cluster.indexCount * sizeof(uint32_t));
-            }
-        };
-
-        for (size_t g = 0; g < groupCount; ++g)
-        {
-            const uint32_t first = groupFirstInOrder[g];
-            const uint32_t count = groupClusterCount[g];
-
-            if (count == 0)
-                continue;
-
-            const bool isRootGroup =
-                (rawDepth[g] == maxRawDepth) || (geometry.groups[g].error == FLT_MAX) || (isRefinedChild[g] == 0);
-
-            uint32_t groupIndexCount = 0;
-            const uint32_t groupStart = geometry.clusters[bvh.clusterOrder[first]].indexOffset;
-            uint32_t expectedOffset = groupStart;
-            bool groupContiguous = !geometry.diskFile.empty();
-
-            for (uint32_t k = 0; k < count; ++k)
-            {
-                const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[first + k]];
-
-                if (cluster.indexOffset != expectedOffset)
-                    groupContiguous = false;
-
-                expectedOffset += cluster.indexCount;
-                groupIndexCount += cluster.indexCount;
-            }
-
-            if (groupIndexCount <= kClusterPageIndices)
-            {
-                if (usePageCache || groupContiguous)
-                {
-                    const bool canExtend =
-                        hasOpenPage &&
-                        m_pages.back().diskBacked &&
-                        m_pages.back().pinned == isRootGroup &&
-                        (usePageCache || openPageEndIndexOffset == groupStart) &&
-                        m_pages.back().rawIndexCount + groupIndexCount <= kClusterPageIndices;
-
-                    if (!canExtend)
+                    if (sourceDiskValid && planned.contiguousSource)
                     {
-                        openNewPage(true, geometry.diskFile, groupStart, isRootGroup, groupContiguous);
+                        page.diskBacked = true;
+                        page.compressed = false;
+                        page.diskFile = geometry.diskFile;
+                        page.diskOffset =
+                            geometry.indicesFileOffset + static_cast<uint64_t>(planned.sourceStartIndex) * sizeof(uint32_t);
+                        page.diskBytes = static_cast<uint32_t>(rawBytes);
+                        page.baseVertexIndex = 0u;
                     }
-                    else if (!groupContiguous || openPageEndIndexOffset != groupStart)
-                    {
-                        openPageFallbackValid = false;
-                    }
-
-                    const uint32_t pageId = static_cast<uint32_t>(m_pages.size() - 1);
-                    PageRecord &page = m_pages.back();
-                    groupPage[g] = pageId;
-                    groupPages[g].push_back(pageId);
-
-                    for (uint32_t k = 0; k < count; ++k)
-                    {
-                        const uint32_t orderIdx = first + k;
-                        const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[orderIdx]];
-                        clusterPage[orderIdx] = pageId;
-                        clusterLocalOffset[orderIdx] = page.rawIndexCount;
-                        appendClusterDiskIndices(page, cluster);
-                        page.rawIndexCount += cluster.indexCount;
-                    }
-
-                    openPageEndIndexOffset = groupStart + groupIndexCount;
-                }
-                else
-                {
-                    const bool canExtend =
-                        hasOpenPage &&
-                        !m_pages.back().diskBacked &&
-                        m_pages.back().pinned == isRootGroup &&
-                        m_pages.back().rawIndexCount + groupIndexCount <= kClusterPageIndices;
-
-                    if (!canExtend)
-                        openNewPage(false, {}, 0u, isRootGroup, false);
-
-                    const uint32_t pageId = static_cast<uint32_t>(m_pages.size() - 1);
-                    PageRecord &page = m_pages.back();
-                    groupPage[g] = pageId;
-                    groupPages[g].push_back(pageId);
-
-                    for (uint32_t k = 0; k < count; ++k)
-                    {
-                        const uint32_t orderIdx = first + k;
-                        const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[orderIdx]];
-                        clusterPage[orderIdx] = pageId;
-                        clusterLocalOffset[orderIdx] = page.rawIndexCount;
-                        appendClusterMemoryIndices(page, cluster);
-                        page.rawIndexCount += cluster.indexCount;
-                    }
-                }
-            }
-            else
-            {
-                // Isolate oversized multi-page groups on dedicated pages so atomic residency never blocks unrelated groups.
-                flushOpenDiskPage();
-                hasOpenPage = false;
-
-                for (uint32_t k = 0; k < count; ++k)
-                {
-                    const uint32_t orderIdx = first + k;
-                    const GeometryCluster &cluster = geometry.clusters[bvh.clusterOrder[orderIdx]];
-                    const bool clusterDiskBacked = usePageCache || !geometry.diskFile.empty();
-                    const bool canExtend =
-                        hasOpenPage &&
-                        m_pages.back().diskBacked == clusterDiskBacked &&
-                        m_pages.back().pinned == isRootGroup &&
-                        (!clusterDiskBacked || usePageCache || openPageEndIndexOffset == cluster.indexOffset) &&
-                        m_pages.back().rawIndexCount + cluster.indexCount <= kClusterPageIndices;
-
-                    if (!canExtend)
-                    {
-                        openNewPage(clusterDiskBacked, geometry.diskFile, cluster.indexOffset, isRootGroup, true);
-                    }
-                    else if (openPageEndIndexOffset != cluster.indexOffset)
-                    {
-                        openPageFallbackValid = false;
-                    }
-
-                    const uint32_t pageId = static_cast<uint32_t>(m_pages.size() - 1);
-                    PageRecord &page = m_pages.back();
-
-                    if (groupPage[g] == kClusterPageInvalid)
-                        groupPage[g] = pageId;
-                    if (groupPages[g].empty() || groupPages[g].back() != pageId)
-                        groupPages[g].push_back(pageId);
-
-                    clusterPage[orderIdx] = pageId;
-                    clusterLocalOffset[orderIdx] = page.rawIndexCount;
-
-                    if (clusterDiskBacked)
-                        appendClusterDiskIndices(page, cluster);
                     else
-                        appendClusterMemoryIndices(page, cluster);
-
-                    page.rawIndexCount += cluster.indexCount;
-                    openPageEndIndexOffset = cluster.indexOffset + cluster.indexCount;
+                    {
+                        page.diskBacked = false;
+                        page.compressed = false;
+                        page.diskFile.clear();
+                        page.diskOffset = 0ull;
+                        page.diskBytes = 0u;
+                        page.baseVertexIndex = 0u;
+                        page.memoryFallback = std::move(pageIndices);
+                    }
                 }
 
-                flushOpenDiskPage();
-                hasOpenPage = false;
-
-                if (groupPages[g].size() > 1)
+                if (page.diskBacked)
                 {
-                    DeduplicateEdges(groupPages[g]);
-                    const uint32_t mgIdx = static_cast<uint32_t>(m_multiPageGroups.size());
-                    m_multiPageGroups.push_back(groupPages[g]);
-                    for (uint32_t pid : groupPages[g])
-                        m_pages[pid].multiPageGroup = mgIdx;
+                    m_diskBytesRaw += rawBytes;
+                    m_diskBytesCompressed += page.diskBytes;
                 }
             }
-        }
 
-        flushOpenDiskPage();
+            m_pages.push_back(std::move(page));
+        }
 
         for (size_t orderIdx = 0; orderIdx < bvh.clusterOrder.size(); ++orderIdx)
         {
@@ -663,72 +583,20 @@ namespace pe
                 {finer.center[0], finer.center[1], finer.center[2], finer.radius},
                 coarser.error,
                 finer.error,
-                clusterLocalOffset[orderIdx],
+                layout.clusterLocalOffset[orderIdx],
                 cluster.indexCount,
             });
 
-            const uint32_t myPageId = clusterPage[orderIdx];
-            const uint32_t refinedPageId = cluster.refinedGroup >= 0
-                                               ? groupPage[static_cast<size_t>(cluster.refinedGroup)]
-                                               : kClusterPageInvalid;
+            const uint32_t myPageId = pageBase + layout.clusterPage[orderIdx];
+            const uint32_t refinedPageId =
+                cluster.refinedGroup >= 0
+                    ? (pageBase + layout.groupPage[static_cast<size_t>(cluster.refinedGroup)])
+                    : kClusterPageInvalid;
             outPageRefs.push_back({myPageId, refinedPageId});
-
-            if (cluster.refinedGroup >= 0)
-            {
-                for (uint32_t childPageId : groupPages[static_cast<size_t>(cluster.refinedGroup)])
-                {
-                    if (childPageId != kClusterPageInvalid && myPageId != childPageId)
-                    {
-                        m_pages[myPageId].childPages.push_back(childPageId);
-                        m_pages[childPageId].parentPages.push_back(myPageId);
-                    }
-                }
-            }
         }
 
         const uint32_t newPageCount = static_cast<uint32_t>(m_pages.size()) - pageBase;
-
-        for (uint32_t p = pageBase; p < m_pages.size(); ++p)
-        {
-            DeduplicateEdges(m_pages[p].parentPages);
-            DeduplicateEdges(m_pages[p].childPages);
-        }
-
-        // Propagate pinning upward if any pinned page ended up with a parent edge.
-        bool changed = true;
-        while (changed)
-        {
-            changed = false;
-            for (uint32_t p = pageBase; p < m_pages.size(); ++p)
-            {
-                if (!m_pages[p].pinned)
-                    continue;
-
-                for (uint32_t parentId : m_pages[p].parentPages)
-                {
-                    if (!m_pages[parentId].pinned)
-                    {
-                        m_pages[parentId].pinned = true;
-                        changed = true;
-
-                        const uint32_t mg = m_pages[parentId].multiPageGroup;
-                        if (mg != kClusterPageInvalid)
-                        {
-                            for (uint32_t sib : m_multiPageGroups[mg])
-                            {
-                                if (!m_pages[sib].pinned)
-                                {
-                                    m_pages[sib].pinned = true;
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        return {pageBase, newPageCount};
+        return {pageBase, newPageCount, meshStreamedVertices};
     }
 
     std::vector<ClusterPageUpload> ClusterStreamingManager::FinalizeAndPinRoots(
@@ -736,7 +604,9 @@ namespace pe
         uint64_t maxPoolBytes,
         uint32_t swapCount,
         const std::vector<ClusterBvhNodeGPU> &bvhNodes,
-        const std::vector<ClusterPageRefGPU> &pageRefs)
+        const std::vector<ClusterPageRefGPU> &pageRefs,
+        uint32_t residentVertexCount,
+        uint64_t maxAttrPoolBytes)
     {
         std::vector<ClusterPageUpload> uploads;
 
@@ -745,6 +615,8 @@ namespace pe
             FinalizePageCacheWrite();
             m_active = false;
             m_poolPages = 0;
+            m_vertexPoolStride = 0;
+            m_residentVertexBase = 0;
             m_freeSlots.clear();
             m_gpuPageTable.clear();
             return uploads;
@@ -752,11 +624,43 @@ namespace pe
 
         FinalizePageCacheWrite();
 
-        const uint64_t pageBytes = static_cast<uint64_t>(kClusterPageIndices) * sizeof(uint32_t);
+        m_residentVertexBase = residentVertexCount;
+        uint32_t maxUniqueVertices = 0u;
+        for (const PageRecord &page : m_pages)
+        {
+            if (page.hasStreamedVertices)
+                maxUniqueVertices = std::max(maxUniqueVertices, page.uniqueVertexCount);
+        }
+        m_vertexPoolStride =
+            maxUniqueVertices > 0u
+                ? std::min<uint32_t>(kClusterPageIndices, (maxUniqueVertices + 255u) & ~255u)
+                : 0u;
+
+        const uint64_t indexPageBytes = static_cast<uint64_t>(kClusterPageIndices) * sizeof(uint32_t);
+        const uint64_t vertexSlotBytes =
+            static_cast<uint64_t>(m_vertexPoolStride) *
+            (sizeof(ClusterPositionGPU) + sizeof(ClusterAttributeGPU));
+        const uint64_t pageBytes = indexPageBytes + vertexSlotBytes;
         const uint64_t budgetBytes = static_cast<uint64_t>(std::clamp(poolBudgetMb, 1u, 1024u)) * 1024ull * 1024ull;
         const uint32_t budgetPages = std::max(1u, static_cast<uint32_t>(budgetBytes / pageBytes));
-        const uint32_t maxFitPages =
-            static_cast<uint32_t>(std::min<uint64_t>(maxPoolBytes / pageBytes, UINT32_MAX));
+
+        uint64_t maxFitPages64 = maxPoolBytes / indexPageBytes;
+        if (m_vertexPoolStride > 0u)
+        {
+            const uint64_t attrSlotBytes =
+                static_cast<uint64_t>(m_vertexPoolStride) * sizeof(ClusterAttributeGPU);
+            maxFitPages64 = std::min(maxFitPages64, maxAttrPoolBytes / attrSlotBytes);
+            if (m_residentVertexBase < UINT32_MAX)
+            {
+                const uint64_t remainingU32Verts = static_cast<uint64_t>(UINT32_MAX) - m_residentVertexBase;
+                maxFitPages64 = std::min(maxFitPages64, remainingU32Verts / m_vertexPoolStride);
+            }
+            else
+            {
+                maxFitPages64 = 0ull;
+            }
+        }
+        const uint32_t maxFitPages = static_cast<uint32_t>(std::min<uint64_t>(maxFitPages64, UINT32_MAX));
 
         uint32_t pinnedCount = 0;
         for (const PageRecord &page : m_pages)
@@ -774,6 +678,8 @@ namespace pe
                     pinnedCount);
             m_active = false;
             m_poolPages = 0;
+            m_vertexPoolStride = 0;
+            m_residentVertexBase = 0;
             m_freeSlots.clear();
             m_gpuPageTable.clear();
             return uploads;
@@ -806,6 +712,8 @@ namespace pe
             m_active = false;
             m_poolPages = 0;
             m_pinnedPages = 0;
+            m_vertexPoolStride = 0;
+            m_residentVertexBase = 0;
             m_freeSlots.clear();
             m_pagePublished.clear();
             m_gpuPageTable.clear();
@@ -842,6 +750,31 @@ namespace pe
                 m_memoryReadsTotal++;
             }
 
+            std::vector<ClusterPositionGPU> positions;
+            std::vector<ClusterAttributeGPU> attributes;
+            if (page.hasStreamedVertices && indices.size() == page.rawIndexCount)
+            {
+                ClusterPageVertexData vtx{};
+                const bool vtxOk = ReadDiskPageVertices(page.diskFile,
+                                                        page.vertexDiskOffset,
+                                                        page.vertexDiskBytes,
+                                                        page.uniqueVertexCount,
+                                                        vtx) &&
+                                   vtx.positions.size() == page.uniqueVertexCount &&
+                                   vtx.attributes.size() == page.uniqueVertexCount &&
+                                   vtx.positions.size() <= m_vertexPoolStride &&
+                                   RemapPageIndicesToLocal(indices, vtx.sourceVertexIndices);
+                if (!vtxOk)
+                {
+                    indices.clear();
+                }
+                else
+                {
+                    positions = std::move(vtx.positions);
+                    attributes = std::move(vtx.attributes);
+                }
+            }
+
             if (indices.size() != page.rawIndexCount)
             {
                 PE_WARN("[ClusterStreaming] Failed to read pinned root page %u (%zu/%u indices); "
@@ -856,6 +789,13 @@ namespace pe
             const uint32_t slot = m_freeSlots.back();
             m_freeSlots.pop_back();
 
+            if (page.hasStreamedVertices)
+            {
+                const uint32_t vertexBase = m_residentVertexBase + slot * m_vertexPoolStride;
+                for (uint32_t &idx : indices)
+                    idx += vertexBase;
+            }
+
             page.resident = true;
             page.physicalSlot = slot;
             page.lastUsedFrame = 0;
@@ -863,7 +803,12 @@ namespace pe
             for (uint32_t parentId : page.parentPages)
                 m_pages[parentId].residentChildCount++;
 
-            uploads.push_back({p, slot, std::move(indices)});
+            uploads.push_back({p,
+                               slot,
+                               page.hasStreamedVertices,
+                               std::move(indices),
+                               std::move(positions),
+                               std::move(attributes)});
             m_uploadsTotal++;
         }
 
@@ -962,7 +907,13 @@ namespace pe
             else
                 m_memoryReadsTotal++;
 
-            if (item.indices.size() != page.rawIndexCount)
+            const bool validStreamedVerts =
+                !page.hasStreamedVertices ||
+                (item.hasStreamedVertices &&
+                 item.positions.size() == page.uniqueVertexCount &&
+                 item.attributes.size() == page.uniqueVertexCount &&
+                 item.positions.size() <= m_vertexPoolStride);
+            if (item.indices.size() != page.rawIndexCount || !validStreamedVerts)
             {
                 if (page.failedReads < kMaxReadRetries)
                     ++page.failedReads;
@@ -974,7 +925,13 @@ namespace pe
                 continue;
 
             if (!IsInReadyQueue(item.pageId))
-                m_readyQueue.push_back({item.pageId, std::move(item.indices)});
+            {
+                m_readyQueue.push_back({item.pageId,
+                                        item.hasStreamedVertices,
+                                        std::move(item.indices),
+                                        std::move(item.positions),
+                                        std::move(item.attributes)});
+            }
         }
 
         // Reconcile the active multi-page group: cancel and reclaim its slots if it became stale,
@@ -1174,8 +1131,38 @@ namespace pe
             ReadyPage ready = std::move(m_readyQueue[qi]);
             m_readyQueue.erase(m_readyQueue.begin() + static_cast<std::ptrdiff_t>(qi));
 
+            if (ready.hasStreamedVertices)
+            {
+                const size_t vtxCount = ready.positions.size();
+                bool localIndicesValid =
+                    m_vertexPoolStride > 0u &&
+                    vtxCount > 0u &&
+                    vtxCount <= m_vertexPoolStride &&
+                    ready.attributes.size() == vtxCount;
+                if (localIndicesValid)
+                {
+                    for (uint32_t idx : ready.indices)
+                    {
+                        if (idx >= vtxCount)
+                        {
+                            localIndicesValid = false;
+                            break;
+                        }
+                    }
+                }
+                if (!localIndicesValid)
+                    continue;
+            }
+
             const uint32_t slot = slotPool.back();
             slotPool.pop_back();
+
+            if (ready.hasStreamedVertices)
+            {
+                const uint32_t vertexBase = m_residentVertexBase + slot * m_vertexPoolStride;
+                for (uint32_t &idx : ready.indices)
+                    idx += vertexBase;
+            }
 
             page.resident = true;
             page.physicalSlot = slot;
@@ -1219,7 +1206,12 @@ namespace pe
                 }
             }
 
-            uploads.push_back({pageId, slot, std::move(ready.indices)});
+            uploads.push_back({pageId,
+                               slot,
+                               ready.hasStreamedVertices,
+                               std::move(ready.indices),
+                               std::move(ready.positions),
+                               std::move(ready.attributes)});
             m_uploadsTotal++;
             outPageTableDirty = true;
         }
@@ -1553,6 +1545,10 @@ namespace pe
             const uint32_t baseVertexIndex = page.baseVertexIndex;
             const bool compressed = page.compressed;
             const uint64_t expectedIndexHash = page.expectedIndexHash;
+            const bool hasStreamedVertices = page.hasStreamedVertices;
+            const uint64_t vertexDiskOffset = page.vertexDiskOffset;
+            const uint32_t vertexDiskBytes = page.vertexDiskBytes;
+            const uint32_t uniqueVertexCount = page.uniqueVertexCount;
             std::vector<uint32_t> memoryCopy = diskBacked ? std::vector<uint32_t>{} : page.memoryFallback;
 
             ThreadPool::Update.Enqueue(
@@ -1567,9 +1563,16 @@ namespace pe
                  baseVertexIndex,
                  compressed,
                  expectedIndexHash,
+                 hasStreamedVertices,
+                 vertexDiskOffset,
+                 vertexDiskBytes,
+                 uniqueVertexCount,
                  memoryCopy = std::move(memoryCopy)]() mutable
                 {
                     std::vector<uint32_t> data;
+                    std::vector<ClusterPositionGPU> positions;
+                    std::vector<ClusterAttributeGPU> attributes;
+                    bool gotStreamedVerts = false;
 
                     if (ioState->generation.load() == currentGen)
                     {
@@ -1587,12 +1590,40 @@ namespace pe
                         {
                             data = std::move(memoryCopy);
                         }
+
+                        if (hasStreamedVertices && data.size() == rawIndexCount)
+                        {
+                            ClusterPageVertexData vtx{};
+                            if (ReadDiskPageVertices(diskFile,
+                                                     vertexDiskOffset,
+                                                     vertexDiskBytes,
+                                                     uniqueVertexCount,
+                                                     vtx) &&
+                                vtx.positions.size() == uniqueVertexCount &&
+                                vtx.attributes.size() == uniqueVertexCount &&
+                                RemapPageIndicesToLocal(data, vtx.sourceVertexIndices))
+                            {
+                                positions = std::move(vtx.positions);
+                                attributes = std::move(vtx.attributes);
+                                gotStreamedVerts = true;
+                            }
+                            else
+                            {
+                                data.clear();
+                            }
+                        }
                     }
 
                     std::lock_guard<std::mutex> lock(ioState->mutex);
                     if (ioState->generation.load() == currentGen)
                     {
-                        ioState->completed.push_back({currentGen, pageId, diskBacked, std::move(data)});
+                        ioState->completed.push_back({currentGen,
+                                                      pageId,
+                                                      diskBacked,
+                                                      gotStreamedVerts,
+                                                      std::move(data),
+                                                      std::move(positions),
+                                                      std::move(attributes)});
                         ioState->completedCount.fetch_add(1);
                     }
 
@@ -1620,6 +1651,12 @@ namespace pe
         stats.memoryReadsTotal = m_memoryReadsTotal;
         stats.diskBytesRaw = m_diskBytesRaw;
         stats.diskBytesCompressed = m_diskBytesCompressed;
+        stats.vertexPoolStride = m_vertexPoolStride;
+        stats.vertexPoolBytes =
+            static_cast<uint64_t>(m_poolPages) *
+            static_cast<uint64_t>(m_vertexPoolStride) *
+            (sizeof(ClusterPositionGPU) + sizeof(ClusterAttributeGPU));
+        stats.streamedVertexPages = m_streamedVertexPageCount;
 
         for (const PageRecord &page : m_pages)
         {

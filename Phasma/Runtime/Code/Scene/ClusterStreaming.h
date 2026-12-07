@@ -25,19 +25,33 @@ namespace pe
         uint64_t memoryReadsTotal = 0;
         uint64_t diskBytesRaw = 0;
         uint64_t diskBytesCompressed = 0;
+        uint32_t vertexPoolStride = 0;
+        uint64_t vertexPoolBytes = 0;
+        uint32_t streamedVertexPages = 0;
     };
 
     struct ClusterPageUpload
     {
         uint32_t pageId = 0;
         uint32_t physicalSlot = 0;
+        bool hasStreamedVertices = false;
         std::vector<uint32_t> indices; // <= kClusterPageIndices
+        std::vector<ClusterPositionGPU> positions;
+        std::vector<ClusterAttributeGPU> attributes;
+    };
+
+    struct ClusterPageVertexData
+    {
+        std::vector<ClusterPositionGPU> positions;
+        std::vector<ClusterAttributeGPU> attributes;
+        std::vector<uint32_t> sourceVertexIndices;
     };
 
     struct ClusterMeshPageRange
     {
         uint32_t firstPage = 0;
         uint32_t pageCount = 0;
+        bool streamedVertices = false;
     };
 
     class ClusterStreamingManager
@@ -59,13 +73,16 @@ namespace pe
                                           uint32_t clusterBase,
                                           uint32_t bvhNodeBase,
                                           std::vector<GeometryClusterGPU> &outClusters,
-                                          std::vector<ClusterPageRefGPU> &outPageRefs);
+                                          std::vector<ClusterPageRefGPU> &outPageRefs,
+                                          bool allowStreamedVertices = true);
 
         std::vector<ClusterPageUpload> FinalizeAndPinRoots(uint32_t poolBudgetMb,
                                                            uint64_t maxPoolBytes,
                                                            uint32_t swapCount,
                                                            const std::vector<ClusterBvhNodeGPU> &bvhNodes,
-                                                           const std::vector<ClusterPageRefGPU> &pageRefs);
+                                                           const std::vector<ClusterPageRefGPU> &pageRefs,
+                                                           uint32_t residentVertexCount = 0u,
+                                                           uint64_t maxAttrPoolBytes = UINT64_MAX);
 
         std::vector<ClusterPageUpload> Tick(uint64_t frameCounter,
                                             uint32_t swapCount,
@@ -79,8 +96,19 @@ namespace pe
         uint32_t GetPageCount() const { return static_cast<uint32_t>(m_pages.size()); }
         uint32_t GetPoolPageCount() const { return m_poolPages; }
         uint32_t GetPoolIndexCapacity() const { return m_poolPages * kClusterPageIndices; }
+        uint32_t GetVertexPoolStride() const { return m_vertexPoolStride; }
+        uint32_t GetResidentVertexBase() const { return m_residentVertexBase; }
+        uint32_t GetPoolVertexCapacity() const { return m_poolPages * m_vertexPoolStride; }
+        bool HasStreamedVertices() const { return m_vertexPoolStride > 0u; }
         const std::vector<uint32_t> &GetGpuPageTable() const { return m_gpuPageTable; }
         ClusterStreamingStats GetStats() const;
+
+        bool ReadPageVertices(uint32_t pageId, ClusterPageVertexData &outVertices) const;
+        static bool ReadDiskPageVertices(const std::filesystem::path &file,
+                                         uint64_t vertexDiskOffset,
+                                         uint32_t vertexDiskBytes,
+                                         uint32_t uniqueVertexCount,
+                                         ClusterPageVertexData &outVertices);
 
     private:
         struct PageRecord
@@ -93,6 +121,10 @@ namespace pe
             uint32_t rawIndexCount = 0;
             uint32_t baseVertexIndex = 0;
             uint64_t expectedIndexHash = 0;
+            uint64_t vertexDiskOffset = 0;
+            uint32_t vertexDiskBytes = 0;
+            uint32_t uniqueVertexCount = 0;
+            bool hasStreamedVertices = false;
             std::vector<uint32_t> memoryFallback;
 
             bool pinned = false;
@@ -117,7 +149,10 @@ namespace pe
         struct ReadyPage
         {
             uint32_t pageId = 0;
+            bool hasStreamedVertices = false;
             std::vector<uint32_t> indices;
+            std::vector<ClusterPositionGPU> positions;
+            std::vector<ClusterAttributeGPU> attributes;
         };
 
         struct RetiredSlot
@@ -176,6 +211,9 @@ namespace pe
         bool m_active = false;
         uint32_t m_poolPages = 0;
         uint32_t m_pinnedPages = 0;
+        uint32_t m_vertexPoolStride = 0;
+        uint32_t m_residentVertexBase = 0;
+        uint32_t m_streamedVertexPageCount = 0;
         uint64_t m_uploadsTotal = 0;
         uint64_t m_evictionsTotal = 0;
         uint64_t m_diskReadsTotal = 0;

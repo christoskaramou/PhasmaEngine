@@ -20,7 +20,7 @@ struct PushConstants_VsmBinDraws
     uint maxInputDraws;
     uint maxDrawsPerPage;
     uint dispatchStride;
-    uint pad0;
+    uint counterIndex;
     uint pad1;
     uint pad2;
 };
@@ -138,7 +138,7 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
     if (pc.dirtyPageCount == 0u || pc.dispatchStride == 0u)
         return;
 
-    uint drawCount = min(ShadowCounters[0], pc.maxInputDraws);
+    uint drawCount = min(ShadowCounters[pc.counterIndex], pc.maxInputDraws);
 
     for (uint drawIdx = dtid.x; drawIdx < drawCount; drawIdx += pc.dispatchStride)
     {
@@ -169,6 +169,13 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
         {
             aabbMin = asfloat(NodeData.Load3(nodeVisibility.y));
             aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
+        }
+
+        if ((mc.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+        {
+            float wpoPad = abs(mc.wpoAmplitude);
+            aabbMin -= wpoPad;
+            aabbMax += wpoPad;
         }
 
         uint minPx;

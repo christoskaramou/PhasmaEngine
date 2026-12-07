@@ -163,6 +163,10 @@ namespace pe
         combine(std::hash<float>{}(occlusionStrength));
         combine(std::hash<float>{}(normalScale));
         combine(std::hash<float>{}(displacementScale));
+        combine(std::hash<float>{}(wpoAmplitude));
+        combine(std::hash<float>{}(wpoFrequency));
+        combine(std::hash<float>{}(wpoSpeed));
+        combine(static_cast<size_t>(wpoMode));
         combine(std::hash<float>{}(thicknessFactor));
         combine(std::hash<float>{}(ior));
         combine(static_cast<size_t>(renderType));
@@ -204,6 +208,14 @@ namespace pe
             return false;
         if (displacementScale != other.displacementScale)
             return false;
+        if (wpoAmplitude != other.wpoAmplitude)
+            return false;
+        if (wpoFrequency != other.wpoFrequency)
+            return false;
+        if (wpoSpeed != other.wpoSpeed)
+            return false;
+        if (wpoMode != other.wpoMode)
+            return false;
         if (transmissionFactor != other.transmissionFactor)
             return false;
         if (thicknessFactor != other.thicknessFactor)
@@ -241,6 +253,10 @@ namespace pe
         params["attenuationColor"] = attenuationColor;
         params["nightEmissive"] = nightEmissive;
         params["displacementScale"] = displacementScale;
+        params["wpoAmplitude"] = wpoAmplitude;
+        params["wpoFrequency"] = wpoFrequency;
+        params["wpoSpeed"] = wpoSpeed;
+        params["wpoMode"] = wpoMode;
     }
 
     void Material::SyncLegacyFromParams()
@@ -273,6 +289,16 @@ namespace pe
             return fallback;
         };
 
+        auto getUint = [&](const std::string &name, uint32_t fallback) -> uint32_t
+        {
+            auto it = params.find(name);
+            if (it == params.end())
+                return fallback;
+            if (auto *u = std::get_if<uint32_t>(&it->second))
+                return *u;
+            return fallback;
+        };
+
         baseColorFactor = getVec4("baseColorFactor", baseColorFactor);
         emissiveFactor = getVec3("emissiveFactor", emissiveFactor);
         transmissionFactor = getFloat("transmissionFactor", transmissionFactor);
@@ -286,6 +312,10 @@ namespace pe
         attenuationColor = getVec3("attenuationColor", attenuationColor);
         nightEmissive = getFloat("nightEmissive", nightEmissive);
         displacementScale = getFloat("displacementScale", displacementScale);
+        wpoAmplitude = getFloat("wpoAmplitude", wpoAmplitude);
+        wpoFrequency = getFloat("wpoFrequency", wpoFrequency);
+        wpoSpeed = getFloat("wpoSpeed", wpoSpeed);
+        wpoMode = getUint("wpoMode", wpoMode);
     }
 
     MaterialGpuData Material::BuildGpuData() const
@@ -361,6 +391,14 @@ namespace pe
             m_attenuationColorOverride.reset();
         else if (paramKey == "displacementScale")
             m_displacementScaleOverride.reset();
+        else if (paramKey == "wpoAmplitude")
+            m_wpoAmplitudeOverride.reset();
+        else if (paramKey == "wpoFrequency")
+            m_wpoFrequencyOverride.reset();
+        else if (paramKey == "wpoSpeed")
+            m_wpoSpeedOverride.reset();
+        else if (paramKey == "wpoMode")
+            m_wpoModeOverride.reset();
     }
 
     void MaterialInstance::SetOptionalForParamKey(const std::string &paramKey, const MaterialParamValue &value)
@@ -397,6 +435,17 @@ namespace pe
                 m_iorOverride = *fp;
             else if (paramKey == "displacementScale")
                 m_displacementScaleOverride = *fp;
+            else if (paramKey == "wpoAmplitude")
+                m_wpoAmplitudeOverride = *fp;
+            else if (paramKey == "wpoFrequency")
+                m_wpoFrequencyOverride = *fp;
+            else if (paramKey == "wpoSpeed")
+                m_wpoSpeedOverride = *fp;
+        }
+        else if (auto *up = std::get_if<uint32_t>(&value))
+        {
+            if (paramKey == "wpoMode")
+                m_wpoModeOverride = *up;
         }
     }
 
@@ -447,6 +496,31 @@ namespace pe
     bool MaterialInstance::SetDisplacementScale(float v)
     {
         return SetScalarOverride(m_displacementScaleOverride, "displacementScale", v);
+    }
+    bool MaterialInstance::SetWpoAmplitude(float v)
+    {
+        return SetScalarOverride(m_wpoAmplitudeOverride, "wpoAmplitude", v);
+    }
+    bool MaterialInstance::SetWpoFrequency(float v)
+    {
+        return SetScalarOverride(m_wpoFrequencyOverride, "wpoFrequency", v);
+    }
+    bool MaterialInstance::SetWpoSpeed(float v)
+    {
+        return SetScalarOverride(m_wpoSpeedOverride, "wpoSpeed", v);
+    }
+    bool MaterialInstance::SetWpoMode(uint32_t v)
+    {
+        return SetScalarOverride(m_wpoModeOverride, "wpoMode", v);
+    }
+    bool MaterialInstance::SetWpo(float amplitude, float frequency, float speed, uint32_t mode)
+    {
+        bool changed = false;
+        changed |= SetWpoAmplitude(amplitude);
+        changed |= SetWpoFrequency(frequency);
+        changed |= SetWpoSpeed(speed);
+        changed |= SetWpoMode(mode);
+        return changed;
     }
 
     // normalScale is packed into the legacy MaterialGpuData factors matrix
@@ -526,7 +600,8 @@ namespace pe
             m_alphaCutoffOverride || m_emissiveOverride || m_occlusionStrengthOverride ||
             m_normalScaleOverride || m_transmissionFactorOverride || m_thicknessFactorOverride ||
             m_attenuationDistanceOverride || m_iorOverride || m_attenuationColorOverride ||
-            m_displacementScaleOverride || m_renderTypeOverride || m_textureMaskOverride)
+            m_displacementScaleOverride || m_wpoAmplitudeOverride || m_wpoFrequencyOverride ||
+            m_wpoSpeedOverride || m_wpoModeOverride || m_renderTypeOverride || m_textureMaskOverride)
             return true;
 
         for (int i = 0; i < 5; i++)
@@ -568,6 +643,14 @@ namespace pe
             resolved.attenuationColor = *m_attenuationColorOverride;
         if (m_displacementScaleOverride)
             resolved.displacementScale = *m_displacementScaleOverride;
+        if (m_wpoAmplitudeOverride)
+            resolved.wpoAmplitude = *m_wpoAmplitudeOverride;
+        if (m_wpoFrequencyOverride)
+            resolved.wpoFrequency = *m_wpoFrequencyOverride;
+        if (m_wpoSpeedOverride)
+            resolved.wpoSpeed = *m_wpoSpeedOverride;
+        if (m_wpoModeOverride)
+            resolved.wpoMode = *m_wpoModeOverride;
         if (m_renderTypeOverride)
             resolved.renderType = *m_renderTypeOverride;
         if (m_textureMaskOverride)
@@ -640,6 +723,14 @@ namespace pe
             SetAttenuationColor(resolved.attenuationColor);
         if (resolved.displacementScale != GetDisplacementScale())
             SetDisplacementScale(resolved.displacementScale);
+        if (resolved.wpoAmplitude != GetWpoAmplitude())
+            SetWpoAmplitude(resolved.wpoAmplitude);
+        if (resolved.wpoFrequency != GetWpoFrequency())
+            SetWpoFrequency(resolved.wpoFrequency);
+        if (resolved.wpoSpeed != GetWpoSpeed())
+            SetWpoSpeed(resolved.wpoSpeed);
+        if (resolved.wpoMode != GetWpoMode())
+            SetWpoMode(resolved.wpoMode);
         if (resolved.renderType != GetRenderType())
             SetRenderType(resolved.renderType);
         if (resolved.textureMask != GetTextureMask())

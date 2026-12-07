@@ -73,6 +73,11 @@ static const uint PE_CLUSTER_SW_PAYLOAD_OFFSET = 16u;
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u; // Mesh_Constants.editorFlags bit 10
 static const uint PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES = 2048u;     // Mesh_Constants.editorFlags bit 11
 static const uint PE_EDITOR_FLAG_DISPLACED = 4096u;                   // Mesh_Constants.editorFlags bit 12
+static const uint PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES = 8192u;   // Mesh_Constants.editorFlags bit 13
+#ifndef PE_EDITOR_FLAG_WPO_DEFINED
+#define PE_EDITOR_FLAG_WPO_DEFINED
+static const uint PE_EDITOR_FLAG_WPO = 16384u;                        // Mesh_Constants.editorFlags bit 14
+#endif
 
 float3 PeSafeNormalize(float3 v)
 {

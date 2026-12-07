@@ -190,7 +190,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
                 scale = PeMatrixMaxScale(world);
                 isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
-                dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale;
+                float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
+                dispPad = abs(PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes)) * scale + wpoPad;
             }
         }
 

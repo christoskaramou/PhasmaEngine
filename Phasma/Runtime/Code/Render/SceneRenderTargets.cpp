@@ -113,15 +113,6 @@ namespace pe
         if (SceneUsesOpenPBRDebug())
             return false;
 
-        const auto &pp = ActivePostProcessProfile();
-        if (pp.ssr)
-            return false;
-
-        Scene *activeScene = GetActiveScene();
-        const bool hasRayTracingGeometry = activeScene && activeScene->GetTLAS() != nullptr && RHII.GetCaps().rayTracing;
-        if (gs.global_illumination && hasRayTracingGeometry)
-            return false;
-
         return true;
     }
 

@@ -51,16 +51,24 @@ namespace pe
             return formats;
         }
 
-        std::vector<::PeFormat> BuildThinResolveColorFormats(Image *normal, Image *velocity)
+        std::vector<::PeFormat> BuildThinResolveColorFormats(Image *normal, Image *velocity, Image *srm, Image *albedo)
         {
             std::vector<::PeFormat> formats{normal->GetFormat()};
             if (velocity)
                 formats.push_back(velocity->GetFormat());
+            if (srm)
+                formats.push_back(srm->GetFormat());
+            if (albedo)
+                formats.push_back(albedo->GetFormat());
 
             return formats;
         }
 
-        void PopulateThinAttachments(std::vector<Attachment> &attachments, Image *normal, Image *velocity)
+        void PopulateThinAttachments(std::vector<Attachment> &attachments,
+                                     Image *normal,
+                                     Image *velocity,
+                                     Image *srm,
+                                     Image *albedo)
         {
             attachments.clear();
 
@@ -76,6 +84,10 @@ namespace pe
             pushLoadColor(normal);
             if (velocity)
                 pushLoadColor(velocity);
+            if (srm)
+                pushLoadColor(srm);
+            if (albedo)
+                pushLoadColor(albedo);
         }
 
         void PopulateResolvePassInfo(PassInfo &info,
@@ -83,7 +95,9 @@ namespace pe
                                      const std::vector<::PeFormat> &colorFormats,
                                      bool hasVelocity,
                                      bool debugView,
-                                     bool thinResolve)
+                                     bool thinResolve,
+                                     bool thinSrm = false,
+                                     bool thinAlbedo = false)
         {
             std::vector<Define> defines;
             if (!hasVelocity)
@@ -93,7 +107,13 @@ namespace pe
                 defines.push_back(Define{"CLUSTER_DEBUG_VIEW", "1"});
 
             if (thinResolve)
+            {
                 defines.push_back(Define{"CLUSTER_THIN_RESOLVE", "1"});
+                if (thinSrm)
+                    defines.push_back(Define{"CLUSTER_THIN_SRM", "1"});
+                if (thinAlbedo)
+                    defines.push_back(Define{"CLUSTER_THIN_ALBEDO", "1"});
+            }
 
             const std::string shaderPath = Path::RuntimeAssets + "Shaders/Gbuffer/ClusterVisResolve.hlsl";
             info.name = name;
@@ -147,7 +167,13 @@ namespace pe
         pushLoadColor(m_transparency);
 
         m_thinBuiltHasVelocity = ThinWritesVelocity();
-        PopulateThinAttachments(m_thinAttachments, m_normal, m_thinBuiltHasVelocity ? m_velocity : nullptr);
+        m_thinBuiltHasSrm = ThinWritesSrm();
+        m_thinBuiltHasAlbedo = ThinWritesAlbedo();
+        PopulateThinAttachments(m_thinAttachments,
+                                m_normal,
+                                m_thinBuiltHasVelocity ? m_velocity : nullptr,
+                                m_thinBuiltHasSrm ? m_srm : nullptr,
+                                m_thinBuiltHasAlbedo ? m_albedo : nullptr);
 
         m_lastGeometryVersion = ~0ull;
         m_lastDebugGeometryVersion = ~0ull;
@@ -156,9 +182,35 @@ namespace pe
         m_scene = nullptr;
     }
 
+    bool ClusterVisResolvePass::IsGiReflectionsActive() const
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+        if (!gs.global_illumination || !RHII.GetCaps().rayTracing)
+            return false;
+
+        Scene *scene = GetActiveScene();
+        return scene && scene->GetTLAS() != nullptr;
+    }
+
     bool ClusterVisResolvePass::ThinWritesVelocity() const
     {
         return m_velocity != nullptr;
+    }
+
+    bool ClusterVisResolvePass::ThinWritesSrm() const
+    {
+        if (!m_srm)
+            return false;
+
+        return IsGiReflectionsActive() || ActivePostProcessProfile().ssr;
+    }
+
+    bool ClusterVisResolvePass::ThinWritesAlbedo() const
+    {
+        if (!m_albedo)
+            return false;
+
+        return ActivePostProcessProfile().ssr && !IsGiReflectionsActive();
     }
 
     const std::vector<Attachment> &ClusterVisResolvePass::ActiveAttachments(bool thinResolve) const noexcept
@@ -188,30 +240,41 @@ namespace pe
         m_lastDebugGeometryVersion = ~0ull;
     }
 
-    void ClusterVisResolvePass::EnsureThinPassInfo()
+    void ClusterVisResolvePass::ConfigureThinPassInfo()
     {
-        if (m_thinPassInfo)
-            return;
-
-        if (!m_normal)
-            return;
-
         const bool thinHasVelocity = ThinWritesVelocity();
+        const bool thinHasSrm = ThinWritesSrm();
+        const bool thinHasAlbedo = ThinWritesAlbedo();
         Image *thinVelocity = thinHasVelocity ? m_velocity : nullptr;
-        PopulateThinAttachments(m_thinAttachments, m_normal, thinVelocity);
+        Image *thinSrm = thinHasSrm ? m_srm : nullptr;
+        Image *thinAlbedo = thinHasAlbedo ? m_albedo : nullptr;
+
+        PopulateThinAttachments(m_thinAttachments, m_normal, thinVelocity, thinSrm, thinAlbedo);
         m_thinBuiltHasVelocity = thinHasVelocity;
+        m_thinBuiltHasSrm = thinHasSrm;
+        m_thinBuiltHasAlbedo = thinHasAlbedo;
 
-        m_thinPassInfo = std::make_shared<PassInfo>();
-
-        const std::vector<::PeFormat> colorFormats = BuildThinResolveColorFormats(m_normal, thinVelocity);
+        const std::vector<::PeFormat> colorFormats =
+            BuildThinResolveColorFormats(m_normal, thinVelocity, thinSrm, thinAlbedo);
         PopulateResolvePassInfo(*m_thinPassInfo,
                                 "ClusterVisResolveThin_pipeline",
                                 colorFormats,
                                 thinHasVelocity,
                                 false,
-                                true);
+                                true,
+                                thinHasSrm,
+                                thinHasAlbedo);
 
         m_lastThinGeometryVersion = ~0ull;
+    }
+
+    void ClusterVisResolvePass::EnsureThinPassInfo()
+    {
+        if (m_thinPassInfo || !m_normal)
+            return;
+
+        m_thinPassInfo = std::make_shared<PassInfo>();
+        ConfigureThinPassInfo();
     }
 
     void ClusterVisResolvePass::UpdatePassInfo()
@@ -231,17 +294,7 @@ namespace pe
         }
 
         if (m_thinPassInfo)
-        {
-            const bool thinHasVelocity = ThinWritesVelocity();
-            Image *thinVelocity = thinHasVelocity ? m_velocity : nullptr;
-            PopulateThinAttachments(m_thinAttachments, m_normal, thinVelocity);
-            m_thinBuiltHasVelocity = thinHasVelocity;
-
-            const std::vector<::PeFormat> thinColorFormats = BuildThinResolveColorFormats(m_normal, thinVelocity);
-            PopulateResolvePassInfo(
-                *m_thinPassInfo, "ClusterVisResolveThin_pipeline", thinColorFormats, thinHasVelocity, false, true);
-            m_lastThinGeometryVersion = ~0ull;
-        }
+            ConfigureThinPassInfo();
     }
 
     std::vector<PassInfo *> ClusterVisResolvePass::GetPassInfos() noexcept
@@ -282,7 +335,10 @@ namespace pe
         }
         else if (useThin)
         {
-            if (m_thinPassInfo && m_thinBuiltHasVelocity != ThinWritesVelocity())
+            const bool thinMaskChanged = m_thinBuiltHasVelocity != ThinWritesVelocity() ||
+                                         m_thinBuiltHasSrm != ThinWritesSrm() ||
+                                         m_thinBuiltHasAlbedo != ThinWritesAlbedo();
+            if (m_thinPassInfo && thinMaskChanged)
             {
                 CommandBuffer::RetirePipelines(*m_thinPassInfo);
                 m_thinPassInfo->DestroyShaders();
@@ -466,13 +522,18 @@ namespace pe
 
         const bool hadVelocity = m_velocity != nullptr;
         const bool hadThinVelocity = m_thinBuiltHasVelocity;
+        const bool hadThinSrm = m_thinBuiltHasSrm;
+        const bool hadThinAlbedo = m_thinBuiltHasAlbedo;
         Init();
 
         const std::vector<::PeFormat> colorFormats = BuildResolveColorFormats(
             m_normal, m_albedo, m_srm, m_velocity, m_emissive, m_transparency);
         const bool velocityChanged = hadVelocity != (m_velocity != nullptr);
-        const bool thinVelocityChanged = hadThinVelocity != ThinWritesVelocity();
-        if (m_passInfo && !velocityChanged && !thinVelocityChanged && m_passInfo->colorFormats == colorFormats)
+        const bool thinMaskChanged = m_thinPassInfo &&
+                                     (hadThinVelocity != ThinWritesVelocity() ||
+                                      hadThinSrm != ThinWritesSrm() ||
+                                      hadThinAlbedo != ThinWritesAlbedo());
+        if (m_passInfo && !velocityChanged && !thinMaskChanged && m_passInfo->colorFormats == colorFormats)
             return;
 
         if (m_passInfo)
@@ -528,6 +589,8 @@ namespace pe
 
         m_thinAttachments.clear();
         m_thinBuiltHasVelocity = false;
+        m_thinBuiltHasSrm = false;
+        m_thinBuiltHasAlbedo = false;
         m_visibility = nullptr;
         m_normal = nullptr;
         m_albedo = nullptr;

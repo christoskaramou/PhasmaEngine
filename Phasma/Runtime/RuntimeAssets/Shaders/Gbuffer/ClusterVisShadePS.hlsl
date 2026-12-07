@@ -1,11 +1,30 @@
 #define PE_OPENPBR_SHADE 1
 #include "Lighting.hlsl"
+
+#if !defined(CLUSTER_TILE_BUCKET) || CLUSTER_TILE_BUCKET != 0
+#define PE_VIS_SHADE_GEOM 1
+#else
+#define PE_VIS_SHADE_GEOM 0
+#endif
+
+#if !defined(CLUSTER_TILE_BUCKET) || CLUSTER_TILE_BUCKET == 2
+#define PE_VIS_SHADE_FULL 1
+#else
+#define PE_VIS_SHADE_FULL 0
+#endif
+
+#if PE_VIS_SHADE_GEOM
 #include "../Common/MaterialFlags.hlsl"
+#if PE_VIS_SHADE_FULL
 #include "../Common/DeformedGeometry.hlsl"
+#include "../Common/Wpo.hlsl"
+#endif
 #include "../Compute/ClusterCommon.hlsl"
 
 [[vk::binding(14, 0)]] Texture2D<uint4> pe_visibility;
+#if PE_VIS_SHADE_FULL
 [[vk::binding(15, 0)]] ByteAddressBuffer pe_geometry;
+#endif
 [[vk::binding(16, 0)]] ByteAddressBuffer pe_frameData;
 [[vk::binding(17, 0)]] StructuredBuffer<Mesh_Constants> pe_constants;
 [[vk::binding(18, 0)]] StructuredBuffer<MaterialGpuData> pe_materialTable;
@@ -13,9 +32,12 @@
 [[vk::binding(20, 0)]] ByteAddressBuffer pe_clusterPositions;
 [[vk::binding(21, 0)]] ByteAddressBuffer pe_clusterAttributes;
 [[vk::binding(22, 0)]] SamplerState pe_materialSampler;
+#if PE_VIS_SHADE_FULL
 [[vk::binding(23, 0)]] ByteAddressBuffer pe_deformed;
+#endif
 
 [[vk::binding(0, 4)]] Texture2D pe_textures[] : register(t0, space100);
+#endif
 
 struct PS_INPUT_ClusterVisShade
 {
@@ -23,14 +45,18 @@ struct PS_INPUT_ClusterVisShade
     float4 position : SV_POSITION;
 };
 
+#if PE_VIS_SHADE_GEOM
 struct VisVertex
 {
     float3 position;
     float2 uv;
+#if PE_VIS_SHADE_FULL
     float2 nextUv;
     float spriteBlend;
     float3 normal;
     float4 color;
+#endif
+    uint colorPacked;
 };
 
 float4x4 LoadFrameMatrix(uint offset)
@@ -43,6 +69,25 @@ float4x4 LoadFrameMatrix(uint offset)
     return m;
 }
 
+float4x4 LoadFrameMatrixUniform(uint offset)
+{
+    uint uOffset = WaveReadLaneFirst(offset);
+    float4x4 m;
+    m[0] = WaveReadLaneFirst(asfloat(pe_frameData.Load4(uOffset + 0u)));
+    m[1] = WaveReadLaneFirst(asfloat(pe_frameData.Load4(uOffset + 16u)));
+    m[2] = WaveReadLaneFirst(asfloat(pe_frameData.Load4(uOffset + 32u)));
+    m[3] = WaveReadLaneFirst(asfloat(pe_frameData.Load4(uOffset + 48u)));
+    return m;
+}
+
+Mesh_Constants LoadMeshConstants(uint id, bool isUniform)
+{
+    if (isUniform)
+        return pe_constants[WaveReadLaneFirst(id)];
+
+    return pe_constants[id];
+}
+
 VisVertex LoadVisVertex(uint vertexIndex,
                         Mesh_Constants mc,
                         bool needPosition,
@@ -52,6 +97,31 @@ VisVertex LoadVisVertex(uint vertexIndex,
 {
     VisVertex v = (VisVertex)0;
 
+#if !PE_VIS_SHADE_FULL
+    (void)needPosition;
+    (void)needNormal;
+    (void)loadSprite;
+
+    uint cv = uint(int(vertexIndex) + mc.clusterVertexDelta);
+    float3 aabbMin = float3(mc.aabbMinX, mc.aabbMinY, mc.aabbMinZ);
+    float3 aabbMax = float3(mc.aabbMaxX, mc.aabbMaxY, mc.aabbMaxZ);
+    float dummySign = 1.0f;
+    v.position = PeUnpackClusterPosition(pe_clusterPositions.Load2(cv * 8u), aabbMin, aabbMax, dummySign);
+
+    uint ao = cv * 20u;
+    if (needUv)
+    {
+        uint3 attrTail = pe_clusterAttributes.Load3(ao + 8u);
+        v.uv = float2(asfloat(attrTail.x), asfloat(attrTail.y));
+        v.colorPacked = attrTail.z;
+    }
+    else
+    {
+        v.colorPacked = pe_clusterAttributes.Load(ao + 16u);
+    }
+
+    return v;
+#else
     if ((mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
     {
         uint cv = uint(int(vertexIndex) + mc.clusterVertexDelta);
@@ -70,17 +140,17 @@ VisVertex LoadVisVertex(uint vertexIndex,
             uint colorPacked = pe_clusterAttributes.Load(ao + 16u);
             v.normal = PeDecodeOctSnorm16(attr0.x);
             v.uv = needUv ? float2(asfloat(attr0.z), asfloat(attr0.w)) : float2(0.0f, 0.0f);
-            v.color = PeUnpackRgba8(colorPacked);
+            v.colorPacked = colorPacked;
         }
         else if (needUv)
         {
             uint3 attrTail = pe_clusterAttributes.Load3(ao + 8u);
             v.uv = float2(asfloat(attrTail.x), asfloat(attrTail.y));
-            v.color = PeUnpackRgba8(attrTail.z);
+            v.colorPacked = attrTail.z;
         }
         else
         {
-            v.color = PeUnpackRgba8(pe_clusterAttributes.Load(ao + 16u));
+            v.colorPacked = pe_clusterAttributes.Load(ao + 16u);
         }
 
         return v;
@@ -106,6 +176,7 @@ VisVertex LoadVisVertex(uint vertexIndex,
     }
 
     return v;
+#endif
 }
 
 MaterialGpuData LoadMaterialFromBytes(uint byteOffset)
@@ -118,6 +189,131 @@ MaterialGpuData LoadMaterialFromBytes(uint byteOffset)
     m.attenuationColor = asfloat(pe_materialBytes.Load4(byteOffset + 64u));
     m.shadowTransmittance = asfloat(pe_materialBytes.Load4(byteOffset + 80u));
     return m;
+}
+
+MaterialGpuData LoadMaterial(Mesh_Constants mc, bool isUniform)
+{
+    if (isUniform)
+    {
+        MaterialGpuData uMat;
+        if (mc.materialByteOffset != 0xFFFFFFFFu)
+            uMat = LoadMaterialFromBytes(WaveReadLaneFirst(mc.materialByteOffset));
+        else
+            uMat = pe_materialTable[WaveReadLaneFirst(mc.materialId)];
+
+        uMat.baseColorFactor = WaveReadLaneFirst(uMat.baseColorFactor);
+        uMat.emissiveTransmission = WaveReadLaneFirst(uMat.emissiveTransmission);
+        uMat.pbrParams = WaveReadLaneFirst(uMat.pbrParams);
+        uMat.transmissionVolume = WaveReadLaneFirst(uMat.transmissionVolume);
+        uMat.attenuationColor = WaveReadLaneFirst(uMat.attenuationColor);
+        uMat.shadowTransmittance = WaveReadLaneFirst(uMat.shadowTransmittance);
+        return uMat;
+    }
+
+    if (mc.materialByteOffset != 0xFFFFFFFFu)
+        return LoadMaterialFromBytes(mc.materialByteOffset);
+
+    return pe_materialTable[mc.materialId];
+}
+
+void ProjectStaticVisVertices(uint meshDataOffset,
+                              bool isUniform,
+                              float3 p0,
+                              float3 p1,
+                              float3 p2,
+                              out precise float4 c0,
+                              out precise float4 c1,
+                              out precise float4 c2)
+{
+    if (isUniform)
+    {
+        float4x4 world = LoadFrameMatrixUniform(meshDataOffset);
+        float4x4 vp = LoadFrameMatrixUniform(0u);
+        float4x4 mvp = mul(world, vp);
+        mvp[0] = WaveReadLaneFirst(mvp[0]);
+        mvp[1] = WaveReadLaneFirst(mvp[1]);
+        mvp[2] = WaveReadLaneFirst(mvp[2]);
+        mvp[3] = WaveReadLaneFirst(mvp[3]);
+        c0 = mul(float4(p0, 1.0f), mvp);
+        c1 = mul(float4(p1, 1.0f), mvp);
+        c2 = mul(float4(p2, 1.0f), mvp);
+        return;
+    }
+
+    float4x4 world = LoadFrameMatrix(meshDataOffset);
+    float4x4 vp = LoadFrameMatrix(0u);
+    float4x4 mvp = mul(world, vp);
+    c0 = mul(float4(p0, 1.0f), mvp);
+    c1 = mul(float4(p1, 1.0f), mvp);
+    c2 = mul(float4(p2, 1.0f), mvp);
+}
+
+#if PE_VIS_SHADE_FULL
+void ProjectFullVisVertices(Mesh_Constants mc,
+                            bool isUniform,
+                            float3 p0,
+                            float3 p1,
+                            float3 p2,
+                            out precise float4 c0,
+                            out precise float4 c1,
+                            out precise float4 c2)
+{
+    if ((mc.editorFlags & PE_EDITOR_FLAG_WPO) == 0u)
+    {
+        ProjectStaticVisVertices(mc.meshDataOffset, isUniform, p0, p1, p2, c0, c1, c2);
+        return;
+    }
+
+    float4x4 world = isUniform ? LoadFrameMatrixUniform(mc.meshDataOffset) : LoadFrameMatrix(mc.meshDataOffset);
+    float4x4 vp = isUniform ? LoadFrameMatrixUniform(0u) : LoadFrameMatrix(0u);
+    float4 wpoTime = PeLoadWpoTime(pe_frameData);
+    float3 wp0 = mul(float4(p0, 1.0f), world).xyz;
+    float3 wp1 = mul(float4(p1, 1.0f), world).xyz;
+    float3 wp2 = mul(float4(p2, 1.0f), world).xyz;
+    wp0 += PeEvaluateWpoOffset(wp0, p0, mc, wpoTime.x, wpoTime.zw);
+    wp1 += PeEvaluateWpoOffset(wp1, p1, mc, wpoTime.x, wpoTime.zw);
+    wp2 += PeEvaluateWpoOffset(wp2, p2, mc, wpoTime.x, wpoTime.zw);
+    c0 = mul(float4(wp0, 1.0f), vp);
+    c1 = mul(float4(wp1, 1.0f), vp);
+    c2 = mul(float4(wp2, 1.0f), vp);
+}
+#endif
+
+float4 ComputeAuthoredColor(Mesh_Constants mc,
+                            MaterialGpuData mat,
+                            VisVertex v0,
+                            VisVertex v1,
+                            VisVertex v2,
+                            float3 b,
+                            bool linearColor)
+{
+    float4 authored = mat.baseColorFactor;
+    if (linearColor)
+        authored.rgb = SrgbToLinear(mat.baseColorFactor.rgb);
+
+#if PE_VIS_SHADE_FULL
+    bool packedVerts = (mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u;
+    if (packedVerts && (v0.colorPacked & v1.colorPacked & v2.colorPacked) == 0xFFFFFFFFu)
+        return authored;
+
+    float4 c0 = packedVerts ? PeUnpackRgba8(v0.colorPacked) : v0.color;
+    float4 c1 = packedVerts ? PeUnpackRgba8(v1.colorPacked) : v1.color;
+    float4 c2 = packedVerts ? PeUnpackRgba8(v2.colorPacked) : v2.color;
+#else
+    (void)mc;
+    if ((v0.colorPacked & v1.colorPacked & v2.colorPacked) == 0xFFFFFFFFu)
+        return authored;
+
+    float4 c0 = PeUnpackRgba8(v0.colorPacked);
+    float4 c1 = PeUnpackRgba8(v1.colorPacked);
+    float4 c2 = PeUnpackRgba8(v2.colorPacked);
+#endif
+
+    float4 color = c0 * b.x + c1 * b.y + c2 * b.z;
+    if (linearColor)
+        color.rgb = SrgbToLinear(color.rgb);
+
+    return authored * color;
 }
 
 float3 SafeNormalize(float3 v)
@@ -171,6 +367,7 @@ float4 SampleArrayGrad(float2 uv, float2 ddxUv, float2 ddyUv, uint index)
     return pe_textures[NonUniformResourceIndex(index)].SampleGrad(pe_materialSampler, uv, ddxUv, ddyUv);
 }
 
+#if PE_VIS_SHADE_FULL
 float4 SampleArrayLevel(float2 uv, uint index)
 {
     if (index == 0xFFFFFFFFu)
@@ -195,6 +392,8 @@ float4 SampleSpriteGrad(VisVertex v0,
     float2 ddyNextUv = v0.nextUv * dbDy.x + v1.nextUv * dbDy.y + v2.nextUv * dbDy.z;
     return SampleArrayGrad(nextUv, ddxNextUv, ddyNextUv, index);
 }
+#endif
+#endif
 
 float3 OrthoSkyDirection(float2 uv)
 {
@@ -213,6 +412,24 @@ float3 OrthoSkyDirection(float2 uv)
 
 PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
 {
+#if !PE_VIS_SHADE_GEOM
+    PS_OUTPUT_Color skyOut = (PS_OUTPUT_Color)0;
+    if ((pc.shadow_debug_mode & 0x800u) != 0u)
+    {
+        float skyDepth = DepthAt(Depth, sampler_Depth, input.uv);
+        if (skyDepth == 0.0f)
+        {
+            float3 samplePos = cb_orthographicCamera != 0u
+                                   ? OrthoSkyDirection(input.uv)
+                                   : normalize(GetPosFromUV(input.uv, skyDepth, cb_invViewProj) - cb_camPos.xyz);
+            skyOut.color = float4(Cube.Sample(sampler_Cube, samplePos).xyz, 1.0f);
+            return skyOut;
+        }
+    }
+
+    discard;
+    return skyOut;
+#else
     uint4 vis = pe_visibility.Load(int3(input.position.xy, 0));
     if (vis.x == 0u)
     {
@@ -234,7 +451,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     }
 
     uint id = vis.x - 1u;
-    Mesh_Constants mc = pe_constants[id];
+    bool uniformMesh = WaveActiveAllEqual(id);
+    Mesh_Constants mc = LoadMeshConstants(id, uniformMesh);
     bool linearColor = cb_linearColor != 0u;
     bool openpbrActive = (pc.shadow_debug_mode & 0x400u) != 0u;
 
@@ -254,6 +472,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     bool hasBaseColor = HasTexture(textureMask, TEX_BASE_COLOR_BIT);
     bool hasMetalRough = HasTexture(textureMask, TEX_METAL_ROUGH_BIT);
     bool hasOcclusion = HasTexture(textureMask, TEX_OCCLUSION_BIT);
+#if PE_VIS_SHADE_FULL
     bool hasEmissive = HasTexture(textureMask, TEX_EMISSIVE_BIT);
     bool anyMaterialTex = hasBaseColor || hasMetalRough || hasOcclusion || hasEmissive;
 
@@ -319,19 +538,33 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
 
     if (!isDeformed)
     {
-        float4x4 world = LoadFrameMatrix(mc.meshDataOffset);
-        float4x4 vp = LoadFrameMatrix(0u);
-        c0 = mul(mul(float4(v0.position, 1.0), world), vp);
-        c1 = mul(mul(float4(v1.position, 1.0), world), vp);
-        c2 = mul(mul(float4(v2.position, 1.0), world), vp);
+        if (uniformMesh)
+            ProjectFullVisVertices(mc, true, v0.position, v1.position, v2.position, c0, c1, c2);
+        else
+            ProjectFullVisVertices(mc, false, v0.position, v1.position, v2.position, c0, c1, c2);
     }
     else if (displaced)
     {
-        float4x4 vp = LoadFrameMatrix(0u);
+        float4x4 vp = uniformMesh ? LoadFrameMatrixUniform(0u) : LoadFrameMatrix(0u);
         c0 = mul(float4(v0.position, 1.0f), vp);
         c1 = mul(float4(v1.position, 1.0f), vp);
         c2 = mul(float4(v2.position, 1.0f), vp);
     }
+#else
+    bool anyMaterialTex = hasBaseColor || hasMetalRough || hasOcclusion;
+    bool needUv = anyMaterialTex;
+
+    VisVertex v0 = LoadVisVertex(vis.y, mc, true, false, needUv, false);
+    VisVertex v1 = LoadVisVertex(vis.z, mc, true, false, needUv, false);
+    VisVertex v2 = LoadVisVertex(vis.w, mc, true, false, needUv, false);
+    precise float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (uniformMesh)
+        ProjectStaticVisVertices(mc.meshDataOffset, true, v0.position, v1.position, v2.position, c0, c1, c2);
+    else
+        ProjectStaticVisVertices(mc.meshDataOffset, false, v0.position, v1.position, v2.position, c0, c1, c2);
+#endif
 
     float2 invSize = 1.0f / max(pc.framebufferSize, float2(1.0f, 1.0f));
     float2 ndc = input.position.xy * invSize * 2.0f - 1.0f;
@@ -346,33 +579,27 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
     float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
     float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
+#if PE_VIS_SHADE_FULL
     float spriteBlend = v0.spriteBlend;
+#endif
 
-    MaterialGpuData mat;
-    if (mc.materialByteOffset != 0xFFFFFFFFu)
-        mat = LoadMaterialFromBytes(mc.materialByteOffset);
-    else
-        mat = pe_materialTable[mc.materialId];
+    MaterialGpuData mat = LoadMaterial(mc, uniformMesh);
 
     float4 sampledBaseColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (hasBaseColor)
     {
         sampledBaseColor = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[0]);
+#if PE_VIS_SHADE_FULL
         if (spriteBlend > 0.0f)
         {
             float4 nextBase = SampleSpriteGrad(v0, v1, v2, b, dbDx, dbDy, (uint)mc.meshImageIndex[0]);
             sampledBaseColor = lerp(sampledBaseColor, nextBase, spriteBlend);
         }
+#endif
     }
 
-    float4 color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
-    float4 authored = color * mat.baseColorFactor;
-    if (linearColor)
-        authored.rgb = SrgbToLinear(color.rgb) * SrgbToLinear(mat.baseColorFactor.rgb);
-
+    float4 authored = ComputeAuthoredColor(mc, mat, v0, v1, v2, b, linearColor);
     float4 combinedColor = sampledBaseColor * authored;
-    if (combinedColor.a <= 0.0f || combinedColor.a < mat.pbrParams.z)
-        discard;
 
     float metallic = mat.pbrParams.x;
     float roughness = mat.pbrParams.y;
@@ -396,6 +623,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     float3 emissive = linearColor
                           ? SrgbToLinearHdr(mat.emissiveTransmission.xyz)
                           : mat.emissiveTransmission.xyz;
+#if PE_VIS_SHADE_FULL
     if (hasEmissive)
     {
         float3 sampledEmissive = SampleArrayGrad(uv, ddxUv, ddyUv, (uint)mc.meshImageIndex[4]).xyz;
@@ -407,6 +635,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
 
         emissive *= sampledEmissive;
     }
+#endif
 
     Material material;
     material.albedo = combinedColor.xyz;
@@ -634,4 +863,5 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     }
 
     return output;
+#endif
 }

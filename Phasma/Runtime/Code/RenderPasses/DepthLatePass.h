@@ -35,6 +35,10 @@ namespace pe
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
             if (m_passInfoDS)
                 passInfos.push_back(m_passInfoDS.get());
+            if (m_clusterPullPassInfo)
+                passInfos.push_back(m_clusterPullPassInfo.get());
+            if (m_clusterPullPassInfoDS)
+                passInfos.push_back(m_clusterPullPassInfoDS.get());
             if (m_swRasterPassInfo)
                 passInfos.push_back(m_swRasterPassInfo.get());
             if (m_swResolvePassInfo)
@@ -61,6 +65,8 @@ namespace pe
     private:
         OpenPBRMask m_masks;
         std::shared_ptr<PassInfo> m_passInfoDS;
+        std::shared_ptr<PassInfo> m_clusterPullPassInfo;
+        std::shared_ptr<PassInfo> m_clusterPullPassInfoDS;
         std::shared_ptr<PassInfo> m_swRasterPassInfo;
         std::shared_ptr<PassInfo> m_swResolvePassInfo;
         std::shared_ptr<PassInfo> m_clusterMeshPassInfo;

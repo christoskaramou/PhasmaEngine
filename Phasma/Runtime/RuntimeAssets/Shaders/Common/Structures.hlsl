@@ -195,6 +195,10 @@ struct Mesh_Constants
     uint clusterBvhRootOffset;
     uint clusterBvhRootCount;
     int clusterVertexDelta;
+    float wpoAmplitude;
+    float wpoFrequency;
+    float wpoSpeed;
+    uint wpoMode;
 };
 
 struct MaterialGpuData
