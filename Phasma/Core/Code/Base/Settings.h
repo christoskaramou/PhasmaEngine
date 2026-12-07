@@ -178,7 +178,7 @@ namespace pe
         bool cluster_streaming = false;
         bool cluster_direct_shading = true;
         bool cluster_mesh_shaders = true;
-        uint32_t cluster_page_pool_mb = 32u;
+        uint32_t cluster_page_pool_mb = 128u;
         int cluster_debug_mode = 0;
         uint32_t lod_count = 4;
         float lod_bias = 1.0f;

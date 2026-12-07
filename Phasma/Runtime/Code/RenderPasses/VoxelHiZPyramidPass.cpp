@@ -185,11 +185,9 @@ namespace pe
 
     void VoxelHiZPyramidPass::ExecutePass(CommandBuffer *cmd)
     {
-        // Voxels and two-phase per-cluster Hi-Z occlusion both consume this full-frame depth pyramid;
-        // skip the build (and its bandwidth) when neither is active.
-        const bool needClusterPrevHiZ = Settings::Get<SceneSettings>().cluster_geometry &&
-                                        m_scene && m_scene->GetClusterBvhBuffer() != nullptr;
-        const bool hasSceneNeed = m_scene && (m_scene->HasArenaVoxels() || needClusterPrevHiZ);
+        // Only arena voxels need the post-G-buffer depth pyramid; non-voxel cluster PrevHiZ
+        // ping-pongs in DepthPyramidPass@250.
+        const bool hasSceneNeed = m_scene && m_scene->HasArenaVoxels();
         const Camera *activeCamera = (m_scene && !m_scene->GetCameras().empty()) ? m_scene->GetActiveCamera() : nullptr;
 
         if (!m_pyramid || !m_depth || !m_copySet || !hasSceneNeed || !activeCamera)

@@ -8,6 +8,7 @@
 #include "Camera/Camera.h"
 #include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/DepthPyramidPass.h"
 #include "RenderPasses/VoxelHiZPyramidPass.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
@@ -26,21 +27,48 @@ namespace pe
             float bias;
         };
 
-        bool IsTemporalHiZActive(const Image *prevHiZ, const Scene *scene)
+        bool ResolveTemporalHiZ(const Scene *scene,
+                                Image *voxelHiZImage,
+                                Image *&outImage,
+                                mat4 &outViewProj)
         {
-            if (!prevHiZ || !scene || scene->GetMeshCount() == 0)
+            outImage = nullptr;
+            outViewProj = mat4(1.0f);
+
+            if (!scene || scene->GetMeshCount() == 0)
                 return false;
 
             const auto &gs = Settings::Get<SceneSettings>();
             if (!gs.occlusion_culling)
                 return false;
 
-            const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
-            if (!voxelHiZ || !voxelHiZ->HasValidHistoryFor(scene))
-                return false;
+            if (scene->HasArenaVoxels())
+            {
+                const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
+                if (!voxelHiZImage || !voxelHiZ || !voxelHiZ->HasValidHistoryFor(scene))
+                    return false;
 
-            return scene->HasArenaVoxels() ||
-                   (gs.cluster_geometry && scene->GetClusterBvhBuffer() != nullptr);
+                outImage = voxelHiZImage;
+                outViewProj = voxelHiZ->GetLastWrittenViewProjection();
+                return true;
+            }
+
+            if (gs.cluster_geometry && scene->GetClusterBvhBuffer() != nullptr)
+            {
+                const auto *depthPyramid = GetGlobalComponent<DepthPyramidPass>();
+                if (!depthPyramid || !depthPyramid->IsEnabled() || !depthPyramid->HasValidHistoryFor(scene))
+                    return false;
+
+                Image *prevPyramid = depthPyramid->GetPrevPyramid();
+                if (!prevPyramid)
+                    return false;
+
+                outImage = prevPyramid;
+                outViewProj = depthPyramid->GetLastWrittenViewProjection();
+                return true;
+            }
+
+            return false;
         }
     } // namespace
 
@@ -53,7 +81,10 @@ namespace pe
     {
         if (SceneRendererHost *rs = GetActiveSceneRendererHost())
         {
-            m_pyramid = rs->GetRenderTarget("depthPyramid");
+            const auto *depthPyramid = GetGlobalComponent<DepthPyramidPass>();
+            m_pyramid = depthPyramid && depthPyramid->GetPyramid()
+                            ? depthPyramid->GetPyramid()
+                            : rs->GetRenderTarget("depthPyramid");
             m_prevHiZ = rs->GetRenderTarget("voxelHiZ");
         }
         else
@@ -174,8 +205,9 @@ namespace pe
         Camera *camera = !m_scene->GetCameras().empty() ? m_scene->GetActiveCamera() : nullptr;
         const float bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
         const uint32_t frame = RHII.GetFrameIndex();
-        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
-        const bool hasPrevHiZ = IsTemporalHiZActive(m_prevHiZ, m_scene);
+        Image *resolvedPrevHiZ = nullptr;
+        mat4 prevViewProj(1.0f);
+        const bool hasPrevHiZ = ResolveTemporalHiZ(m_scene, m_prevHiZ, resolvedPrevHiZ, prevViewProj);
 
         if (camera)
         {
@@ -193,13 +225,13 @@ namespace pe
             m_occlusionUniforms[frame]->Copy(1, &range, false);
         }
 
-        if (hasPrevHiZ && voxelHiZ && !m_prevOcclusionUniforms.empty())
+        if (hasPrevHiZ && resolvedPrevHiZ && !m_prevOcclusionUniforms.empty())
         {
             OcclusionUBO prevUbo{};
-            prevUbo.viewProj = voxelHiZ->GetLastWrittenViewProjection();
-            prevUbo.pyrWidth = m_prevHiZ->GetWidth();
-            prevUbo.pyrHeight = m_prevHiZ->GetHeight();
-            prevUbo.mipCount = m_prevHiZ->GetMipLevels();
+            prevUbo.viewProj = prevViewProj;
+            prevUbo.pyrWidth = resolvedPrevHiZ->GetWidth();
+            prevUbo.pyrHeight = resolvedPrevHiZ->GetHeight();
+            prevUbo.mipCount = resolvedPrevHiZ->GetMipLevels();
             prevUbo.bias = bias;
 
             BufferRange prevRange{};
@@ -212,26 +244,44 @@ namespace pe
 
     void OcclusionCullingPass::DeclareInputs(RGBuilder &builder)
     {
+        AcquirePyramid();
+
         // Order this cull after the depth-pyramid build (250) wrote the pyramid.
         if (m_pyramid)
             builder.ReadCompute(m_pyramid);
 
-        // Declare cross-frame history even before frame 0 writes it so pass-order validation still catches overwrites.
-        if (m_prevHiZ && Settings::Get<SceneSettings>().occlusion_culling)
-            builder.ReadCompute(m_prevHiZ, true);
+        Scene *scene = m_scene ? m_scene : GetActiveScene();
+        const auto &gs = Settings::Get<SceneSettings>();
+        const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();
 
-        if (Scene *scene = m_scene ? m_scene : GetActiveScene())
+        // Declare cross-frame history only for VoxelHiZ (written later at order 310).
+        // Non-voxel cluster PrevHiZ ping-pongs in DepthPyramidPass@250 and transitions explicitly below.
+        if (m_prevHiZ &&
+            gs.occlusion_culling &&
+            scene &&
+            scene->HasArenaVoxels() &&
+            voxelHiZ &&
+            voxelHiZ->IsEnabled())
+        {
+            builder.ReadCompute(m_prevHiZ, true);
+        }
+
+        if (scene)
             builder.WriteBuffer(scene->GetOccCountersB(RHII.GetFrameIndex()));
     }
 
     void OcclusionCullingPass::ExecutePass(CommandBuffer *cmd)
     {
+        AcquirePyramid();
         if (!m_scene || m_scene->GetMeshCount() == 0 || !m_pyramid || m_occlusionUniforms.empty())
             return;
 
         const uint32_t frame = RHII.GetFrameIndex();
-        const bool hasPrevHiZ = !m_prevOcclusionUniforms.empty() && IsTemporalHiZActive(m_prevHiZ, m_scene);
-        Image *prevHiZ = hasPrevHiZ ? m_prevHiZ : m_pyramid;
+        Image *resolvedPrevHiZ = nullptr;
+        mat4 prevViewProj(1.0f);
+        const bool hasPrevHiZ = !m_prevOcclusionUniforms.empty() &&
+                                ResolveTemporalHiZ(m_scene, m_prevHiZ, resolvedPrevHiZ, prevViewProj);
+        Image *prevHiZ = hasPrevHiZ ? resolvedPrevHiZ : m_pyramid;
         Buffer *prevUbo = !m_prevOcclusionUniforms.empty() ? m_prevOcclusionUniforms[frame] : nullptr;
 
         if (!hasPrevHiZ && prevUbo)
@@ -242,6 +292,15 @@ namespace pe
             zeroRange.size = sizeof(zeroUbo);
             zeroRange.offset = 0;
             prevUbo->Copy(1, &zeroRange, false);
+        }
+        else if (hasPrevHiZ && resolvedPrevHiZ && !m_scene->HasArenaVoxels())
+        {
+            ImageBarrierInfo prevBarrier{};
+            prevBarrier.image = resolvedPrevHiZ;
+            prevBarrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            prevBarrier.stageFlags = PE_STAGE_COMPUTE_SHADER;
+            prevBarrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+            cmd->ImageBarrier(prevBarrier);
         }
 
         cmd->BeginDebugRegion("CullPhase2Pass");

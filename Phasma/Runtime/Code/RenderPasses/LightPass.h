@@ -110,6 +110,7 @@ namespace pe
         void UpdateDescriptorSetsForCascades(uint32_t cascades);
         void EnsureClusterVisShadePassInfo();
         void BindClusterVisShadeDescriptorSets(uint32_t cascades);
+        bool HasNonClusteredOpaqueMeshes(Scene *scene);
         void UpdateClusterVisShadeShadowSet(uint32_t frame,
                                             uint32_t swapCount,
                                             uint32_t cascadeCount,
@@ -157,6 +158,12 @@ namespace pe
         std::vector<Buffer *> m_clusterVisShadeBoundLightStorage;
         bool m_clusterVisShadeBoundForwardPlusEnabled = true;
         bool m_clusterVisShadeDescriptorsBound = false;
+        bool m_preparedClusterVisShade = false;
+        bool m_preparedProbeLighting = false;
+        bool m_preparedShadowsAvailable = false;
+        bool m_preparedVsmAvailable = false;
+        Image *m_preparedScreenIrradiance = nullptr;
+        Image *m_preparedReflections = nullptr;
         std::vector<Buffer *> m_shadowFallbackUniforms;
         std::vector<Buffer *> m_forwardPlusFallbackTileData;
         std::vector<Buffer *> m_forwardPlusFallbackLightIndices;
@@ -176,6 +183,12 @@ namespace pe
         LightPassUBO m_ubo;
         uint32_t m_builtShadowCascades = 0;
         uint32_t m_builtShadowMapSize = 0;
+        Scene *m_cachedClusterScene = nullptr;
+        uint64_t m_cachedClusterGeomVersion = ~0ull;
+        bool m_cachedClusterOpenPBR = false;
+        bool m_cachedHasClusterGeometry = false;
+        bool m_cachedHasNonClusteredMesh = true;
+        bool m_cachedHasSkinnedOpaqueMesh = false;
     };
 
     class LightTransparentPass : public IRenderPassComponent
@@ -228,6 +241,9 @@ namespace pe
         std::vector<Image *> m_boundVsmAtlas;
         bool m_boundForwardPlusEnabled = true;
         bool m_descriptorsBound = false;
+        bool m_preparedProbeLighting = false;
+        bool m_preparedShadowsAvailable = false;
+        bool m_preparedVsmAvailable = false;
         std::vector<Buffer *> m_vsmFallbackUniforms;
         Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames

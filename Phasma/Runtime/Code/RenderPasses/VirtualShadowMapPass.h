@@ -305,6 +305,7 @@ namespace pe
         std::vector<uint32_t> m_cpuPageTable;
         std::vector<uint32_t> m_prevUploadedPageTable;
         std::vector<RequestedMiss> m_pendingMisses;
+        std::vector<uint32_t> m_lastActiveSlots;
         std::unordered_map<WorldPageKey, size_t, WorldPageKeyHash> m_queuedMissKeys;
         std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dirtyPagesByLevel;
         std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dynamicDirtyPagesByLevel;

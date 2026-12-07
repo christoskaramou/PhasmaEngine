@@ -13,6 +13,14 @@ struct DrawIndexedIndirectCommand
 };
 #endif
 
+struct ClusterMeshletDesc
+{
+    uint vertOffset;
+    uint triOffset;
+    uint vertCount;
+    uint triCount;
+};
+
 struct ClusterBvhNode
 {
     float4 bounds;
@@ -56,8 +64,10 @@ static const uint PE_CLUSTER_LEAF_CTRL = 32u;
 static const uint PE_CLUSTER_OVERFLOW_OFFSET = 48u;
 static const uint PE_CLUSTER_PAYLOAD_OFFSET = 64u;
 
-static const float PE_CLUSTER_SW_MAX_PIXELS = 64.0;
-static const float PE_CLUSTER_SW_MAX_PIXELS_PER_TRI = 32.0;
+static const float PE_CLUSTER_SW_MAX_PIXELS = 96.0;
+static const float PE_CLUSTER_SW_MAX_AVG_TRI_PIXELS = 10.0;
+static const float PE_CLUSTER_SW_MAX_BBOX_AREA = 9216.0;
+static const uint PE_CLUSTER_SW_TRI_GUARD_AREA = 9604u;
 static const float PE_CLUSTER_SW_TINY_PIXELS = 16.0;
 static const uint PE_CLUSTER_SW_PAYLOAD_OFFSET = 16u;
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u; // Mesh_Constants.editorFlags bit 10

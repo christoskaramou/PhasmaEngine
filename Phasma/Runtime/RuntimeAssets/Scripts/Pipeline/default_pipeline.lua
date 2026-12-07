@@ -13,7 +13,7 @@ exposed {
     cluster_geometry = false,
     cluster_error_pixels = 1.0,
     cluster_streaming = false,
-    cluster_page_pool_mb = 32,
+    cluster_page_pool_mb = 128,
     cluster_debug_mode = 0,
     lod_enabled = true,
     lod_count = 4,

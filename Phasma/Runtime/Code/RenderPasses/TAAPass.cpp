@@ -60,7 +60,8 @@ namespace pe
             m_resetHistory = true;
         }
 
-        if (!SceneUsesHDR() && !m_taaResolved)
+        m_usesHdr = SceneUsesHDR();
+        if (!m_usesHdr && !m_taaResolved)
         {
             ImageDesc desc{};
             desc.format = m_displayRT->GetFormat();
@@ -120,7 +121,7 @@ namespace pe
 
     void TAAPass::UpdateDescriptorSets()
     {
-        Image *taaOutput = !SceneUsesHDR() && m_casSharpeningEnabled ? m_taaResolved : m_displayRT;
+        Image *taaOutput = (!m_usesHdr && m_casSharpeningEnabled && m_taaResolved) ? m_taaResolved : m_displayRT;
         if (!m_viewportRT || !m_historyImage || !m_velocityRT || !taaOutput)
             return;
 
@@ -156,7 +157,7 @@ namespace pe
             UpdateDescriptorSets();
         }
 
-        return !SceneUsesHDR() && m_casSharpeningEnabled ? m_taaResolved : m_displayRT;
+        return (!m_usesHdr && m_casSharpeningEnabled && m_taaResolved) ? m_taaResolved : m_displayRT;
     }
 
     void TAAPass::DeclareInputs(RGBuilder &builder)

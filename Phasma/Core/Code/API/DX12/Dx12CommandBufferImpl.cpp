@@ -94,13 +94,17 @@ namespace pe
 
         bool IsReadOnlyBufferState(D3D12_RESOURCE_STATES state)
         {
-            constexpr D3D12_RESOURCE_STATES writeStates =
+            constexpr D3D12_RESOURCE_STATES nonCombinableOrWriteStates =
                 D3D12_RESOURCE_STATE_COPY_DEST |
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
                 D3D12_RESOURCE_STATE_STREAM_OUT |
                 D3D12_RESOURCE_STATE_RENDER_TARGET |
-                D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            return (state & writeStates) == 0;
+                D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                D3D12_RESOURCE_STATE_RESOLVE_DEST |
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE |
+                D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE |
+                D3D12_RESOURCE_STATE_PREDICATION;
+            return (state & nonCombinableOrWriteStates) == 0;
         }
 
         D3D12_RESOURCE_STATES ToD3D12BufferState(PeAccessFlags accessMask)
@@ -212,6 +216,9 @@ namespace pe
                 return;
 
             const D3D12_RESOURCE_STATES before = buf->m_state;
+            if (before == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
+                return;
+
             D3D12_RESOURCE_STATES after = requested;
             if (before != D3D12_RESOURCE_STATE_COMMON &&
                 requested != D3D12_RESOURCE_STATE_COMMON &&
@@ -331,7 +338,13 @@ namespace pe
         PE_ERROR_IF(m_owner->m_threadId != std::this_thread::get_id(), "CommandBuffer::End: CommandBuffer is used in a different thread!");
 
         FlushBarriers();
-        PE_CHECK(m_cmdList->Close());
+        const HRESULT closeHr = m_cmdList->Close();
+        if (FAILED(closeHr))
+        {
+            Dx12ReportDeviceRemoved();
+            PE_ERROR("Dx12CommandBufferImpl::End: Close() failed (0x%08X)", static_cast<unsigned>(closeHr));
+        }
+
         m_owner->m_recording = false;
     }
 
@@ -1071,7 +1084,9 @@ namespace pe
         PE_ERROR_IF(!IndirectRangeFits(indirectBuffer->Size(), offset, 1, argumentsSize, argumentsSize),
                     "Dx12CommandBufferImpl::DispatchIndirect: argument range exceeds buffer size");
 
-        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        PushBufferTransition(m_barrierBatch,
+                             Dx12BufferImpl::From(indirectBuffer),
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         FlushBarriers();
         m_cmdList->ExecuteIndirect(GetDispatchIndirectSignature(),
                                    1,
@@ -1138,7 +1153,9 @@ namespace pe
         if (drawCount == 0)
             return;
 
-        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        PushBufferTransition(m_barrierBatch,
+                             Dx12BufferImpl::From(indirectBuffer),
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         FlushBarriers();
         m_cmdList->ExecuteIndirect(GetDrawIndirectSignature(stride),
                                    drawCount,
@@ -1160,7 +1177,9 @@ namespace pe
         if (drawCount == 0)
             return;
 
-        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        PushBufferTransition(m_barrierBatch,
+                             Dx12BufferImpl::From(indirectBuffer),
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         FlushBarriers();
         m_cmdList->ExecuteIndirect(GetDrawIndexedIndirectSignature(stride),
                                    drawCount,
@@ -1185,7 +1204,9 @@ namespace pe
         if (maxDrawCount == 0)
             return;
 
-        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        PushBufferTransition(m_barrierBatch,
+                             Dx12BufferImpl::From(indirectBuffer),
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(countBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         FlushBarriers();
         m_cmdList->ExecuteIndirect(GetDrawIndexedIndirectSignature(stride),
@@ -1222,7 +1243,9 @@ namespace pe
         if (drawCount == 0)
             return;
 
-        PushBufferTransition(m_barrierBatch, Dx12BufferImpl::From(indirectBuffer), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        PushBufferTransition(m_barrierBatch,
+                             Dx12BufferImpl::From(indirectBuffer),
+                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         FlushBarriers();
         m_cmdList->ExecuteIndirect(GetDispatchMeshIndirectSignature(stride),
                                    drawCount,

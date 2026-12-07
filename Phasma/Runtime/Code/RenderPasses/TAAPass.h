@@ -37,6 +37,7 @@ namespace pe
         Image *m_historyImage = nullptr;
         Image *m_taaResolved = nullptr;
         bool m_casSharpeningEnabled = false;
+        bool m_usesHdr = false;
 
         vec2 m_jitter;
         vec2 m_projectionJitter;

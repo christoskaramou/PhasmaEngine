@@ -15,6 +15,7 @@
 #include "API/RHI.h"
 #include "API/Sampler.h"
 #include "API/Vertex.h"
+#include "Camera/Camera.h"
 #include "Render/SceneRenderTargets.h"
 
 #include <algorithm>
@@ -485,6 +486,57 @@ namespace pe
             barrier.accessMask = PE_ACCESS_SHADER_READ;
             cmd->BufferBarrier(barrier);
         }
+
+        const bool meshletsActive = !streamingActive && m_clusterMeshletsValid && !m_clusterMeshletStore.empty();
+        const size_t meshletsBytes = std::max<size_t>(
+            sizeof(ClusterMeshletDescGPU),
+            meshletsActive ? m_clusterMeshletStore.size() * sizeof(ClusterMeshletDescGPU) : 0u);
+        const size_t meshletVertsBytes = std::max<size_t>(
+            16u,
+            meshletsActive ? m_clusterMeshletVertexStore.size() * sizeof(uint32_t) : 0u);
+        const size_t meshletTrisBytes = std::max<size_t>(
+            16u,
+            meshletsActive ? m_clusterMeshletTriangleStore.size() * sizeof(uint32_t) : 0u);
+
+        auto uploadClusterMeshletBuffer = [&](Buffer *&buf,
+                                              const char *name,
+                                              size_t bytes,
+                                              const void *srcData,
+                                              size_t srcBytes)
+        {
+            buf = EnsureBuffer(buf, {
+                                        .size = bytes,
+                                        .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST,
+                                        .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                                        .name = name,
+                                    });
+            if (meshletsActive && srcBytes > 0u)
+            {
+                cmd->CopyBufferStaged(buf, const_cast<void *>(srcData), srcBytes, 0);
+
+                BufferBarrierInfo barrier{};
+                barrier.buffer = buf;
+                barrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
+                barrier.accessMask = PE_ACCESS_SHADER_READ;
+                cmd->BufferBarrier(barrier);
+            }
+        };
+
+        uploadClusterMeshletBuffer(m_clusterMeshletBuffer,
+                                   "ClusterMeshlets",
+                                   meshletsBytes,
+                                   m_clusterMeshletStore.data(),
+                                   m_clusterMeshletStore.size() * sizeof(ClusterMeshletDescGPU));
+        uploadClusterMeshletBuffer(m_clusterMeshletVerticesBuffer,
+                                   "ClusterMeshletVertices",
+                                   meshletVertsBytes,
+                                   m_clusterMeshletVertexStore.data(),
+                                   m_clusterMeshletVertexStore.size() * sizeof(uint32_t));
+        uploadClusterMeshletBuffer(m_clusterMeshletTrianglesBuffer,
+                                   "ClusterMeshletTriangles",
+                                   meshletTrisBytes,
+                                   m_clusterMeshletTriangleStore.data(),
+                                   m_clusterMeshletTriangleStore.size() * sizeof(uint32_t));
 
         const std::vector<uint32_t> *pageTable =
             streamingActive ? &m_clusterStreaming->GetGpuPageTable() : nullptr;
@@ -1048,7 +1100,10 @@ namespace pe
         const bool clusterVisBuffer = SceneUsesClusterVisBuffer();
         const bool clusterBuffersActive = clusterVisBuffer && !m_clusterBvhStore.empty();
         const size_t opaqueBucketBytes = clusterVisBuffer ? meshIndirectBytes : indirectBytes;
-        const size_t clusterHwBytes = clusterBuffersActive ? indirectBytes : PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        const size_t clusterHwStride = PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE + sizeof(uint32_t);
+        const size_t clusterHwBytes = clusterBuffersActive
+                                          ? static_cast<size_t>(m_indirectCapacity) * clusterHwStride
+                                          : PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
 
         EnsureBufferRing(m_indirectOpaqueSS, swapCount, "indirect_OpaqueSS_", opaqueBucketBytes, indirectUsage);
         EnsureBufferRing(m_indirectAlphaCutSS, swapCount, "indirect_AlphaCutSS_", meshIndirectBytes, indirectUsage);
@@ -1160,6 +1215,7 @@ namespace pe
                 RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
                                         { Buffer::Destroy(b); });
                 m_clusterSwVisBuffer = nullptr;
+                m_clusterSwVisClearedFrame = UINT64_MAX;
             }
         }
         const PeBufferUsageFlags swQueueUsage =
@@ -1393,6 +1449,22 @@ namespace pe
             }
         }
 
+        bool viewChanged = false;
+        if (!m_cameras.empty())
+        {
+            if (const Camera *cam = GetActiveCamera())
+            {
+                const mat4 vp = cam->GetProjectionNoJitter() * cam->GetView();
+                if (!m_hasClusterStreamViewProj ||
+                    std::memcmp(&vp, &m_lastClusterStreamViewProj, sizeof(mat4)) != 0)
+                {
+                    m_lastClusterStreamViewProj = vp;
+                    m_hasClusterStreamViewProj = true;
+                    viewChanged = true;
+                }
+            }
+        }
+
         bool pageTableDirty = false;
         const std::vector<ClusterPageUpload> uploads =
             m_clusterStreaming->Tick(frameCounter,
@@ -1400,7 +1472,8 @@ namespace pe
                                      gpuRequests,
                                      m_clusterBvhStore,
                                      m_clusterPageRefStore,
-                                     pageTableDirty);
+                                     pageTableDirty,
+                                     viewChanged);
 
         if (!uploads.empty())
         {
@@ -1465,65 +1538,6 @@ namespace pe
                 tableBarrier.stageMask = PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
                 tableBarrier.accessMask = PE_ACCESS_SHADER_STORAGE_READ;
                 cmd->BufferBarrier(tableBarrier);
-            }
-
-            // Invalidate cached VSM pages only for instances whose shared cluster hierarchy had a
-            // page residency change (keyed by clusterBvhRootOffset so aliased meshes stay covered).
-            const uint32_t activePageCount = m_clusterStreaming->GetPageCount();
-            const bool canDiffPages = activePageCount > 0u && table.size() >= activePageCount;
-            if (canDiffPages)
-            {
-                const bool hadPrev = m_prevClusterPageResidency.size() == activePageCount;
-                std::unordered_set<uint32_t> changedRoots;
-                for (const auto &[rootOffset, pr] : m_clusterRootPageRanges)
-                {
-                    if (pr.pageCount == 0u || pr.firstPage >= activePageCount)
-                        continue;
-
-                    const uint32_t endPage = std::min(pr.firstPage + pr.pageCount, activePageCount);
-                    for (uint32_t p = pr.firstPage; p < endPage; ++p)
-                    {
-                        const bool changed = !hadPrev || table[p] != m_prevClusterPageResidency[p];
-                        if (changed)
-                        {
-                            changedRoots.insert(rootOffset);
-                            break;
-                        }
-                    }
-                }
-
-                m_prevClusterPageResidency.assign(table.begin(), table.begin() + activePageCount);
-
-                if (!changedRoots.empty())
-                {
-                    bool recordedAny = false;
-                    for (uint32_t ni = 0u; ni < GetNodeCount(); ++ni)
-                    {
-                        if (m_nodeRuntime[ni].gpuPending || !IsNodeHierarchyEnabled(m_nodeIds[ni]))
-                            continue;
-
-                        bool nodeChanged = false;
-                        for (int meshIdx : m_nodeComponentCache[ni].meshRefs->meshRefs)
-                        {
-                            if (!IsValidMeshIndex(meshIdx))
-                                continue;
-
-                            const Mesh &m = m_meshes[meshIdx];
-                            if (m.clusterBvhRootCount > 0u && changedRoots.count(m.clusterBvhRootOffset) != 0u)
-                            {
-                                nodeChanged = true;
-                                break;
-                            }
-                        }
-                        if (nodeChanged)
-                        {
-                            RecordDirtyShadowBounds(m_nodeRuntime[ni].worldAABB);
-                            recordedAny = true;
-                        }
-                    }
-                    if (recordedAny)
-                        ++m_transformVersion;
-                }
             }
         }
 
@@ -2863,6 +2877,24 @@ namespace pe
                                     { Buffer::Destroy(buffer); });
             m_clusterAttributeBuffer = nullptr;
         }
+        if (m_clusterMeshletBuffer)
+        {
+            RHII.AddToDeletionQueue([buffer = m_clusterMeshletBuffer]() mutable
+                                    { Buffer::Destroy(buffer); });
+            m_clusterMeshletBuffer = nullptr;
+        }
+        if (m_clusterMeshletVerticesBuffer)
+        {
+            RHII.AddToDeletionQueue([buffer = m_clusterMeshletVerticesBuffer]() mutable
+                                    { Buffer::Destroy(buffer); });
+            m_clusterMeshletVerticesBuffer = nullptr;
+        }
+        if (m_clusterMeshletTrianglesBuffer)
+        {
+            RHII.AddToDeletionQueue([buffer = m_clusterMeshletTrianglesBuffer]() mutable
+                                    { Buffer::Destroy(buffer); });
+            m_clusterMeshletTrianglesBuffer = nullptr;
+        }
         if (m_instanceBvhNodesBuffer)
         {
             RHII.AddToDeletionQueue([buffer = m_instanceBvhNodesBuffer]() mutable
@@ -2974,6 +3006,7 @@ namespace pe
             RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
                                     { Buffer::Destroy(b); });
             m_clusterSwVisBuffer = nullptr;
+            m_clusterSwVisClearedFrame = UINT64_MAX;
         }
 
         // Two-phase Hi-Z occlusion A/B sets + counters + persistent visibility.
@@ -3334,18 +3367,19 @@ namespace pe
                 }
                 if (clusterBuffersActive)
                 {
+                    const size_t clusterHwStride = PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE + sizeof(uint32_t);
                     growIndirectVec(m_indirectClusterHwSS, "indirect_ClusterHwSS_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                     growIndirectVec(m_indirectClusterHwDS, "indirect_ClusterHwDS_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                     growIndirectVec(m_occClusterHwSSA, "occ_ClusterHwSSA_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                     growIndirectVec(m_occClusterHwDSA, "occ_ClusterHwDSA_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                     growIndirectVec(m_occClusterHwSSB, "occ_ClusterHwSSB_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                     growIndirectVec(m_occClusterHwDSB, "occ_ClusterHwDSB_", indFlags,
-                                    PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, newClusterCap);
+                                    clusterHwStride, newClusterCap);
                 }
                 if (m_clusterSwQueueCapacity > 0)
                 {

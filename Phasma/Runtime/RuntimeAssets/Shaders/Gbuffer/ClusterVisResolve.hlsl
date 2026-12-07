@@ -132,6 +132,16 @@ float3 SafeNormalize(float3 v)
     return len2 > 1e-12 ? v * rsqrt(len2) : float3(0.0, 0.0, 0.0);
 }
 
+float3 PeClipBarycentrics(float4 c0, float4 c1, float4 c2, float2 ndc)
+{
+    float3 cw = float3(c0.w, c1.w, c2.w);
+    float3 u = float3(c0.x, c1.x, c2.x) - ndc.x * cw;
+    float3 v = float3(c0.y, c1.y, c2.y) - ndc.y * cw;
+    float3 n = cross(u, v);
+    float sum = n.x + n.y + n.z;
+    return abs(sum) > 1e-20f ? (n / sum) : float3(1.0f, 0.0f, 0.0f);
+}
+
 void PeClipBarycentricsAndDerivs(float4 c0,
                                  float4 c1,
                                  float4 c2,
@@ -160,6 +170,10 @@ float4 SampleArrayGrad(float2 uv, float2 ddxUv, float2 ddyUv, uint index)
 {
     if (index == 0xFFFFFFFFu)
         return float4(1.0, 1.0, 1.0, 1.0);
+
+    if (WaveActiveAllEqual(index))
+        return pe_textures[WaveReadLaneFirst(index)].SampleGrad(material_sampler, uv, ddxUv, ddyUv);
+
     return pe_textures[NonUniformResourceIndex(index)].SampleGrad(material_sampler, uv, ddxUv, ddyUv);
 }
 
@@ -167,6 +181,10 @@ float4 SampleArrayLevel(float2 uv, uint index)
 {
     if (index == 0xFFFFFFFFu)
         return float4(1.0, 1.0, 1.0, 1.0);
+
+    if (WaveActiveAllEqual(index))
+        return pe_textures[WaveReadLaneFirst(index)].SampleLevel(material_sampler, uv, 0.0f);
+
     return pe_textures[NonUniformResourceIndex(index)].SampleLevel(material_sampler, uv, 0.0f);
 }
 
@@ -497,10 +515,201 @@ float4 mainVS(uint vid : SV_VertexID) : SV_Position
 }
 
 #ifdef CLUSTER_THIN_RESOLVE
+float2 LoadThinVisUv(uint vertexIndex, Mesh_Constants mc)
+{
+    if ((mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+    {
+        uint cv = uint(int(vertexIndex) + mc.clusterVertexDelta);
+        return asfloat(pe_clusterAttributes.Load2(cv * 20u + 8u));
+    }
+
+    uint o = pc.verticesOffset + vertexIndex * 96u;
+    return asfloat(pe_geometry.Load2(o + 12u));
+}
+
+VisVertex LoadThinVisVertex(uint vertexIndex, Mesh_Constants mc, bool needTangent, bool needUv)
+{
+    VisVertex v = (VisVertex)0;
+
+    if ((mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+    {
+        uint cv = uint(int(vertexIndex) + mc.clusterVertexDelta);
+        float3 aabbMin = float3(mc.aabbMinX, mc.aabbMinY, mc.aabbMinZ);
+        float3 aabbMax = float3(mc.aabbMaxX, mc.aabbMaxY, mc.aabbMaxZ);
+        float tangentSign = 1.0f;
+        v.position = PeUnpackClusterPosition(pe_clusterPositions.Load2(cv * 8u), aabbMin, aabbMax, tangentSign);
+
+        uint ao = cv * 20u;
+        if (needTangent || needUv)
+        {
+            uint4 attr0 = pe_clusterAttributes.Load4(ao);
+            v.normal = PeDecodeOctSnorm16(attr0.x);
+            v.tangent = needTangent
+                            ? float4(PeDecodeOctSnorm16(attr0.y), tangentSign)
+                            : float4(0.0f, 0.0f, 0.0f, 1.0f);
+            v.uv = needUv ? float2(asfloat(attr0.z), asfloat(attr0.w)) : float2(0.0f, 0.0f);
+        }
+        else
+        {
+            v.normal = PeDecodeOctSnorm16(pe_clusterAttributes.Load(ao));
+            v.tangent = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            v.uv = float2(0.0f, 0.0f);
+        }
+
+        return v;
+    }
+
+    uint o = pc.verticesOffset + vertexIndex * 96u;
+    v.position = asfloat(pe_geometry.Load3(o + 0u));
+    v.uv = needUv ? asfloat(pe_geometry.Load2(o + 12u)) : float2(0.0f, 0.0f);
+    v.normal = asfloat(pe_geometry.Load3(o + 20u));
+    v.tangent = needTangent ? asfloat(pe_geometry.Load4(o + 32u)) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    return v;
+}
+
 PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
+{
+    uint4 vis = pe_visibility.Load(int3(pos.xy, 0));
+    if (vis.x == 0u)
+        discard;
+
+    uint id = vis.x - 1u;
+    Mesh_Constants mc = pe_constants[id];
+    bool openpbrActive = (pc.flags & 2u) != 0u;
+
+    if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
+        mc.clusterBvhRootCount == 0u ||
+        (mc.renderType != 1u && mc.renderType != 2u) ||
+        (mc.editorFlags & 20u) != 0u)
+    {
+        discard;
+    }
+
+    uint textureMask = mc.textureMask;
+    bool needTangent = HasTexture(textureMask, TEX_NORMAL_BIT);
+    float dispScale = PeLoadDisplacementScale(mc, pe_materialTable, pe_materialBytes);
+    bool useLuminance = false;
+    uint heightTexIdx = (abs(dispScale) > 1e-6f) ? PeSelectHeightTextureIndex(mc, useLuminance) : 0xFFFFFFFFu;
+    bool displaced = heightTexIdx != 0xFFFFFFFFu;
+    bool needUv = needTangent || displaced;
+
+    bool isDeformed = (mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+    VisVertex v0 = (VisVertex)0;
+    VisVertex v1 = (VisVertex)0;
+    VisVertex v2 = (VisVertex)0;
+    float4x4 world = (float4x4)0;
+    precise float4 c0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    precise float4 c2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip0 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 prevClip2 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+    if (isDeformed)
+    {
+        PeDeformedVertex dv0;
+        PeDeformedVertex dv1;
+        PeDeformedVertex dv2;
+        if (PeLoadDeformedVertex(pe_deformed, id, vis.y, dv0) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.z, dv1) &&
+            PeLoadDeformedVertex(pe_deformed, id, vis.w, dv2))
+        {
+            v0.position = dv0.position;
+            v1.position = dv1.position;
+            v2.position = dv2.position;
+            v0.normal = dv0.normal;
+            v1.normal = dv1.normal;
+            v2.normal = dv2.normal;
+            v0.tangent = dv0.tangent;
+            v1.tangent = dv1.tangent;
+            v2.tangent = dv2.tangent;
+            c0 = dv0.clip;
+            c1 = dv1.clip;
+            c2 = dv2.clip;
+            prevClip0 = dv0.previousClip;
+            prevClip1 = dv1.previousClip;
+            prevClip2 = dv2.previousClip;
+
+            if (needUv)
+            {
+                v0.uv = LoadThinVisUv(vis.y, mc);
+                v1.uv = LoadThinVisUv(vis.z, mc);
+                v2.uv = LoadThinVisUv(vis.w, mc);
+            }
+        }
+        else
+        {
+            isDeformed = false;
+        }
+    }
+
+    if (!isDeformed)
+    {
+        v0 = LoadThinVisVertex(vis.y, mc, needTangent, needUv);
+        v1 = LoadThinVisVertex(vis.z, mc, needTangent, needUv);
+        v2 = LoadThinVisVertex(vis.w, mc, needTangent, needUv);
+        world = LoadFrameMatrix(mc.meshDataOffset);
+    }
+
+    if (displaced)
+    {
+        float4 h0 = SampleArrayLevel(v0.uv, heightTexIdx);
+        float4 h1 = SampleArrayLevel(v1.uv, heightTexIdx);
+        float4 h2 = SampleArrayLevel(v2.uv, heightTexIdx);
+        v0.position += SafeNormalize(v0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
+        v1.position += SafeNormalize(v1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
+        v2.position += SafeNormalize(v2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+    }
+
+    if (!isDeformed)
+    {
+        float4x4 vp = LoadFrameMatrix(0u);
+        c0 = mul(mul(float4(v0.position, 1.0), world), vp);
+        c1 = mul(mul(float4(v1.position, 1.0), world), vp);
+        c2 = mul(mul(float4(v2.position, 1.0), world), vp);
+    }
+    else if (displaced)
+    {
+        float4x4 vp = LoadFrameMatrix(0u);
+        c0 = mul(float4(v0.position, 1.0f), vp);
+        c1 = mul(float4(v1.position, 1.0f), vp);
+        c2 = mul(float4(v2.position, 1.0f), vp);
+    }
+
+    float2 invSize = 1.0f / float2(pc.width, pc.height);
+    float2 ndc = pos.xy * invSize * 2.0f - 1.0f;
+    float3 b;
+    float3 dbDx = float3(0.0f, 0.0f, 0.0f);
+    float3 dbDy = float3(0.0f, 0.0f, 0.0f);
+    if (needTangent)
+        PeClipBarycentricsAndDerivs(c0, c1, c2, ndc, invSize, b, dbDx, dbDy);
+    else
+        b = PeClipBarycentrics(c0, c1, c2, ndc);
+
+    float3x3 worldRotation = isDeformed ? (float3x3)0 : remove_scale3x3((float3x3)world);
+    float3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+    float3 N = SafeNormalize(isDeformed ? rawN : mul(rawN, worldRotation));
+    if (dot(N, N) < 1e-12f)
+        N = float3(0.0f, 0.0f, 1.0f);
+
+    float3 normalWS = N;
+    if (needTangent)
+    {
+        float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
+        float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
+        float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
+        normalWS = ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, world, worldRotation, N, b, uv, ddxUv, ddyUv);
+    }
+
+    PS_OUTPUT_ClusterThin thinOut;
+    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
+#ifndef GBUFFER_NO_VELOCITY
+    thinOut.velocity = ComputeClusterVelocity(mc, isDeformed, v0, v1, v2, prevClip0, prevClip1, prevClip2, c0, c1, c2, b, 1.0f);
+#endif
+    return thinOut;
+}
 #else
 PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
-#endif
 {
     uint4 vis = pe_visibility.Load(int3(pos.xy, 0));
     if (vis.x == 0u)
@@ -654,23 +863,6 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     }
 #endif
 
-#ifdef CLUSTER_THIN_RESOLVE
-    float3 normalWS = N;
-    if (needTangent)
-    {
-        float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
-        float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
-        float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
-        normalWS = ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, world, worldRotation, N, b, uv, ddxUv, ddyUv);
-    }
-
-    PS_OUTPUT_ClusterThin thinOut;
-    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
-#ifndef GBUFFER_NO_VELOCITY
-    thinOut.velocity = ComputeClusterVelocity(mc, isDeformed, v0, v1, v2, prevClip0, prevClip1, prevClip2, c0, c1, c2, b, 1.0f);
-#endif
-    return thinOut;
-#else
     float2 uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
     float2 ddxUv = v0.uv * dbDx.x + v1.uv * dbDx.y + v2.uv * dbDx.z;
     float2 ddyUv = v0.uv * dbDy.x + v1.uv * dbDy.y + v2.uv * dbDy.z;
@@ -750,5 +942,5 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
 #endif
 
     return output;
-#endif
 }
+#endif

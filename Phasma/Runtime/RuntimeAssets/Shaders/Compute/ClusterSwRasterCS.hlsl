@@ -33,6 +33,21 @@ bool IsTopLeftEdge(float2 a, float2 b)
     return (b.y > a.y) || (b.y == a.y && b.x < a.x);
 }
 
+groupshared uint gs_instanceIdx;
+groupshared uint gs_firstIndex;
+groupshared uint gs_indexCount;
+groupshared int gs_vertexOffset;
+groupshared uint gs_editorFlags;
+groupshared int gs_clusterVertexDelta;
+groupshared float3 gs_meshAabbMin;
+groupshared float3 gs_meshAabbMax;
+groupshared float4x4 gs_vp;
+groupshared float4x4 gs_finalMat;
+groupshared float gs_dispScale;
+groupshared uint gs_heightTexIdx;
+groupshared uint gs_useLuminance;
+groupshared uint gs_doubleSided;
+
 [numthreads(128, 1, 1)]
 void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
@@ -42,33 +57,65 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     if (swDrawIdx >= swCount)
         return;
 
-    uint4 raw = ClusterSwQueue.Load4(PE_CLUSTER_SW_PAYLOAD_OFFSET + swDrawIdx * 16u);
-    uint instanceIdx = raw.x;
-    uint firstIndex = raw.y;
-    uint indexCount = raw.z;
-    int vertexOffset = asint(raw.w);
+    if (thread.x == 0u)
+    {
+        uint4 raw = ClusterSwQueue.Load4(PE_CLUSTER_SW_PAYLOAD_OFFSET + swDrawIdx * 16u);
+        uint instanceIdx = raw.x;
+        Mesh_Constants constants = MeshConstants[instanceIdx];
+        float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
+        float4x4 vp = PeLoadMatrix(NodeData, 0u);
+        float dispScale = PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes);
+        bool useLum = false;
+        uint heightTex = (abs(dispScale) > 1e-6f)
+                             ? PeSelectHeightTextureIndex(constants, useLum)
+                             : 0xFFFFFFFFu;
+
+        gs_instanceIdx = instanceIdx;
+        gs_firstIndex = raw.y;
+        gs_indexCount = raw.z;
+        gs_vertexOffset = asint(raw.w);
+        gs_editorFlags = constants.editorFlags;
+        gs_clusterVertexDelta = constants.clusterVertexDelta;
+        gs_meshAabbMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
+        gs_meshAabbMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
+        gs_vp = vp;
+        gs_finalMat = mul(world, vp);
+        gs_dispScale = dispScale;
+        gs_heightTexIdx = heightTex;
+        gs_useLuminance = useLum ? 1u : 0u;
+        gs_doubleSided = (constants.editorFlags & 2u) != 0u ? 1u : 0u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
 
     uint triIdx = thread.x;
+    uint indexCount = gs_indexCount;
     if (triIdx * 3u + 2u >= indexCount)
         return;
+
+    uint instanceIdx = gs_instanceIdx;
+    uint firstIndex = gs_firstIndex;
+    int vertexOffset = gs_vertexOffset;
+    uint editorFlags = gs_editorFlags;
+    int clusterVertexDelta = gs_clusterVertexDelta;
+    float3 meshAabbMin = gs_meshAabbMin;
+    float3 meshAabbMax = gs_meshAabbMax;
+    float4x4 vp = gs_vp;
+    float4x4 finalMat = gs_finalMat;
+    float dispScale = gs_dispScale;
+    uint heightTexIdx = gs_heightTexIdx;
+    bool useLuminance = gs_useLuminance != 0u;
+    bool doubleSided = gs_doubleSided != 0u;
 
     uint3 idx3 = GeometryBuffer.Load3((firstIndex + triIdx * 3u) * 4u);
     uint v0 = uint(int(idx3.x) + vertexOffset);
     uint v1 = uint(int(idx3.y) + vertexOffset);
     uint v2 = uint(int(idx3.z) + vertexOffset);
 
-    Mesh_Constants constants = MeshConstants[instanceIdx];
-    float4x4 world = PeLoadMatrix(NodeData, constants.meshDataOffset);
-    float4x4 vp = PeLoadMatrix(NodeData, 0u);
-
-    float dispScale = PeLoadDisplacementScale(constants, MaterialTable, MaterialBytes);
-    bool useLuminance = false;
-    uint heightTexIdx = (abs(dispScale) > 1e-6f) ? PeSelectHeightTextureIndex(constants, useLuminance) : 0xFFFFFFFFu;
-
     precise float4 c0;
     precise float4 c1;
     precise float4 c2;
-    if ((constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u)
+    if ((editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u)
     {
         PeDeformedVertex dv0;
         PeDeformedVertex dv1;
@@ -106,13 +153,11 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float3 p0;
         float3 p1;
         float3 p2;
-        if ((constants.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+        if ((editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
         {
-            float3 meshAabbMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
-            float3 meshAabbMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
-            uint cv0 = uint(int(v0) + constants.clusterVertexDelta);
-            uint cv1 = uint(int(v1) + constants.clusterVertexDelta);
-            uint cv2 = uint(int(v2) + constants.clusterVertexDelta);
+            uint cv0 = uint(int(v0) + clusterVertexDelta);
+            uint cv1 = uint(int(v1) + clusterVertexDelta);
+            uint cv2 = uint(int(v2) + clusterVertexDelta);
             float dummySign = 1.0f;
 
             p0 = PeUnpackClusterPosition(ClusterPositions.Load2(cv0 * 8u), meshAabbMin, meshAabbMax, dummySign);
@@ -163,7 +208,6 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             p2 = asfloat(GeometryBuffer.Load3(pc.positionsOffset + v2 * 52u));
         }
 
-        float4x4 finalMat = mul(world, vp);
         c0 = mul(float4(p0, 1.0), finalMat);
         c1 = mul(float4(p1, 1.0), finalMat);
         c2 = mul(float4(p2, 1.0), finalMat);
@@ -175,34 +219,16 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float2 s0 = (c0.xy / c0.w * 0.5 + 0.5) * viewportSize;
     float2 s1 = (c1.xy / c1.w * 0.5 + 0.5) * viewportSize;
     float2 s2 = (c2.xy / c2.w * 0.5 + 0.5) * viewportSize;
-    float z0 = c0.z / c0.w;
-    float z1 = c1.z / c1.w;
-    float z2 = c2.z / c2.w;
 
     float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
-    bool doubleSided = (constants.editorFlags & 2u) != 0u;
     if (!doubleSided)
     {
         if (area >= 0.0 || abs(area) < 1e-6)
             return;
     }
-    else
+    else if (abs(area) < 1e-6)
     {
-        if (abs(area) < 1e-6)
-            return;
-
-        if (area > 0.0)
-        {
-            float2 tmpS = s1;
-            s1 = s2;
-            s2 = tmpS;
-
-            float tmpZ = z1;
-            z1 = z2;
-            z2 = tmpZ;
-
-            area = -area;
-        }
+        return;
     }
 
     float minSx = min(s0.x, min(s1.x, s2.x));
@@ -217,43 +243,81 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     if (minX > maxX || minY > maxY)
         return;
 
-    if ((maxX - minX + 1) * (maxY - minY + 1) > 4624)
+    if (uint((maxX - minX + 1) * (maxY - minY + 1)) > PE_CLUSTER_SW_TRI_GUARD_AREA)
         return;
+
+    float z0 = c0.z / c0.w;
+    float z1 = c1.z / c1.w;
+    float z2 = c2.z / c2.w;
+    if (area > 0.0)
+    {
+        float2 tmpS = s1;
+        s1 = s2;
+        s2 = tmpS;
+
+        float tmpZ = z1;
+        z1 = z2;
+        z2 = tmpZ;
+
+        area = -area;
+    }
 
     float invArea = 1.0 / area;
     bool tl12 = IsTopLeftEdge(s1, s2);
     bool tl20 = IsTopLeftEdge(s2, s0);
     bool tl01 = IsTopLeftEdge(s0, s1);
 
+    float2 d12 = s2 - s1;
+    float2 d20 = s0 - s2;
+    float2 d01 = s1 - s0;
+
+    float stepX12 = -d12.y;
+    float stepX20 = -d20.y;
+    float stepX01 = -d01.y;
+
+    float stepY12 = d12.x;
+    float stepY20 = d20.x;
+    float stepY01 = d01.x;
+
+    float startX = float(minX) + 0.5;
+    float startY = float(minY) + 0.5;
+    float rowE12 = d12.x * (startY - s1.y) - d12.y * (startX - s1.x);
+    float rowE20 = d20.x * (startY - s2.y) - d20.y * (startX - s2.x);
+    float rowE01 = d01.x * (startY - s0.y) - d01.y * (startX - s0.x);
+
+    float dz0 = (z0 - z2) * invArea;
+    float dz1 = (z1 - z2) * invArea;
+    uint64_t basePayload = (uint64_t(pc.phaseBit | (swDrawIdx + 1u)) << 7) | uint64_t(triIdx);
+
     for (int y = minY; y <= maxY; ++y)
     {
+        float e12 = rowE12;
+        float e20 = rowE20;
+        float e01 = rowE01;
+        uint rowOffset = uint(y) * pc.viewportWidth;
+
         for (int x = minX; x <= maxX; ++x)
         {
-            float2 p = float2(float(x) + 0.5, float(y) + 0.5);
-
-            float e12 = (s2.x - s1.x) * (p.y - s1.y) - (s2.y - s1.y) * (p.x - s1.x);
-            if (!(e12 < 0.0 || (e12 == 0.0 && tl12)))
-                continue;
-
-            float e20 = (s0.x - s2.x) * (p.y - s2.y) - (s0.y - s2.y) * (p.x - s2.x);
-            if (!(e20 < 0.0 || (e20 == 0.0 && tl20)))
-                continue;
-
-            float e01 = (s1.x - s0.x) * (p.y - s0.y) - (s1.y - s0.y) * (p.x - s0.x);
-            if (!(e01 < 0.0 || (e01 == 0.0 && tl01)))
-                continue;
-
-            float w0 = e12 * invArea;
-            float w1 = e20 * invArea;
-            float w2 = 1.0 - w0 - w1;
-            float z = w0 * z0 + w1 * z1 + w2 * z2;
-
-            if (z > 0.0 && z <= 1.0)
+            bool pass12 = (e12 < 0.0) || (e12 == 0.0 && tl12);
+            bool pass20 = (e20 < 0.0) || (e20 == 0.0 && tl20);
+            bool pass01 = (e01 < 0.0) || (e01 == 0.0 && tl01);
+            if (pass12 && pass20 && pass01)
             {
-                uint drawPayload = pc.phaseBit | (swDrawIdx + 1u);
-                uint64_t packed = (uint64_t(asuint(z)) << 32) | (uint64_t(drawPayload) << 7) | uint64_t(triIdx);
-                InterlockedMax(SwVisBuffer[uint(y) * pc.viewportWidth + uint(x)], packed);
+                float z = z2 + e12 * dz0 + e20 * dz1;
+                if (z > 0.0 && z <= 1.0)
+                {
+                    uint64_t packed = (uint64_t(asuint(z)) << 32) | basePayload;
+                    InterlockedMax(SwVisBuffer[rowOffset + uint(x)], packed);
+                }
             }
+
+            e12 += stepX12;
+            e20 += stepX20;
+            e01 += stepX01;
         }
+
+        rowE12 += stepY12;
+        rowE20 += stepY20;
+        rowE01 += stepY01;
     }
 }

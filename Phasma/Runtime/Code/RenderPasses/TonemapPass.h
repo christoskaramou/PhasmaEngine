@@ -27,5 +27,6 @@ namespace pe
         Image *m_sceneColor = nullptr;
         Image *m_resolvedImage = nullptr;
         Image *m_displayRT = nullptr;
+        bool m_usesHdr = false;
     };
 } // namespace pe

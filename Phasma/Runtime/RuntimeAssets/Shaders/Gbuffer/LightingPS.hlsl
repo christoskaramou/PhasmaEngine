@@ -279,7 +279,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
     // Add emmission
     output.color.rgb = fragColor + emmission;
-    output.color.a   = albedo.a;
+    output.color.a   = pc.passType == 0u ? 1.0f : albedo.a;
 
     // Distance haze: exponential fog past cb_fogStart toward the blurred skybox in the view
     // direction — the haze color IS the sky behind the pixel, so there is no horizon line. Softens

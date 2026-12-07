@@ -682,6 +682,7 @@ namespace pe
             activeScene->SyncOpenPBRSkinningBuffers();
 
         const bool skinning = activeScene && activeScene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex());
+        const bool hasArenaVoxels = activeScene && activeScene->HasArenaVoxels();
         const bool materialModules = SceneUsesOpenPBR() && activeScene && !activeScene->GetOpenPBRModules().empty();
         const bool forwardModules = SceneUsesOpenPBR() &&
                                     activeScene &&
@@ -738,7 +739,9 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, dx12NeedGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
                            SceneUsesClusterVisBuffer() && dx12NeedGBuffer);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && dx12NeedDepth);
+            SetPassEnabled(passEnabled,
+                           SceneRenderGraphPassId::VoxelHiZ,
+                           gs.occlusion_culling && dx12NeedDepth && hasArenaVoxels);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && !gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
@@ -802,7 +805,9 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
                        SceneUsesClusterVisBuffer() && needGBuffer);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VoxelHiZ, gs.occlusion_culling && needDepth);
+        SetPassEnabled(passEnabled,
+                       SceneRenderGraphPassId::VoxelHiZ,
+                       gs.occlusion_culling && needDepth && hasArenaVoxels);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, renderSSAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling, gs.forward_plus && renderRaster);
@@ -857,6 +862,12 @@ namespace pe
         // Pipeline creation follows dirty-built module IDs before concurrent descriptor updates.
         if (Scene *scene = GetActiveScene())
         {
+            if (components.depthPyramid)
+            {
+                const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.depthPyramid);
+                static_cast<DepthPyramidPass *>(components.depthPyramid)->SyncPingPongTarget(*scene, enabled);
+            }
+
             if (components.depth)
             {
                 const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.depth);
@@ -913,6 +924,7 @@ namespace pe
         SetPassScene<VirtualShadowMapPass>(components.virtualShadowMap, scene);
         SetPassScene<CullPhase1Pass>(components.cullPhase1, scene);
         SetPassScene<DepthPass>(components.depth, scene);
+        SetPassScene<DepthPyramidPass>(components.depthPyramid, scene);
         SetPassScene<OcclusionCullingPass>(components.occlusionCulling, scene);
         SetPassScene<DepthLatePass>(components.depthLate, scene);
         SetPassScene<GbufferOpaquePass>(components.gbufferOpaque, scene);

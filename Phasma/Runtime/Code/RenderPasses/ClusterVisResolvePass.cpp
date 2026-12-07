@@ -60,6 +60,24 @@ namespace pe
             return formats;
         }
 
+        void PopulateThinAttachments(std::vector<Attachment> &attachments, Image *normal, Image *velocity)
+        {
+            attachments.clear();
+
+            auto pushLoadColor = [&](Image *image)
+            {
+                Attachment attachment{};
+                attachment.image = image;
+                attachment.loadOp = PE_LOAD_OP_LOAD;
+                attachment.storeOp = PE_STORE_OP_STORE;
+                attachments.push_back(attachment);
+            };
+
+            pushLoadColor(normal);
+            if (velocity)
+                pushLoadColor(velocity);
+        }
+
         void PopulateResolvePassInfo(PassInfo &info,
                                      const char *name,
                                      const std::vector<::PeFormat> &colorFormats,
@@ -128,25 +146,19 @@ namespace pe
         pushLoadColor(m_emissive);
         pushLoadColor(m_transparency);
 
-        m_thinAttachments.clear();
-        auto pushThinLoadColor = [&](Image *image)
-        {
-            Attachment attachment{};
-            attachment.image = image;
-            attachment.loadOp = PE_LOAD_OP_LOAD;
-            attachment.storeOp = PE_STORE_OP_STORE;
-            m_thinAttachments.push_back(attachment);
-        };
-
-        pushThinLoadColor(m_normal);
-        if (m_velocity)
-            pushThinLoadColor(m_velocity);
+        m_thinBuiltHasVelocity = ThinWritesVelocity();
+        PopulateThinAttachments(m_thinAttachments, m_normal, m_thinBuiltHasVelocity ? m_velocity : nullptr);
 
         m_lastGeometryVersion = ~0ull;
         m_lastDebugGeometryVersion = ~0ull;
         m_lastThinGeometryVersion = ~0ull;
         m_preparedThinResolve = false;
         m_scene = nullptr;
+    }
+
+    bool ClusterVisResolvePass::ThinWritesVelocity() const
+    {
+        return m_velocity != nullptr;
     }
 
     const std::vector<Attachment> &ClusterVisResolvePass::ActiveAttachments(bool thinResolve) const noexcept
@@ -184,13 +196,18 @@ namespace pe
         if (!m_normal)
             return;
 
+        const bool thinHasVelocity = ThinWritesVelocity();
+        Image *thinVelocity = thinHasVelocity ? m_velocity : nullptr;
+        PopulateThinAttachments(m_thinAttachments, m_normal, thinVelocity);
+        m_thinBuiltHasVelocity = thinHasVelocity;
+
         m_thinPassInfo = std::make_shared<PassInfo>();
 
-        const std::vector<::PeFormat> colorFormats = BuildThinResolveColorFormats(m_normal, m_velocity);
+        const std::vector<::PeFormat> colorFormats = BuildThinResolveColorFormats(m_normal, thinVelocity);
         PopulateResolvePassInfo(*m_thinPassInfo,
                                 "ClusterVisResolveThin_pipeline",
                                 colorFormats,
-                                m_velocity != nullptr,
+                                thinHasVelocity,
                                 false,
                                 true);
 
@@ -215,9 +232,14 @@ namespace pe
 
         if (m_thinPassInfo)
         {
-            const std::vector<::PeFormat> thinColorFormats = BuildThinResolveColorFormats(m_normal, m_velocity);
+            const bool thinHasVelocity = ThinWritesVelocity();
+            Image *thinVelocity = thinHasVelocity ? m_velocity : nullptr;
+            PopulateThinAttachments(m_thinAttachments, m_normal, thinVelocity);
+            m_thinBuiltHasVelocity = thinHasVelocity;
+
+            const std::vector<::PeFormat> thinColorFormats = BuildThinResolveColorFormats(m_normal, thinVelocity);
             PopulateResolvePassInfo(
-                *m_thinPassInfo, "ClusterVisResolveThin_pipeline", thinColorFormats, hasVelocity, false, true);
+                *m_thinPassInfo, "ClusterVisResolveThin_pipeline", thinColorFormats, thinHasVelocity, false, true);
             m_lastThinGeometryVersion = ~0ull;
         }
     }
@@ -255,9 +277,20 @@ namespace pe
         const bool useDebug = gs.cluster_debug_mode != 0;
         const bool useThin = !useDebug && SceneUsesClusterDirectShading();
         if (useDebug)
+        {
             EnsureDebugPassInfo();
+        }
         else if (useThin)
+        {
+            if (m_thinPassInfo && m_thinBuiltHasVelocity != ThinWritesVelocity())
+            {
+                CommandBuffer::RetirePipelines(*m_thinPassInfo);
+                m_thinPassInfo->DestroyShaders();
+                m_thinPassInfo.reset();
+            }
+
             EnsureThinPassInfo();
+        }
 
         PassInfo *activeInfo = m_passInfo.get();
         if (useDebug && m_debugPassInfo)
@@ -346,7 +379,7 @@ namespace pe
 
     void ClusterVisResolvePass::DeclareOutputs(RGBuilder &builder)
     {
-        const std::vector<Attachment> &attachments = ActiveAttachments(SceneUsesClusterDirectShading());
+        const std::vector<Attachment> &attachments = ActiveAttachments(m_preparedThinResolve);
         for (const Attachment &att : attachments)
         {
             if (!att.image)
@@ -432,12 +465,14 @@ namespace pe
         m_preparedThinResolve = false;
 
         const bool hadVelocity = m_velocity != nullptr;
+        const bool hadThinVelocity = m_thinBuiltHasVelocity;
         Init();
 
         const std::vector<::PeFormat> colorFormats = BuildResolveColorFormats(
             m_normal, m_albedo, m_srm, m_velocity, m_emissive, m_transparency);
         const bool velocityChanged = hadVelocity != (m_velocity != nullptr);
-        if (m_passInfo && !velocityChanged && m_passInfo->colorFormats == colorFormats)
+        const bool thinVelocityChanged = hadThinVelocity != ThinWritesVelocity();
+        if (m_passInfo && !velocityChanged && !thinVelocityChanged && m_passInfo->colorFormats == colorFormats)
             return;
 
         if (m_passInfo)
@@ -492,6 +527,7 @@ namespace pe
         }
 
         m_thinAttachments.clear();
+        m_thinBuiltHasVelocity = false;
         m_visibility = nullptr;
         m_normal = nullptr;
         m_albedo = nullptr;

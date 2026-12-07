@@ -263,6 +263,13 @@ namespace pe
 
         Buffer *clusterPositions = scene.GetClusterPositionBuffer() ? scene.GetClusterPositionBuffer() : geometryBuffer;
         Buffer *clusterAttributes = scene.GetClusterAttributeBuffer() ? scene.GetClusterAttributeBuffer() : geometryBuffer;
+        Buffer *clusterMeshlets = scene.GetClusterMeshletBuffer() ? scene.GetClusterMeshletBuffer() : geometryBuffer;
+        Buffer *clusterMeshletVerts = scene.GetClusterMeshletVerticesBuffer()
+                                          ? scene.GetClusterMeshletVerticesBuffer()
+                                          : geometryBuffer;
+        Buffer *clusterMeshletTris = scene.GetClusterMeshletTrianglesBuffer()
+                                         ? scene.GetClusterMeshletTrianglesBuffer()
+                                         : geometryBuffer;
 
         Buffer *counters = isLatePass
                                ? scene.GetOccCountersB(frame)
@@ -300,6 +307,12 @@ namespace pe
                 set0->SetBuffer(8, scene.GetMaterialTable() ? scene.GetMaterialTable() : geometryBuffer);
             if (set0->HasBinding(9))
                 set0->SetBuffer(9, scene.GetMaterialByteBuffer() ? scene.GetMaterialByteBuffer() : geometryBuffer);
+            if (set0->HasBinding(10))
+                set0->SetBuffer(10, clusterMeshlets);
+            if (set0->HasBinding(11))
+                set0->SetBuffer(11, clusterMeshletVerts);
+            if (set0->HasBinding(12))
+                set0->SetBuffer(12, clusterMeshletTris);
             set0->Update();
         };
 
@@ -515,6 +528,7 @@ namespace pe
             const bool clusterVis = SceneUsesClusterVisBuffer();
             const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
             const bool useClusterMeshShaders = drawClusterHw &&
+                                               m_scene->HasClusterMeshlets() &&
                                                m_visibility &&
                                                RHII.GetCaps().meshShaders &&
                                                Settings::Get<SceneSettings>().cluster_mesh_shaders &&

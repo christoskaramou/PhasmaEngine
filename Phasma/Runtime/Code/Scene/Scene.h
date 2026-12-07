@@ -575,6 +575,17 @@ namespace pe
         Buffer *GetClusterBvhBuffer() const { return m_clusterBvhBuffer; }
         Buffer *GetClusterPositionBuffer() const { return m_clusterPositionBuffer; }
         Buffer *GetClusterAttributeBuffer() const { return m_clusterAttributeBuffer; }
+        Buffer *GetClusterMeshletBuffer() const { return m_clusterMeshletBuffer; }
+        Buffer *GetClusterMeshletVerticesBuffer() const { return m_clusterMeshletVerticesBuffer; }
+        Buffer *GetClusterMeshletTrianglesBuffer() const { return m_clusterMeshletTrianglesBuffer; }
+        bool HasClusterMeshlets() const
+        {
+            return m_clusterMeshletsValid &&
+                   !IsClusterStreamingActive() &&
+                   m_clusterMeshletBuffer &&
+                   m_clusterMeshletVerticesBuffer &&
+                   m_clusterMeshletTrianglesBuffer;
+        }
         Buffer *GetClusterSwVisBuffer() const { return m_clusterSwVisBuffer; }
         Buffer *EnsureClusterSwVisBuffer(uint32_t width, uint32_t height);
         Buffer *GetClusterPageTableBuffer() const { return m_clusterPageTableBuffer; }
@@ -894,6 +905,7 @@ namespace pe
         void CreateGeometryBuffer();
         void CopyIndices(CommandBuffer *cmd);
         void UpdateClusterGeometry();
+        bool BuildClusterMeshlets();
         void CopyVertices(CommandBuffer *cmd);
         void CreateStorageBuffers();
         void MarkUniformsDirty();
@@ -1254,11 +1266,25 @@ namespace pe
         std::vector<PositionUvVertex> m_positionUvStore;
         std::vector<AabbVertex> m_aabbVertexStore;
         std::vector<uint32_t> m_indexStore;
+        struct ClusterMeshletDescGPU
+        {
+            uint32_t vertOffset = 0;
+            uint32_t triOffset = 0;
+            uint32_t vertCount = 0;
+            uint32_t triCount = 0;
+        };
+        static_assert(sizeof(ClusterMeshletDescGPU) == 16,
+                      "ClusterMeshletDescGPU must match ClusterMeshletDesc");
+
         std::vector<GeometryClusterGPU> m_clusterStore;
         std::vector<uint32_t> m_clusterIndexStore;
         std::vector<ClusterBvhNodeGPU> m_clusterBvhStore;
         std::vector<ClusterPositionGPU> m_clusterPositionStore;
         std::vector<ClusterAttributeGPU> m_clusterAttributeStore;
+        std::vector<ClusterMeshletDescGPU> m_clusterMeshletStore;
+        std::vector<uint32_t> m_clusterMeshletVertexStore;
+        std::vector<uint32_t> m_clusterMeshletTriangleStore;
+        bool m_clusterMeshletsValid = false;
         // Generated hierarchies by {vertexOffset, vertexCount, indexOffset, indexCount}: the geometry stores are
         // append-only until the scene is cleared, so a range always holds the same geometry.
         std::map<std::array<uint32_t, 4>, std::shared_ptr<const ClusterGeometry>> m_generatedClusters;
@@ -1267,6 +1293,9 @@ namespace pe
         Buffer *m_clusterBvhBuffer = nullptr;
         Buffer *m_clusterPositionBuffer = nullptr;
         Buffer *m_clusterAttributeBuffer = nullptr;
+        Buffer *m_clusterMeshletBuffer = nullptr;
+        Buffer *m_clusterMeshletVerticesBuffer = nullptr;
+        Buffer *m_clusterMeshletTrianglesBuffer = nullptr;
         InstanceBvh m_instanceBvh;
         Buffer *m_instanceBvhNodesBuffer = nullptr;
         Buffer *m_instanceBvhOrderBuffer = nullptr;
@@ -1281,14 +1310,13 @@ namespace pe
         std::vector<Buffer *> m_clusterSwQueueB;
         std::vector<Buffer *> m_clusterSwIndirectArgs;
         Buffer *m_clusterSwVisBuffer = nullptr;
+        uint64_t m_clusterSwVisClearedFrame = UINT64_MAX;
         uint32_t m_clusterBvhMaxDepth = 0;
         uint32_t m_clusterNodeQueueCapacity = 0;
         uint32_t m_clusterLeafQueueCapacity = 0;
         uint32_t m_clusterSwQueueCapacity = 0;
         std::unique_ptr<ClusterStreamingManager> m_clusterStreaming;
         std::vector<ClusterPageRefGPU> m_clusterPageRefStore;
-        std::unordered_map<uint32_t, ClusterMeshPageRange> m_clusterRootPageRanges;
-        std::vector<uint32_t> m_prevClusterPageResidency;
         std::vector<AABB> m_slotPublishedBounds;
         std::vector<uint32_t> m_meshInstanceCounts;
         std::vector<uint64_t> m_meshSafeVEnd;
@@ -1303,8 +1331,10 @@ namespace pe
         std::vector<bool> m_clusterPageRequestsRecorded;
         bool m_clusterPageRequestsDirty = false;
         bool m_clusterStreamingEnabled = false;
-        uint32_t m_clusterPagePoolMb = 32u;
+        uint32_t m_clusterPagePoolMb = 128u;
         uint64_t m_lastClusterStreamFrame = UINT64_MAX;
+        mat4 m_lastClusterStreamViewProj{0.0f};
+        bool m_hasClusterStreamViewProj = false;
         std::vector<ResourceHandle<Image>> m_imageStore;
         std::vector<std::shared_ptr<Sampler>> m_ownedOpenpbrSamplers;
         std::vector<Sampler *> m_openpbrSamplers;

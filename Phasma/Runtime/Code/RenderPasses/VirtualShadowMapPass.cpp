@@ -25,7 +25,7 @@ namespace pe
     namespace
     {
         inline constexpr uint32_t kMaxDirtyPagesPerFrame = 64u;
-        static_assert(kMaxDirtyPagesPerFrame == kVsmMaxDirtyPagesPerLevel,
+        static_assert(kMaxDirtyPagesPerFrame <= kVsmMaxDirtyPagesPerLevel,
                       "Dirty page budget per frame must not exceed per-level bin capacity");
 
         struct PushConstants_VsmBinDraws
@@ -673,8 +673,10 @@ namespace pe
         const vec4 camLight = lightRot * vec4(camera->GetPosition(), 1.0f);
         m_camLightZ = camLight.z;
 
-        // Keep outer clipmap (level 5) wide enough to cover +/-shadow_distance around the camera.
-        const float level0Width = std::max(16.0f,
+        // Keep outer clipmap (level 5) wide enough to cover +/-shadow_distance around the camera,
+        // with a 32 m L0 floor (3.9 mm texels, 0.5 m pages) so dense courtyards never saturate the
+        // 1,024-page physical atlas and thrash visible tiles.
+        const float level0Width = std::max(32.0f,
                                            (2.0f * gs.shadow_distance) /
                                                static_cast<float>(1u << (kVsmClipmapCount - 1u)));
         const float minCasterDepth = std::max(gs.shadow_distance, level0Width);
@@ -1320,10 +1322,13 @@ namespace pe
 
     uint32_t VirtualShadowMapPass::AllocateOrEvictSlot(bool allowEvictFallback)
     {
+        uint32_t bestColdSlot = UINT32_MAX;
+        uint64_t oldestColdFrame = UINT64_MAX;
         uint32_t bestSlot = UINT32_MAX;
         uint64_t oldestFrame = UINT64_MAX;
         uint32_t bestFallbackSlot = UINT32_MAX;
         uint64_t oldestFallbackFrame = UINT64_MAX;
+        const uint64_t graceFrames = static_cast<uint64_t>(RHII.GetSwapchainImageCount()) + 2ull;
 
         for (uint32_t i = 0; i < kVsmPhysicalPageCount; ++i)
         {
@@ -1331,10 +1336,19 @@ namespace pe
             if (!slot.occupied)
                 return i;
 
-            if (slot.lastUsedFrame < m_frameCounter && slot.lastUsedFrame < oldestFrame)
+            if (slot.lastUsedFrame < m_frameCounter)
             {
-                oldestFrame = slot.lastUsedFrame;
-                bestSlot = i;
+                if (slot.lastUsedFrame + graceFrames < m_frameCounter && slot.lastUsedFrame < oldestColdFrame)
+                {
+                    oldestColdFrame = slot.lastUsedFrame;
+                    bestColdSlot = i;
+                }
+
+                if (slot.lastUsedFrame < oldestFrame)
+                {
+                    oldestFrame = slot.lastUsedFrame;
+                    bestSlot = i;
+                }
             }
 
             if (allowEvictFallback && slot.fallbackOnly && slot.lastUsedFrame < oldestFallbackFrame)
@@ -1343,6 +1357,9 @@ namespace pe
                 bestFallbackSlot = i;
             }
         }
+
+        if (bestColdSlot != UINT32_MAX)
+            return bestColdSlot;
 
         if (bestSlot != UINT32_MAX)
             return bestSlot;
@@ -1379,9 +1396,13 @@ namespace pe
             levelPages.clear();
 
         if (invalidate)
+        {
             m_lastReqScanHits = 0u;
+            m_lastActiveSlots.clear();
+        }
 
         uint32_t cachedHits = 0u;
+        bool recordActiveSlots = false;
 
         auto enqueueRequest = [&](uint32_t level, uint32_t localX, uint32_t localY, bool fallbackOnly) -> bool
         {
@@ -1394,7 +1415,8 @@ namespace pe
             const auto hitIt = m_worldKeyToSlot.find(key);
             if (hitIt != m_worldKeyToSlot.end())
             {
-                PhysicalPageSlot &slot = m_physicalSlots[hitIt->second];
+                const uint32_t slotIdx = hitIt->second;
+                PhysicalPageSlot &slot = m_physicalSlots[slotIdx];
                 if (slot.lastUsedFrame != m_frameCounter)
                 {
                     slot.lastUsedFrame = m_frameCounter;
@@ -1404,6 +1426,10 @@ namespace pe
                 {
                     slot.fallbackOnly = false;
                 }
+
+                if (recordActiveSlots)
+                    m_lastActiveSlots.push_back(slotIdx);
+
                 ++cachedHits;
                 return true;
             }
@@ -1417,20 +1443,18 @@ namespace pe
             return false;
         };
 
-        // Keep the coarsest center 4x4 pages (L5) LRU-pinned around the camera as fallback coverage.
+        // Keep the coarsest center 4x4 pages of L5 (+-32 m) and L4 (+-16 m) LRU-pinned around
+        // the camera so fast turns/pans always have cached fallback coverage during readback latency.
         for (uint32_t py = 30u; py <= 33u; ++py)
         {
             for (uint32_t px = 30u; px <= 33u; ++px)
                 enqueueRequest(5u, px, py, true);
         }
 
-        if (invalidate)
+        for (uint32_t py = 30u; py <= 33u; ++py)
         {
-            for (uint32_t py = 31u; py <= 32u; ++py)
-            {
-                for (uint32_t px = 31u; px <= 32u; ++px)
-                    enqueueRequest(4u, px, py, true);
-            }
+            for (uint32_t px = 30u; px <= 33u; ++px)
+                enqueueRequest(4u, px, py, true);
         }
 
         const bool slotRecorded = frame < m_requestsRecorded.size() &&
@@ -1476,13 +1500,22 @@ namespace pe
             if (!anyRequest)
             {
                 m_lastReqScanHits = 0u;
+                m_lastActiveSlots.clear();
             }
             else if (!anyMiss && !invalidate && originsMatch && removalVersionMatch && spotGenerationsMatch)
             {
+                for (uint32_t slotIdx : m_lastActiveSlots)
+                {
+                    if (slotIdx < kVsmPhysicalPageCount && m_physicalSlots[slotIdx].occupied)
+                        m_physicalSlots[slotIdx].lastUsedFrame = m_frameCounter;
+                }
+
                 cachedHits += m_lastReqScanHits;
             }
             else
             {
+                m_lastActiveSlots.clear();
+                recordActiveSlots = true;
                 uint32_t scanHits = 0u;
                 const int32_t pagesPerAxis = static_cast<int32_t>(kVsmPagesPerAxis);
 
@@ -1586,13 +1619,16 @@ namespace pe
         uint32_t dirtyCount = 0u;
         if (!m_pendingMisses.empty())
         {
-            // Direct receiver requests always take priority over coarse L5 fallback pages so fallback
-            // pages can never starve visible receivers. Within each tier, coarsest fills first.
+            // Always fill coarsest clipmap levels first so L5/L4 fallback shadow coverage is ready on
+            // frame 1 (preventing unshadowed square pop-in) before finer levels sharpen on top.
+            // Within the same level, direct receiver requests take priority over fallback-only requests.
             std::stable_sort(m_pendingMisses.begin(), m_pendingMisses.end(), [](const RequestedMiss &a, const RequestedMiss &b)
                              {
+                if (a.level != b.level)
+                    return a.level > b.level;
                 if (a.fallbackOnly != b.fallbackOnly)
                     return !a.fallbackOnly;
-                return a.level > b.level; });
+                return false; });
 
             constexpr uint32_t kMaxFallbackOnlyPages = 128u;
             uint32_t fallbackOnlyCount = 0u;
@@ -1642,6 +1678,7 @@ namespace pe
                 if (miss.fallbackOnly)
                     ++fallbackOnlyCount;
                 m_worldKeyToSlot[WorldPageKey{miss.level, miss.worldX, miss.worldY}] = physSlot;
+                m_lastActiveSlots.push_back(physSlot);
 
                 DirtyPage dp{};
                 dp.localX = miss.localX;

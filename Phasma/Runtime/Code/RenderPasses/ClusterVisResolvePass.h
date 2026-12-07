@@ -32,6 +32,7 @@ namespace pe
     private:
         void EnsureDebugPassInfo();
         void EnsureThinPassInfo();
+        bool ThinWritesVelocity() const;
         const std::vector<Attachment> &ActiveAttachments(bool thinResolve) const noexcept;
 
         Image *m_visibility = nullptr;
@@ -48,6 +49,7 @@ namespace pe
         PassInfo *m_preparedPassInfo = nullptr;
         uint32_t m_preparedDebugMode = 0u;
         bool m_preparedThinResolve = false;
+        bool m_thinBuiltHasVelocity = false;
         uint64_t m_lastGeometryVersion = ~0ull;
         uint64_t m_lastDebugGeometryVersion = ~0ull;
         uint64_t m_lastThinGeometryVersion = ~0ull;

@@ -150,7 +150,7 @@ uint WaveAppend(uint counterIndex, bool emit)
 
     Mesh_Constants constants = MeshConstants[idx];
     uint2 nodeVisibility = NodeData.Load2(constants.meshDataOffset + 128u);
-    if (nodeVisibility.x == 0u)
+    if (nodeVisibility.x == 0u || (constants.editorFlags & 256u) != 0u)
         return;
 
     float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
@@ -172,7 +172,8 @@ uint WaveAppend(uint counterIndex, bool emit)
     const bool isVoxel = idx >= pc.arenaSlotBase;
     const bool isMask = !isVoxel && (pc.generatedMasks & 1u) != 0u && PeUsesGeneratedMask(constants);
     const bool isTint = !isVoxel && constants.renderType == 4u; // RenderType::Transmission
-    const bool isClustered = !isVoxel && !isMask && !isTint && constants.renderType == 1u &&
+    const bool isClustered = !isVoxel && !isMask && !isTint &&
+                             (constants.renderType == 1u || constants.renderType == 2u) &&
                              (constants.editorFlags & 272u) == 0u && clustersEnabled != 0u &&
                              (pc.generatedMasks & 4u) != 0u &&
                              pc.shadowClusterProjScale > 0.0 && constants.clusterBvhRootCount != 0u;

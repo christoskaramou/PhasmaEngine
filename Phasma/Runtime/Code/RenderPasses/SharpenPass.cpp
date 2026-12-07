@@ -42,7 +42,8 @@ namespace pe
         TonemapPass *tonemap = GetGlobalComponent<TonemapPass>();
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
 
-        Image *resolved = SceneUsesHDR() ? tonemap->GetResolvedImage() : GetGlobalComponent<TAAPass>()->GetResolvedImage();
+        Image *taaResolved = GetGlobalComponent<TAAPass>()->GetResolvedImage();
+        Image *resolved = (SceneUsesHDR() || !taaResolved) ? tonemap->GetResolvedImage() : taaResolved;
         Image *displayRT = rs->GetDisplayRT();
         m_inputImage = resolved;
         if (!resolved)
@@ -63,7 +64,8 @@ namespace pe
 
     void SharpenPass::Update()
     {
-        Image *input = SceneUsesHDR() ? GetGlobalComponent<TonemapPass>()->GetResolvedImage() : GetGlobalComponent<TAAPass>()->GetResolvedImage();
+        Image *taaResolved = GetGlobalComponent<TAAPass>()->GetResolvedImage();
+        Image *input = (SceneUsesHDR() || !taaResolved) ? GetGlobalComponent<TonemapPass>()->GetResolvedImage() : taaResolved;
         if (input != m_inputImage)
             UpdateDescriptorSets();
     }
@@ -79,14 +81,19 @@ namespace pe
 
     void SharpenPass::DeclareInputs(RGBuilder &builder)
     {
-        Image *input = SceneUsesHDR() ? GetGlobalComponent<TonemapPass>()->GetResolvedImage() : GetGlobalComponent<TAAPass>()->GetResolvedImage();
+        if (!m_inputImage)
+            return;
+
         Image *output = RequireActiveSceneRendererHost().GetDisplayRT();
-        builder.ReadCompute(input);
+        builder.ReadCompute(m_inputImage);
         builder.WriteCompute(output);
     }
 
     void SharpenPass::ExecutePass(CommandBuffer *cmd)
     {
+        if (!m_inputImage)
+            return;
+
         auto &gSettings = ActivePostProcessProfile();
 
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();

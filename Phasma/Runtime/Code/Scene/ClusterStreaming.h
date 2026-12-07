@@ -72,7 +72,8 @@ namespace pe
                                             std::span<const uint32_t> gpuRequests,
                                             const std::vector<ClusterBvhNodeGPU> &bvhNodes,
                                             const std::vector<ClusterPageRefGPU> &pageRefs,
-                                            bool &outPageTableDirty);
+                                            bool &outPageTableDirty,
+                                            bool viewChanged = false);
 
         bool IsActive() const { return m_active; }
         uint32_t GetPageCount() const { return static_cast<uint32_t>(m_pages.size()); }
@@ -101,6 +102,11 @@ namespace pe
             uint32_t physicalSlot = kClusterPageInvalid;
             uint32_t residentChildCount = 0;
             uint64_t lastUsedFrame = 0;
+            uint64_t uploadedFrame = 0;
+            uint64_t uploadedViewGen = 0;
+            uint32_t uploadedPriority = 0;
+            uint64_t coldEvictedViewGen = 0;
+            uint32_t coldEvictedPriority = 0;
             uint32_t lastPriority = 0;
             uint32_t multiPageGroup = kClusterPageInvalid;
 
@@ -129,6 +135,7 @@ namespace pe
         bool CanStreamPageOrGroup(uint32_t pageId);
         uint32_t NextVisitStamp();
         bool AllParentsResident(uint32_t pageId) const;
+        bool IsPageColdSuppressed(uint32_t pageId, uint32_t requestPriority) const;
         bool IsInReadyQueue(uint32_t pageId) const;
         void TouchAncestors(uint32_t pageId, uint64_t frameCounter, uint32_t priority);
         bool EvictOneLruPage(uint64_t frameCounter,
@@ -173,5 +180,6 @@ namespace pe
         uint64_t m_evictionsTotal = 0;
         uint64_t m_diskReadsTotal = 0;
         uint64_t m_memoryReadsTotal = 0;
+        uint64_t m_viewGeneration = 1;
     };
 } // namespace pe

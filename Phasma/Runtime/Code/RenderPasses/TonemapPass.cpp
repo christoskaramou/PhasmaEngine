@@ -23,6 +23,8 @@ namespace pe
 
         m_displayRT = rs->GetRenderTarget("display");
         m_sceneColor = rs->GetRenderTarget("hdrDisplay");
+        m_usesHdr = m_sceneColor && m_displayRT &&
+                    (m_sceneColor != m_displayRT || m_sceneColor->GetFormat() != m_displayRT->GetFormat());
 
         ImageDesc desc{};
         desc.format = m_displayRT->GetFormat();
@@ -66,7 +68,7 @@ namespace pe
         for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
         {
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
-            Image *input = SceneUsesHDR() ? m_sceneColor : m_resolvedImage;
+            Image *input = m_usesHdr ? m_sceneColor : m_resolvedImage;
             DSet->SetImageView(0, input->GetSRV(), input->GetSampler());
             DSet->Update();
         }
@@ -75,14 +77,14 @@ namespace pe
     void TonemapPass::Update()
     {
         const auto &pp = ActivePostProcessProfile();
-        m_displayRT = SceneUsesHDR() && pp.taa && pp.cas_sharpening ? m_resolvedImage : RequireActiveSceneRendererHost().GetDisplayRT();
+        m_displayRT = m_usesHdr && pp.taa && pp.cas_sharpening ? m_resolvedImage : RequireActiveSceneRendererHost().GetDisplayRT();
         m_attachments[0].image = m_displayRT;
     }
 
     void TonemapPass::DeclareInputs(RGBuilder &builder)
     {
         // LDR copies the scene colour (it is the display target) and samples the copy.
-        if (SceneUsesHDR())
+        if (m_usesHdr)
             builder.Read(m_sceneColor);
         else
             builder.Barrier(m_sceneColor, PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ);
@@ -97,7 +99,8 @@ namespace pe
     void TonemapPass::ExecutePass(CommandBuffer *cmd)
     {
         cmd->BeginDebugRegion("TonemapPass");
-        if (!SceneUsesHDR())
+        if (!m_usesHdr && m_sceneColor && m_resolvedImage &&
+            m_sceneColor->GetFormat() == m_resolvedImage->GetFormat())
         {
             cmd->CopyImage(m_sceneColor, m_resolvedImage);
             cmd->ImageBarrier({.image = m_resolvedImage, .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .stageFlags = PE_STAGE_FRAGMENT_SHADER, .accessMask = PE_ACCESS_SHADER_READ});

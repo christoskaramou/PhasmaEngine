@@ -1501,8 +1501,11 @@ namespace pe
             return m_clusterSwVisBuffer;
 
         if (m_clusterSwVisBuffer)
+        {
             RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
                                     { Buffer::Destroy(b); });
+            m_clusterSwVisClearedFrame = UINT64_MAX;
+        }
 
         m_clusterSwVisBuffer = Buffer::Create({
             .size = requiredBytes,
@@ -1814,11 +1817,14 @@ namespace pe
 
         cmd->CopyBuffer(workQueue, indirectArgs, 12, 36, 0);
 
+        const auto &emitSets = clusterPipelines.emit->GetDescriptors(frame);
+        Descriptor *emitSet = emitSets[0];
         const PeBarrierAccess rw = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE;
         const bool trackPageRequests = m_clusterStreaming &&
                                        m_clusterStreaming->IsActive() &&
                                        frame < m_clusterPageRequests.size() &&
-                                       m_clusterPageRequests[frame];
+                                       m_clusterPageRequests[frame] &&
+                                       emitSet->HasBinding(15);
 
         std::vector<BufferBarrierInfo> emitBarriers;
         emitBarriers.reserve(5 + (indirectOut1 ? 1 : 0) + (swQueue ? 1 : 0) + (trackPageRequests ? 1 : 0));
@@ -1842,8 +1848,6 @@ namespace pe
         }
         cmd->BufferBarriers(emitBarriers);
 
-        const auto &emitSets = clusterPipelines.emit->GetDescriptors(frame);
-        Descriptor *emitSet = emitSets[0];
         emitSet->SetBuffer(0, m_indirectAll);
         emitSet->SetBuffer(1, GetMeshConstants());
         emitSet->SetBuffer(2, GetUniforms(frame));
@@ -1894,8 +1898,7 @@ namespace pe
             recordComputeWrite(swQueue);
         recordComputeWrite(workQueue);
 
-        if (m_clusterStreaming && m_clusterStreaming->IsActive() &&
-            frame < m_clusterPageRequests.size() && m_clusterPageRequests[frame])
+        if (trackPageRequests)
         {
             recordComputeWrite(m_clusterPageRequests[frame]);
             m_clusterPageRequestsDirty = true;
@@ -2000,9 +2003,14 @@ namespace pe
             return barrier;
         };
 
-        // Step A: clear the 64-bit software visibility buffer (if requested or freshly allocated) and barrier for compute UAV access.
-        if (clearSwVis || swVisRecreated)
+        // Step A: clear the 64-bit software visibility buffer at most once per frame (or on recreate) and barrier for compute UAV access.
+        const uint64_t frameCounter = RHII.GetFrameCounter();
+        const bool needClear = swVisRecreated || (clearSwVis && m_clusterSwVisClearedFrame != frameCounter);
+        if (needClear)
+        {
             cmd->FillBuffer(swVisBuffer, 0, swVisBytes, 0);
+            m_clusterSwVisClearedFrame = frameCounter;
+        }
 
         cmd->BufferBarrier(makeBufferBarrier(swVisBuffer,
                                              PE_STAGE_COMPUTE_SHADER,
@@ -2187,8 +2195,8 @@ namespace pe
                 cmd->FillBuffer(m_indirectAlphaCutDS[frame], 0, meshIndirectSize, 0);
                 if (clusterVisBuffer && clusterActive)
                 {
-                    cmd->FillBuffer(hwSS, 0, indirectSize, 0);
-                    cmd->FillBuffer(hwDS, 0, indirectSize, 0);
+                    cmd->FillBuffer(hwSS, 0, hwSS->Size(), 0);
+                    cmd->FillBuffer(hwDS, 0, hwDS->Size(), 0);
                 }
                 cmd->FillBuffer(m_indirectSelected[frame], 0, meshIndirectSize, 0);
                 cmd->FillBuffer(m_indirectVoxels[frame], 0, meshIndirectSize, 0);
@@ -2619,8 +2627,8 @@ namespace pe
             {
                 const PeBarrierSync hwClusterStage = PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS;
                 const PeAccessFlags hwClusterAccess = PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ;
-                indirectBarriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, indirectSize));
-                indirectBarriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, indirectSize));
+                indirectBarriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, hwSS->Size()));
+                indirectBarriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, hwDS->Size()));
             }
             if (hasAlphaBlendMeshes)
                 addIndirectBarrier(m_indirectAlphaBlend[frame], meshIndirectSize);
@@ -2829,8 +2837,8 @@ namespace pe
                 cmd->FillBuffer(alphaCutDS, 0, meshIndirectSize, 0);
                 if (clusterVisBuffer && clusterActive)
                 {
-                    cmd->FillBuffer(hwSS, 0, indirectSize, 0);
-                    cmd->FillBuffer(hwDS, 0, indirectSize, 0);
+                    cmd->FillBuffer(hwSS, 0, hwSS->Size(), 0);
+                    cmd->FillBuffer(hwDS, 0, hwDS->Size(), 0);
                 }
             }
         }
@@ -3045,8 +3053,8 @@ namespace pe
             {
                 const PeBarrierSync hwClusterStage = PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS;
                 const PeAccessFlags hwClusterAccess = PE_ACCESS_INDIRECT_COMMAND_READ | PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ;
-                barriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, indirectSize));
-                barriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, indirectSize));
+                barriers.push_back(makeBufferBarrier(hwSS, hwClusterStage, hwClusterAccess, hwSS->Size()));
+                barriers.push_back(makeBufferBarrier(hwDS, hwClusterStage, hwClusterAccess, hwDS->Size()));
             }
             barriers.push_back(makeBufferBarrier(counters,
                                                  PE_STAGE_DRAW_INDIRECT | PE_STAGE_ALL_GRAPHICS,
@@ -3347,6 +3355,119 @@ namespace pe
                (wantStreaming && m_clusterPagePoolMb != clampedPoolMb);
     }
 
+    namespace
+    {
+        struct MeshletScratch
+        {
+            static constexpr uint32_t kMaxVerts = 128u;
+            static constexpr uint32_t kMaxTris = 128u;
+            static constexpr uint32_t kHashSize = 512u;
+
+            std::array<uint32_t, kHashSize> hashKeys{};
+            std::array<uint32_t, kHashSize> hashStamp{};
+            std::array<uint8_t, kHashSize> hashVals{};
+            std::array<uint32_t, kMaxVerts> localVerts{};
+            std::array<uint32_t, kMaxTris> localTris{};
+            uint32_t stamp = 0u;
+        };
+
+        bool CompactClusterMeshlet(const uint32_t *src,
+                                   uint32_t triCount,
+                                   MeshletScratch &scratch,
+                                   uint32_t &outVertCount)
+        {
+            ++scratch.stamp;
+            if (scratch.stamp == 0u)
+            {
+                scratch.hashStamp.fill(0u);
+                scratch.stamp = 1u;
+            }
+
+            uint32_t vertCount = 0u;
+
+            for (uint32_t t = 0u; t < triCount; ++t)
+            {
+                uint32_t triLocal[3]{};
+
+                for (uint32_t c = 0u; c < 3u; ++c)
+                {
+                    const uint32_t g = src[t * 3u + c];
+                    uint32_t h = (g * 2654435761u) & (MeshletScratch::kHashSize - 1u);
+
+                    while (scratch.hashStamp[h] == scratch.stamp && scratch.hashKeys[h] != g)
+                        h = (h + 1u) & (MeshletScratch::kHashSize - 1u);
+
+                    if (scratch.hashStamp[h] != scratch.stamp)
+                    {
+                        if (vertCount >= MeshletScratch::kMaxVerts)
+                            return false;
+
+                        scratch.hashStamp[h] = scratch.stamp;
+                        scratch.hashKeys[h] = g;
+                        scratch.hashVals[h] = static_cast<uint8_t>(vertCount);
+                        scratch.localVerts[vertCount] = g;
+                        ++vertCount;
+                    }
+
+                    triLocal[c] = scratch.hashVals[h];
+                }
+
+                scratch.localTris[t] = triLocal[0] | (triLocal[1] << 8u) | (triLocal[2] << 16u);
+            }
+
+            outVertCount = vertCount;
+            return vertCount > 0u;
+        }
+    } // namespace
+
+    bool Scene::BuildClusterMeshlets()
+    {
+        m_clusterMeshletStore.clear();
+        m_clusterMeshletVertexStore.clear();
+        m_clusterMeshletTriangleStore.clear();
+
+        if (m_clusterStore.empty() || m_clusterIndexStore.empty())
+            return false;
+
+        m_clusterMeshletStore.reserve(m_clusterStore.size());
+        m_clusterMeshletTriangleStore.reserve(m_clusterIndexStore.size() / 3u);
+        m_clusterMeshletVertexStore.reserve(m_clusterIndexStore.size() / 2u);
+
+        MeshletScratch scratch{};
+        bool allValid = true;
+
+        for (const GeometryClusterGPU &cluster : m_clusterStore)
+        {
+            const uint32_t triCount = cluster.indexCount / 3u;
+            const bool validRange = (cluster.indexCount >= 3u) &&
+                                    ((cluster.indexCount % 3u) == 0u) &&
+                                    (triCount <= MeshletScratch::kMaxTris) &&
+                                    (cluster.firstIndex <= m_clusterIndexStore.size()) &&
+                                    (cluster.indexCount <= m_clusterIndexStore.size() - cluster.firstIndex);
+            uint32_t vertCount = 0u;
+            const uint32_t *src = validRange ? (m_clusterIndexStore.data() + cluster.firstIndex) : nullptr;
+            if (!validRange || !CompactClusterMeshlet(src, triCount, scratch, vertCount))
+            {
+                m_clusterMeshletStore.push_back({});
+                allValid = false;
+                continue;
+            }
+
+            const uint32_t vertOffset = static_cast<uint32_t>(m_clusterMeshletVertexStore.size());
+            const uint32_t triOffset = static_cast<uint32_t>(m_clusterMeshletTriangleStore.size());
+
+            m_clusterMeshletVertexStore.insert(m_clusterMeshletVertexStore.end(),
+                                               scratch.localVerts.begin(),
+                                               scratch.localVerts.begin() + vertCount);
+            m_clusterMeshletTriangleStore.insert(m_clusterMeshletTriangleStore.end(),
+                                                 scratch.localTris.begin(),
+                                                 scratch.localTris.begin() + triCount);
+            m_clusterMeshletStore.push_back({vertOffset, triOffset, vertCount, triCount});
+        }
+
+        return allValid;
+    }
+
     void Scene::UpdateClusterGeometry()
     {
         const auto &settings = Settings::Get<SceneSettings>();
@@ -3371,8 +3492,10 @@ namespace pe
         m_clusterBvhStore.clear();
         m_clusterPositionStore.clear();
         m_clusterAttributeStore.clear();
-        m_clusterRootPageRanges.clear();
-        m_prevClusterPageResidency.clear();
+        m_clusterMeshletStore.clear();
+        m_clusterMeshletVertexStore.clear();
+        m_clusterMeshletTriangleStore.clear();
+        m_clusterMeshletsValid = false;
         m_clusterBvhMaxDepth = 0;
         for (Mesh &mesh : m_meshes)
         {
@@ -3391,6 +3514,9 @@ namespace pe
             m_clusterBvhStore.shrink_to_fit();
             m_clusterPositionStore.shrink_to_fit();
             m_clusterAttributeStore.shrink_to_fit();
+            m_clusterMeshletStore.shrink_to_fit();
+            m_clusterMeshletVertexStore.shrink_to_fit();
+            m_clusterMeshletTriangleStore.shrink_to_fit();
             m_clusterPageRefStore.shrink_to_fit();
             m_generatedClusters.clear();
             if (m_clusterSwVisBuffer)
@@ -3398,6 +3524,7 @@ namespace pe
                 RHII.AddToDeletionQueue([b = m_clusterSwVisBuffer]() mutable
                                         { Buffer::Destroy(b); });
                 m_clusterSwVisBuffer = nullptr;
+                m_clusterSwVisClearedFrame = UINT64_MAX;
             }
             return;
         }
@@ -3532,14 +3659,12 @@ namespace pe
             {
                 if (!m_clusterStreaming)
                     m_clusterStreaming = std::make_unique<ClusterStreamingManager>();
-                const ClusterMeshPageRange pageRange = m_clusterStreaming->RegisterMesh(*geometry,
-                                                                                        bvh,
-                                                                                        clusterBase,
-                                                                                        nodeBase,
-                                                                                        m_clusterStore,
-                                                                                        m_clusterPageRefStore);
-                if (mesh.clusterBvhRootCount > 0u && pageRange.pageCount > 0u)
-                    m_clusterRootPageRanges[mesh.clusterBvhRootOffset] = pageRange;
+                (void)m_clusterStreaming->RegisterMesh(*geometry,
+                                                       bvh,
+                                                       clusterBase,
+                                                       nodeBase,
+                                                       m_clusterStore,
+                                                       m_clusterPageRefStore);
             }
             else
             {
@@ -3599,9 +3724,11 @@ namespace pe
             m_clusterBvhStore.clear();
             m_clusterPositionStore.clear();
             m_clusterAttributeStore.clear();
+            m_clusterMeshletStore.clear();
+            m_clusterMeshletVertexStore.clear();
+            m_clusterMeshletTriangleStore.clear();
+            m_clusterMeshletsValid = false;
             m_clusterPageRefStore.clear();
-            m_clusterRootPageRanges.clear();
-            m_prevClusterPageResidency.clear();
             m_pendingPinnedPageUploads.clear();
             m_clusterBvhMaxDepth = 0u;
             if (m_clusterStreaming)
@@ -3630,6 +3757,10 @@ namespace pe
         {
             m_clusterIndexStore.clear();
             m_clusterIndexStore.shrink_to_fit();
+            m_clusterMeshletStore.shrink_to_fit();
+            m_clusterMeshletVertexStore.shrink_to_fit();
+            m_clusterMeshletTriangleStore.shrink_to_fit();
+            m_clusterMeshletsValid = false;
             m_pendingPinnedPageUploads =
                 m_clusterStreaming->FinalizeAndPinRoots(m_clusterPagePoolMb,
                                                         maxClusterIndexBytes,
@@ -3642,10 +3773,6 @@ namespace pe
             }
             else
             {
-                const std::vector<uint32_t> &initTable = m_clusterStreaming->GetGpuPageTable();
-                const uint32_t initPageCount = m_clusterStreaming->GetPageCount();
-                if (initTable.size() >= initPageCount)
-                    m_prevClusterPageResidency.assign(initTable.begin(), initTable.begin() + initPageCount);
                 m_clusterPageRequestsRecorded.assign(RHII.GetSwapchainImageCount(), false);
             }
         }
@@ -3660,6 +3787,11 @@ namespace pe
                         static_cast<unsigned long long>(neededClusterIndexBytes),
                         static_cast<unsigned long long>(maxClusterIndexBytes));
                 clearAllClustersForFallback();
+            }
+            else if (!m_clusterStore.empty())
+            {
+                PE_PROFILE_SCOPE("Cluster Meshlets");
+                m_clusterMeshletsValid = BuildClusterMeshlets();
             }
         }
     }

@@ -189,6 +189,7 @@ namespace pe
         const bool clusterVis = SceneUsesClusterVisBuffer();
         const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
         const bool useClusterMeshShaders = drawClusterHw &&
+                                           m_scene->HasClusterMeshlets() &&
                                            m_visibility &&
                                            RHII.GetCaps().meshShaders &&
                                            Settings::Get<SceneSettings>().cluster_mesh_shaders &&

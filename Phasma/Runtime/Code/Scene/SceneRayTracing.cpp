@@ -307,23 +307,30 @@ namespace pe
             };
 
             const bool terrainMesh = mesh.material && mesh.material->terrain;
-            const bool eligibleClusterMesh = ctx.clustersEnabled &&
-                                             mesh.clusterCount > 0u &&
-                                             mesh.live &&
-                                             !mesh.skinned &&
-                                             mesh.renderType == RenderType::Opaque &&
-                                             !terrainMesh &&
-                                             (mesh.indexCount / 3u) >= kMinClusterProxyTriangles;
-            if (!eligibleClusterMesh)
+            const bool proxyRenderType = mesh.renderType == RenderType::Opaque ||
+                                         mesh.renderType == RenderType::AlphaCut ||
+                                         mesh.renderType == RenderType::AlphaBlend;
+            const bool eligibleProxyMesh = ctx.clustersEnabled &&
+                                           mesh.live &&
+                                           !mesh.skinned &&
+                                           proxyRenderType &&
+                                           !terrainMesh &&
+                                           (mesh.indexCount / 3u) >= kMinClusterProxyTriangles;
+            if (!eligibleProxyMesh)
                 return base;
 
             BlasIndexSlice proxy{};
-            if (TryResolveRootClusterSlice(ctx, mesh, scratchSlices, proxy))
+            const bool clusterProxyRenderType = mesh.renderType == RenderType::Opaque ||
+                                                mesh.renderType == RenderType::AlphaCut;
+            if (clusterProxyRenderType && mesh.clusterCount > 0u &&
+                TryResolveRootClusterSlice(ctx, mesh, scratchSlices, proxy))
+            {
                 return proxy;
+            }
 
             // ponytail: RTCommon.hlsl::GetIndices reads one contiguous indexOffset slice in m_buffer; when
-            // a mesh's root clusters are non-contiguous across multiple groups/pages, fall back to its
-            // coarsest discrete LOD in m_buffer (upgrade: pack non-contiguous root indices in SceneBuffers).
+            // a mesh has non-contiguous root clusters or no cluster hierarchy (e.g. large AlphaBlend foliage),
+            // fall back to its coarsest discrete LOD in m_buffer (upgrade: pack non-contiguous root indices).
             if (TryResolveCoarsestLodSlice(ctx, mesh, proxy))
                 return proxy;
 
@@ -698,6 +705,12 @@ namespace pe
             geometryBarrier.stageMask = PE_STAGE_ACCELERATION_STRUCTURE_BUILD_KHR;
             geometryBarrier.accessMask = PE_ACCESS_ACCELERATION_STRUCTURE_READ_KHR;
             cmd->BufferBarrier(geometryBarrier);
+
+            BufferBarrierInfo scratchBarrier{};
+            scratchBarrier.buffer = m_scratchBuffer;
+            scratchBarrier.stageMask = PE_STAGE_ACCELERATION_STRUCTURE_BUILD_KHR;
+            scratchBarrier.accessMask = PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE;
+            cmd->BufferBarrier(scratchBarrier);
         }
 #endif
 

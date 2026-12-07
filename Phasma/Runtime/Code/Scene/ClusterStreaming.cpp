@@ -1,7 +1,9 @@
 #include "Scene/ClusterStreaming.h"
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -29,6 +31,23 @@ namespace pe
 
         constexpr uint64_t kFnv1aOffsetBasis = 14695981039346656037ull;
         constexpr uint64_t kFnv1aPrime = 1099511628211ull;
+        constexpr uint64_t kMinActiveResidencyFrames = 30ull;
+        constexpr float kPriorityEvictHysteresis = 1.5f;
+
+        uint64_t ColdWindowFrames(uint32_t swapCount)
+        {
+            return std::max<uint64_t>(static_cast<uint64_t>(swapCount) + 4ull, 8ull);
+        }
+
+        float PriorityToError(uint32_t prio)
+        {
+            if (prio >= 0x7F7FFFFFu)
+                return FLT_MAX;
+
+            float val = 0.0f;
+            std::memcpy(&val, &prio, sizeof(float));
+            return (std::isfinite(val) && val > 0.0f) ? val : static_cast<float>(prio);
+        }
 
         uint64_t HashIndicesContinue(uint64_t hash, std::span<const uint32_t> indices)
         {
@@ -208,6 +227,7 @@ namespace pe
         m_evictionsTotal = 0;
         m_diskReadsTotal = 0;
         m_memoryReadsTotal = 0;
+        m_viewGeneration = 1;
     }
 
     ClusterMeshPageRange ClusterStreamingManager::RegisterMesh(const ClusterGeometry &geometry,
@@ -856,13 +876,17 @@ namespace pe
                                                                  std::span<const uint32_t> gpuRequests,
                                                                  const std::vector<ClusterBvhNodeGPU> &bvhNodes,
                                                                  const std::vector<ClusterPageRefGPU> &pageRefs,
-                                                                 bool &outPageTableDirty)
+                                                                 bool &outPageTableDirty,
+                                                                 bool viewChanged)
     {
         outPageTableDirty = false;
         std::vector<ClusterPageUpload> uploads;
 
         if (!m_active)
             return uploads;
+
+        if (viewChanged)
+            ++m_viewGeneration;
 
         // 1. Reclaim cooled-down evicted slots.
         for (size_t i = 0; i < m_retiredSlots.size();)
@@ -1030,8 +1054,9 @@ namespace pe
             const bool wrongMultiPageGroup =
                 rec.multiPageGroup != kClusterPageInvalid && rec.multiPageGroup != m_activeMultiPageGroup;
             const bool stale = frameCounter > rec.lastUsedFrame + staleWindow;
+            const bool suppressed = IsPageColdSuppressed(it->pageId, rec.lastPriority);
             if (rec.resident || wrongMultiPageGroup || !AllParentsResident(it->pageId) ||
-                !CanStreamPageOrGroup(it->pageId) || stale)
+                !CanStreamPageOrGroup(it->pageId) || stale || suppressed)
             {
                 it = m_readyQueue.erase(it);
             }
@@ -1155,6 +1180,11 @@ namespace pe
             page.resident = true;
             page.physicalSlot = slot;
             page.lastUsedFrame = frameCounter;
+            page.uploadedFrame = frameCounter;
+            page.uploadedViewGen = m_viewGeneration;
+            page.uploadedPriority = page.lastPriority;
+            page.coldEvictedViewGen = 0u;
+            page.coldEvictedPriority = 0u;
 
             for (uint32_t parentId : page.parentPages)
                 m_pages[parentId].residentChildCount++;
@@ -1246,7 +1276,7 @@ namespace pe
         auto enqueueTarget = [&](uint32_t pageId, uint32_t priority)
         {
             if (!m_pages[pageId].resident && !m_pages[pageId].ioPending && !IsInReadyQueue(pageId) &&
-                CanStreamPageOrGroup(pageId))
+                CanStreamPageOrGroup(pageId) && !IsPageColdSuppressed(pageId, priority))
             {
                 CollectNeededAncestors(pageId, priority, frameCounter, visited, rawCandidates);
             }
@@ -1430,12 +1460,69 @@ namespace pe
                 activateMultiPageGroup(m_pendingMultiPageGroup, neededSlots);
         }
 
+        // When the pool is full and nothing is cooling down, check whether any resident leaf is
+        // evictable before scheduling disk reads so converged views do zero wasted disk I/O.
+        const bool poolFull = m_freeSlots.empty() && m_retiredSlots.empty();
+        bool hasColdEvictable = false;
+        float minActiveVictimErr = FLT_MAX;
+        if (poolFull)
+        {
+            const uint64_t coldWindow = ColdWindowFrames(swapCount);
+            for (uint32_t p = 0; p < static_cast<uint32_t>(m_pages.size()); ++p)
+            {
+                const PageRecord &rec = m_pages[p];
+                const bool inActiveGroup =
+                    m_activeMultiPageGroup != kClusterPageInvalid && rec.multiPageGroup == m_activeMultiPageGroup;
+                const bool recentlyUploaded = frameCounter < rec.uploadedFrame + coldWindow;
+                if (!rec.resident || rec.pinned || inActiveGroup || recentlyUploaded || rec.residentChildCount != 0)
+                    continue;
+
+                bool groupHasDescendants = false;
+                if (rec.multiPageGroup != kClusterPageInvalid)
+                {
+                    for (uint32_t sib : m_multiPageGroups[rec.multiPageGroup])
+                    {
+                        if (m_pages[sib].residentChildCount != 0)
+                        {
+                            groupHasDescendants = true;
+                            break;
+                        }
+                    }
+                }
+                if (groupHasDescendants)
+                    continue;
+
+                if (rec.lastUsedFrame + coldWindow < frameCounter)
+                {
+                    hasColdEvictable = true;
+                    break;
+                }
+
+                if (frameCounter >= rec.uploadedFrame + kMinActiveResidencyFrames)
+                {
+                    const float err = PriorityToError(rec.lastPriority);
+                    if (err < minActiveVictimErr)
+                        minActiveVictimErr = err;
+                }
+            }
+        }
+
         for (uint32_t pageId : candidates)
         {
-            uint32_t pendingTotal =
-                m_ioState->inFlight.load() + m_ioState->completedCount.load() + static_cast<uint32_t>(m_readyQueue.size());
             const bool isActiveGroupPage = m_activeMultiPageGroup != kClusterPageInvalid &&
                                            m_pages[pageId].multiPageGroup == m_activeMultiPageGroup;
+            if (!isActiveGroupPage && poolFull && !hasColdEvictable)
+            {
+                const float candErr = PriorityToError(m_pages[pageId].lastPriority);
+                const bool canOutrank =
+                    (minActiveVictimErr < FLT_MAX * 0.5f) &&
+                    (candErr > minActiveVictimErr * kPriorityEvictHysteresis);
+                if (!canOutrank)
+                    continue;
+            }
+
+            uint32_t pendingTotal =
+                m_ioState->inFlight.load() + m_ioState->completedCount.load() + static_cast<uint32_t>(m_readyQueue.size());
             // Reclaim a lower-priority non-active ready entry if single-page ready entries would
             // otherwise block the active multi-page group from reading its next sibling.
             if (pendingTotal >= kMaxInFlightReads && isActiveGroupPage)
@@ -1818,6 +1905,44 @@ namespace pe
         return true;
     }
 
+    bool ClusterStreamingManager::IsPageColdSuppressed(uint32_t pageId, uint32_t requestPriority) const
+    {
+        auto isSuppressed = [&](uint32_t pid) -> bool
+        {
+            if (pid >= m_pages.size())
+                return false;
+
+            const PageRecord &rec = m_pages[pid];
+            if (rec.coldEvictedViewGen != m_viewGeneration)
+                return false;
+
+            const float reqErr = PriorityToError(requestPriority);
+            const float evErr = PriorityToError(rec.coldEvictedPriority);
+            if (evErr >= FLT_MAX * 0.5f && reqErr >= FLT_MAX * 0.5f)
+                return true;
+
+            if (evErr <= 0.0f || evErr >= FLT_MAX * 0.5f)
+                return false;
+
+            return std::abs(reqErr - evErr) <= evErr * 0.02f;
+        };
+
+        if (isSuppressed(pageId))
+            return true;
+
+        const uint32_t mg = (pageId < m_pages.size()) ? m_pages[pageId].multiPageGroup : kClusterPageInvalid;
+        if (mg != kClusterPageInvalid)
+        {
+            for (uint32_t sib : m_multiPageGroups[mg])
+            {
+                if (isSuppressed(sib))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     bool ClusterStreamingManager::IsInReadyQueue(uint32_t pageId) const
     {
         for (const ReadyPage &ready : m_readyQueue)
@@ -1939,18 +2064,26 @@ namespace pe
             return false;
         };
 
+        // Protect freshly uploaded pages across the GPU request readback latency window so they
+        // are rendered and touched before becoming eligible for eviction, and require hysteresis on
+        // active-frame evictions so two visible pages never ping-pong evict each other.
+        const uint64_t coldWindow = ColdWindowFrames(swapCount);
+        const float reqErr = PriorityToError(requestPriority);
+
         for (uint32_t p = 0; p < static_cast<uint32_t>(m_pages.size()); ++p)
         {
             const PageRecord &page = m_pages[p];
             const bool inActiveGroup =
                 m_activeMultiPageGroup != kClusterPageInvalid && page.multiPageGroup == m_activeMultiPageGroup;
             const bool isProtected = m_visitStamp[p] == protectedStamp;
-            if (!page.resident || page.pinned || inActiveGroup || isProtected || hasResidentGroupDescendants(p))
+            const bool recentlyUploaded = frameCounter < page.uploadedFrame + coldWindow;
+            if (!page.resident || page.pinned || inActiveGroup || isProtected || recentlyUploaded ||
+                hasResidentGroupDescendants(p))
             {
                 continue;
             }
 
-            if (page.lastUsedFrame < frameCounter)
+            if (page.lastUsedFrame + coldWindow < frameCounter)
             {
                 const bool isOlder = page.lastUsedFrame < bestOlderFrame;
                 const bool isSameFrameLowerPriority =
@@ -1963,8 +2096,16 @@ namespace pe
                     bestOlderPriority = page.lastPriority;
                 }
             }
-            else if (allowSameFramePriorityEvict && requestPriority > page.lastPriority)
+            else if (allowSameFramePriorityEvict &&
+                     frameCounter >= page.uploadedFrame + kMinActiveResidencyFrames &&
+                     requestPriority > page.lastPriority)
             {
+                const float victimErr = PriorityToError(page.lastPriority);
+                const bool exceedsHysteresis =
+                    (victimErr < FLT_MAX * 0.5f) && (reqErr > victimErr * kPriorityEvictHysteresis);
+                if (!exceedsHysteresis)
+                    continue;
+
                 const bool isLowerPriority = page.lastPriority < bestSameFramePriority;
                 const bool isEqualPriorityOlder =
                     (page.lastPriority == bestSameFramePriority) && (page.lastUsedFrame < bestSameFrame);
@@ -1984,6 +2125,24 @@ namespace pe
             return false;
 
         PageRecord &victim = m_pages[bestPage];
+        const bool isColdEviction = (bestPage == bestOlderPage);
+        if (isColdEviction && victim.uploadedViewGen == m_viewGeneration)
+        {
+            const uint32_t evPrio = victim.uploadedPriority != 0u ? victim.uploadedPriority : victim.lastPriority;
+            victim.coldEvictedViewGen = m_viewGeneration;
+            victim.coldEvictedPriority = evPrio;
+            if (victim.multiPageGroup != kClusterPageInvalid)
+            {
+                for (uint32_t sib : m_multiPageGroups[victim.multiPageGroup])
+                {
+                    PageRecord &sibRec = m_pages[sib];
+                    sibRec.coldEvictedViewGen = m_viewGeneration;
+                    sibRec.coldEvictedPriority =
+                        sibRec.uploadedPriority != 0u ? sibRec.uploadedPriority : evPrio;
+                }
+            }
+        }
+
         const uint32_t freedSlot = victim.physicalSlot;
 
         victim.resident = false;
@@ -2031,7 +2190,7 @@ namespace pe
             page.lastPriority = std::max(page.lastPriority, priority);
         }
 
-        if (page.resident || !CanStreamPageOrGroup(pageId))
+        if (page.resident || !CanStreamPageOrGroup(pageId) || IsPageColdSuppressed(pageId, priority))
             return;
 
         if (AllParentsResident(pageId))

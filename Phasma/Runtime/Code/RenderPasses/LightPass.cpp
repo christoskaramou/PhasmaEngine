@@ -21,6 +21,8 @@
 #include "ForwardPlusLightCullingPass.h"
 #include "Project/ProjectSelection.h"
 #include "Render/SceneRendererHost.h"
+#include "Scene/HingeField.h"
+#include "Scene/Material.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Scene/OpenPBRMaterial.h"
@@ -191,11 +193,13 @@ namespace pe
             set->Update();
         }
 
-        void ReadProbeLighting(RGBuilder &builder)
+        void ReadProbeLighting(RGBuilder &builder, bool probeLightingActive)
         {
+            if (!probeLightingActive)
+                return;
+
             auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-            auto *scene = GetActiveScene();
-            if (Settings::Get<SceneSettings>().global_illumination && gi && scene && scene->GetTLAS() && gi->GetIrradianceHistory())
+            if (gi && gi->GetIrradianceHistory() && gi->GetDistanceHistory())
             {
                 builder.Read(gi->GetIrradianceHistory());
                 builder.Read(gi->GetDistanceHistory());
@@ -682,7 +686,14 @@ namespace pe
             });
             passInfo.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
             passInfo.cullMode = PE_CULL_MODE_NONE;
-            passInfo.colorBlendAttachments = {BlendState::Default};
+            BlendState blend = BlendState::Default;
+            if (transparentPass)
+            {
+                blend.srcAlphaBlendFactor = PE_BLEND_FACTOR_ONE;
+                blend.dstAlphaBlendFactor = PE_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            }
+
+            passInfo.colorBlendAttachments = {blend};
             passInfo.blendEnable = transparentPass;
             passInfo.colorFormats = {viewportFormat};
             passInfo.depthTestEnable = false;
@@ -1091,7 +1102,12 @@ namespace pe
         }
 
         // PushConstants_Lighting by dword index (Structures.hlsl), shared by the opaque lighting pass and pass 2.
-        void SetLightingPushConstants(CommandBuffer *cmd, Image *viewport, uint32_t passType, uint32_t builtCascades)
+        void SetLightingPushConstants(CommandBuffer *cmd,
+                                      Image *viewport,
+                                      uint32_t passType,
+                                      uint32_t builtCascades,
+                                      bool clusterShadeSkybox = false,
+                                      bool clusterDirectShading = false)
         {
             const auto &gSettings = Settings::Get<SceneSettings>();
             ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
@@ -1128,8 +1144,9 @@ namespace pe
             const uint32_t shadowDebugAndFlags =
                 static_cast<uint32_t>(std::clamp(gSettings.shadow_debug_mode, 0, 3)) |
                 ((SceneUsesClusterVisBuffer() && gSettings.cluster_debug_mode > 0) ? 0x100u : 0u) |
-                (SceneUsesClusterDirectShading() ? 0x200u : 0u) |
-                (SceneUsesOpenPBR() ? 0x400u : 0u);
+                (clusterDirectShading ? 0x200u : 0u) |
+                (SceneUsesOpenPBR() ? 0x400u : 0u) |
+                (clusterShadeSkybox ? 0x800u : 0u);
             cmd->SetConstantAt(20, shadowDebugAndFlags);
         }
 
@@ -1301,6 +1318,12 @@ namespace pe
         m_uniforms.resize(RHII.GetSwapchainImageCount());
         m_shadowSetValid.clear();
         m_clusterVisShadeShadowSetValid.clear();
+        m_preparedClusterVisShade = false;
+        m_preparedProbeLighting = false;
+        m_preparedShadowsAvailable = false;
+        m_preparedVsmAvailable = false;
+        m_preparedScreenIrradiance = nullptr;
+        m_preparedReflections = nullptr;
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
                                            m_shadowFallbackSampler,
@@ -1786,6 +1809,13 @@ namespace pe
         m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
         BindProbeLighting(*m_passInfo, m_uniforms[RHII.GetFrameIndex()], RHII.GetFrameIndex(), false, screenIrradiance, reflections);
 
+        m_preparedProbeLighting = ProbeLightingActive(frame);
+        m_preparedShadowsAvailable = shadowsAvailable;
+        m_preparedVsmAvailable = vsmAvailable;
+        m_preparedScreenIrradiance = screenIrradiance;
+        m_preparedReflections = reflections;
+        m_preparedClusterVisShade = false;
+
         if (SceneUsesClusterDirectShading())
         {
             UpdateClusterVisShadeFrame(frame,
@@ -1801,47 +1831,115 @@ namespace pe
                                        lightStorageMoved,
                                        screenIrradiance,
                                        reflections);
+            m_preparedClusterVisShade = m_clusterVisShadePassInfo && m_clusterVisShadeDescriptorsBound;
         }
     }
 
     void LightOpaquePass::DeclareInputs(RGBuilder &builder)
     {
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-        const bool shadowsEnabled = ShadowsActive(shadows);
 
         builder.Read(m_depthStencilRT);
         builder.Read(m_normalRT);
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
-        if (SceneUsesClusterDirectShading())
+        if (m_preparedClusterVisShade)
         {
             if (m_visibilityRT)
                 builder.Read(m_visibilityRT);
             if (Scene *scene = GetActiveScene())
                 builder.ReadBuffer(scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()));
         }
-        if (Image *aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
-            builder.Read(aoRT);
+        if (m_ssaoRT)
+            builder.Read(m_ssaoRT);
         builder.Read(m_transparencyRT);
-        ReadProbeLighting(builder);
-        if (Image *screenIrradiance = ActiveScreenIrradiance(RHII.GetFrameIndex()))
-            builder.Read(screenIrradiance);
-        if (Image *reflections = ActiveReflections(RHII.GetFrameIndex()))
-            builder.Read(reflections);
+        ReadProbeLighting(builder, m_preparedProbeLighting);
+        if (m_preparedScreenIrradiance)
+            builder.Read(m_preparedScreenIrradiance);
+        if (m_preparedReflections)
+            builder.Read(m_preparedReflections);
         ReadForwardPlusTiles(builder);
 
-        if (shadowsEnabled)
+        if (m_preparedShadowsAvailable)
         {
             for (auto *tex : shadows.GetTextures())
                 builder.Read(tex);
         }
 
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); m_preparedVsmAvailable && vsm && vsm->HasLiveResources())
         {
             builder.Read(vsm->GetPhysicalAtlas());
             builder.ReadBuffer(vsm->GetPageTableBuffer());
         }
+    }
+
+    bool LightOpaquePass::HasNonClusteredOpaqueMeshes(Scene *scene)
+    {
+        if (!scene || scene->GetMeshCount() == 0u)
+            return true;
+
+        if (scene->HasTerrain() || scene->HasArenaVoxels())
+            return true;
+
+        const HingeField *hinges = scene->GetHingeField();
+        if (hinges && hinges->Ready())
+            return true;
+
+        const bool openpbrActive = SceneUsesOpenPBR();
+        const uint64_t geomVersion = scene->GetGeometryVersion();
+        const bool hasClusterGeometry = scene->HasClusterGeometry();
+        if (m_cachedClusterScene != scene ||
+            m_cachedClusterGeomVersion != geomVersion ||
+            m_cachedClusterOpenPBR != openpbrActive ||
+            m_cachedHasClusterGeometry != hasClusterGeometry)
+        {
+            m_cachedClusterScene = scene;
+            m_cachedClusterGeomVersion = geomVersion;
+            m_cachedClusterOpenPBR = openpbrActive;
+            m_cachedHasClusterGeometry = hasClusterGeometry;
+            m_cachedHasNonClusteredMesh = false;
+            m_cachedHasSkinnedOpaqueMesh = false;
+
+            if (!hasClusterGeometry)
+            {
+                m_cachedHasNonClusteredMesh = true;
+            }
+            else
+            {
+                for (const Mesh &mesh : scene->GetMeshes())
+                {
+                    if (!mesh.live || mesh.indexCount == 0u)
+                        continue;
+
+                    if (mesh.renderType != RenderType::Opaque && mesh.renderType != RenderType::AlphaCut)
+                        continue;
+
+                    if (mesh.material && mesh.material->terrain)
+                        continue;
+
+                    if (openpbrActive && MeshUsesOpenPBR(mesh))
+                        continue;
+
+                    if (mesh.clusterBvhRootCount == 0u)
+                    {
+                        m_cachedHasNonClusteredMesh = true;
+                        break;
+                    }
+
+                    if (mesh.skinned)
+                        m_cachedHasSkinnedOpaqueMesh = true;
+                }
+            }
+        }
+
+        if (m_cachedHasNonClusteredMesh)
+            return true;
+
+        if (m_cachedHasSkinnedOpaqueMesh && !scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()))
+            return true;
+
+        return false;
     }
 
     void LightOpaquePass::ExecutePass(CommandBuffer *cmd)
@@ -1849,24 +1947,31 @@ namespace pe
         if (!m_descriptorsBound)
             return;
 
+        Scene *scene = GetActiveScene();
+        const bool runClusterVisShade = m_preparedClusterVisShade &&
+                                        m_clusterVisShadePassInfo &&
+                                        m_clusterVisShadeDescriptorsBound &&
+                                        m_visibilityRT &&
+                                        scene &&
+                                        scene->GetMeshCount() > 0;
+        const bool skipLightingPass = runClusterVisShade && !HasNonClusteredOpaqueMeshes(scene);
+
         const uint32_t frame = RHII.GetFrameIndex();
         AddForwardPlusReadBarriers(cmd, frame);
-        SetLightingPushConstants(cmd, m_viewportRT, 0u, m_builtShadowCascades);
+        SetLightingPushConstants(cmd, m_viewportRT, 0u, m_builtShadowCascades, skipLightingPass, m_preparedClusterVisShade);
 
         cmd->BeginPass(1, m_attachments.data(), "LightOpaquePass");
-        cmd->BindPipeline(*m_passInfo);
         cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
         cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
-        cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
 
-        Scene *scene = GetActiveScene();
-        if (SceneUsesClusterDirectShading() &&
-            m_clusterVisShadePassInfo &&
-            m_clusterVisShadeDescriptorsBound &&
-            m_visibilityRT &&
-            scene &&
-            scene->GetMeshCount() > 0)
+        if (!skipLightingPass)
+        {
+            cmd->BindPipeline(*m_passInfo);
+            cmd->PushConstants();
+            cmd->Draw(3, 1, 0, 0);
+        }
+
+        if (runClusterVisShade)
         {
             cmd->SetConstantAt(21, static_cast<uint32_t>(scene->GetVerticesOffset()));
             cmd->BindPipeline(*m_clusterVisShadePassInfo);
@@ -2147,7 +2252,19 @@ namespace pe
         m_clusterVisShadeBoundAO.clear();
         m_clusterVisShadeBoundLightStorage.clear();
         m_clusterVisShadeDescriptorsBound = false;
+        m_preparedClusterVisShade = false;
+        m_preparedProbeLighting = false;
+        m_preparedShadowsAvailable = false;
+        m_preparedVsmAvailable = false;
+        m_preparedScreenIrradiance = nullptr;
+        m_preparedReflections = nullptr;
         m_visibilityRT = nullptr;
+        m_cachedClusterScene = nullptr;
+        m_cachedClusterGeomVersion = ~0ull;
+        m_cachedClusterOpenPBR = false;
+        m_cachedHasClusterGeometry = false;
+        m_cachedHasNonClusteredMesh = true;
+        m_cachedHasSkinnedOpaqueMesh = false;
     }
 
     void LightTransparentPass::Init()
@@ -2390,31 +2507,33 @@ namespace pe
         range.offset = 0;
         m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
         BindProbeLighting(*m_passInfo, m_uniforms[RHII.GetFrameIndex()], RHII.GetFrameIndex());
+        m_preparedProbeLighting = ProbeLightingActive(frame);
+        m_preparedShadowsAvailable = shadowsAvailable;
+        m_preparedVsmAvailable = vsmAvailable;
     }
 
     void LightTransparentPass::DeclareInputs(RGBuilder &builder)
     {
         ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-        const bool shadowsEnabled = ShadowsActive(shadows);
 
         builder.Read(m_depthStencilRT);
         builder.Read(m_normalRT);
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
-        if (Image *aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
-            builder.Read(aoRT);
+        if (m_ssaoRT)
+            builder.Read(m_ssaoRT);
         builder.Read(m_transparencyRT);
-        ReadProbeLighting(builder);
+        ReadProbeLighting(builder, m_preparedProbeLighting);
         ReadForwardPlusTiles(builder);
 
-        if (shadowsEnabled)
+        if (m_preparedShadowsAvailable)
         {
             for (auto *tex : shadows.GetTextures())
                 builder.Read(tex);
         }
 
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); m_preparedVsmAvailable && vsm && vsm->HasLiveResources())
         {
             builder.Read(vsm->GetPhysicalAtlas());
             builder.ReadBuffer(vsm->GetPageTableBuffer());
@@ -2584,6 +2703,9 @@ namespace pe
         m_boundAO.clear();
         m_boundLightStorage.clear();
         m_descriptorsBound = false;
+        m_preparedProbeLighting = false;
+        m_preparedShadowsAvailable = false;
+        m_preparedVsmAvailable = false;
         m_builtShadowCascades = 0;
         m_builtShadowMapSize = 0;
     }
@@ -3276,6 +3398,8 @@ namespace pe
 
         // The nearest surface wins: reverse-Z depth is larger nearer, and 0 (the clear) means none.
         std::vector<BlendState> blendStates(colorFormats.size(), BlendState::Default);
+        blendStates[0].srcAlphaBlendFactor = PE_BLEND_FACTOR_ONE;
+        blendStates[0].dstAlphaBlendFactor = PE_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         if (m_transparentDepthRT)
         {
             colorFormats.push_back(m_transparentDepthRT->GetFormat());
@@ -3331,7 +3455,7 @@ namespace pe
                 builder.Read(tex);
         }
 
-        ReadProbeLighting(builder);
+        ReadProbeLighting(builder, true);
     }
 
     void OpenPBRForwardPass::ExecutePass(CommandBuffer *cmd)

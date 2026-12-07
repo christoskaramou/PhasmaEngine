@@ -36,9 +36,9 @@
 };
 
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint> Counters;
-[[vk::binding(8, 0)]] RWStructuredBuffer<DrawIndexedIndirectCommand> IndirectOut0;
+[[vk::binding(8, 0)]] RWByteAddressBuffer IndirectOut0;
 #ifndef SHADOW
-[[vk::binding(9, 0)]] RWStructuredBuffer<DrawIndexedIndirectCommand> IndirectOut1;
+[[vk::binding(9, 0)]] RWByteAddressBuffer IndirectOut1;
 #endif
 #ifdef HIZ_OCCLUSION
 [[vk::binding(10, 0)]] Texture2D<float> HiZPyramid;
@@ -57,7 +57,9 @@
 #endif
 [[vk::binding(13, 0)]] StructuredBuffer<uint> ClusterPageTable;
 [[vk::binding(14, 0)]] StructuredBuffer<uint2> ClusterPageRefs;
+#ifndef SHADOW
 [[vk::binding(15, 0)]] RWStructuredBuffer<uint> ClusterPageRequests;
+#endif
 #ifdef PHASE2_PREV_HIZ
 [[vk::binding(16, 0)]] Texture2D<float> PrevHiZPyramid;
 
@@ -75,6 +77,7 @@
 
 [[vk::push_constant]] PushConstants_ClusterCull pc;
 
+#ifndef SHADOW
 void PeWaveMaxPageRequest(uint pageId, uint priority)
 {
     bool pending = (pageId != PE_CLUSTER_PAGE_INVALID) && (priority > 0u);
@@ -94,6 +97,7 @@ void PeWaveMaxPageRequest(uint pageId, uint priority)
         pending = pending && !match;
     }
 }
+#endif
 
 [numthreads(32, 1, 1)]
 void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
@@ -157,6 +161,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         bool emit = false;
         uint resolvedFirstIndex = 0u;
         GeometryCluster cluster = (GeometryCluster)0;
+        float3 clusterCenter = float3(0.0, 0.0, 0.0);
+        float clusterRadius = 0.0;
         float3 aabbMin = float3(0.0, 0.0, 0.0);
         float3 aabbMax = float3(0.0, 0.0, 0.0);
         uint reqPage0 = PE_CLUSTER_PAGE_INVALID;
@@ -175,10 +181,10 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                                                          camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
                 if (clusterStreamingEnabled != 0u || finerErr <= pc.clusterErrorPixels)
                 {
-                    float3 center = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;
-                    float radius = cluster.bounds.w * scale + dispPad;
-                    aabbMin = center - radius;
-                    aabbMax = center + radius;
+                    clusterCenter = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;
+                    clusterRadius = cluster.bounds.w * scale + dispPad;
+                    aabbMin = clusterCenter - clusterRadius;
+                    aabbMax = clusterCenter + clusterRadius;
                     bool visible = isDeformed || pc.enableFrustumCulling == 0u || PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
 #ifdef PHASE2_PREV_HIZ
                     if (visible && instanceWasVisible &&
@@ -217,21 +223,23 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                                                    ? ClusterPageTable[refinedPage]
                                                    : PE_CLUSTER_PAGE_INVALID;
                             bool refinedResident = (refinedSlot != PE_CLUSTER_PAGE_INVALID);
-                            float priorityErr = max(coarserErr, finerErr);
-                            uint reqPriority = max(1u, (priorityErr > 0.0 && priorityErr < 1e30)
-                                                           ? asuint(priorityErr)
-                                                           : 0x7F7FFFFFu);
+                            uint myPriority = max(1u, (coarserErr > 0.0 && coarserErr < 1e30)
+                                                          ? asuint(coarserErr)
+                                                          : 0x7F7FFFFFu);
+                            uint childPriority = max(1u, (finerErr > 0.0 && finerErr < 1e30)
+                                                             ? asuint(finerErr)
+                                                             : 0x7F7FFFFFu);
 
                             if (!myResident)
                             {
                                 reqPage0 = myPage;
-                                reqPrio0 = reqPriority;
+                                reqPrio0 = myPriority;
                             }
                             else if (finerErr <= pc.clusterErrorPixels)
                             {
                                 // Ideal cut is resident: touch LRU and emit!
                                 reqPage0 = myPage;
-                                reqPrio0 = reqPriority;
+                                reqPrio0 = myPriority;
                                 resolvedFirstIndex = clusterPagePoolIndexBase +
                                                      mySlot * PE_CLUSTER_PAGE_INDICES +
                                                      cluster.firstIndex;
@@ -239,15 +247,28 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                             }
                             else if (refinedExists && !refinedResident)
                             {
-                                // Finer page not resident yet: request finer page, keep myPage hot, and emit as crack-free fallback!
+                                // Finer page not resident yet: request finer page with its own error
+                                // (finerErr) so newly streamed pages match the scale of resident pages
+                                // and never ping-pong evict each other.
                                 reqPage0 = myPage;
-                                reqPrio0 = reqPriority;
+                                reqPrio0 = myPriority;
                                 reqPage1 = refinedPage;
-                                reqPrio1 = reqPriority;
+                                reqPrio1 = childPriority;
                                 resolvedFirstIndex = clusterPagePoolIndexBase +
                                                      mySlot * PE_CLUSTER_PAGE_INDICES +
                                                      cluster.firstIndex;
                                 emit = true;
+                            }
+                            else if (refinedExists)
+                            {
+                                // Refined page is resident, but its tighter children may be frustum or
+                                // Hi-Z culled while this coarser parent still passes culling. Keep both
+                                // pages touched so refinedPage cannot be evicted and immediately
+                                // re-requested by this parent on the next frame.
+                                reqPage0 = myPage;
+                                reqPrio0 = myPriority;
+                                reqPage1 = refinedPage;
+                                reqPrio1 = childPriority;
                             }
                         }
                     }
@@ -255,11 +276,13 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             }
         }
 
+#ifndef SHADOW
         if (clusterStreamingEnabled != 0u)
         {
             PeWaveMaxPageRequest(reqPage0, reqPrio0);
             PeWaveMaxPageRequest(reqPage1, reqPrio1);
         }
+#endif
 
 #ifdef SHADOW
         uint laneSlot = WavePrefixCountBits(emit);
@@ -283,7 +306,13 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             DrawIndexedIndirectCommand drawCmd = baseCmd;
             drawCmd.firstIndex = resolvedFirstIndex;
             drawCmd.indexCount = cluster.indexCount;
-            IndirectOut0[slot] = drawCmd;
+            uint4 rawCmd = uint4(drawCmd.indexCount,
+                                 drawCmd.instanceCount,
+                                 drawCmd.firstIndex,
+                                 asuint(drawCmd.vertexOffset));
+            uint cmdByteOffset = slot * 20u;
+            IndirectOut0.Store4(cmdByteOffset, rawCmd);
+            IndirectOut0.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
         }
 #else
         bool emitSw = false;
@@ -331,9 +360,25 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                     float pxH = (ndcMax.y - ndcMin.y) * 0.5 * float(clusterViewportHeight);
                     float maxPx = max(pxW, pxH);
                     uint triCount = cluster.indexCount / 3u;
+
+                    float4 clipCenter = mul(float4(clusterCenter, 1.0), viewProj);
+                    float sphereDiamPx = maxPx;
+                    if (pc.clusterOrthographic != 0u)
+                    {
+                        sphereDiamPx = 2.0 * clusterRadius * pc.clusterProjectionScale;
+                    }
+                    else if (clipCenter.w > clusterRadius)
+                    {
+                        sphereDiamPx = (2.0 * clusterRadius * pc.clusterProjectionScale) /
+                                       max(clipCenter.w - clusterRadius, 0.01);
+                    }
+
+                    float avgTriSpan = sphereDiamPx * rsqrt(max(float(triCount), 1.0));
+                    bool fitsSwGuard = (pxW + 1.5) * (pxH + 1.5) <= PE_CLUSTER_SW_MAX_BBOX_AREA;
                     routeSw = (maxPx <= PE_CLUSTER_SW_TINY_PIXELS) ||
-                              (maxPx <= PE_CLUSTER_SW_MAX_PIXELS &&
-                               (pxW * pxH) <= PE_CLUSTER_SW_MAX_PIXELS_PER_TRI * float(triCount));
+                              (fitsSwGuard &&
+                               maxPx <= PE_CLUSTER_SW_MAX_PIXELS &&
+                               avgTriSpan <= PE_CLUSTER_SW_MAX_AVG_TRI_PIXELS);
                 }
             }
 
@@ -392,10 +437,26 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             DrawIndexedIndirectCommand drawCmd = baseCmd;
             drawCmd.firstIndex = resolvedFirstIndex;
             drawCmd.indexCount = cluster.indexCount;
+            uint4 rawCmd = uint4(drawCmd.indexCount,
+                                 drawCmd.instanceCount,
+                                 drawCmd.firstIndex,
+                                 asuint(drawCmd.vertexOffset));
+            uint cmdByteOffset = slot * 20u;
+            uint idByteOffset = clusterDrawCapacity * 20u + slot * 4u;
+            uint clusterId = clusterOffset + i;
+
             if (doubleSided)
-                IndirectOut1[slot] = drawCmd;
+            {
+                IndirectOut1.Store4(cmdByteOffset, rawCmd);
+                IndirectOut1.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
+                IndirectOut1.Store(idByteOffset, clusterId);
+            }
             else
-                IndirectOut0[slot] = drawCmd;
+            {
+                IndirectOut0.Store4(cmdByteOffset, rawCmd);
+                IndirectOut0.Store(cmdByteOffset + 16u, drawCmd.firstInstance);
+                IndirectOut0.Store(idByteOffset, clusterId);
+            }
         }
 #endif
     }
