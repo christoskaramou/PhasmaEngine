@@ -1766,17 +1766,17 @@ namespace pe
             if (requested.is_absolute())
                 return rawPath;
 
-            if (preferAnchorDir && !anchorDir.empty())
+            if (preferAnchorDir)
             {
+                if (anchorDir.empty())
+                    return rawPath;
+
                 std::error_code anchorEc;
                 const std::filesystem::path absAnchor = std::filesystem::absolute(anchorDir, anchorEc).lexically_normal();
                 const std::filesystem::path base = anchorEc ? anchorDir.lexically_normal() : absAnchor;
                 const std::filesystem::path direct = (base / requested).lexically_normal();
-                if (AssetFileExists(direct))
-                {
-                    const auto u8 = direct.u8string();
-                    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
-                }
+                const auto u8 = direct.u8string();
+                return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
             }
 
             if (AssetFileExists(Path::ResolveAsset(rawPath)))

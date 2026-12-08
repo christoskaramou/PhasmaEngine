@@ -634,65 +634,74 @@ namespace pe
                         s->SetMaterialDirty();
                 };
 
+                auto parseWpoSlot = [](sol::object obj, const char *ctx) -> int
+                {
+                    if (obj.get_type() != sol::type::number)
+                        throw std::runtime_error(std::string(ctx) + ": expected integer slot");
+
+                    const double slotVal = obj.as<double>();
+                    if (!std::isfinite(slotVal) || std::floor(slotVal) != slotVal ||
+                        slotVal < static_cast<double>(INT_MIN) || slotVal > static_cast<double>(INT_MAX))
+                    {
+                        throw std::runtime_error(std::string(ctx) + ": invalid integer slot");
+                    }
+
+                    return static_cast<int>(slotVal);
+                };
+
+                auto parseWpoFloat = [](sol::object obj, const char *ctx, const char *name) -> float
+                {
+                    if (obj.get_type() != sol::type::number)
+                        throw std::runtime_error(std::string(ctx) + ": expected numeric " + name);
+
+                    return obj.as<float>();
+                };
+
+                auto parseWpoOptFloat = [parseWpoFloat](sol::object obj, const char *ctx, const char *name)
+                    -> sol::optional<float>
+                {
+                    if (!obj.valid() || obj.get_type() == sol::type::nil)
+                        return sol::nullopt;
+
+                    return parseWpoFloat(obj, ctx, name);
+                };
+
+                auto parseWpoOptUint = [](sol::object obj, const char *ctx, const char *name)
+                    -> sol::optional<uint32_t>
+                {
+                    if (!obj.valid() || obj.get_type() == sol::type::nil)
+                        return sol::nullopt;
+
+                    if (obj.get_type() != sol::type::number)
+                        throw std::runtime_error(std::string(ctx) + ": expected integer " + name);
+
+                    const double val = obj.as<double>();
+                    if (!std::isfinite(val) || std::floor(val) != val || val < 0.0 ||
+                        val > static_cast<double>(UINT32_MAX))
+                    {
+                        throw std::runtime_error(std::string(ctx) + ": invalid integer " + name);
+                    }
+
+                    return static_cast<uint32_t>(val);
+                };
+
                 mat.set_function(
                     "set_wpo",
-                    [setWpoImpl](SceneNodeHandle &h, sol::variadic_args va)
+                    [setWpoImpl, parseWpoSlot, parseWpoFloat, parseWpoOptFloat, parseWpoOptUint](
+                        SceneNodeHandle &h, sol::variadic_args va)
                     {
-                        auto parseOptFloat = [](sol::object obj, const char *name) -> sol::optional<float>
-                        {
-                            if (!obj.valid() || obj.get_type() == sol::type::nil)
-                                return sol::nullopt;
-
-                            if (obj.get_type() != sol::type::number)
-                                throw std::runtime_error(std::string("material.set_wpo: expected numeric ") + name);
-
-                            return obj.as<float>();
-                        };
-
-                        auto parseOptUint = [](sol::object obj, const char *name) -> sol::optional<uint32_t>
-                        {
-                            if (!obj.valid() || obj.get_type() == sol::type::nil)
-                                return sol::nullopt;
-
-                            if (obj.get_type() != sol::type::number)
-                                throw std::runtime_error(std::string("material.set_wpo: expected integer ") + name);
-
-                            const double val = obj.as<double>();
-                            if (!std::isfinite(val) || std::floor(val) != val || val < 0.0 ||
-                                val > static_cast<double>(UINT32_MAX))
-                            {
-                                throw std::runtime_error(std::string("material.set_wpo: invalid integer ") + name);
-                            }
-
-                            return static_cast<uint32_t>(val);
-                        };
-
                         Scene *s = GetScene();
                         if (va.size() == 5)
                         {
-                            const sol::object slotObj = va[0];
-                            const sol::object ampObj = va[1];
-                            if (slotObj.get_type() != sol::type::number || ampObj.get_type() != sol::type::number)
-                            {
-                                throw std::runtime_error(
-                                    "material.set_wpo(node, slot, amplitude, freq, speed, mode): "
-                                    "expected integer slot and numeric amplitude");
-                            }
-
-                            const double slotVal = slotObj.as<double>();
-                            if (!std::isfinite(slotVal) || std::floor(slotVal) != slotVal ||
-                                slotVal < static_cast<double>(INT_MIN) || slotVal > static_cast<double>(INT_MAX))
-                            {
-                                throw std::runtime_error(
-                                    "material.set_wpo(node, slot, amplitude, freq, speed, mode): expected integer slot");
-                            }
-
+                            constexpr const char *kCtx = "material.set_wpo(node, slot, amplitude, freq, speed, mode)";
+                            const int slot = parseWpoSlot(va[0], kCtx);
+                            const float amplitude = parseWpoFloat(va[1], kCtx, "amplitude");
                             setWpoImpl(s,
-                                       ResolveMeshIdx(s, h, static_cast<int>(slotVal)),
-                                       ampObj.as<float>(),
-                                       parseOptFloat(va[2], "freq"),
-                                       parseOptFloat(va[3], "speed"),
-                                       parseOptUint(va[4], "mode"));
+                                       ResolveMeshIdx(s, h, slot),
+                                       amplitude,
+                                       parseWpoOptFloat(va[2], kCtx, "freq"),
+                                       parseWpoOptFloat(va[3], kCtx, "speed"),
+                                       parseWpoOptUint(va[4], kCtx, "mode"));
                             return;
                         }
 
@@ -703,29 +712,38 @@ namespace pe
                                 "or 6-arg legacy (node, slot, amplitude, freq, speed, mode)");
                         }
 
-                        const sol::object ampObj = va[0];
-                        if (ampObj.get_type() != sol::type::number)
-                            throw std::runtime_error("material.set_wpo: expected numeric amplitude");
-
+                        constexpr const char *kCtx = "material.set_wpo";
+                        const float amplitude = parseWpoFloat(va[0], kCtx, "amplitude");
                         setWpoImpl(s,
                                    ResolveMeshIdx(s, h),
-                                   ampObj.as<float>(),
-                                   va.size() >= 2 ? parseOptFloat(va[1], "freq") : sol::nullopt,
-                                   va.size() >= 3 ? parseOptFloat(va[2], "speed") : sol::nullopt,
-                                   va.size() >= 4 ? parseOptUint(va[3], "mode") : sol::nullopt);
+                                   amplitude,
+                                   va.size() >= 2 ? parseWpoOptFloat(va[1], kCtx, "freq") : sol::nullopt,
+                                   va.size() >= 3 ? parseWpoOptFloat(va[2], kCtx, "speed") : sol::nullopt,
+                                   va.size() >= 4 ? parseWpoOptUint(va[3], kCtx, "mode") : sol::nullopt);
                     });
 
-                mat.set_function("set_slot_wpo",
-                                 [setWpoImpl](SceneNodeHandle &h,
-                                              int slot,
-                                              float amplitude,
-                                              sol::optional<float> freq,
-                                              sol::optional<float> speed,
-                                              sol::optional<uint32_t> mode)
-                                 {
-                                     Scene *s = GetScene();
-                                     setWpoImpl(s, ResolveMeshIdx(s, h, slot), amplitude, freq, speed, mode);
-                                 });
+                mat.set_function(
+                    "set_slot_wpo",
+                    [setWpoImpl, parseWpoSlot, parseWpoFloat, parseWpoOptFloat, parseWpoOptUint](
+                        SceneNodeHandle &h, sol::variadic_args va)
+                    {
+                        if (va.size() < 2 || va.size() > 5)
+                        {
+                            throw std::runtime_error(
+                                "material.set_slot_wpo expects (node, slot, amplitude[, freq[, speed[, mode]]])");
+                        }
+
+                        constexpr const char *kCtx = "material.set_slot_wpo";
+                        Scene *s = GetScene();
+                        const int slot = parseWpoSlot(va[0], kCtx);
+                        const float amplitude = parseWpoFloat(va[1], kCtx, "amplitude");
+                        setWpoImpl(s,
+                                   ResolveMeshIdx(s, h, slot),
+                                   amplitude,
+                                   va.size() >= 3 ? parseWpoOptFloat(va[2], kCtx, "freq") : sol::nullopt,
+                                   va.size() >= 4 ? parseWpoOptFloat(va[3], kCtx, "speed") : sol::nullopt,
+                                   va.size() >= 5 ? parseWpoOptUint(va[4], kCtx, "mode") : sol::nullopt);
+                    });
 
                 // OpenPBR via MaterialX (desktop, setting openpbr): a per-mesh switch to the default module, use_mtlx for a
                 // .mtlx material, and inputs by qualified or bare OpenPBR name.

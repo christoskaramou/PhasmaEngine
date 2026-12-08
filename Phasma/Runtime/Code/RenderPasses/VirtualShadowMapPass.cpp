@@ -1254,8 +1254,12 @@ namespace pe
                 (std::abs(next.direction.y) > kSpotUpPoleThreshold);
             const float angleDelta = std::abs(next.outerHalfAngleDeg - prev.outerHalfAngleDeg);
             const float rangeDelta = std::abs(next.range - prev.range);
-            const float posEps = std::clamp(prev.texelSizeWorld * 0.25f, 1e-4f, 0.01f);
-            const float rangeEps = std::max(prev.range * 1e-4f, posEps);
+            const float prevNearPlane = std::min(std::clamp(prev.range * 0.005f, 0.02f, 0.25f), prev.range * 0.5f);
+            const float nearTexelWorld =
+                (2.0f * prevNearPlane * std::tan(glm::radians(prev.outerHalfAngleDeg))) /
+                static_cast<float>(kVsmSpotVirtualSize);
+            const float posEps = std::clamp(nearTexelWorld * 0.25f, 1e-6f, 1e-4f);
+            const float rangeEps = std::max(prev.range * 1e-5f, 1e-4f);
             const bool projectionChanged = next.active &&
                                            prev.active &&
                                            (moveDist > posEps ||
@@ -1466,8 +1470,10 @@ namespace pe
                                       (dst.active && (differentNode || differentAnonymousLight));
             const float moveDist = glm::length(dst.position - prev.position);
             const float rangeDelta = std::abs(dst.range - prev.range);
-            const float posEps = std::clamp(prev.texelSizeWorld * 0.25f, 1e-4f, 0.01f);
-            const float rangeEps = std::max(prev.range * 1e-4f, posEps);
+            const float prevNearPlane = std::min(std::clamp(prev.range * 0.005f, 0.02f, 0.25f), prev.range * 0.5f);
+            const float nearTexelWorld = (2.0f * prevNearPlane) / static_cast<float>(kVsmPointVirtualSize);
+            const float posEps = std::clamp(nearTexelWorld * 0.25f, 1e-6f, 1e-4f);
+            const float rangeEps = std::max(prev.range * 1e-5f, 1e-4f);
             const bool projectionChanged = dst.active &&
                                            prev.active &&
                                            (moveDist > posEps || rangeDelta > rangeEps);

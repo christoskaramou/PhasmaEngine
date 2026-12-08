@@ -3569,6 +3569,7 @@ namespace pe
             bool streamedVertices;
         };
         std::map<std::array<uint32_t, 5>, UploadedClusterRange> uploaded;
+        const bool useClusterVis = SceneUsesClusterVisBuffer();
         std::vector<ClusterPositionGPU> packedPositions;
         std::vector<ClusterAttributeGPU> packedAttributes;
         for (size_t i = 0; i < m_meshes.size(); ++i)
@@ -3655,7 +3656,7 @@ namespace pe
             PE_ERROR_IF((!streaming && m_clusterIndexStore.size() + geometry->indices.size() > UINT32_MAX) ||
                             m_clusterStore.size() + bvh.clusterOrder.size() > UINT32_MAX ||
                             m_clusterBvhStore.size() + bvh.nodes.size() > UINT32_MAX ||
-                            (!mesh.skinned && m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX),
+                            (useClusterVis && !mesh.skinned && m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX),
                         "Cluster geometry capacity overflow");
 
             const uint32_t clusterBase = static_cast<uint32_t>(m_clusterStore.size());
@@ -3674,7 +3675,7 @@ namespace pe
                                                      nodeBase,
                                                      m_clusterStore,
                                                      m_clusterPageRefStore,
-                                                     SceneUsesClusterVisBuffer() && !mesh.skinned);
+                                                     useClusterVis && !mesh.skinned);
                 meshStreamedVertices = pageRange.streamedVertices;
             }
             else
@@ -3697,7 +3698,7 @@ namespace pe
                 }
             }
 
-            if (!mesh.skinned && !meshStreamedVertices)
+            if (useClusterVis && !mesh.skinned && !meshStreamedVertices)
             {
                 PE_ERROR_IF(m_clusterPositionStore.size() + mesh.vertexCount > UINT32_MAX,
                             "Cluster vertex capacity overflow");

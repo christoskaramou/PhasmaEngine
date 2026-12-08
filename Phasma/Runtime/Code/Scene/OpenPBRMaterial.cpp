@@ -157,9 +157,27 @@ namespace pe
             return result;
         }
 
-        std::string ResolveOpenPBRTexturePath(const std::string &file)
+        std::string ResolveOpenPBRTexturePath(const std::string &file,
+                                              const std::filesystem::path &documentDir,
+                                              bool documentRelative)
         {
             const std::filesystem::path rawPath = PathFromUtf8(file);
+            if (documentRelative && !rawPath.is_absolute() && !documentDir.empty())
+            {
+                const std::filesystem::path directPath = (documentDir / rawPath).lexically_normal();
+                const std::string resolved = AbsoluteShaderPath(directPath);
+                if (AssetFileExists(resolved))
+                    return resolved;
+
+                std::filesystem::path ddsPath = directPath;
+                ddsPath.replace_extension(".dds");
+                const std::string ddsCandidate = AbsoluteShaderPath(ddsPath);
+                if (ddsCandidate != resolved && AssetFileExists(ddsCandidate))
+                    return ddsCandidate;
+
+                return resolved;
+            }
+
             const bool isAbsolute = rawPath.is_absolute();
             const std::string resolved = isAbsolute ? file : Path::ResolveAsset(file);
             if (AssetFileExists(resolved))
@@ -261,7 +279,12 @@ namespace pe
                         throw std::runtime_error("texture '" + input.identity + "' has no resolved file");
 
                     const std::string file = item["file"].GetString();
-                    const std::string resolved = ResolveOpenPBRTexturePath(file);
+                    const bool documentRelative =
+                        HasString(item, "file_base") &&
+                        std::string_view(item["file_base"].GetString()) == "document";
+                    const std::filesystem::path documentDir =
+                        source.path.empty() ? std::filesystem::path() : PathFromUtf8(source.path).parent_path();
+                    const std::string resolved = ResolveOpenPBRTexturePath(file, documentDir, documentRelative);
                     source.textures.emplace(input.identity, OpenPBRTexture{resolved, {}});
                 }
                 else
@@ -661,21 +684,50 @@ namespace pe
             queue->ReturnCommandBuffer(cmd);
         }
 
-        std::string CookSourceFiles(const std::string &json, const std::string &code, const std::string &cooked)
+        std::string CookSourceFiles(const std::string &json,
+                                    const std::string &code,
+                                    const std::string &cooked,
+                                    const std::string &sourcePath)
         {
             auto doc = ReadLayoutDocument(json, code);
+            const std::filesystem::path assetsRoot =
+                std::filesystem::absolute(PathFromUtf8(Path::AssetsPath())).lexically_normal();
+            const std::filesystem::path sourceDir =
+                sourcePath.empty() ? std::filesystem::path()
+                                   : std::filesystem::absolute(PathFromUtf8(sourcePath)).lexically_normal().parent_path();
+
             for (auto &item : doc["inputs"].GetArray())
             {
                 if (item["type"] != "SamplerTexture2D")
                     continue;
 
-                const auto file = PathFromUtf8(item["file"].GetString());
-                const auto relative = std::filesystem::relative(file, PathFromUtf8(Path::AssetsPath()));
-                if (!relative.empty() && *relative.begin() != "..")
+                std::error_code relEc;
+                const auto file = std::filesystem::absolute(PathFromUtf8(item["file"].GetString()), relEc).lexically_normal();
+                const auto relativeToAssets = relEc ? std::filesystem::path() : std::filesystem::relative(file, assetsRoot, relEc);
+                if (!relEc && !relativeToAssets.empty() && *relativeToAssets.begin() != "..")
                 {
-                    std::string portable = PathUtf8(relative);
+                    std::string portable = PathUtf8(relativeToAssets);
                     std::replace(portable.begin(), portable.end(), '\\', '/');
                     item["file"].SetString(portable.c_str(), doc.GetAllocator());
+                    continue;
+                }
+
+                if (!sourceDir.empty())
+                {
+                    relEc.clear();
+                    const auto relativeToDoc = std::filesystem::relative(file, sourceDir, relEc);
+                    if (!relEc && !relativeToDoc.empty())
+                    {
+                        std::string portable = PathUtf8(relativeToDoc);
+                        std::replace(portable.begin(), portable.end(), '\\', '/');
+                        item["file"].SetString(portable.c_str(), doc.GetAllocator());
+                        if (item.HasMember("file_base"))
+                            item["file_base"].SetString("document", doc.GetAllocator());
+                        else
+                            item.AddMember("file_base",
+                                           rapidjson::Value("document", doc.GetAllocator()),
+                                           doc.GetAllocator());
+                    }
                 }
             }
 
@@ -752,7 +804,7 @@ namespace pe
                 const std::string json = ReadOpenPBRFile(PathUtf8(stem) + ".json");
                 source->layout = ReadLayout(json, code, *source);
                 LoadSourceImages(*source);
-                const std::string module = CookSourceFiles(json, code, cooked);
+                const std::string module = CookSourceFiles(json, code, cooked, path);
                 source->module = RegisterModule(path, module, code, source->layout);
             }
             catch (...)
@@ -773,11 +825,12 @@ namespace pe
             const auto assets = std::filesystem::absolute(PathFromUtf8(Path::AssetsPath())).lexically_normal();
             const auto relative = parent.lexically_relative(assets);
             const bool underAssets = !relative.empty() && *relative.begin() != "..";
-            std::string context = PathUtf8(underAssets ? relative : parent);
+            std::string context = underAssets ? PathUtf8(relative) : std::string("external");
             std::replace(context.begin(), context.end(), '\\', '/');
             context += "\nmodule_abi=" + std::to_string(kOpenPBRModuleAbi);
 
-            // Identical documents in different directories can resolve relative image filenames differently.
+            // External documents store texture paths relative to their own directory so identical
+            // documents stay relocation-stable across moves while resolving per-directory images.
             const std::string dir = Path::AssetsPath() + "MaterialX/Cooked/" + std::to_string(Fnv1a64(context)) + "/";
             return dir + contentHash + "." + material + ".json";
         }
