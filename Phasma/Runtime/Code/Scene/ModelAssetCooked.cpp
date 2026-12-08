@@ -28,7 +28,8 @@ namespace pe
         constexpr uint32_t kClusterVersion = 8;
         constexpr uint32_t kMaterialDocumentVersion = 9;
         constexpr uint32_t kClusterPagesVersion = 10;
-        constexpr uint32_t kVersion = kClusterPagesVersion;
+        constexpr uint32_t kAlphaCutClusterVersion = 11;
+        constexpr uint32_t kVersion = kAlphaCutClusterVersion;
         constexpr int kTextureSlotCount = 5;
 
         bool ValidSkeletonHierarchy(const Skeleton &skeleton)
@@ -936,6 +937,11 @@ namespace pe
             return true;
         }
 
+        bool IsClusterRenderType(RenderType renderType)
+        {
+            return renderType == RenderType::Opaque || renderType == RenderType::AlphaCut;
+        }
+
         bool BakeMeshClusterPages(const MeshInfo &mesh,
                                   std::span<const Vertex> vertices,
                                   const ClusterGeometry &clusters,
@@ -1104,7 +1110,7 @@ namespace pe
         for (size_t i = 0; i < meshInfos.size(); ++i)
         {
             const MeshInfo &mesh = meshInfos[i];
-            if (mesh.skinned || mesh.renderType != RenderType::Opaque || !mesh.indicesCount)
+            if (mesh.skinned || !IsClusterRenderType(mesh.renderType) || !mesh.indicesCount)
                 continue;
             if (mesh.clusters && ValidateClusterGeometry(*mesh.clusters, mesh.verticesCount))
             {
@@ -1694,8 +1700,11 @@ namespace pe
                 }
 
                 const uint64_t indicesPayloadOffset = static_cast<uint64_t>(r.cursor) + sizeof(uint32_t);
+                const bool allowAlphaCutClusters = header.version >= kAlphaCutClusterVersion;
+                const bool validClusterRenderType =
+                    allowAlphaCutClusters ? IsClusterRenderType(mesh.renderType) : (mesh.renderType == RenderType::Opaque);
                 if (!ReadClusterArray(r, clusters->indices) || !ValidateClusterGeometry(*clusters, mesh.verticesCount) ||
-                    ((!clusters->clusters.empty()) && (mesh.skinned || mesh.renderType != RenderType::Opaque)))
+                    ((!clusters->clusters.empty()) && (mesh.skinned || !validClusterRenderType)))
                 {
                     PE_WARN("[ModelAssetCooked] Invalid cluster hierarchy: %s", pathStr.c_str());
                     delete model;
@@ -1859,7 +1868,15 @@ namespace pe
                     continue;
                 }
 
-                const std::filesystem::path texturePath = (file.parent_path() / relPath).lexically_normal();
+                std::filesystem::path texturePath = (file.parent_path() / relPath).lexically_normal();
+                if (!AssetFileExists(texturePath))
+                {
+                    std::filesystem::path ddsPath = texturePath;
+                    ddsPath.replace_extension(".dds");
+                    if (ddsPath != texturePath && AssetFileExists(ddsPath))
+                        texturePath = std::move(ddsPath);
+                }
+
                 if (!AssetFileExists(texturePath))
                 {
                     PE_WARN("[ModelAssetCooked] Missing texture for material '%s': %s",

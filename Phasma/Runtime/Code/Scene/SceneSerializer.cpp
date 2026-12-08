@@ -83,14 +83,31 @@ namespace pe
 
         void ReadMaterialWpoFromJson(const rapidjson::Value &mVal, Material &mat)
         {
+            bool readAny = false;
+
             if (mVal.HasMember("wpo_amplitude") && mVal["wpo_amplitude"].IsNumber())
+            {
                 mat.wpoAmplitude = mVal["wpo_amplitude"].GetFloat();
+                readAny = true;
+            }
             if (mVal.HasMember("wpo_frequency") && mVal["wpo_frequency"].IsNumber())
+            {
                 mat.wpoFrequency = mVal["wpo_frequency"].GetFloat();
+                readAny = true;
+            }
             if (mVal.HasMember("wpo_speed") && mVal["wpo_speed"].IsNumber())
+            {
                 mat.wpoSpeed = mVal["wpo_speed"].GetFloat();
+                readAny = true;
+            }
             if (mVal.HasMember("wpo_mode") && mVal["wpo_mode"].IsUint())
+            {
                 mat.wpoMode = mVal["wpo_mode"].GetUint();
+                readAny = true;
+            }
+
+            if (readAny)
+                mat.SyncParamsFromLegacy();
         }
 
         ModelAsset *CreatePrimitiveModelFromSource(const std::string &ptype, const vec4 &params, uint32_t paramCount)
@@ -1738,7 +1755,62 @@ namespace pe
             }
         }
 
-        void ApplyOpenPBR(Scene &scene, Mesh &mesh, const rapidjson::Value &meshValue, const std::string &key)
+        std::string ResolveOpenPBRDocumentPath(const std::string &rawPath,
+                                               const std::filesystem::path &anchorDir,
+                                               bool preferAnchorDir = false)
+        {
+            if (rawPath.empty())
+                return rawPath;
+
+            const std::filesystem::path requested(std::u8string(rawPath.begin(), rawPath.end()));
+            if (requested.is_absolute())
+                return rawPath;
+
+            if (preferAnchorDir && !anchorDir.empty())
+            {
+                std::error_code anchorEc;
+                const std::filesystem::path absAnchor = std::filesystem::absolute(anchorDir, anchorEc).lexically_normal();
+                const std::filesystem::path base = anchorEc ? anchorDir.lexically_normal() : absAnchor;
+                const std::filesystem::path direct = (base / requested).lexically_normal();
+                if (AssetFileExists(direct))
+                {
+                    const auto u8 = direct.u8string();
+                    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+                }
+            }
+
+            if (AssetFileExists(Path::ResolveAsset(rawPath)))
+                return rawPath;
+
+            if (anchorDir.empty())
+                return rawPath;
+
+            std::error_code anchorEc;
+            const std::filesystem::path absAnchor = std::filesystem::absolute(anchorDir, anchorEc).lexically_normal();
+            std::filesystem::path dir = anchorEc ? anchorDir.lexically_normal() : absAnchor;
+            for (int depth = 0; depth < 32 && !dir.empty(); ++depth)
+            {
+                const std::filesystem::path candidate = (dir / requested).lexically_normal();
+                if (AssetFileExists(candidate))
+                {
+                    const auto u8 = candidate.u8string();
+                    return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+                }
+
+                const std::filesystem::path parent = dir.parent_path();
+                if (parent == dir)
+                    break;
+                dir = parent;
+            }
+
+            return rawPath;
+        }
+
+        void ApplyOpenPBR(Scene &scene,
+                          Mesh &mesh,
+                          const rapidjson::Value &meshValue,
+                          const std::string &key,
+                          const std::filesystem::path *baseDir = nullptr)
         {
             if (!mesh.material)
                 return;
@@ -1774,7 +1846,17 @@ namespace pe
                     return;
                 }
 
-                source = LoadOpenPBRMaterial(state["mtlx"].GetString(), state["material"].GetString(), error);
+                const std::filesystem::path anchorDir =
+                    baseDir ? *baseDir
+                            : (!scene.GetScenePath().empty() ? scene.GetScenePath().parent_path()
+                                                             : std::filesystem::path{});
+                const bool preferAnchorDir =
+                    state.HasMember("mtlx_base") &&
+                    state["mtlx_base"].IsString() &&
+                    std::string_view(state["mtlx_base"].GetString()) == "relative";
+                const std::string resolvedMtlx =
+                    ResolveOpenPBRDocumentPath(state["mtlx"].GetString(), anchorDir, preferAnchorDir);
+                source = LoadOpenPBRMaterial(resolvedMtlx, state["material"].GetString(), error);
                 if (!source)
                     return;
             }
@@ -1956,7 +2038,9 @@ namespace pe
             return json;
         }
 
-        void WriteOpenPBR(const Mesh &mesh, rapidjson::Value &meshValue) const
+        void WriteOpenPBR(const Mesh &mesh,
+                          rapidjson::Value &meshValue,
+                          const std::filesystem::path *relativeToDir = nullptr) const
         {
             if (!mesh.materialInstance)
                 return;
@@ -1981,8 +2065,40 @@ namespace pe
                 const auto relative = documentPath.lexically_relative(
                     std::filesystem::absolute(assetsPath).lexically_normal());
                 const bool underAssets = !relative.empty() && *relative.begin() != "..";
-                const std::string path = SerializePath(underAssets ? relative : documentPath, nullptr);
+
+                std::string path;
+                bool wroteRelativeToOwner = false;
+                if (underAssets)
+                {
+                    path = SerializePath(relative, nullptr);
+                }
+                else if (relativeToDir && !relativeToDir->empty())
+                {
+                    std::error_code relEc;
+                    const std::filesystem::path absDoc =
+                        std::filesystem::absolute(documentPath, relEc).lexically_normal();
+                    const std::filesystem::path absDir =
+                        std::filesystem::absolute(*relativeToDir, relEc).lexically_normal();
+                    const std::filesystem::path relToOwner =
+                        relEc ? std::filesystem::path() : std::filesystem::relative(absDoc, absDir, relEc);
+                    if (!relEc && !relToOwner.empty())
+                    {
+                        path = NormalizeSeparators(PathToUtf8String(relToOwner));
+                        wroteRelativeToOwner = true;
+                    }
+                    else
+                    {
+                        path = SerializePath(documentPath, nullptr);
+                    }
+                }
+                else
+                {
+                    path = SerializePath(documentPath, nullptr);
+                }
+
                 state.AddMember("mtlx", MakeStringValue(path), allocator);
+                if (wroteRelativeToOwner)
+                    state.AddMember("mtlx_base", MakeStringValue("relative"), allocator);
                 state.AddMember("material", MakeStringValue(source.material), allocator);
             }
 
@@ -2285,7 +2401,7 @@ namespace pe
                 }
                 meshObj.AddMember("textures", texturesObj.Move(), allocator);
 
-                WriteOpenPBR(mesh, meshObj);
+                WriteOpenPBR(mesh, meshObj, relativeToDir);
                 meshesArr.PushBack(meshObj.Move(), allocator);
             }
 
@@ -4410,7 +4526,7 @@ namespace pe
                         inst->ApplyDiffFromResolved(tempMat);
                 }
 
-                ApplyOpenPBR(*this, mesh, mVal, "meshes[" + std::to_string(mi) + "].openpbr");
+                ApplyOpenPBR(*this, mesh, mVal, "meshes[" + std::to_string(mi) + "].openpbr", &prefabDir);
                 if (mesh.materialInstance && mesh.materialInstance->GetOpenPBR())
                     needsTextureUpload = true;
             }

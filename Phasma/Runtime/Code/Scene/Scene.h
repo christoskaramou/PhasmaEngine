@@ -306,6 +306,7 @@ namespace pe
         void UpdateNodeMatrices();
         void MarkNodeDirty(NodeId *node);
         uint64_t GetTransformVersion() const { return m_transformVersion; }
+        uint64_t GetMeshConstantsVersion() const { return m_meshConstantsVersion; }
         uint64_t GetShadowFullInvalidationVersion() const { return m_shadowFullInvalidationVersion; }
         std::vector<AABB> ConsumeDirtyShadowBounds()
         {
@@ -595,6 +596,7 @@ namespace pe
         Buffer *GetClusterPageRefsBuffer() const { return m_clusterPageRefsBuffer; }
         void CopyClusterPageRequestsReadback(CommandBuffer *cmd);
         bool IsClusterStreamingActive() const { return m_clusterStreaming && m_clusterStreaming->IsActive(); }
+        bool IsClusterTraversalActive(uint32_t frame, const ClusterCullPipelines &clusterPipelines) const;
         bool HasClusterStreamedVertices() const
         {
             return m_clusterStreaming &&
@@ -960,7 +962,6 @@ namespace pe
         };
         static_assert(sizeof(PushConstants_ClusterCull) == 128, "PushConstants_ClusterCull must match shader push constants");
 
-        bool IsClusterTraversalActive(uint32_t frame, const ClusterCullPipelines &clusterPipelines) const;
         bool IsClusterSwRasterAvailable() const;
         void PrepareClusterWorkQueue(CommandBuffer *cmd, uint32_t frame);
         void PrepareClusterSwQueue(CommandBuffer *cmd, Buffer *swQueue);
@@ -1382,6 +1383,7 @@ namespace pe
 
         bool m_nodesDirty = false;
         uint64_t m_transformVersion = 0;
+        uint64_t m_meshConstantsVersion = 0;
         uint64_t m_shadowFullInvalidationVersion = 0;
         std::vector<AABB> m_dirtyShadowBounds;
         std::vector<NodeId *> m_nodesMoved;

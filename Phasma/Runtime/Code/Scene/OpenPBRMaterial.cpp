@@ -150,6 +150,31 @@ namespace pe
             return object.IsObject() && object.HasMember(key) && object[key].IsString();
         }
 
+        std::string AbsoluteShaderPath(const std::filesystem::path &path)
+        {
+            std::string result = PathUtf8(std::filesystem::absolute(path).lexically_normal());
+            std::replace(result.begin(), result.end(), '\\', '/');
+            return result;
+        }
+
+        std::string ResolveOpenPBRTexturePath(const std::string &file)
+        {
+            const std::filesystem::path rawPath = PathFromUtf8(file);
+            const bool isAbsolute = rawPath.is_absolute();
+            const std::string resolved = isAbsolute ? file : Path::ResolveAsset(file);
+            if (AssetFileExists(resolved))
+                return resolved;
+
+            std::filesystem::path ddsRaw = rawPath;
+            ddsRaw.replace_extension(".dds");
+            const std::string ddsCandidate =
+                isAbsolute ? AbsoluteShaderPath(ddsRaw) : Path::ResolveAsset(PathUtf8(ddsRaw));
+            if (ddsCandidate != resolved && AssetFileExists(ddsCandidate))
+                return ddsCandidate;
+
+            return resolved;
+        }
+
         OpenPBRInput ReadInput(const rapidjson::Value &item, uint32_t byteSize)
         {
             const bool names = HasString(item, "node") && HasString(item, "input") && HasString(item, "name");
@@ -236,7 +261,7 @@ namespace pe
                         throw std::runtime_error("texture '" + input.identity + "' has no resolved file");
 
                     const std::string file = item["file"].GetString();
-                    const std::string resolved = PathFromUtf8(file).is_absolute() ? file : Path::ResolveAsset(file);
+                    const std::string resolved = ResolveOpenPBRTexturePath(file);
                     source.textures.emplace(input.identity, OpenPBRTexture{resolved, {}});
                 }
                 else
@@ -267,13 +292,6 @@ namespace pe
                 if (input.input != expected.input || input.type != expected.type || input.offset != expected.offset)
                     throw std::runtime_error("default module input '" + input.identity + "' differs from the pinned schema");
             }
-        }
-
-        std::string AbsoluteShaderPath(const std::filesystem::path &path)
-        {
-            std::string result = PathUtf8(std::filesystem::absolute(path).lexically_normal());
-            std::replace(result.begin(), result.end(), '\\', '/');
-            return result;
         }
 
         void WriteOpenPBRFile(const std::string &path, const std::string &text)

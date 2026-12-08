@@ -1,10 +1,19 @@
 #include "Scene/ClusterStreaming.h"
 #include <algorithm>
+#include <cerrno>
 #include <cfloat>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#else
+#include <unistd.h>
+#endif
 #include <functional>
 #include <future>
 #include <meshoptimizer.h>
@@ -34,6 +43,55 @@ namespace pe
 
         constexpr uint64_t kMinActiveResidencyFrames = 30ull;
         constexpr float kPriorityEvictHysteresis = 1.5f;
+
+        uint64_t CurrentProcessId()
+        {
+#ifdef _WIN32
+            return static_cast<uint64_t>(_getpid());
+#else
+            return static_cast<uint64_t>(getpid());
+#endif
+        }
+
+        FILE *OpenExclusiveBinaryFile(const std::filesystem::path &path, bool &alreadyExists)
+        {
+            alreadyExists = false;
+#ifdef _WIN32
+            const int fd = _wopen(path.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+            if (fd < 0)
+            {
+                alreadyExists = (errno == EEXIST);
+                return nullptr;
+            }
+
+            FILE *file = _fdopen(fd, "wb");
+            if (!file)
+            {
+                _close(fd);
+                std::error_code removeEc;
+                std::filesystem::remove(path, removeEc);
+            }
+
+            return file;
+#else
+            const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+            if (fd < 0)
+            {
+                alreadyExists = (errno == EEXIST);
+                return nullptr;
+            }
+
+            FILE *file = fdopen(fd, "wb");
+            if (!file)
+            {
+                close(fd);
+                std::error_code removeEc;
+                std::filesystem::remove(path, removeEc);
+            }
+
+            return file;
+#endif
+        }
 
         uint64_t ColdWindowFrames(uint32_t swapCount)
         {
@@ -163,8 +221,11 @@ namespace pe
 
     void ClusterStreamingManager::CleanupPageCacheFile()
     {
-        if (m_pageCacheOut.is_open())
-            m_pageCacheOut.close();
+        if (m_pageCacheOut)
+        {
+            std::fclose(m_pageCacheOut);
+            m_pageCacheOut = nullptr;
+        }
 
         if (!m_pageCacheFile.empty())
         {
@@ -179,17 +240,28 @@ namespace pe
         m_pageCacheFinalized = false;
     }
 
-    void ClusterStreamingManager::FinalizePageCacheWrite()
+    bool ClusterStreamingManager::FinalizePageCacheWrite()
     {
         if (m_pageCacheFinalized)
-            return;
+            return !m_pageCacheFailed;
 
         m_pageCacheFinalized = true;
 
-        if (m_pageCacheOut.is_open())
+        if (m_pageCacheOut)
         {
-            m_pageCacheOut.flush();
-            m_pageCacheOut.close();
+            const bool hadError = std::ferror(m_pageCacheOut) != 0;
+            const bool flushOk = (std::fflush(m_pageCacheOut) == 0);
+            const bool closeOk = (std::fclose(m_pageCacheOut) == 0);
+            m_pageCacheOut = nullptr;
+
+            if (hadError || !flushOk || !closeOk)
+            {
+                PE_WARN("[ClusterStreaming] Failed to finalize disk page cache; falling back to ordinary mesh draws");
+                CleanupPageCacheFile();
+                m_pageCacheFinalized = true;
+                m_pageCacheFailed = true;
+                return false;
+            }
         }
 
 #ifdef PE_INFO
@@ -205,6 +277,7 @@ namespace pe
                     ratio);
         }
 #endif
+        return true;
     }
 
     void ClusterStreamingManager::Reset()
@@ -218,6 +291,7 @@ namespace pe
         m_ioState->generation.store(nextGen);
 
         CleanupPageCacheFile();
+        m_pageCacheFailed = false;
 
         m_pages.clear();
         m_multiPageGroups.clear();
@@ -343,42 +417,14 @@ namespace pe
             hasReadableFile = !ec && fileSize > 0ull;
         }
 
-        const bool tryBakedPages = !geometry.bakedPages.empty() && hasReadableFile;
-
-        bool sourceDiskValid = false;
-        if (!tryBakedPages && hasReadableFile && !geometry.indices.empty())
-        {
-            const uint64_t rawArrayBytes = static_cast<uint64_t>(geometry.indices.size()) * sizeof(uint32_t);
-            sourceDiskValid =
-                geometry.indicesFileOffset <= fileSize &&
-                rawArrayBytes <= fileSize - geometry.indicesFileOffset;
-        }
-
-        if (sourceDiskValid && !m_pageCacheFinalized && !m_pageCacheOut.is_open())
-        {
-            static std::atomic<uint64_t> s_cacheSeq{0};
-            std::error_code tempEc;
-            const std::filesystem::path tempDir = std::filesystem::temp_directory_path(tempEc);
-
-            if (!tempEc && !tempDir.empty())
-            {
-                const uint64_t seq = s_cacheSeq.fetch_add(1, std::memory_order_relaxed);
-                m_pageCacheFile = tempDir / ("phasma_cluster_pages_" + std::to_string(seq) + ".pepages");
-                m_pageCacheOut.open(m_pageCacheFile, std::ios::binary | std::ios::trunc);
-
-                if (!m_pageCacheOut.is_open())
-                    m_pageCacheFile.clear();
-            }
-        }
-
-        bool usePageCache = sourceDiskValid && m_pageCacheOut.is_open();
-        const bool requireContiguousSource = !tryBakedPages && sourceDiskValid && !usePageCache;
-        const ClusterPageLayout layout = BuildClusterPageLayout(geometry, bvh, requireContiguousSource);
+        ClusterPageLayout layout = BuildClusterPageLayout(geometry, bvh, false);
 
         if (layout.pages.empty())
             return {pageBase, 0u, false};
 
+        const bool tryBakedPages = !geometry.bakedPages.empty() && hasReadableFile;
         bool useBakedPages = tryBakedPages && geometry.bakedPages.size() == layout.pages.size();
+
         if (useBakedPages)
         {
             for (size_t pi = 0; pi < layout.pages.size(); ++pi)
@@ -410,6 +456,62 @@ namespace pe
                     useBakedPages = false;
                     break;
                 }
+            }
+        }
+
+        bool sourceDiskValid = false;
+        bool usePageCache = false;
+
+        if (!useBakedPages)
+        {
+            if (hasReadableFile && !geometry.indices.empty())
+            {
+                const uint64_t rawArrayBytes = static_cast<uint64_t>(geometry.indices.size()) * sizeof(uint32_t);
+                sourceDiskValid =
+                    geometry.indicesFileOffset <= fileSize &&
+                    rawArrayBytes <= fileSize - geometry.indicesFileOffset;
+            }
+
+            if (sourceDiskValid && !m_pageCacheFinalized && !m_pageCacheOut)
+            {
+                static std::atomic<uint64_t> s_cacheSeq{0};
+                std::error_code tempEc;
+                const std::filesystem::path tempDir = std::filesystem::temp_directory_path(tempEc);
+
+                if (!tempEc && !tempDir.empty())
+                {
+                    const uint64_t pid = CurrentProcessId();
+
+                    for (int attempt = 0; attempt < 64; ++attempt)
+                    {
+                        const uint64_t seq = s_cacheSeq.fetch_add(1, std::memory_order_relaxed);
+                        const std::filesystem::path candidate =
+                            tempDir / ("phasma_cluster_pages_" + std::to_string(pid) + "_" + std::to_string(seq) + ".pepages");
+
+                        bool alreadyExists = false;
+                        m_pageCacheOut = OpenExclusiveBinaryFile(candidate, alreadyExists);
+                        if (m_pageCacheOut)
+                        {
+                            m_pageCacheFile = candidate;
+                            break;
+                        }
+
+                        if (alreadyExists)
+                            continue;
+
+                        break;
+                    }
+                }
+            }
+
+            usePageCache = sourceDiskValid && (m_pageCacheOut != nullptr);
+
+            if (sourceDiskValid && !usePageCache)
+            {
+                layout = BuildClusterPageLayout(geometry, bvh, true);
+
+                if (layout.pages.empty())
+                    return {pageBase, 0u, false};
             }
         }
 
@@ -511,14 +613,14 @@ namespace pe
                 const uint64_t rawBytes = static_cast<uint64_t>(pageIndices.size()) * sizeof(uint32_t);
                 bool wroteToCache = false;
 
-                if (usePageCache && m_pageCacheOut.is_open())
+                if (usePageCache && m_pageCacheOut)
                 {
                     EncodeClusterPageIndices(pageIndices, encodedPayload, page.baseVertexIndex, page.compressed);
-                    m_pageCacheOut.write(
-                        reinterpret_cast<const char *>(encodedPayload.data()),
-                        static_cast<std::streamsize>(encodedPayload.size()));
+                    const bool writeOk =
+                        std::fwrite(encodedPayload.data(), 1u, encodedPayload.size(), m_pageCacheOut) ==
+                        encodedPayload.size();
 
-                    if (m_pageCacheOut.good())
+                    if (writeOk)
                     {
                         page.diskBacked = true;
                         page.diskFile = m_pageCacheFile;
@@ -529,9 +631,14 @@ namespace pe
                     }
                     else
                     {
-                        m_pageCacheOut.clear();
-                        m_pageCacheOut.close();
+                        std::fclose(m_pageCacheOut);
+                        m_pageCacheOut = nullptr;
                         usePageCache = false;
+                        const bool hadWrittenPages = (m_pageCacheWriteOffset > 0ull);
+                        CleanupPageCacheFile();
+                        m_pageCacheFinalized = true;
+                        if (hadWrittenPages)
+                            m_pageCacheFailed = true;
                     }
                 }
 
@@ -610,19 +717,19 @@ namespace pe
     {
         std::vector<ClusterPageUpload> uploads;
 
-        if (m_pages.empty())
+        const bool cacheOk = FinalizePageCacheWrite();
+        if (m_pages.empty() || !cacheOk)
         {
-            FinalizePageCacheWrite();
             m_active = false;
             m_poolPages = 0;
+            m_pinnedPages = 0;
             m_vertexPoolStride = 0;
             m_residentVertexBase = 0;
             m_freeSlots.clear();
+            m_pagePublished.clear();
             m_gpuPageTable.clear();
             return uploads;
         }
-
-        FinalizePageCacheWrite();
 
         m_residentVertexBase = residentVertexCount;
         uint32_t maxUniqueVertices = 0u;

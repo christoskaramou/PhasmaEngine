@@ -589,7 +589,6 @@ GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
     }
     else
     {
-        float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
         if ((mc.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
         {
             float4x4 prevWorld = isUniform
@@ -597,12 +596,23 @@ GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
                                      : LoadFrameMatrix(mc.meshDataOffset + 64u);
             float4x4 prevVp = isUniform ? LoadFrameMatrixUniform(64u) : LoadFrameMatrix(64u);
             float4 wpoTime = PeLoadWpoTime(pe_frameData);
-            float3 prevWp = mul(float4(localPos, 1.0f), prevWorld).xyz;
-            prevWp += PeEvaluateWpoOffset(prevWp, localPos, mc, wpoTime.y, wpoTime.zw);
-            prevClip = mul(float4(prevWp, 1.0f), prevVp);
+            float3 prevWp0 = mul(float4(v0.position, 1.0f), prevWorld).xyz;
+            float3 prevWp1 = mul(float4(v1.position, 1.0f), prevWorld).xyz;
+            float3 prevWp2 = mul(float4(v2.position, 1.0f), prevWorld).xyz;
+
+            prevWp0 += PeEvaluateWpoOffset(prevWp0, v0.position, mc, wpoTime.y, wpoTime.zw);
+            prevWp1 += PeEvaluateWpoOffset(prevWp1, v1.position, mc, wpoTime.y, wpoTime.zw);
+            prevWp2 += PeEvaluateWpoOffset(prevWp2, v2.position, mc, wpoTime.y, wpoTime.zw);
+
+            float4 prevC0 = mul(float4(prevWp0, 1.0f), prevVp);
+            float4 prevC1 = mul(float4(prevWp1, 1.0f), prevVp);
+            float4 prevC2 = mul(float4(prevWp2, 1.0f), prevVp);
+
+            prevClip = prevC0 * b.x + prevC1 * b.y + prevC2 * b.z;
         }
         else if (isUniform)
         {
+            float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
             float4x4 prevWorld = LoadFrameMatrixUniform(mc.meshDataOffset + 64u);
             float4x4 prevVp = LoadFrameMatrixUniform(64u);
             float4x4 prevMvp = mul(prevWorld, prevVp);
@@ -615,6 +625,7 @@ GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
         }
         else
         {
+            float3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
             float4x4 prevWorld = LoadFrameMatrix(mc.meshDataOffset + 64u);
             float4x4 prevVp = LoadFrameMatrix(64u);
             float4x4 prevMvp = mul(prevWorld, prevVp);
@@ -773,7 +784,10 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
 {
     uint4 vis = pe_visibility.Load(int3(pos.xy, 0));
     if (vis.x == 0u)
+    {
         discard;
+        return (PS_OUTPUT_ClusterThin)0;
+    }
 
     uint id = vis.x - 1u;
     bool uniformMesh = WaveActiveAllEqual(id);
@@ -786,6 +800,7 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
+        return (PS_OUTPUT_ClusterThin)0;
     }
 
     uint textureMask = mc.textureMask;
@@ -998,7 +1013,10 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
 {
     uint4 vis = pe_visibility.Load(int3(pos.xy, 0));
     if (vis.x == 0u)
+    {
         discard;
+        return (PS_OUTPUT_Gbuffer)0;
+    }
 
     uint id = vis.x - 1u;
     bool uniformMesh = WaveActiveAllEqual(id);
@@ -1015,6 +1033,7 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
+        return (PS_OUTPUT_Gbuffer)0;
     }
 #else
     if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
@@ -1023,6 +1042,7 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
+        return (PS_OUTPUT_Gbuffer)0;
     }
 #endif
 

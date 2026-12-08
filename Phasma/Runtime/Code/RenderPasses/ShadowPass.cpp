@@ -1267,6 +1267,21 @@ namespace pe
 
             m_masks.Prepare(cmd, *m_scene);
 
+            const bool pullPipelineReady = !web &&
+                                           m_clusterPullPassInfo &&
+                                           m_clusterPullPassInfo->pVertShader;
+            const bool hasStreamedVerts = m_scene->HasClusterStreamedVertices();
+            const ClusterCullPipelines shadowClusterPipelines{
+                m_clusterTraversePassInfo.get(),
+                m_clusterEmitPassInfo.get(),
+            };
+            const bool canUseClustersBase = shadowCull &&
+                                            gSettings.shadow_lod_bias > 0.0f &&
+                                            m_scene->IsClusterTraversalActive(RHII.GetFrameIndex(), shadowClusterPipelines) &&
+                                            (!hasStreamedVerts || (pullPipelineReady &&
+                                                                   m_scene->GetClusterPositionBuffer() &&
+                                                                   m_scene->GetClusterAttributeBuffer()));
+
             const uint32_t cascades = std::min<uint32_t>(
                 m_cascadeCount,
                 static_cast<uint32_t>(std::min({m_textures.size(), m_tints.size(), m_cascades.size(), m_cascadePlanes.size()})));
@@ -1275,22 +1290,25 @@ namespace pe
             {
                 if (fixedBounds && i > 0)
                     break; // one map over the fixed bounds; lighting never samples the others
+
+                const float texelSizeWorld = GetCascadeTexelSizeWorld(i);
+                const bool clusterTraversalActive = canUseClustersBase && texelSizeWorld > 0.0f;
+                const bool useClusterPull = clusterTraversalActive && hasStreamedVerts;
+
                 if (shadowCull)
                 {
                     const vec4 *planes = gSettings.frustum_culling ? m_cascadePlanes[i].data() : keepAll.data();
+                    const ClusterCullPipelines clusterPipelines =
+                        clusterTraversalActive
+                            ? ClusterCullPipelines{m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()}
+                            : ClusterCullPipelines{};
                     m_scene->DispatchShadowCull(cmd,
                                                 m_cullPassInfo.get(),
                                                 planes,
                                                 m_maskEnabled,
-                                                GetCascadeTexelSizeWorld(i),
-                                                {m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()});
+                                                texelSizeWorld,
+                                                clusterPipelines);
                 }
-
-                const bool useClusterPull = shadowCull &&
-                                            !web &&
-                                            m_scene->HasClusterStreamedVertices() &&
-                                            m_clusterPullPassInfo &&
-                                            m_clusterPullPassInfo->pVertShader;
 
                 pushConstants.vp = m_cascades[i];
 

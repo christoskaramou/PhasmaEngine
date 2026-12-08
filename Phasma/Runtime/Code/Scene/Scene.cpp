@@ -3124,7 +3124,7 @@ namespace pe
             {
                 cmd->FillBuffer(m_shadowIndirectRegular[frame], 0, indirectSize, 0);
                 cmd->FillBuffer(m_shadowIndirectVoxels[frame], 0, meshIndirectSize, 0);
-                cmd->FillBuffer(m_shadowIndirectMask[frame], 0, meshIndirectSize, 0);
+                cmd->FillBuffer(m_shadowIndirectMask[frame], 0, indirectSize, 0);
                 cmd->FillBuffer(m_shadowIndirectTint[frame], 0, meshIndirectSize, 0);
             }
         }
@@ -3674,7 +3674,7 @@ namespace pe
                                                      nodeBase,
                                                      m_clusterStore,
                                                      m_clusterPageRefStore,
-                                                     !mesh.skinned);
+                                                     SceneUsesClusterVisBuffer() && !mesh.skinned);
                 meshStreamedVertices = pageRange.streamedVertices;
             }
             else

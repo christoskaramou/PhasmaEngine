@@ -319,6 +319,8 @@ namespace pe
         m_meshConstants->Flush(offset, 0);
         m_meshConstants->Unmap();
         m_meshSelectionClean = !anySelected;
+        if (forceRepublish && offset > 0)
+            ++m_meshConstantsVersion;
 
         // DX12: the cull pass reads m_meshConstantsDevice (a GPU-cached mirror), so the host writes
         // above are invisible to it — without this the selected bucket keeps whatever was baked at the
@@ -364,8 +366,9 @@ namespace pe
         MemoryBarrierInfo geometryUploadBarrier{};
         geometryUploadBarrier.srcStageMask = PE_STAGE_TRANSFER;
         geometryUploadBarrier.srcAccessMask = PE_ACCESS_TRANSFER_WRITE;
-        geometryUploadBarrier.dstStageMask = PE_STAGE_VERTEX_INPUT;
-        geometryUploadBarrier.dstAccessMask = PE_ACCESS_INDEX_READ | PE_ACCESS_VERTEX_ATTRIBUTE_READ;
+        geometryUploadBarrier.dstStageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_VERTEX_SHADER;
+        geometryUploadBarrier.dstAccessMask =
+            PE_ACCESS_INDEX_READ | PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_SHADER_READ;
         cmd->MemoryBarrier(geometryUploadBarrier);
 
         // Geometry buffer was recreated — existing BLAS handles and cached VSM pages are invalid.
@@ -759,7 +762,8 @@ namespace pe
 
             BufferBarrierInfo indexBarrierInfo{};
             indexBarrierInfo.buffer = m_buffer;
-            indexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
+            indexBarrierInfo.stageMask =
+                PE_STAGE_VERTEX_INPUT | PE_STAGE_VERTEX_SHADER | PE_STAGE_COMPUTE_SHADER | PE_STAGE_ALL_GRAPHICS;
             indexBarrierInfo.accessMask = PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
             indexBarrierInfo.size = m_indicesCount * sizeof(uint32_t);
             indexBarrierInfo.offset = 0;
@@ -797,8 +801,8 @@ namespace pe
 
             BufferBarrierInfo vertexBarrierInfo{};
             vertexBarrierInfo.buffer = m_buffer;
-            vertexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT;
-            vertexBarrierInfo.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ;
+            vertexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_ALL_GRAPHICS | PE_STAGE_COMPUTE_SHADER;
+            vertexBarrierInfo.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_SHADER_READ;
             vertexBarrierInfo.size = m_verticesCount * sizeof(Vertex);
             vertexBarrierInfo.offset = m_verticesOffset;
             cmd->BufferBarrier(vertexBarrierInfo);
@@ -811,8 +815,8 @@ namespace pe
 
             BufferBarrierInfo posVertexBarrierInfo{};
             posVertexBarrierInfo.buffer = m_buffer;
-            posVertexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT;
-            posVertexBarrierInfo.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ;
+            posVertexBarrierInfo.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_ALL_GRAPHICS | PE_STAGE_COMPUTE_SHADER;
+            posVertexBarrierInfo.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_SHADER_READ;
             posVertexBarrierInfo.size = m_positionsCount * sizeof(PositionUvVertex);
             posVertexBarrierInfo.offset = m_positionsOffset;
             cmd->BufferBarrier(posVertexBarrierInfo);
@@ -1560,7 +1564,7 @@ namespace pe
             BufferTrackInfo &bufTrack = m_buffer->GetTrackInfo();
             if (bufTrack.stageMask == PE_STAGE_NONE)
             {
-                bufTrack.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+                bufTrack.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_ALL_GRAPHICS | PE_STAGE_COMPUTE_SHADER;
                 bufTrack.accessMask =
                     PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
             }
@@ -1589,7 +1593,7 @@ namespace pe
 
             BufferBarrierInfo idxBarrier{};
             idxBarrier.buffer = m_buffer;
-            idxBarrier.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+            idxBarrier.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_ALL_GRAPHICS | PE_STAGE_COMPUTE_SHADER;
             idxBarrier.accessMask =
                 PE_ACCESS_INDEX_READ | PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_SHADER_READ;
             idxBarrier.offset = 0;
@@ -2604,6 +2608,11 @@ namespace pe
             if (!alphaChanged && !flagsChanged && !wpoChanged)
                 return;
 
+            uint32_t prevEditorFlags = 0u;
+            float prevWpoAmplitude = 0.0f;
+            std::memcpy(&prevEditorFlags, mapped + flagsOffset, sizeof(prevEditorFlags));
+            std::memcpy(&prevWpoAmplitude, mapped + wpoOffset, sizeof(prevWpoAmplitude));
+
             if (alphaChanged)
             {
                 BufferRange range{};
@@ -2655,12 +2664,16 @@ namespace pe
             }
             anyDirty = true;
             ++m_transformVersion;
+            ++m_meshConstantsVersion;
+            const float prevWpoPad = (prevEditorFlags & 16384u) != 0u ? std::abs(prevWpoAmplitude) : 0.0f;
+            const float newWpoPad = (constants.editorFlags & 16384u) != 0u ? std::abs(constants.wpoAmplitude) : 0.0f;
+            const float shadowPad = std::max(prevWpoPad, newWpoPad);
+
             AABB shadowBounds = m_nodeRuntime[nodeIndex].worldAABB;
-            if ((constants.editorFlags & 16384u) != 0u && shadowBounds.min.x <= shadowBounds.max.x)
+            if (shadowPad > 0.0f && shadowBounds.min.x <= shadowBounds.max.x)
             {
-                const float pad = std::abs(constants.wpoAmplitude);
-                shadowBounds.min -= vec3(pad);
-                shadowBounds.max += vec3(pad);
+                shadowBounds.min -= vec3(shadowPad);
+                shadowBounds.max += vec3(shadowPad);
             }
             RecordDirtyShadowBounds(shadowBounds);
             if (!m_instanceBvh.IsEmpty() && (flagsChanged || wpoChanged))
@@ -2999,6 +3012,7 @@ namespace pe
         }
         m_meshConstants->Flush(offset, 0);
         m_meshConstants->Unmap();
+        ++m_meshConstantsVersion;
 
         // DX12: the GPU-cached DEFAULT mirror is republished by RecordPendingInstanceUploads (with the
         // caller's cmd on the geometry path, else at the front of the next frame's command buffer).
@@ -3968,6 +3982,7 @@ namespace pe
             m_meshConstants->Copy(1, &range, true);
             m_meshConstants->Flush(sizeof(Mesh_Constants), mcOffset);
             m_meshConstants->Unmap();
+            ++m_meshConstantsVersion;
         }
 
         // Publish the new entry into the GPU-only device mirror through immutable staging so CPU
@@ -4497,6 +4512,7 @@ namespace pe
         {
             m_meshConstants->Flush(lastOffset - firstOffset, firstOffset);
             ++m_transformVersion;
+            ++m_meshConstantsVersion;
         }
         m_meshConstants->Unmap();
 
@@ -4568,7 +4584,8 @@ namespace pe
             BufferTrackInfo &bufTrack = m_buffer->GetTrackInfo();
             if (bufTrack.stageMask == PE_STAGE_NONE)
             {
-                bufTrack.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+                bufTrack.stageMask =
+                    PE_STAGE_VERTEX_INPUT | PE_STAGE_VERTEX_SHADER | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
                 bufTrack.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
             }
             BufferBarrierInfo preGeom{};
@@ -4799,7 +4816,7 @@ namespace pe
         {
             BufferBarrierInfo postGeom{};
             postGeom.buffer = m_buffer;
-            postGeom.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+            postGeom.stageMask = PE_STAGE_VERTEX_INPUT | PE_STAGE_ALL_GRAPHICS | PE_STAGE_COMPUTE_SHADER;
             postGeom.accessMask = PE_ACCESS_VERTEX_ATTRIBUTE_READ | PE_ACCESS_INDEX_READ | PE_ACCESS_SHADER_READ;
             postGeom.offset = 0;
             postGeom.size = m_buffer->Size();
@@ -5062,6 +5079,9 @@ namespace pe
             // then barrier transfer write -> shader reads.
             publishStagedConstants(m_meshConstants);
         }
+
+        if (!constantUploads.empty())
+            ++m_meshConstantsVersion;
         return true;
     }
 

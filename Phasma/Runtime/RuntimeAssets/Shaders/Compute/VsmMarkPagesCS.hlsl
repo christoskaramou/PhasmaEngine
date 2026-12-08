@@ -32,8 +32,8 @@ static const uint VSM_REQUEST_SUMMARY_SLOT =
     float4 vsmCamForward;
     uint vsmSpotCount;
     uint vsmPointLightCount;
-    uint vsmPad1;
-    uint vsmPad2;
+    float vsmPointNormalBias;
+    float vsmPointFilterRadius;
     float4 vsmSpotParams[VSM_MAX_SPOT_LIGHTS];
     float4x4 vsmSpotViewProj[VSM_MAX_SPOT_LIGHTS];
     float4 vsmPointPosRange[VSM_MAX_POINT_LIGHTS];
@@ -44,14 +44,76 @@ static const uint VSM_REQUEST_SUMMARY_SLOT =
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> VsmPageRequests;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> VsmPageTable;
 
-uint VsmSelectPointFace(float3 d)
+uint VsmPointFacePageMask(float3 worldPos,
+                          float3 lightPos,
+                          float4x4 faceVP,
+                          float biasWorld,
+                          float pcfNdcPad,
+                          float depthPadWorld)
 {
-    float3 ad = abs(d);
-    if (ad.x >= ad.y && ad.x >= ad.z)
-        return d.x >= 0.0f ? 0u : 1u;
-    if (ad.y >= ad.z)
-        return d.y >= 0.0f ? 2u : 3u;
-    return d.z >= 0.0f ? 4u : 5u;
+    float3 d0 = worldPos - lightPos;
+    float3 axisX = float3(faceVP[0][0], faceVP[1][0], faceVP[2][0]);
+    float3 axisY = float3(faceVP[0][1], faceVP[1][1], faceVP[2][1]);
+    float3 axisZ = float3(faceVP[0][3], faceVP[1][3], faceVP[2][3]);
+
+    float bX = biasWorld * length(axisX);
+    float bY = biasWorld * length(axisY);
+    float bZ = biasWorld * length(axisZ);
+
+    float x0 = dot(d0, axisX);
+    float y0 = dot(d0, axisY);
+    float z0 = dot(d0, axisZ);
+
+    float zMax = z0 + bZ;
+    if (zMax <= 1e-4f)
+        return 0u;
+
+    float4 worldPos4 = float4(worldPos, 1.0f);
+    float4 colDepth = float4(faceVP[0][2], faceVP[1][2], faceVP[2][2], faceVP[3][2]);
+    float4 colW = float4(faceVP[0][3], faceVP[1][3], faceVP[2][3], faceVP[3][3]);
+    float4 colZW = colDepth - colW;
+
+    float clipZMax = dot(worldPos4, colDepth) + depthPadWorld * length(colDepth.xyz);
+    float clipZWMin = dot(worldPos4, colZW) - depthPadWorld * length(colZW.xyz);
+    if (clipZMax < 0.0f || clipZWMin > 0.0f)
+        return 0u;
+
+    float zMin = max(z0 - bZ, 1e-4f);
+    float xMin = x0 - bX;
+    float xMax = x0 + bX;
+    float yMin = y0 - bY;
+    float yMax = y0 + bY;
+
+    float ndcMinX = ((xMin >= 0.0f) ? (xMin / zMax) : (xMin / zMin)) - pcfNdcPad;
+    float ndcMaxX = ((xMax <= 0.0f) ? (xMax / zMax) : (xMax / zMin)) + pcfNdcPad;
+    float ndcMinY = ((yMin >= 0.0f) ? (yMin / zMax) : (yMin / zMin)) - pcfNdcPad;
+    float ndcMaxY = ((yMax <= 0.0f) ? (yMax / zMax) : (yMax / zMin)) + pcfNdcPad;
+
+    const bool outOfBounds = ndcMaxX < -1.0f ||
+                             ndcMinX > 1.0f ||
+                             ndcMaxY < -1.0f ||
+                             ndcMinY > 1.0f;
+    if (outOfBounds)
+        return 0u;
+
+    float2 minUV = saturate(float2(ndcMinX, ndcMinY) * 0.5f + 0.5f);
+    float2 maxUV = saturate(float2(ndcMaxX, ndcMaxY) * 0.5f + 0.5f);
+
+    int2 minPage = clamp(int2(floor(minUV * float(VSM_POINT_PAGES_PER_AXIS))),
+                         0,
+                         int(VSM_POINT_PAGES_PER_AXIS) - 1);
+    int2 maxPage = clamp(int2(floor(maxUV * float(VSM_POINT_PAGES_PER_AXIS))),
+                         0,
+                         int(VSM_POINT_PAGES_PER_AXIS) - 1);
+
+    uint mask = 0u;
+    for (int py = minPage.y; py <= maxPage.y; ++py)
+    {
+        for (int px = minPage.x; px <= maxPage.x; ++px)
+            mask |= (1u << uint(py * int(VSM_POINT_PAGES_PER_AXIS) + px));
+    }
+
+    return mask;
 }
 
 void VsmMarkPageWave(bool laneActive, uint key, uint mask, inout bool anyReq, inout bool anyMiss)
@@ -314,110 +376,57 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
     if (vsmPointLightCount > 0u)
     {
         uint pointCount = min(vsmPointLightCount, VSM_MAX_POINT_LIGHTS);
+        float footprint = 2.0f * (vsmPointFilterRadius + 1.0f) / float(VSM_POINT_VIRTUAL_SIZE);
+        // On a neighboring face both the numerator and denominator of projected UV can shift.
+        float pcfNdcPad = 2.0f * footprint / max(1.0f - footprint, 1e-5f);
 
         for (uint p = 0u; p < pointCount; ++p)
         {
-            bool pointValid = pixelValid && (vsmPointParams[p].z > 0.5);
-            uint face = 0u;
-            int2 pointPage = int2(0, 0);
-            int pMinDx = 0;
-            int pMaxDx = 0;
-            int pMinDy = 0;
-            int pMaxDy = 0;
-            bool pointHasMargin = false;
-
-            if (pointValid)
-            {
-                float3 lightToPixel = worldPos - vsmPointPosRange[p].xyz;
-                float range = vsmPointPosRange[p].w;
-                float dist = length(lightToPixel);
-                if (dist > 1e-4 && dist <= range)
-                {
-                    face = VsmSelectPointFace(lightToPixel);
-                    uint faceLevel = p * VSM_POINT_FACES_PER_LIGHT + face;
-                    float4 clip = mul(float4(worldPos, 1.0), vsmPointFaceViewProj[faceLevel]);
-                    if (clip.w > 1e-5)
-                    {
-                        float3 ndc = clip.xyz / clip.w;
-                        float3 proj = float3(ndc.xy * 0.5 + 0.5, ndc.z);
-                        const bool inBounds = all(proj.xy >= 0.0) &&
-                                              all(proj.xy <= 1.0) &&
-                                              proj.z >= 0.0 &&
-                                              proj.z <= 1.0;
-                        if (inBounds)
-                        {
-                            float2 vTexel = proj.xy * float(VSM_POINT_VIRTUAL_SIZE);
-                            pointPage = clamp(int2(floor(vTexel / float(VSM_PAGE_SIZE))),
-                                              0,
-                                              int(VSM_POINT_PAGES_PER_AXIS) - 1);
-
-                            float2 localTexel = vTexel - float2(pointPage) * float(VSM_PAGE_SIZE);
-                            pMinDx = (localTexel.x < margin && pointPage.x > 0) ? -1 : 0;
-                            pMaxDx = (localTexel.x > float(VSM_PAGE_SIZE) - margin &&
-                                      pointPage.x + 1 < int(VSM_POINT_PAGES_PER_AXIS))
-                                         ? 1
-                                         : 0;
-                            pMinDy = (localTexel.y < margin && pointPage.y > 0) ? -1 : 0;
-                            pMaxDy = (localTexel.y > float(VSM_PAGE_SIZE) - margin &&
-                                      pointPage.y + 1 < int(VSM_POINT_PAGES_PER_AXIS))
-                                         ? 1
-                                         : 0;
-                            pointHasMargin = (pMinDx < 0 || pMaxDx > 0 || pMinDy < 0 || pMaxDy > 0);
-                        }
-                        else
-                        {
-                            pointValid = false;
-                        }
-                    }
-                    else
-                    {
-                        pointValid = false;
-                    }
-                }
-                else
-                {
-                    pointValid = false;
-                }
-            }
-
-            if (!WaveActiveAnyTrue(pointValid))
+            if (vsmPointParams[p].z <= 0.5f)
                 continue;
 
-            uint pointLightBase = VSM_POINT_PAGE_TABLE_OFFSET + p * VSM_POINT_FACES_PER_LIGHT * VSM_POINT_PAGES_PER_LEVEL;
-            uint faceOffset = face * VSM_POINT_PAGES_PER_LEVEL;
-            uint pointKey = pointValid
-                                ? (pointLightBase +
-                                   faceOffset +
-                                   uint(pointPage.y) * VSM_POINT_PAGES_PER_AXIS +
-                                   uint(pointPage.x))
-                                : 0u;
-            VsmMarkPageWave(pointValid, pointKey, 1u, anyReq, anyMiss);
+            float3 lightPos = vsmPointPosRange[p].xyz;
+            float range = vsmPointPosRange[p].w;
+            float dist = length(worldPos - lightPos);
+            bool pointActive = pixelValid && (dist > 1e-4f) && (dist <= range);
 
-            if (WaveActiveAnyTrue(pointHasMargin))
+            if (!WaveActiveAnyTrue(pointActive))
+                continue;
+
+            float biasWorld = vsmPointNormalBias * vsmPointParams[p].y;
+            float tapPadWorld = 1.41421356f * footprint * (dist + biasWorld);
+            float depthPadWorld = biasWorld + tapPadWorld;
+            uint pointLightBase =
+                VSM_POINT_PAGE_TABLE_OFFSET + p * VSM_POINT_FACES_PER_LIGHT * VSM_POINT_PAGES_PER_LEVEL;
+
+            for (uint f = 0u; f < VSM_POINT_FACES_PER_LIGHT; ++f)
             {
-                [unroll]
-                for (int dy = -1; dy <= 1; ++dy)
-                {
-                    [unroll]
-                    for (int dx = -1; dx <= 1; ++dx)
-                    {
-                        if (dx == 0 && dy == 0)
-                            continue;
+                uint faceMask = pointActive
+                                    ? VsmPointFacePageMask(worldPos,
+                                                           lightPos,
+                                                           vsmPointFaceViewProj[p * VSM_POINT_FACES_PER_LIGHT + f],
+                                                           biasWorld,
+                                                           pcfNdcPad,
+                                                           depthPadWorld)
+                                    : 0u;
 
-                        bool activeNeighbor = pointHasMargin &&
-                                              (dx >= pMinDx && dx <= pMaxDx) &&
-                                              (dy >= pMinDy && dy <= pMaxDy);
-                        if (WaveActiveAnyTrue(activeNeighbor))
-                        {
-                            int2 nPage = pointPage + int2(dx, dy);
-                            uint neighborKey = activeNeighbor
-                                                   ? (pointLightBase +
-                                                      faceOffset +
-                                                      uint(nPage.y) * VSM_POINT_PAGES_PER_AXIS +
-                                                      uint(nPage.x))
-                                                   : 0u;
-                            VsmMarkPageWave(activeNeighbor, neighborKey, 1u, anyReq, anyMiss);
-                        }
+                if (footprint >= 1.0f && pointActive)
+                    faceMask = 0xffffu;
+
+                uint waveMask = WaveActiveBitOr(faceMask);
+                if (waveMask != 0u && WaveIsFirstLane())
+                {
+                    uint faceBase = pointLightBase + f * VSM_POINT_PAGES_PER_LEVEL;
+                    while (waveMask != 0u)
+                    {
+                        uint pageIdx = firstbitlow(waveMask);
+                        waveMask &= waveMask - 1u;
+                        uint key = faceBase + pageIdx;
+                        uint prev;
+                        InterlockedOr(VsmPageRequests[key], 1u, prev);
+                        anyReq = true;
+                        if ((VsmPageTable[key] & VSM_PAGE_VALID_BIT) == 0u)
+                            anyMiss = true;
                     }
                 }
             }

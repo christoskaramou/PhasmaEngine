@@ -12,6 +12,7 @@ namespace pe
     class Camera;
     class CommandBuffer;
     class Image;
+    struct NodeId;
     class PassInfo;
     class Scene;
 
@@ -62,8 +63,8 @@ namespace pe
         vec4 vsmCamForward = vec4(0.f);
         uint32_t vsmSpotCount = 0;
         uint32_t vsmPointLightCount = 0;
-        uint32_t vsmPad1 = 0;
-        uint32_t vsmPad2 = 0;
+        float vsmPointNormalBias = 0.f;
+        float vsmPointFilterRadius = 0.f;
         vec4 vsmSpotParams[4]{}; // x = spotLightIndex, y = range, z = normalBiasScale, w = active
         mat4 vsmSpotViewProj[4]{};
         vec4 vsmPointPosRange[4]{};      // xyz = worldPos, w = range
@@ -93,7 +94,7 @@ namespace pe
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
-        void UpdateDescriptorSets() override {}
+        void UpdateDescriptorSets() override;
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
         void DeclareOutputs(RGBuilder &builder) override;
@@ -185,24 +186,55 @@ namespace pe
         {
             bool active = false;
             uint32_t gpuSpotIndex = UINT32_MAX;
+            const NodeId *nodeId = nullptr;
+            uint32_t nodeRevision = 0u;
             vec3 position = vec3(0.f);
             vec3 direction = vec3(0.f, 0.f, -1.f);
             float outerHalfAngleDeg = 0.f;
             float range = 0.f;
             mat4 viewProj = mat4(1.f);
             float texelSizeWorld = 0.f;
-            uint64_t generation = 0ull;
+            uint64_t ownerGeneration = 0ull;
+            uint64_t projectionGeneration = 0ull;
         };
 
         struct PointLightCacheState
         {
             bool active = false;
             uint32_t gpuPointIndex = UINT32_MAX;
+            const NodeId *nodeId = nullptr;
+            uint32_t nodeRevision = 0u;
             vec3 position = vec3(0.f);
             float range = 0.f;
             std::array<mat4, kVsmPointFacesPerLight> faceViewProj{};
             float texelSizeWorld = 0.f;
-            uint64_t generation = 0ull;
+            uint64_t ownerGeneration = 0ull;
+            uint64_t projectionGeneration = 0ull;
+        };
+
+        struct CachedMeshConstantsVersion
+        {
+            uint64_t staticMaskVersion = 0ull;
+            uint64_t meshConstantsVersion = 0ull;
+            uint64_t sourceBufferId = 0ull;
+            uint32_t meshCount = 0u;
+            bool valid = false;
+
+            bool operator==(const CachedMeshConstantsVersion &other) const noexcept
+            {
+                return valid &&
+                       other.valid &&
+                       staticMaskVersion == other.staticMaskVersion &&
+                       meshConstantsVersion == other.meshConstantsVersion &&
+                       sourceBufferId == other.sourceBufferId &&
+                       meshCount == other.meshCount;
+            }
+        };
+
+        struct ClusterPullDecision
+        {
+            bool runClusterTraversal = false;
+            bool useClusterPull = false;
         };
 
         [[nodiscard]] const mat4 &LevelViewProj(uint32_t level) const;
@@ -228,6 +260,15 @@ namespace pe
         void InvalidateSpotSlot(uint32_t spotSlot);
         void InvalidatePointSlot(uint32_t pointSlot);
         void BindScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
+        void BindAlphaCutScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
+        void UpdateFrameDescriptors(uint32_t frame, Scene *scene);
+        [[nodiscard]] ClusterPullDecision EvaluateClusterPull(float texelSizeWorld,
+                                                              const PassInfo *cullPass,
+                                                              const PassInfo *traversePass,
+                                                              const PassInfo *emitPass,
+                                                              const PassInfo *pullOpaquePass,
+                                                              const PassInfo *pullAlphaCutPass,
+                                                              bool needsAlphaCut) const;
         void InvalidateCache(const vec3 &lightDir,
                              float depthCenterZ,
                              float shadowDistance,
@@ -261,6 +302,7 @@ namespace pe
                                     bool uploadDirtyPages,
                                     uint32_t dirtyPageSlotOffset = 0u);
         bool BinBucketDraws(CommandBuffer *cmd,
+                            PassInfo &binPassInfo,
                             uint32_t level,
                             const std::vector<DirtyPage> &dirtyPages,
                             uint32_t frame,
@@ -303,29 +345,40 @@ namespace pe
         std::vector<Buffer *> m_binAlphaCutCounters;
         std::vector<Buffer *> m_binAlphaCutIndirect;
         std::vector<Buffer *> m_staticMeshConstants;
-        std::vector<uint64_t> m_staticMcSyncedVersion;
+        std::vector<CachedMeshConstantsVersion> m_staticMcSyncedVersion;
         std::vector<Buffer *> m_dynamicMeshConstants;
-        std::vector<uint64_t> m_dynamicMcSyncedVersion;
+        std::vector<CachedMeshConstantsVersion> m_dynamicMcSyncedVersion;
         std::vector<bool> m_requestsRecorded;
         std::vector<uint64_t> m_recordedGridGeneration;
         std::vector<uint64_t> m_recordedPageRemovalVersion;
         std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginX;
         std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginY;
-        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotGenerations;
-        std::vector<std::array<uint64_t, kVsmMaxPointLights>> m_recordedPointGenerations;
+        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotOwnerGenerations;
+        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotProjectionGenerations;
+        std::vector<std::array<uint64_t, kVsmMaxPointLights>> m_recordedPointOwnerGenerations;
+        std::vector<std::array<uint64_t, kVsmMaxPointLights>> m_recordedPointProjectionGenerations;
 
         std::shared_ptr<PassInfo> m_clusterPullPassInfo;
         std::shared_ptr<PassInfo> m_alphaCutPassInfo;
+        std::shared_ptr<PassInfo> m_alphaCutClusterPullPassInfo;
         std::shared_ptr<PassInfo> m_dynamicPassInfo;
+        std::shared_ptr<PassInfo> m_dynamicClusterPullPassInfo;
         std::shared_ptr<PassInfo> m_dynamicAlphaCutPassInfo;
+        std::shared_ptr<PassInfo> m_dynamicAlphaCutClusterPullPassInfo;
         std::shared_ptr<PassInfo> m_copyTilePassInfo;
         std::shared_ptr<PassInfo> m_voxelPassInfo;
         std::shared_ptr<PassInfo> m_markPagesPassInfo;
         std::shared_ptr<PassInfo> m_clearTilePassInfo;
         std::shared_ptr<PassInfo> m_cullPassInfo;
-        std::shared_ptr<PassInfo> m_binPassInfo;
+        std::shared_ptr<PassInfo> m_dynamicCullPassInfo;
+        std::shared_ptr<PassInfo> m_binOpaquePassInfo;
+        std::shared_ptr<PassInfo> m_binAlphaCutPassInfo;
+        std::shared_ptr<PassInfo> m_dynamicBinOpaquePassInfo;
+        std::shared_ptr<PassInfo> m_dynamicBinAlphaCutPassInfo;
         std::shared_ptr<PassInfo> m_clusterTraversePassInfo;
+        std::shared_ptr<PassInfo> m_dynamicClusterTraversePassInfo;
         std::shared_ptr<PassInfo> m_clusterEmitPassInfo;
+        std::shared_ptr<PassInfo> m_dynamicClusterEmitPassInfo;
 
         Scene *m_scene = nullptr;
         VsmUniforms m_ubo{};
@@ -365,6 +418,7 @@ namespace pe
         std::unordered_map<WorldPageKey, size_t, WorldPageKeyHash> m_queuedMissKeys;
         std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dirtyPagesByLevel;
         std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_dynamicDirtyPagesByLevel;
+        std::array<uint32_t, kVsmTotalLevels> m_dynamicScanCursor{};
         std::array<SpotLightCacheState, kVsmMaxSpotLights> m_spotCache{};
         std::array<bool, kVsmMaxSpotLights> m_pendingSpotInvalidate{};
         std::array<PointLightCacheState, kVsmMaxPointLights> m_pointCache{};
@@ -386,10 +440,12 @@ namespace pe
         uint64_t m_lastTransformVersion = ~0ull;
         uint64_t m_alphaCutPresenceGeoVersion = ~0ull;
         uint64_t m_alphaCutPresenceFullInvVersion = ~0ull;
+        uint64_t m_alphaCutPresenceMeshConstantsVersion = ~0ull;
         uint32_t m_lastReqScanHits = 0u;
         bool m_hasAlphaCutCasters = false;
         bool m_cacheInitialized = false;
         bool m_pendingFullInvalidate = false;
+        bool m_pendingSceneInvalidated = false;
         bool m_pendingGridChanged = false;
         bool m_atlasNeedsFullClear = true;
         bool m_pageTableUploadedOnce = false;

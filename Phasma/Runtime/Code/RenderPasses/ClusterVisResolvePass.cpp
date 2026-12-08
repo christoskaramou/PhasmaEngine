@@ -9,6 +9,7 @@
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/ModulePipelines.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -340,8 +341,7 @@ namespace pe
                                          m_thinBuiltHasAlbedo != ThinWritesAlbedo();
             if (m_thinPassInfo && thinMaskChanged)
             {
-                CommandBuffer::RetirePipelines(*m_thinPassInfo);
-                m_thinPassInfo->DestroyShaders();
+                RetireModulePassInfo(m_thinPassInfo);
                 m_thinPassInfo.reset();
             }
 

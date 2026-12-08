@@ -120,8 +120,8 @@ static const uint VSM_POINT_PAGE_TABLE_OFFSET =
     float4 vsmCamForward;
     uint vsmSpotCount;
     uint vsmPointLightCount;
-    uint vsmPad1;
-    uint vsmPad2;
+    float vsmPointNormalBias;
+    float vsmPointFilterRadius;
     float4 vsmSpotParams[VSM_MAX_SPOT_LIGHTS];
     float4x4 vsmSpotViewProj[VSM_MAX_SPOT_LIGHTS];
     float4 vsmPointPosRange[VSM_MAX_POINT_LIGHTS];
@@ -596,6 +596,44 @@ float VsmSamplePointTexelCmp(uint faceLevel, float2 vTexel, float cmpDepth)
     return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
 }
 
+float VsmSamplePointTapCmp(uint faceBase,
+                           uint centerFace,
+                           float4x4 centerVP,
+                           float3 lightPos,
+                           float3 biasedDir,
+                           float2 tapTexelF,
+                           float centerCmpDepth)
+{
+    float2 tapUV = tapTexelF / float(VSM_POINT_VIRTUAL_SIZE);
+    if (all(tapUV >= 0.0f) && all(tapUV <= 1.0f))
+        return VsmSamplePointTexelCmp(faceBase + centerFace, tapTexelF, centerCmpDepth);
+
+    float2 tapNdcXY = tapUV * 2.0f - 1.0f;
+    float3 axisX = float3(centerVP[0][0], centerVP[1][0], centerVP[2][0]);
+    float3 axisY = float3(centerVP[0][1], centerVP[1][1], centerVP[2][1]);
+    float3 axisZ = float3(centerVP[0][3], centerVP[1][3], centerVP[2][3]);
+    float3 tapDir = tapNdcXY.x * axisX + tapNdcXY.y * axisY + axisZ;
+
+    uint neighborFace = VsmSelectPointFace(tapDir);
+    uint neighborFaceLevel = faceBase + neighborFace;
+
+    // Extend the same constant center-face receiver depth used by the in-face taps.
+    float3 tapWorldPos = lightPos + tapDir * dot(biasedDir, axisZ);
+    float4 neighborClip = mul(float4(tapWorldPos, 1.0f), vsmPointFaceViewProj[neighborFaceLevel]);
+    if (neighborClip.w <= 1e-5f)
+        return 1.0f;
+
+    float3 neighborNdc = neighborClip.xyz / neighborClip.w;
+    float3 neighborProj = float3(neighborNdc.xy * 0.5f + 0.5f, neighborNdc.z);
+    if (neighborProj.z < 0.0f || neighborProj.z > 1.0f)
+        return 1.0f;
+
+    float neighborZBias = max(neighborProj.z * 0.005f, 1e-6f);
+    float neighborCmpDepth = saturate(neighborProj.z + neighborZBias);
+    float2 neighborTexelF = neighborProj.xy * float(VSM_POINT_VIRTUAL_SIZE);
+    return VsmSamplePointTexelCmp(neighborFaceLevel, neighborTexelF, neighborCmpDepth);
+}
+
 float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNormal)
 {
     if (cb_shadows == 0u || vsmEnabled == 0u || vsmPointLightCount == 0u || pointLightIdx < 0)
@@ -616,16 +654,24 @@ float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorma
         return 1.0f;
 
     uint slot = uint(matchedSlot);
-    float3 lightToPixel = worldPos - vsmPointPosRange[slot].xyz;
+    float3 lightPos = vsmPointPosRange[slot].xyz;
     float range = vsmPointPosRange[slot].w;
+    float3 lightToPixel = worldPos - lightPos;
     float dist = length(lightToPixel);
     if (dist <= 1e-4f || dist > range)
         return 1.0f;
 
-    uint face = VsmSelectPointFace(lightToPixel);
-    uint faceLevel = slot * VSM_POINT_FACES_PER_LIGHT + face;
     float3 biasedPos = worldPos + worldNormal * pc.shadow_normal_bias * vsmPointParams[slot].y;
-    float4 clip = mul(float4(biasedPos, 1.0f), vsmPointFaceViewProj[faceLevel]);
+    float3 biasedDir = biasedPos - lightPos;
+    float biasedDist = length(biasedDir);
+    if (biasedDist <= 1e-4f)
+        return 1.0f;
+
+    uint face = VsmSelectPointFace(biasedDir);
+    uint faceBase = slot * VSM_POINT_FACES_PER_LIGHT;
+    uint faceLevel = faceBase + face;
+    float4x4 centerVP = vsmPointFaceViewProj[faceLevel];
+    float4 clip = mul(float4(biasedPos, 1.0f), centerVP);
     if (clip.w <= 1e-5f)
         return 1.0f;
 
@@ -634,7 +680,7 @@ float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorma
     if (proj.z < 0.0f || proj.z > 1.0f)
         return 1.0f;
 
-    float2 centerTexelF = clamp(proj.xy, 0.0f, 1.0f) * float(VSM_POINT_VIRTUAL_SIZE);
+    float2 centerTexelF = proj.xy * float(VSM_POINT_VIRTUAL_SIZE);
     uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
                                     int2(0, 0),
                                     int2(int(VSM_POINT_VIRTUAL_SIZE) - 1, int(VSM_POINT_VIRTUAL_SIZE) - 1)));
@@ -651,20 +697,33 @@ float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorma
     float filterRadius = max(pc.shadow_filter_radius, 0.0f);
     if (filterRadius <= 0.0f)
     {
-        float tap = VsmSamplePointTexelCmp(faceLevel, centerTexelF, cmpDepth);
+        float tap = VsmSamplePointTapCmp(faceBase,
+                                         face,
+                                         centerVP,
+                                         lightPos,
+                                         biasedDir,
+                                         centerTexelF,
+                                         cmpDepth);
         return tap >= 0.0f ? tap : 1.0f;
     }
 
     float sum = 0.0f;
     float validCount = 0.0f;
 
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
     {
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
         {
-            float tap = VsmSamplePointTexelCmp(faceLevel,
-                                               centerTexelF + float2(float(dx), float(dy)) * filterRadius,
-                                               cmpDepth);
+            float2 tapTexelF = centerTexelF + float2(float(dx), float(dy)) * filterRadius;
+            float tap = VsmSamplePointTapCmp(faceBase,
+                                             face,
+                                             centerVP,
+                                             lightPos,
+                                             biasedDir,
+                                             tapTexelF,
+                                             cmpDepth);
             if (tap >= 0.0f)
             {
                 sum += tap;

@@ -448,6 +448,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         }
 
         discard;
+        return (PS_OUTPUT_Color)0;
     }
 
     uint id = vis.x - 1u;
@@ -462,6 +463,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         (mc.editorFlags & 20u) != 0u)
     {
         discard;
+        return (PS_OUTPUT_Color)0;
     }
 
     float depth = DepthAt(Depth, sampler_Depth, input.uv);

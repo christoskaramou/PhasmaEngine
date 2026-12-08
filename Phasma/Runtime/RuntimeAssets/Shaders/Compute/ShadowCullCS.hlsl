@@ -272,11 +272,13 @@ uint WaveAppend(uint counterIndex, bool emit)
             nodeIdx = constants.clusterBvhRootOffset + r;
             ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
             float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
+            bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+            uint frustumEnable = isDeformed ? 0u : 1u;
             float3 nodeMin;
             float3 nodeMax;
             if (PeClusterNodePassesLodAndFrustumPadded(node, worldMatrix, scale, pc.cameraPos,
                                                        pc.shadowClusterProjScale, 1u,
-                                                       clusterErrorPixels, 1u, pc.frustumPlanes,
+                                                       clusterErrorPixels, frustumEnable, pc.frustumPlanes,
                                                        clusterStreamingEnabled == 0u,
                                                        wpoPad,
                                                        nodeMin, nodeMax))

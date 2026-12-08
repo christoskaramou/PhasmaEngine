@@ -92,7 +92,11 @@ void PePullShadowVertex(VS_INPUT_ShadowPull input,
                         out float4 outWeights)
 {
     Mesh_Constants mc = constants[input.id];
-    const bool streamedClusterVerts = (mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES) != 0u;
+    // Match the root eligibility in ShadowCullCS: non-clustered casters in the same list keep mesh indices.
+    const bool clusterCaster = (mc.renderType == 1u || mc.renderType == 2u) &&
+                               (mc.editorFlags & 272u) == 0u && mc.clusterBvhRootCount != 0u;
+    const bool streamedClusterVerts = shadowPullClustersEnabled != 0u && clusterCaster &&
+                                      (mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES) != 0u;
 #ifdef PE_DX12
     const uint vid = streamedClusterVerts ? input.vertexId : (input.vertexId + uint(IndirectAll[input.id].vertexOffset));
 #else

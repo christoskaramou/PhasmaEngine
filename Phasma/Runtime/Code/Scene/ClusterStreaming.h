@@ -2,9 +2,9 @@
 #include "Scene/ClusterGeometry.h"
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <span>
 #include <vector>
@@ -184,7 +184,7 @@ namespace pe
                                     std::vector<uint8_t> &visited,
                                     std::vector<std::pair<uint32_t, uint32_t>> &outCandidates);
         void CleanupPageCacheFile();
-        void FinalizePageCacheWrite();
+        bool FinalizePageCacheWrite();
 
         std::vector<PageRecord> m_pages;
         std::vector<std::vector<uint32_t>> m_multiPageGroups;
@@ -202,11 +202,12 @@ namespace pe
         std::atomic<uint64_t> m_generation{1};
 
         std::filesystem::path m_pageCacheFile;
-        std::ofstream m_pageCacheOut;
+        FILE *m_pageCacheOut = nullptr;
         uint64_t m_pageCacheWriteOffset = 0;
         uint64_t m_diskBytesRaw = 0;
         uint64_t m_diskBytesCompressed = 0;
         bool m_pageCacheFinalized = false;
+        bool m_pageCacheFailed = false;
 
         bool m_active = false;
         uint32_t m_poolPages = 0;
