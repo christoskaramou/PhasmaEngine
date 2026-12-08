@@ -292,12 +292,15 @@ VS_OUTPUT_Position_Uv mainVS(PE_SHADOW_VS_INPUT input)
     float2 inUv = input.uv;
     uint4 inJoints = input.joints;
     float4 inWeights = input.weights;
+    // Keep UV live: reflection derives the packed depth-stream stride from vertex inputs.
+    output.uv = inUv;
 #endif
 
 #if defined(PE_GENERATED_MASK) && defined(PE_MASK_FALLBACK)
     output.maskEligible = PeShadowMaskEligible(input, inWeights, inJoints) ? 1u : 0u;
-    // Keep UV live: reflection derives the packed depth-stream stride from vertex inputs.
+#ifdef PE_CLUSTER_VERTEX_PULL
     output.uv = inUv;
+#endif
 #endif
     
     float4x4 jointTransform = identity_mat;
