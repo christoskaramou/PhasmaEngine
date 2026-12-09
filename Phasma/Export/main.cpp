@@ -317,9 +317,12 @@ namespace
                 continue;
 
             const std::string packPath = relative.generic_string();
+            // Static Lua data tables under Assets/Data/ are read as plain text by native
+            // C++ parsers (e.g. ParseLuaTable) rather than executed as LuaJIT bytecode.
+            const bool compileLua = entry.path().extension() == ".lua" && !packPath.starts_with("Data/");
             pe::GamePackBuildEntry packedEntry;
             packedEntry.path = packPath;
-            packedEntry.data = entry.path().extension() == ".lua"
+            packedEntry.data = compileLua
                                    ? CompileLua(lua, entry.path(), packPath, web)
                                    : ReadFile(entry.path());
             packEntries.push_back(std::move(packedEntry));
