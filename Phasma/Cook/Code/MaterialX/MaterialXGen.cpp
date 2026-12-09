@@ -29,6 +29,7 @@ namespace pe
             uint32_t offset = 0;
             std::string value; // MaterialX value string, empty when the port has none
             std::string file;
+            bool fileAbsolute = false;
             bool alias = false;
         };
 
@@ -435,7 +436,8 @@ float pe_curvature(float3 N, float3 P)
         // An image's filename as MaterialX resolves it (fileprefix included), made absolute next to its document.
         std::string JsonFile(const mx::DocumentPtr &doc,
                              const std::string &inputPath,
-                             const std::filesystem::path &document)
+                             const std::filesystem::path &document,
+                             bool &outIsAbsolute)
         {
             const mx::ElementPtr element = doc->getDescendant(inputPath);
             const mx::ValueElementPtr input = element ? element->asA<mx::ValueElement>() : nullptr;
@@ -445,6 +447,7 @@ float pe_curvature(float3 N, float3 P)
             // Narrow paths, as everywhere in this generator (MaterialX's own FilePath is narrow).
             const mx::FilePath resolved(input->getResolvedValueString());
             const std::filesystem::path path(resolved.asString(mx::FilePath::FormatPosix));
+            outIsAbsolute = path.is_absolute() || path.has_root_path();
             const std::filesystem::path absolute = std::filesystem::absolute(document.parent_path() / path);
             const std::string filename = absolute.lexically_normal().generic_string();
 
@@ -578,7 +581,7 @@ float pe_curvature(float3 N, float3 P)
                     in.node = slash == std::string::npos ? std::string() : path.substr(0, slash);
                     in.value = port->getValue() ? port->getValue()->getValueString() : std::string();
                     if (in.type == "SamplerTexture2D")
-                        in.file = JsonFile(doc, path, mtlx);
+                        in.file = JsonFile(doc, path, mtlx, in.fileAbsolute);
 
                     const uint32_t size = PeTypeSize(in.type);
                     if (size == 0)
@@ -608,7 +611,10 @@ float pe_curvature(float3 N, float3 P)
                     {
                         // MaterialX can publish a shared constant once per consumer; every alias reads its one value.
                         const auto &canonical = inputs[identity->second];
-                        if (canonical.type != in.type || canonical.value != in.value || canonical.file != in.file)
+                        if (canonical.type != in.type ||
+                            canonical.value != in.value ||
+                            canonical.file != in.file ||
+                            canonical.fileAbsolute != in.fileAbsolute)
                             throw std::runtime_error(name + ": conflicting aliases for " + in.node + "." + in.input);
 
                         in.offset = canonical.offset;
@@ -770,7 +776,11 @@ float pe_curvature(float3 N, float3 P)
                             "\",\"offset\":" + std::to_string(in.offset) +
                             ",\"default\":" + JsonDefault(in);
                     if (in.type == "SamplerTexture2D")
+                    {
                         json += ",\"file\":" + in.file;
+                        if (!in.fileAbsolute)
+                            json += ",\"file_base\":\"document\"";
+                    }
 
                     json += "}";
                     firstInput = false;

@@ -15,6 +15,7 @@
 #include "stb_image.h"
 #include <cmath>
 #include <fstream>
+#include <unordered_set>
 
 namespace pe
 {
@@ -695,40 +696,50 @@ namespace pe
             const std::filesystem::path sourceDir =
                 sourcePath.empty() ? std::filesystem::path()
                                    : std::filesystem::absolute(PathFromUtf8(sourcePath)).lexically_normal().parent_path();
+            const std::filesystem::path sourceRelAssets =
+                sourceDir.empty() ? std::filesystem::path() : sourceDir.lexically_relative(assetsRoot);
+            const bool sourceUnderAssets = !sourceRelAssets.empty() && *sourceRelAssets.begin() != "..";
 
             for (auto &item : doc["inputs"].GetArray())
             {
                 if (item["type"] != "SamplerTexture2D")
                     continue;
 
+                const bool authoredRelative =
+                    HasString(item, "file_base") &&
+                    std::string_view(item["file_base"].GetString()) == "document";
+
                 std::error_code relEc;
                 const auto file = std::filesystem::absolute(PathFromUtf8(item["file"].GetString()), relEc).lexically_normal();
+
+                if (!sourceUnderAssets && authoredRelative && !sourceDir.empty())
+                {
+                    const auto relativeToDoc = relEc ? std::filesystem::path() : std::filesystem::relative(file, sourceDir, relEc);
+                    if (!relEc && !relativeToDoc.empty())
+                    {
+                        std::string portable = PathUtf8(relativeToDoc);
+                        std::replace(portable.begin(), portable.end(), '\\', '/');
+                        item["file"].SetString(portable.c_str(), doc.GetAllocator());
+                        continue;
+                    }
+
+                    item.RemoveMember("file_base");
+                }
+
+                relEc.clear();
                 const auto relativeToAssets = relEc ? std::filesystem::path() : std::filesystem::relative(file, assetsRoot, relEc);
                 if (!relEc && !relativeToAssets.empty() && *relativeToAssets.begin() != "..")
                 {
                     std::string portable = PathUtf8(relativeToAssets);
                     std::replace(portable.begin(), portable.end(), '\\', '/');
                     item["file"].SetString(portable.c_str(), doc.GetAllocator());
+                    if (item.HasMember("file_base"))
+                        item.RemoveMember("file_base");
                     continue;
                 }
 
-                if (!sourceDir.empty())
-                {
-                    relEc.clear();
-                    const auto relativeToDoc = std::filesystem::relative(file, sourceDir, relEc);
-                    if (!relEc && !relativeToDoc.empty())
-                    {
-                        std::string portable = PathUtf8(relativeToDoc);
-                        std::replace(portable.begin(), portable.end(), '\\', '/');
-                        item["file"].SetString(portable.c_str(), doc.GetAllocator());
-                        if (item.HasMember("file_base"))
-                            item["file_base"].SetString("document", doc.GetAllocator());
-                        else
-                            item.AddMember("file_base",
-                                           rapidjson::Value("document", doc.GetAllocator()),
-                                           doc.GetAllocator());
-                    }
-                }
+                if (item.HasMember("file_base"))
+                    item.RemoveMember("file_base");
             }
 
             const std::string hash = std::to_string(Fnv1a64(code));
@@ -819,18 +830,165 @@ namespace pe
             return source;
         }
 
-        std::string CookedSourcePath(const std::string &path, const std::string &material, const std::string &contentHash)
+        void AppendMaterialXIncludeContent(const std::filesystem::path &currentDoc,
+                                           const std::filesystem::path &rootDir,
+                                           const std::string &xmlText,
+                                           std::unordered_set<std::string> &visited,
+                                           std::string &outPayload,
+                                           int depth)
+        {
+            if (depth >= 16)
+                return;
+
+            size_t pos = 0;
+            while (pos < xmlText.size())
+            {
+                const size_t commentPos = xmlText.find("<!--", pos);
+                const size_t incPos = xmlText.find("<xi:include", pos);
+                if (incPos == std::string::npos)
+                    break;
+
+                if (commentPos != std::string::npos && commentPos < incPos)
+                {
+                    const size_t commentEnd = xmlText.find("-->", commentPos + 4);
+                    if (commentEnd == std::string::npos)
+                        break;
+
+                    pos = commentEnd + 3;
+                    continue;
+                }
+
+                const size_t tagEnd = xmlText.find('>', incPos + 11);
+                if (tagEnd == std::string::npos)
+                    break;
+
+                const std::string_view tag(xmlText.data() + incPos, tagEnd - incPos + 1);
+                pos = tagEnd + 1;
+
+                size_t hrefPos = std::string_view::npos;
+                size_t searchPos = 11;
+                while ((searchPos = tag.find("href", searchPos)) != std::string_view::npos)
+                {
+                    const char before = tag[searchPos - 1];
+                    const bool wordStart = (before == ' ' || before == '\t' || before == '\r' || before == '\n');
+                    if (wordStart)
+                    {
+                        hrefPos = searchPos;
+                        break;
+                    }
+                    searchPos += 4;
+                }
+                if (hrefPos == std::string_view::npos)
+                    continue;
+
+                const size_t eqPos = tag.find('=', hrefPos + 4);
+                if (eqPos == std::string_view::npos)
+                    continue;
+
+                size_t quotePos = eqPos + 1;
+                while (quotePos < tag.size() && (tag[quotePos] == ' ' || tag[quotePos] == '\t' || tag[quotePos] == '\r' || tag[quotePos] == '\n'))
+                    ++quotePos;
+
+                if (quotePos >= tag.size() || (tag[quotePos] != '"' && tag[quotePos] != '\''))
+                    continue;
+
+                const char quote = tag[quotePos];
+                const size_t valEnd = tag.find(quote, quotePos + 1);
+                if (valEnd == std::string_view::npos)
+                    continue;
+
+                std::string href(tag.substr(quotePos + 1, valEnd - quotePos - 1));
+                if (href.empty())
+                    continue;
+
+                std::string normalizedHref = href;
+                std::replace(normalizedHref.begin(), normalizedHref.end(), '\\', '/');
+
+                const std::filesystem::path hrefPath = PathFromUtf8(href);
+                std::filesystem::path resolved;
+                if (hrefPath.is_absolute())
+                {
+                    resolved = hrefPath.lexically_normal();
+                }
+                else
+                {
+                    const std::filesystem::path localCandidate = (currentDoc.parent_path() / hrefPath).lexically_normal();
+                    if (AssetFileExists(localCandidate))
+                        resolved = localCandidate;
+                    else if (!rootDir.empty())
+                    {
+                        const std::filesystem::path rootCandidate = (rootDir / hrefPath).lexically_normal();
+                        if (AssetFileExists(rootCandidate))
+                            resolved = rootCandidate;
+                    }
+                }
+
+                if (resolved.empty() || !AssetFileExists(resolved))
+                {
+                    outPayload += "\n<xi:include-missing:" + normalizedHref + ">\n";
+                    continue;
+                }
+
+                const std::string resolvedKey = AbsoluteShaderPath(resolved);
+                outPayload += "\n<xi:include:" + normalizedHref + ">\n";
+                if (!visited.insert(resolvedKey).second)
+                    continue;
+
+                FileSystem incFile(resolvedKey, std::ios::in | std::ios::ate);
+                const std::string incText = incFile.IsOpen() ? incFile.ReadAll() : std::string();
+                outPayload += incText;
+                AppendMaterialXIncludeContent(resolved, rootDir, incText, visited, outPayload, depth + 1);
+            }
+        }
+
+        std::string HashMaterialXDocumentTree(const std::string &absolutePath, const std::string &rootText)
+        {
+            if (rootText.find("<xi:include") == std::string::npos)
+                return std::to_string(Fnv1a64(rootText));
+
+            const std::filesystem::path docPath = PathFromUtf8(absolutePath);
+            std::unordered_set<std::string> visited;
+            visited.insert(absolutePath);
+
+            std::string combined = rootText;
+            AppendMaterialXIncludeContent(docPath, docPath.parent_path(), rootText, visited, combined, 0);
+            return std::to_string(Fnv1a64(combined));
+        }
+
+        bool IsDocumentUnderAssets(const std::string &path, std::filesystem::path &outRelativeParent)
         {
             const auto parent = PathFromUtf8(path).parent_path();
             const auto assets = std::filesystem::absolute(PathFromUtf8(Path::AssetsPath())).lexically_normal();
-            const auto relative = parent.lexically_relative(assets);
-            const bool underAssets = !relative.empty() && *relative.begin() != "..";
-            std::string context = underAssets ? PathUtf8(relative) : std::string("external");
-            std::replace(context.begin(), context.end(), '\\', '/');
+            outRelativeParent = parent.lexically_relative(assets);
+            return !outRelativeParent.empty() && *outRelativeParent.begin() != "..";
+        }
+
+        std::string CookedSourcePath(const std::string &path,
+                                     const std::string &material,
+                                     const std::string &contentHash,
+                                     bool legacyExternal = false)
+        {
+            std::filesystem::path relative;
+            const bool underAssets = IsDocumentUnderAssets(path, relative);
+            std::string context;
+            if (underAssets)
+            {
+                context = PathUtf8(relative);
+                std::replace(context.begin(), context.end(), '\\', '/');
+            }
+            else if (legacyExternal)
+            {
+                context = PathUtf8(PathFromUtf8(path).parent_path());
+                std::replace(context.begin(), context.end(), '\\', '/');
+            }
+            else
+            {
+                // Leading newline cannot match any asset-relative path under Assets/ (e.g. Assets/external).
+                context = "\nscope=external";
+            }
+
             context += "\nmodule_abi=" + std::to_string(kOpenPBRModuleAbi);
 
-            // External documents store texture paths relative to their own directory so identical
-            // documents stay relocation-stable across moves while resolving per-directory images.
             const std::string dir = Path::AssetsPath() + "MaterialX/Cooked/" + std::to_string(Fnv1a64(context)) + "/";
             return dir + contentHash + "." + material + ".json";
         }
@@ -971,7 +1129,7 @@ namespace pe
         const std::string absolute = AbsoluteShaderPath(resolved);
         FileSystem document(absolute, std::ios::in | std::ios::ate);
         const std::string text = document.IsOpen() ? document.ReadAll() : std::string();
-        const std::string contentHash = std::to_string(Fnv1a64(text));
+        const std::string contentHash = HashMaterialXDocumentTree(absolute, text);
         const std::string key = absolute + "\n" + material + "\n" + contentHash;
         auto [it, inserted] = Registry().sources.try_emplace(key);
         SourceResult &result = it->second;
@@ -990,10 +1148,25 @@ namespace pe
                 }
 
                 const std::string cooked = CookedSourcePath(absolute, material, contentHash);
+                std::filesystem::path relParent;
+                const bool isExternal = !IsDocumentUnderAssets(absolute, relParent);
                 if (AssetFileExists(cooked))
+                {
                     result.source = LoadCookedSource(absolute, material, cooked);
+                }
+                else if (isExternal)
+                {
+                    const std::string legacyHash = std::to_string(Fnv1a64(text));
+                    const std::string legacyCooked = CookedSourcePath(absolute, material, legacyHash, true);
+                    if (AssetFileExists(legacyCooked))
+                        result.source = LoadCookedSource(absolute, material, legacyCooked);
+                    else
+                        result.source = GenerateSource(absolute, material, cooked);
+                }
                 else
+                {
                     result.source = GenerateSource(absolute, material, cooked);
+                }
             }
             catch (const std::exception &failure)
             {
