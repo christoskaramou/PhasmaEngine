@@ -23,6 +23,7 @@
 #include "Scene/ModelAsset.h"
 #include "Scene/ModelAssetAssimp.h"
 #include "Scene/ModelAssetCooked.h"
+#include "Scene/OpenPBRMaterial.h"
 
 #ifdef PE_MATERIALX
 #include "MaterialX/MaterialXGen.h"
@@ -78,7 +79,8 @@ namespace
 
         ~CookSession()
         {
-            // Free default GPU resources before the RHI session (m_rhi) tears the device down.
+            // Free cached OpenPBR textures and default GPU resources before m_rhi tears down the device.
+            pe::ReleaseOpenPBRMaterialSources();
             pe::ModelAsset::DestroyDefaults();
         }
 
@@ -92,7 +94,9 @@ namespace
         {
             try
             {
-                pe::ModelAsset *model = pe::ModelAssetAssimp::Load(src);
+                pe::ModelAsset *model = pe::ModelAssetCooked::IsCookedPath(src)
+                                            ? pe::ModelAssetCooked::Load(src)
+                                            : pe::ModelAssetAssimp::Load(src);
                 if (!model)
                 {
                     PE_WARN("[Cook] Failed to import source model: %s", PathUtf8(src).c_str());

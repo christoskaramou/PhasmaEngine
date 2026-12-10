@@ -3772,10 +3772,12 @@ namespace pe
             if (set->HasBinding(2))
                 set->SetSampler(2, useShadows ? shadows.sampler : m_shadowFallbackSampler);
 
+            VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
+            const bool useVsm = VirtualShadowsActive(vsm);
             BindVsmDescriptors(set,
                                frame,
-                               nullptr,
-                               false,
+                               vsm,
+                               useVsm,
                                m_vsmFallbackUniforms,
                                m_vsmFallbackPageTable,
                                m_shadowFallbackTexture);
@@ -3925,6 +3927,12 @@ namespace pe
         {
             for (auto *tex : shadows.GetTextures())
                 builder.ReadCompute(tex);
+        }
+
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        {
+            builder.ReadCompute(vsm->GetPhysicalAtlas());
+            builder.ReadBuffer(vsm->GetPageTableBuffer());
         }
 
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
@@ -4339,6 +4347,12 @@ namespace pe
         {
             for (auto *tex : shadows.GetTextures())
                 builder.Read(tex);
+        }
+
+        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+        {
+            builder.Read(vsm->GetPhysicalAtlas());
+            builder.ReadBuffer(vsm->GetPageTableBuffer());
         }
 
         ReadProbeLighting(builder, true);

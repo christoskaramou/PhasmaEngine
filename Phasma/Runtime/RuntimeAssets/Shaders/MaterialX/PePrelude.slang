@@ -82,6 +82,10 @@ void pe_light_sample(uint i, float3 P, out float3 L, out float3 radiance, out fl
             attenuation /= max(dist * dist, 1e-4);
         L = normalize(-toSurface);
         radiance = dist > range ? float3(0.0, 0.0, 0.0) : light.color.xyz * attenuation * light.color.w;
+#ifndef PE_WEB_PROFILE
+        if (cb_shadows != 0 && dist <= range)
+            occlusion = SampleVsmPointShadow(int(i), P, pe_N);
+#endif
         return;
     }
 
@@ -103,6 +107,10 @@ void pe_light_sample(uint i, float3 P, out float3 L, out float3 radiance, out fl
             attenuation /= dist * dist;
 
         radiance = dist > range ? float3(0.0, 0.0, 0.0) : light.color.xyz * attenuation * cone * light.color.w;
+#ifndef PE_WEB_PROFILE
+        if (cb_shadows != 0 && dist <= range && cone > 0.0)
+            occlusion = SampleVsmSpotShadow(i, P, pe_N);
+#endif
         return;
     }
 

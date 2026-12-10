@@ -124,22 +124,26 @@ namespace pe
             !gs.virtual_shadow_maps ||
             !gs.reverse_depth ||
             fixedShadows ||
-            SceneUsesWebProfile() ||
-            SceneUsesOpenPBR())
+            SceneUsesWebProfile())
         {
             return false;
         }
 
         // ponytail: VSM marks pages from opaque+AlphaCut reverse-Z depth and draws regular + cluster + voxel
-        // depth casters. LightTransparentPass already binds VsmPageTable/VsmPhysicalAtlas and samples cached
-        // clipmaps with clean fallback, so AlphaBlend meshes (decals/foliage) keep VSM active; only
-        // Transmission (needs ShadowPass RGB tint maps) and transparent arena voxels retain ShadowPass.
+        // depth casters. OpenPBR opaque & alpha-blend materials sample VSM directly via MaterialShadePass /
+        // OpenPBRForwardPass (and LightTransparentPass binds VSM with clean fallback), while MaterialX
+        // generated-mask casters (GetOpenPBRMaskModules() non-empty), Transmission meshes (ShadowPass RGB
+        // tint maps), and transparent arena voxels retain ShadowPass until VSM adopts OpenPBRMask.
         Scene *activeScene = GetActiveScene();
         const HingeField *hinges = activeScene ? activeScene->GetHingeField() : nullptr;
         const bool hasHingeShadows = hinges && hinges->Ready() && hinges->CastsShadows();
+        const bool hasOpenPBRMaskCasters = SceneUsesOpenPBR() &&
+                                           activeScene &&
+                                           !activeScene->GetOpenPBRMaskModules().empty();
         const bool hasCsmOnlyReceivers =
             activeScene && (activeScene->HasTransmissionMeshes() ||
-                            activeScene->HasTransparentArenaVoxels());
+                            activeScene->HasTransparentArenaVoxels() ||
+                            hasOpenPBRMaskCasters);
         return !hasHingeShadows && !hasCsmOnlyReceivers;
     }
 

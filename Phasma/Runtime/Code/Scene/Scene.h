@@ -1354,6 +1354,7 @@ namespace pe
         std::vector<uint8_t> m_meshClusterStreamedVertices;
         uint32_t m_residentClusterVertexCount = 0u;
         bool m_clusterStreamingEnabled = false;
+        bool m_clusterOpenPbrActive = false;
         uint32_t m_clusterPagePoolMb = 128u;
         uint64_t m_lastClusterStreamFrame = UINT64_MAX;
         mat4 m_lastClusterStreamViewProj{0.0f};
