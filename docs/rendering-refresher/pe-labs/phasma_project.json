@@ -1,0 +1,6 @@
+{
+    "version": 1,
+    "name": "PE Rendering Refresher Labs",
+    "assets": "Assets",
+    "startup_scene": "Assets/Scenes/01_rendergraph_ok.pescene"
+}

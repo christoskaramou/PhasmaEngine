@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PhasmaEngine Rendering &amp; RHI Refresher</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-badge">PE</div>
+        <div>
+          <div class="brand-title">PhasmaEngine</div>
+          <div class="brand-sub">Rendering &amp; RHI Handbook</div>
+        </div>
+      </div>
+
+      <div class="mastery-card" id="masteryCard">
+        <div class="mastery-ring-wrap">
+          <svg viewBox="0 0 64 64" class="mastery-ring">
+            <circle cx="32" cy="32" r="26" class="ring-bg"></circle>
+            <circle cx="32" cy="32" r="26" class="ring-fg" id="masteryRingFg" stroke-dasharray="163.36" stroke-dashoffset="163.36"></circle>
+          </svg>
+          <span class="mastery-pct" id="masteryPct">0%</span>
+        </div>
+        <div class="mastery-meta">
+          <div class="mastery-label">Overall Mastery</div>
+          <div class="mastery-counts" id="masteryCounts">0 / 0 answered</div>
+          <div class="mastery-streak" id="masteryAccuracy">Accuracy: —</div>
+        </div>
+      </div>
+
+      <nav class="nav-section">
+        <div class="nav-heading">Views</div>
+        <button class="nav-btn active" data-view="home">Overview &amp; Gallery</button>
+        <button class="nav-btn" data-view="labs">Interactive Visual Labs <span class="pill cyan">5</span></button>
+        <button class="nav-btn" data-view="pelabs">Live PE Scenes &amp; C++ Labs <span class="pill emerald">10</span></button>
+        <button class="nav-btn" data-view="audit">AI-Code Audit Drill <span class="pill amber" id="auditCountPill">0</span></button>
+        <button class="nav-btn" data-view="exam">Timed Exam Mode</button>
+        <button class="nav-btn" data-view="missed">Missed / Rusty Queue <span class="pill red" id="missedCountPill">0</span></button>
+      </nav>
+
+      <nav class="nav-section">
+        <div class="nav-heading">Handbook Chapters (Learn → Quiz)</div>
+        <div id="moduleNavList" class="module-nav-list"></div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="ghost-btn" id="exportProgressBtn" title="Copy or download your local progress JSON">Export Progress</button>
+        <button class="ghost-btn danger" id="resetProgressBtn" title="Clear all saved answers">Reset Progress</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle menu">☰</button>
+          <div class="search-wrap">
+            <input type="search" id="searchInput" placeholder="Search questions, APIs (vkCmd, D3D12, ReBAR, RenderGraph, Staging)..." />
+          </div>
+        </div>
+        <div class="topbar-filters">
+          <select id="apiFilter" aria-label="Filter by topic or API">
+            <option value="all">All APIs &amp; Topics</option>
+            <option value="Vulkan">Vulkan</option>
+            <option value="DX12">DX12</option>
+            <option value="WebGPU">WebGPU</option>
+            <option value="C++">C++ Plumbing</option>
+            <option value="Sync">Sync &amp; Barriers</option>
+            <option value="Memory">Memory &amp; Staging</option>
+            <option value="Shaders">Shaders &amp; Descriptors</option>
+            <option value="Pipeline">PE Render Pipeline</option>
+            <option value="AI-Trap">AI-Code Traps</option>
+          </select>
+          <select id="diffFilter" aria-label="Filter by difficulty">
+            <option value="all">All Difficulties</option>
+            <option value="core">Core</option>
+            <option value="deep">Deep</option>
+            <option value="boss">Boss</option>
+          </select>
+          <select id="typeFilter" aria-label="Filter by interaction type">
+            <option value="all">All Question Types</option>
+            <option value="mcq">Scenario MCQ</option>
+            <option value="code-audit">Spot-the-Bug Code Audit</option>
+            <option value="api-match">Cross-API Match</option>
+            <option value="order">Sequence Ordering</option>
+            <option value="multi-select">Multi-Check</option>
+          </select>
+        </div>
+      </header>
+
+      <div class="stage" id="stage">
+        <!-- Rendered dynamically by app.js -->
+      </div>
+    </main>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div class="lightbox hidden" id="lightbox" role="dialog" aria-modal="true">
+    <button class="lightbox-close" id="lightboxClose" aria-label="Close">✕</button>
+    <img id="lightboxImg" src="" alt="" />
+    <div class="lightbox-caption" id="lightboxCaption"></div>
+  </div>
+
+  <!-- Global Registry + Modular Curriculum Scripts (works directly over file:// with zero server) -->
+  <script>
+    window.PE_MODULES = [];
+    window.PE_LESSONS = {};
+  </script>
+  <script src="lessons/l1-rhi-cpp.js"></script>
+  <script src="lessons/l2-device-swapchain.js"></script>
+  <script src="lessons/l3-commands.js"></script>
+  <script src="lessons/l4-sync-rendergraph.js"></script>
+  <script src="lessons/l5-memory-staging.js"></script>
+  <script src="lessons/l6-shaders-descriptors.js"></script>
+  <script src="lessons/l7-pe-pipeline.js"></script>
+  <script src="modules/m1-rhi-cpp.js"></script>
+  <script src="modules/m2-device-swapchain.js"></script>
+  <script src="modules/m3-commands.js"></script>
+  <script src="modules/m4-sync-rendergraph.js"></script>
+  <script src="modules/m5-memory-staging.js"></script>
+  <script src="modules/m6-shaders-descriptors.js"></script>
+  <script src="modules/m7-pe-pipeline.js"></script>
+  <script src="live-labs.js"></script>
+  <script src="visuals.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -40,7 +40,7 @@ namespace pe
             static std::vector<std::string> s_scripts;
             constexpr const char *kDefault = "Engine default";
             bool changed = false;
-            if (ImGui::BeginCombo(ui::LabelAbove("Pipeline Script"), gs.pipeline_script.empty() ? kDefault : gs.pipeline_script.c_str()))
+            if (ImGui::BeginCombo(ui::LabelLeft("Pipeline Script", 11.f), gs.pipeline_script.empty() ? kDefault : gs.pipeline_script.c_str()))
             {
                 if (ImGui::IsWindowAppearing())
                 {
@@ -186,7 +186,7 @@ namespace pe
         {
             const int current = value.is<double>() ? static_cast<int>(value.as<double>()) : 0;
             outSelected = std::clamp(current, 0, count - 1);
-            return ImGui::Combo(ui::LabelAbove(label), &outSelected, items, count);
+            return ImGui::Combo(ui::LabelLeft(label, 11.f), &outSelected, items, count);
         }
     } // namespace
 
@@ -276,7 +276,7 @@ namespace pe
                 {
                     double number = value.is<double>() ? value.as<double>() : 0.0;
                     const float speed = static_cast<float>(0.01 * std::max(1.0, std::abs(number)));
-                    if (ImGui::DragScalar(ui::LabelAbove(label.c_str()), ImGuiDataType_Double, &number, speed, nullptr, nullptr, "%.4g"))
+                    if (ImGui::DragScalar(ui::LabelLeft(label.c_str()), ImGuiDataType_Double, &number, speed, nullptr, nullptr, "%.4g"))
                         edited = sol::make_object(L, number);
                 }
                 break;
@@ -285,7 +285,7 @@ namespace pe
             {
                 char buffer[256];
                 std::snprintf(buffer, sizeof(buffer), "%s", value.is<std::string>() ? value.as<std::string>().c_str() : "");
-                if (ImGui::InputText(ui::LabelAbove(label.c_str()), buffer, sizeof(buffer)))
+                if (ImGui::InputText(ui::LabelLeft(label.c_str(), 11.f), buffer, sizeof(buffer)))
                     edited = sol::make_object(L, std::string(buffer));
                 break;
             }
@@ -303,10 +303,9 @@ namespace pe
             }
             if (const auto it = children.find(var.name); open && it != children.end())
             {
-                ImGui::Indent(16.0f);
+                const ui::ChildValues nested;
                 for (const ExposedVar *child : it->second)
                     draw(*child);
-                ImGui::Unindent(16.0f);
             }
         };
         for (const ExposedVar *root : roots)
@@ -325,7 +324,7 @@ namespace pe
             const bool rtSupported = RHII.GetCaps().rayTracing;
             int currentMode = static_cast<int>(ClampRenderModeToRayTracingSupport(gs.render_mode, rtSupported));
             const int modeCount = rtSupported ? 3 : 1;
-            if (ImGui::Combo(ui::LabelAbove("Render Mode"), &currentMode, rtModeNames, modeCount) &&
+            if (ImGui::Combo(ui::LabelLeft("Render Mode", 11.f), &currentMode, rtModeNames, modeCount) &&
                 currentMode != static_cast<int>(gs.render_mode))
             {
                 changed = true;

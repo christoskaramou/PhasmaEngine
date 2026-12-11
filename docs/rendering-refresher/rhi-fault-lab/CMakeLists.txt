@@ -1,0 +1,13 @@
+# Isolated, opt-in C++ RHI & Synchronization Refresher Lab (enabled only with -DPE_BUILD_RHI_REFRESHER_LAB=ON)
+add_executable(PhasmaRhiRefresherLab RhiFaultLab.cpp)
+target_precompile_headers(PhasmaRhiRefresherLab PRIVATE "${CMAKE_SOURCE_DIR}/Phasma/Core/pch/PhasmaPch.h")
+if(PE_CORE_LINK_DIRS)
+    target_link_directories(PhasmaRhiRefresherLab PRIVATE ${PE_CORE_LINK_DIRS})
+else()
+    target_link_directories(PhasmaRhiRefresherLab PRIVATE "${CMAKE_SOURCE_DIR}/Phasma/Core/Libs/SDL2")
+endif()
+target_link_libraries(PhasmaRhiRefresherLab PRIVATE PhasmaCore SDL2 SDL2main)
+
+if(WIN32)
+    set_target_properties(PhasmaRhiRefresherLab PROPERTIES LINK_FLAGS "/SUBSYSTEM:CONSOLE")
+endif()

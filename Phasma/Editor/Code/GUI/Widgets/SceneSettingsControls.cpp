@@ -34,7 +34,7 @@ namespace pe
             }
             ImGui::Text("Resolution: %d x %d", static_cast<int>(RHII.GetWidthf() * gSettings.render_scale),
                         static_cast<int>(RHII.GetHeightf() * gSettings.render_scale));
-            ImGui::DragFloat(ui::LabelAbove("Quality"), &rtScale, 0.01f, kMinRenderScale, kMaxRenderScale);
+            ImGui::DragFloat(ui::LabelLeft("Quality"), &rtScale, 0.01f, kMinRenderScale, kMaxRenderScale);
             ui::ItemTooltip("Render-scale preview; click Apply to recreate render targets.");
             if (ImGui::Button("Apply"))
             {
@@ -47,7 +47,7 @@ namespace pe
 
             // Present mode (scene setting is authoritative; apply via swapchain recreate).
             PePresentMode currentPresentMode = RHII.GetSurface()->GetPresentMode();
-            if (ImGui::BeginCombo(ui::LabelAbove("Present Mode"), RHII.PresentModeToString(currentPresentMode)))
+            if (ImGui::BeginCombo(ui::LabelLeft("Present Mode", 11.f), RHII.PresentModeToString(currentPresentMode)))
             {
                 const auto &presentModes = RHII.GetSurface()->GetSupportedPresentModes();
                 for (uint32_t i = 0; i < static_cast<uint32_t>(presentModes.size()); i++)
@@ -78,12 +78,11 @@ namespace pe
                             "and masks far voxel LOD transitions.");
             if (gSettings.fog)
             {
-                ImGui::Indent(16.0f);
-                Track(ImGui::DragFloat(ui::LabelAbove("Density##Fog"), &gSettings.fog_density, 0.0005f, 0.0f, 0.1f, "%.4f"));
+                const ui::ChildValues nested;
+                Track(ImGui::DragFloat(ui::LabelLeft("Density##Fog"), &gSettings.fog_density, 0.0005f, 0.0f, 0.1f, "%.4f"));
                 ui::ItemTooltip("Exponential falloff rate per world unit past the start distance.");
-                Track(ImGui::DragFloat(ui::LabelAbove("Start##Fog"), &gSettings.fog_start, 1.0f, 0.0f, 100000.0f));
+                Track(ImGui::DragFloat(ui::LabelLeft("Start##Fog"), &gSettings.fog_start, 1.0f, 0.0f, 100000.0f));
                 ui::ItemTooltip("World-unit distance where the haze begins.");
-                ImGui::Unindent(16.0f);
             }
         }
 
@@ -97,35 +96,33 @@ namespace pe
             ui::ItemTooltip("Draw debug axis-aligned bounding boxes for scene nodes.");
             if (gSettings.draw_aabbs)
             {
-                ImGui::Indent(16.0f);
+                const ui::ChildValues nested;
                 Track(ImGui::Checkbox("Depth Aware", &gSettings.aabbs_depth_aware));
                 ui::ItemTooltip("Depth-test debug AABBs against the scene.");
-                ImGui::Unindent(16.0f);
             }
             Track(ImGui::Checkbox("Selection Outline", &gSettings.selection_outline));
             ui::ItemTooltip("Draw a screen-space outline around selected scene nodes.");
             if (gSettings.selection_outline)
             {
-                ImGui::Indent(16.0f);
+                const ui::ChildValues nested;
                 float outlineColor[4] = {
                     gSettings.selection_outline_color_r,
                     gSettings.selection_outline_color_g,
                     gSettings.selection_outline_color_b,
                     gSettings.selection_outline_color_a,
                 };
-                Track(ImGui::ColorEdit4(ui::LabelAbove("Color##SelectionOutline"), outlineColor));
+                Track(ImGui::ColorEdit4(ui::LabelLeft("Color##SelectionOutline", 11.f), outlineColor));
                 gSettings.selection_outline_color_r = outlineColor[0];
                 gSettings.selection_outline_color_g = outlineColor[1];
                 gSettings.selection_outline_color_b = outlineColor[2];
                 gSettings.selection_outline_color_a = outlineColor[3];
                 ui::ItemTooltip("Tint and opacity for selected-object outlines.");
-                Track(ImGui::SliderFloat(ui::LabelAbove("Thickness##SelectionOutline"), &gSettings.selection_outline_thickness, 0.0f, 32.0f, "%.1f px"));
+                Track(ImGui::SliderFloat(ui::LabelLeft("Thickness##SelectionOutline", 11.f), &gSettings.selection_outline_thickness, 0.0f, 32.0f, "%.1f px"));
                 ui::ItemTooltip("Solid outer outline width in pixels.");
-                Track(ImGui::SliderFloat(ui::LabelAbove("Inner Fade##SelectionOutline"), &gSettings.selection_outline_inner_fade, 0.0f, 32.0f, "%.1f px"));
+                Track(ImGui::SliderFloat(ui::LabelLeft("Inner Fade##SelectionOutline", 11.f), &gSettings.selection_outline_inner_fade, 0.0f, 32.0f, "%.1f px"));
                 ui::ItemTooltip("Distance the outline fades inward over the selected object.");
-                Track(ImGui::SliderFloat(ui::LabelAbove("Outer Fade##SelectionOutline"), &gSettings.selection_outline_outer_fade, 0.0f, 32.0f, "%.1f px"));
+                Track(ImGui::SliderFloat(ui::LabelLeft("Outer Fade##SelectionOutline", 11.f), &gSettings.selection_outline_outer_fade, 0.0f, 32.0f, "%.1f px"));
                 ui::ItemTooltip("Distance the outline fades outward from the selected object.");
-                ImGui::Unindent(16.0f);
             }
         }
 
@@ -133,10 +130,10 @@ namespace pe
         ui::ItemTooltip("Simulation time scale, fixed 3D physics tick rate, and layer collision matrix.");
         if (simOpen)
         {
-            Track(ImGui::DragFloat(ui::LabelAbove("Time Scale"), &gSettings.time_scale, 0.05f, 0.2f));
+            Track(ImGui::DragFloat(ui::LabelLeft("Time Scale"), &gSettings.time_scale, 0.05f, 0.2f));
             ui::ItemTooltip("Scale simulation time used by editor-updated systems.");
             static constexpr uint32_t kPhysicsRateMin = 10, kPhysicsRateMax = 240;
-            Track(ImGui::SliderScalar(ui::LabelAbove("Physics Rate"), ImGuiDataType_U32, &gSettings.physics_rate, &kPhysicsRateMin,
+            Track(ImGui::SliderScalar(ui::LabelLeft("Physics Rate", 11.f), ImGuiDataType_U32, &gSettings.physics_rate, &kPhysicsRateMin,
                                       &kPhysicsRateMax, "%u Hz"));
             ui::ItemTooltip("Fixed 3D physics steps per second. Higher is smoother and more accurate for fast bodies, and costs more CPU.");
 
@@ -251,17 +248,17 @@ namespace pe
                             "The agent size decides how close to walls and how high a step the mesh allows.");
         if (navOpen)
         {
-            Track(ImGui::DragFloat(ui::LabelAbove("Agent Radius"), &gSettings.nav_agent_radius, 0.01f, 0.05f, 5.0f, "%.2f m"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Agent Radius"), &gSettings.nav_agent_radius, 0.01f, 0.05f, 5.0f, "%.2f m"));
             ui::ItemTooltip("Walls and props are kept this far from the mesh edge.");
-            Track(ImGui::DragFloat(ui::LabelAbove("Agent Height"), &gSettings.nav_agent_height, 0.01f, 0.1f, 10.0f, "%.2f m"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Agent Height"), &gSettings.nav_agent_height, 0.01f, 0.1f, 10.0f, "%.2f m"));
             ui::ItemTooltip("Ceilings lower than this block the way.");
-            Track(ImGui::DragFloat(ui::LabelAbove("Max Climb"), &gSettings.nav_agent_climb, 0.01f, 0.0f, 5.0f, "%.2f m"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Max Climb"), &gSettings.nav_agent_climb, 0.01f, 0.0f, 5.0f, "%.2f m"));
             ui::ItemTooltip("Steps up to this height are walkable.");
-            Track(ImGui::DragFloat(ui::LabelAbove("Max Slope"), &gSettings.nav_agent_slope, 0.5f, 0.0f, 89.0f, "%.0f deg"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Max Slope"), &gSettings.nav_agent_slope, 0.5f, 0.0f, 89.0f, "%.0f deg"));
             ui::ItemTooltip("Maximum walkable surface incline in degrees; steeper slopes are excluded from the NavMesh.");
-            Track(ImGui::DragFloat(ui::LabelAbove("Cell Size"), &gSettings.nav_cell_size, 0.005f, 0.05f, 2.0f, "%.3f m"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Cell Size"), &gSettings.nav_cell_size, 0.005f, 0.05f, 2.0f, "%.3f m"));
             ui::ItemTooltip("Horizontal voxel size: smaller follows edges more closely and bakes slower.");
-            Track(ImGui::DragFloat(ui::LabelAbove("Cell Height"), &gSettings.nav_cell_height, 0.005f, 0.02f, 1.0f, "%.3f m"));
+            Track(ImGui::DragFloat(ui::LabelLeft("Cell Height"), &gSettings.nav_cell_height, 0.005f, 0.02f, 1.0f, "%.3f m"));
             ui::ItemTooltip("Vertical voxel height: smaller captures fine step heights and slopes more accurately at higher bake cost.");
             static std::string s_navStatus;
             if (ImGui::Button("Bake"))

@@ -1564,6 +1564,9 @@ namespace pe
                 if (ImGui::CollapsingHeader("Scene Settings", ImGuiTreeNodeFlags_DefaultOpen))
                 {
                     ImGui::Indent(8.f);
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.f, 2.f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.f, 3.f));
+
                     if (DrawSceneSettingsControls())
                         scene.MarkDirty();
                     const bool pipelineOpen = ImGui::CollapsingHeader("Pipeline");
@@ -1571,6 +1574,8 @@ namespace pe
                                     "and the default post-process profile (used outside post-process zones).");
                     if (pipelineOpen && DrawPipelineControls())
                         scene.MarkDirty();
+
+                    ImGui::PopStyleVar(2);
                     ImGui::Unindent(8.f);
                 }
                 break;

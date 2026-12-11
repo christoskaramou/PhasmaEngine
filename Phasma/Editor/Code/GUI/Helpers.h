@@ -161,6 +161,52 @@ namespace pe::ui
         return hidden;
     }
 
+    // Dense settings lists: the label sits left of the control on one row, and the control is right-aligned and
+    // widthEm font sizes wide, so it stays compact under every theme and font scale. Same contract as LabelAbove.
+    inline const char *LabelLeft(const char *label, float widthEm = 6.f)
+    {
+        const char *end = ImGui::FindRenderedTextEnd(label);
+        if (end == label)
+            return label;
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label, end);
+        ImGui::SameLine();
+
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const float width = std::max(1.f, std::min(avail, ImGui::GetFontSize() * widthEm));
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - width);
+        ImGui::SetNextItemWidth(width);
+
+        static char hidden[256];
+        snprintf(hidden, sizeof(hidden), "##%s", label);
+        return hidden;
+    }
+
+    // Scope for the values a checkbox reveals: indents them under the checkbox's label and draws a guide line down
+    // from the checkbox, so they read as its children. { const ui::ChildValues nested; ...controls... }
+    struct ChildValues
+    {
+        ChildValues()
+            : indent(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x)
+        {
+            const ImVec2 cursor = ImGui::GetCursorScreenPos();
+            top = ImVec2(cursor.x + ImGui::GetFrameHeight() * 0.5f, cursor.y);
+            ImGui::Indent(indent);
+        }
+        ~ChildValues()
+        {
+            ImGui::Unindent(indent);
+
+            const float bottom = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y;
+            ImGui::GetWindowDrawList()->AddLine(top, ImVec2(top.x, bottom), ImGui::GetColorU32(ImGuiCol_TextDisabled));
+        }
+        ChildValues(const ChildValues &) = delete;
+        ChildValues &operator=(const ChildValues &) = delete;
+        float indent;
+        ImVec2 top;
+    };
+
     // LabelAbove for a control inside a SameLine row: label and control share one group, so the next SameLine
     // item sits beside the pair rather than beside the control. Scope it around the control:
     // { ui::LabelAboveInRow f("Width", 90.f); ImGui::DragInt(f.id, ...); } ImGui::SameLine(); ...

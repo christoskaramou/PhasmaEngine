@@ -604,7 +604,7 @@ namespace pe
             const auto envSamples = settings.FindMember("openpbr_env_samples");
             gSettings.openpbr_env_samples = envSamples != settings.MemberEnd() && envSamples->value.IsInt()
                                                 ? std::clamp(envSamples->value.GetInt(), 1, 512)
-                                                : 32;
+                                                : 8;
 
             auto readFiniteFloat = [&](const char *key, float fallback, float minimum, float maximum)
             {
