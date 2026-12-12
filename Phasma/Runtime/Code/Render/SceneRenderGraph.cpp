@@ -110,6 +110,9 @@ namespace pe
             {SceneRenderGraphPassId::Sharpen, 2160, "Sharpen", &SceneRenderGraphPassComponents::sharpen},
             {SceneRenderGraphPassId::FXAA, 2170, "FXAA", &SceneRenderGraphPassComponents::fxaa},
             {SceneRenderGraphPassId::BloomBF, 1700, "BloomBF", &SceneRenderGraphPassComponents::bloomBrightFilter},
+            {SceneRenderGraphPassId::BloomDown2, 1720, "BloomDown2", &SceneRenderGraphPassComponents::bloomDown2},
+            {SceneRenderGraphPassId::BloomDown3, 1740, "BloomDown3", &SceneRenderGraphPassComponents::bloomDown3},
+            {SceneRenderGraphPassId::BloomDown4, 1760, "BloomDown4", &SceneRenderGraphPassComponents::bloomDown4},
             {SceneRenderGraphPassId::BloomH, 1800, "BloomH",
              &SceneRenderGraphPassComponents::bloomGaussianBlurHorizontal},
             {SceneRenderGraphPassId::BloomV, 1900, "BloomV",
@@ -167,6 +170,9 @@ namespace pe
             case SceneRenderGraphPassId::Tonemap:
             case SceneRenderGraphPassId::ColorGrading:
             case SceneRenderGraphPassId::BloomBF:
+            case SceneRenderGraphPassId::BloomDown2:
+            case SceneRenderGraphPassId::BloomDown3:
+            case SceneRenderGraphPassId::BloomDown4:
             case SceneRenderGraphPassId::BloomH:
             case SceneRenderGraphPassId::BloomV:
             case SceneRenderGraphPassId::DOF:
@@ -269,7 +275,9 @@ namespace pe
                 return isPassEnabled(SceneRenderGraphPassId::Tonemap);
             if (component == components.colorGrading)
                 return isPassEnabled(SceneRenderGraphPassId::ColorGrading);
-            if (component == components.bloomBrightFilter || component == components.bloomGaussianBlurHorizontal ||
+            if (component == components.bloomDown2 || component == components.bloomDown3 ||
+                component == components.bloomDown4 ||
+                component == components.bloomBrightFilter || component == components.bloomGaussianBlurHorizontal ||
                 component == components.bloomGaussianBlurVertical)
             {
                 return isPassEnabled(SceneRenderGraphPassId::BloomBF) ||
@@ -440,9 +448,12 @@ namespace pe
         CreateSceneRenderGraphPassComponent<UpsamplePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<TonemapPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<ColorGradingPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomBrightFilterPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomGaussianBlurHorizontalPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomGaussianBlurVerticalPass>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<0>>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<1>>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<2>>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<3>>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<4>>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<BloomStage<5>>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<DOFPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<MotionBlurPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<GridPass>(renderPassComponents);
@@ -647,9 +658,12 @@ namespace pe
         scenePasses.upsample = GetGlobalComponent<UpsamplePass>();
         scenePasses.tonemap = GetGlobalComponent<TonemapPass>();
         scenePasses.colorGrading = GetGlobalComponent<ColorGradingPass>();
-        scenePasses.bloomBrightFilter = GetGlobalComponent<BloomBrightFilterPass>();
-        scenePasses.bloomGaussianBlurHorizontal = GetGlobalComponent<BloomGaussianBlurHorizontalPass>();
-        scenePasses.bloomGaussianBlurVertical = GetGlobalComponent<BloomGaussianBlurVerticalPass>();
+        scenePasses.bloomBrightFilter = GetGlobalComponent<BloomStage<0>>();
+        scenePasses.bloomDown2 = GetGlobalComponent<BloomStage<1>>();
+        scenePasses.bloomDown3 = GetGlobalComponent<BloomStage<2>>();
+        scenePasses.bloomDown4 = GetGlobalComponent<BloomStage<3>>();
+        scenePasses.bloomGaussianBlurHorizontal = GetGlobalComponent<BloomStage<4>>();
+        scenePasses.bloomGaussianBlurVertical = GetGlobalComponent<BloomStage<5>>();
         scenePasses.dof = GetGlobalComponent<DOFPass>();
         scenePasses.motionBlur = GetGlobalComponent<MotionBlurPass>();
         scenePasses.grid = GetGlobalComponent<GridPass>();
@@ -770,6 +784,9 @@ namespace pe
                            SceneRenderGraphPassId::ColorGrading,
                            pp.color_grading && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof && dx12RenderRaster);
@@ -833,6 +850,9 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);

@@ -192,6 +192,9 @@ namespace pe
     {
         const bool deferBloom = !SceneUsesHDR();
         m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomBF, deferBloom);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown2, deferBloom);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown3, deferBloom);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown4, deferBloom);
         m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomH, deferBloom);
         m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomV, deferBloom);
         m_scriptRenderPassesRevision = GetScriptRenderPassesRevision();

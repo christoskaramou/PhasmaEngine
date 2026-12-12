@@ -78,8 +78,8 @@ def required_editor_variants():
                       "Particle/ParticleVS"),
         (FRAGMENT, "mainPS", "Depth/DepthPS Utilities/GridPS Utilities/LinesPS Utilities/AABBsPS "
                        "Utilities/AdditivePS Outline/OutlineMaskPS Outline/OutlineCompositePS Perception/ObjectIdPS Tonemap/TonemapPS "
-                       "SSR/SSRPS Utilities/UpsamplePS FXAA/FXAAPS Bloom/BrightFilterPS Bloom/GaussianBlurHPS "
-                       "Bloom/GaussianBlurVPS ColorGrading/ColorGradingPS DepthOfField/DOFPS MotionBlur/MotionBlurPS "
+                       "SSR/SSRPS Utilities/UpsamplePS FXAA/FXAAPS Bloom/BrightFilterPS Bloom/DownsamplePS "
+                       "Bloom/ResolvePS Bloom/CompositePS ColorGrading/ColorGradingPS DepthOfField/DOFPS MotionBlur/MotionBlurPS "
                        "Particle/ParticlePS"),
         (COMPUTE, "mainCS", "Compute/ShadowCullCS Compute/BitonicSortCS Compute/SSAOCS Particle/ParticleCS "
                        "DepthOfField/DOFPrepassCS DepthOfField/DOFTileDilateCS"),

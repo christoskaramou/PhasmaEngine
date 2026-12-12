@@ -243,9 +243,12 @@ namespace pe
             {"TAA", {"viewport", nullptr}, {nullptr}},
             {"RCAS", {"display", nullptr}, {nullptr}},
             {"Tonemap", {"display", nullptr}, {nullptr}},
-            {"BrightFilter", {"brightFilter", nullptr}, {nullptr}},
-            {"BlurHorizontal", {"gaussianBlurHorizontal", nullptr}, {nullptr}},
-            {"BlurVertical", {"display", nullptr}, {nullptr}},
+            {"Bloom_BrightFilter", {"Bloom_BrightFilter", nullptr}, {nullptr}},
+            {"Bloom_Down2", {"Bloom_Down2", nullptr}, {nullptr}},
+            {"Bloom_Down3", {"Bloom_Down3", nullptr}, {nullptr}},
+            {"Bloom_Down4", {"Bloom_Down4", nullptr}, {nullptr}},
+            {"Bloom_Resolve", {"Bloom_Resolve", nullptr}, {nullptr}},
+            {"Bloom_Composite", {"hdrDisplay", nullptr}, {nullptr}},
             {"DOF", {"viewport", nullptr}, {nullptr}},
             {"MotionBlur", {"viewport", nullptr}, {nullptr}},
             {"GridPass", {"viewport", nullptr}, {nullptr}},
@@ -316,6 +319,18 @@ namespace pe
         for (int k = 0; k < 8 && match->colorRTs[k]; ++k)
         {
             Image *image = rs->GetRenderTarget(match->colorRTs[k]);
+            // Bloom owns its reduced-resolution targets outside the full-size target map.
+            if (!image && passName.starts_with("Bloom_"))
+            {
+                for (Image *target : Settings::Get<SceneSettings>().rendering_images)
+                {
+                    if (target->GetName() == match->colorRTs[k])
+                    {
+                        image = target;
+                        break;
+                    }
+                }
+            }
             if (!image)
                 continue;
             void *ds = nullptr;

@@ -6,240 +6,147 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
+#include "API/Sampler.h"
+#include "ECS/Context.h"
 #include "Render/SceneRendererHost.h"
+#include "Render/SceneRenderTargets.h"
 
 namespace pe
 {
-    void BloomBrightFilterPass::Init()
+    namespace
     {
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
-        m_brightFilterRT = rs->GetRenderTarget("brightFilter");
-        if (!m_brightFilterRT)
-            m_brightFilterRT =
-                rs->CreateRenderTarget("brightFilter",
-                                       rs->GetRenderTarget("hdrDisplay")->GetFormat(),
-                                       PE_IMAGE_USAGE_NONE,
-                                       rs->GetDisplayRT()->GetWidth() != RHII.GetWidth());
-        m_displayRT = rs->GetRenderTarget("hdrDisplay");
+        constexpr unsigned resolve = 4;
+        constexpr unsigned composite = 5;
+        constexpr const char *names[] = {"Bloom_BrightFilter", "Bloom_Down2", "Bloom_Down3", "Bloom_Down4", "Bloom_Resolve", "Bloom_Composite"};
 
+        Image *CreateBloomTarget(Image *source, unsigned stage)
+        {
+            ImageDesc desc{};
+            desc.name = names[stage];
+            desc.format = source->GetFormat();
+            desc.width = (source->GetWidth() + 1) / 2;
+            desc.height = (source->GetHeight() + 1) / 2;
+            desc.usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_TRANSFER_SRC;
+            Image *target = Image::Create(desc);
+            target->CreateRTV();
+            target->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+
+            SamplerDesc sampler = Sampler::CreateInfoInit();
+            sampler.anisotropyEnable = false;
+            sampler.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sampler.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            target->SetSampler(Sampler::Create(sampler, names[stage]));
+            Settings::Get<SceneSettings>().rendering_images.push_back(target);
+            return target;
+        }
+
+        template <unsigned Stage>
+        Image *StageOutput()
+        {
+            return GetGlobalComponent<BloomStage<Stage>>()->Output();
+        }
+    } // namespace
+
+    void BloomPass::Init()
+    {
+        Image *scene = RequireActiveSceneRendererHost().GetRenderTarget("hdrDisplay");
+        if (m_stage == resolve)
+            m_inputs = {StageOutput<0>(), StageOutput<1>(), StageOutput<2>(), StageOutput<3>()};
+        else if (m_stage == 0)
+            m_inputs = {scene};
+        else
+        {
+            using Source = Image *(*)();
+            constexpr Source previous[] = {StageOutput<0>, StageOutput<1>, StageOutput<2>, nullptr, StageOutput<4>};
+            m_inputs = {previous[m_stage - 1]()};
+        }
+
+        Image *source = m_stage == resolve ? scene : m_inputs.front();
+        m_output = m_stage == composite ? scene : CreateBloomTarget(source, m_stage);
         m_attachments.resize(1);
         m_attachments[0] = {};
-        m_attachments[0].image = m_brightFilterRT;
+        m_attachments[0].image = m_output;
+        if (m_stage == composite)
+            m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
     }
 
-    void BloomBrightFilterPass::UpdatePassInfo()
+    void BloomPass::UpdatePassInfo()
     {
-        m_passInfo->name = "BrightFilter_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Bloom/BrightFilterPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
+        constexpr const char *files[] = {"BrightFilterPS", "DownsamplePS", "DownsamplePS", "DownsamplePS", "ResolvePS", "CompositePS"};
+        m_passInfo->name = names[m_stage];
+        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
+                                                  .entryPoint = "mainVS",
+                                                  .stage = PE_SHADER_STAGE_VERTEX});
+        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Bloom/" + files[m_stage] + ".hlsl",
+                                                  .entryPoint = "mainPS",
+                                                  .stage = PE_SHADER_STAGE_FRAGMENT});
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_brightFilterRT->GetFormat()};
+        m_passInfo->blendEnable = m_stage == composite;
+        m_passInfo->colorBlendAttachments = {m_stage == composite ? BlendState::AdditiveColor : BlendState::Default};
+        m_passInfo->colorFormats = {m_output->GetFormat()};
         m_passInfo->depthTestEnable = false;
         m_passInfo->depthWriteEnable = false;
         m_passInfo->stencilTestEnable = false;
         m_passInfo->Update();
     }
 
-    void BloomBrightFilterPass::CreateUniforms(CommandBuffer *cmd)
+    void BloomPass::CreateUniforms(CommandBuffer *)
     {
         UpdateDescriptorSets();
     }
 
-    void BloomBrightFilterPass::UpdateDescriptorSets()
+    void BloomPass::UpdateDescriptorSets()
     {
         for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
         {
-            auto *DSet = m_passInfo->GetDescriptors(i)[0];
-            DSet->SetImageView(0, m_displayRT->GetSRV(), m_displayRT->GetSampler());
-            DSet->Update();
+            auto *set = m_passInfo->GetDescriptors(i)[0];
+            for (uint32_t j = 0; j < m_inputs.size(); ++j)
+                set->SetImageView(j, m_inputs[j]->GetSRV(), m_inputs[j]->GetSampler());
+
+            set->Update();
         }
     }
 
-    void BloomBrightFilterPass::DeclareInputs(RGBuilder &builder)
+    void BloomPass::DeclareInputs(RGBuilder &builder)
     {
-        builder.Read(m_displayRT);
+        for (Image *input : m_inputs)
+            builder.Read(input);
     }
 
-    void BloomBrightFilterPass::ExecutePass(CommandBuffer *cmd)
+    void BloomPass::ExecutePass(CommandBuffer *cmd)
     {
-        cmd->BeginPass(1, m_attachments.data(), "Bloom_BrightFilter");
+        cmd->BeginPass(1, m_attachments.data(), names[m_stage]);
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_brightFilterRT->GetWidth_f(), m_brightFilterRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_brightFilterRT->GetWidth(), m_brightFilterRT->GetHeight());
+        cmd->SetViewport(0.f, 0.f, m_output->GetWidth_f(), m_output->GetHeight_f());
+        cmd->SetScissor(0, 0, m_output->GetWidth(), m_output->GetHeight());
+
+        if (m_stage == 0 || m_stage >= resolve)
+        {
+            auto &profile = ActivePostProcessProfile();
+            const float blend = std::clamp(ActivePostProcessBlend().bloom, 0.0f, 1.0f);
+            const float threshold = SceneUsesHDR() ? 1.f : 0.75f;
+            cmd->SetConstantAt(0, m_stage == 0 ? threshold : profile.bloom_range);
+            cmd->SetConstantAt(1, profile.bloom_strength * blend);
+            cmd->PushConstants();
+        }
+
         cmd->Draw(3, 1, 0, 0);
         cmd->EndPass();
     }
 
-    void BloomBrightFilterPass::Resize(uint32_t width, uint32_t height)
+    void BloomPass::Resize(uint32_t, uint32_t)
     {
+        Destroy();
         Init();
         UpdateDescriptorSets();
     }
 
-    void BloomBrightFilterPass::Destroy()
+    void BloomPass::Destroy()
     {
-        if (SceneRendererHost *rs = GetActiveSceneRendererHost())
-            rs->DestroyRenderTarget("brightFilter");
-        m_brightFilterRT = nullptr;
-        m_displayRT = nullptr;
-    }
-
-    void BloomGaussianBlurHorizontalPass::Init()
-    {
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
-        m_gaussianBlurHorizontalRT = rs->GetRenderTarget("gaussianBlurHorizontal");
-        if (!m_gaussianBlurHorizontalRT)
-            m_gaussianBlurHorizontalRT =
-                rs->CreateRenderTarget("gaussianBlurHorizontal",
-                                       rs->GetRenderTarget("hdrDisplay")->GetFormat(),
-                                       PE_IMAGE_USAGE_NONE,
-                                       rs->GetDisplayRT()->GetWidth() != RHII.GetWidth());
-        m_brightFilterRT = rs->GetRenderTarget("brightFilter");
-
-        m_attachments.resize(1);
-        m_attachments[0] = {};
-        m_attachments[0].image = m_gaussianBlurHorizontalRT;
-    }
-
-    void BloomGaussianBlurHorizontalPass::UpdatePassInfo()
-    {
-        m_passInfo->name = "GaussianBlurHorizontal_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Bloom/GaussianBlurHPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_gaussianBlurHorizontalRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
-    }
-
-    void BloomGaussianBlurHorizontalPass::CreateUniforms(CommandBuffer *cmd)
-    {
-        UpdateDescriptorSets();
-    }
-
-    void BloomGaussianBlurHorizontalPass::UpdateDescriptorSets()
-    {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
-        {
-            auto *DSet = m_passInfo->GetDescriptors(i)[0];
-            DSet->SetImageView(0, m_brightFilterRT->GetSRV(), m_brightFilterRT->GetSampler());
-            DSet->Update();
-        }
-    }
-
-    void BloomGaussianBlurHorizontalPass::DeclareInputs(RGBuilder &builder)
-    {
-        builder.Read(m_brightFilterRT);
-    }
-
-    void BloomGaussianBlurHorizontalPass::ExecutePass(CommandBuffer *cmd)
-    {
-        auto &gSettings = ActivePostProcessProfile();
-
-        cmd->BeginPass(1, m_attachments.data(), "Bloom_GaussianBlurHorizontal");
-        cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_gaussianBlurHorizontalRT->GetWidth_f(), m_gaussianBlurHorizontalRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_gaussianBlurHorizontalRT->GetWidth(), m_gaussianBlurHorizontalRT->GetHeight());
-        cmd->SetConstantAt(0, gSettings.bloom_range);
-        cmd->SetConstantAt(1, gSettings.bloom_strength);
-        cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
-        cmd->EndPass();
-    }
-
-    void BloomGaussianBlurHorizontalPass::Resize(uint32_t width, uint32_t height)
-    {
-        Init();
-        UpdateDescriptorSets();
-    }
-
-    void BloomGaussianBlurHorizontalPass::Destroy()
-    {
-        if (SceneRendererHost *rs = GetActiveSceneRendererHost())
-            rs->DestroyRenderTarget("gaussianBlurHorizontal");
-        m_gaussianBlurHorizontalRT = nullptr;
-        m_brightFilterRT = nullptr;
-    }
-
-    void BloomGaussianBlurVerticalPass::Init()
-    {
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
-        m_displayRT = rs->GetRenderTarget("hdrDisplay");
-        m_gaussianBlurHorizontalRT = rs->GetRenderTarget("gaussianBlurHorizontal");
-
-        m_attachments.resize(1);
-        m_attachments[0] = {};
-        m_attachments[0].image = m_displayRT;
-        m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
-    }
-
-    void BloomGaussianBlurVerticalPass::UpdatePassInfo()
-    {
-        m_passInfo->name = "GaussianBlurVertical_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Bloom/GaussianBlurVPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->blendEnable = true;
-        m_passInfo->colorBlendAttachments = {BlendState::AdditiveColor};
-        m_passInfo->colorFormats = {m_displayRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
-    }
-
-    void BloomGaussianBlurVerticalPass::CreateUniforms(CommandBuffer *cmd)
-    {
-        UpdateDescriptorSets();
-    }
-
-    void BloomGaussianBlurVerticalPass::UpdateDescriptorSets()
-    {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
-        {
-            auto *DSet = m_passInfo->GetDescriptors(i)[0];
-            DSet->SetImageView(0, m_gaussianBlurHorizontalRT->GetSRV(), m_gaussianBlurHorizontalRT->GetSampler());
-            DSet->Update();
-        }
-    }
-
-    void BloomGaussianBlurVerticalPass::DeclareInputs(RGBuilder &builder)
-    {
-        builder.Read(m_gaussianBlurHorizontalRT);
-    }
-
-    void BloomGaussianBlurVerticalPass::ExecutePass(CommandBuffer *cmd)
-    {
-        auto &gSettings = ActivePostProcessProfile();
-        const float blendedStrength = gSettings.bloom_strength * std::clamp(ActivePostProcessBlend().bloom, 0.0f, 1.0f);
-
-        cmd->BeginPass(1, m_attachments.data(), "Bloom_GaussianBlurVertical");
-        cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_displayRT->GetWidth_f(), m_displayRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
-        cmd->SetConstantAt(0, gSettings.bloom_range);
-        cmd->SetConstantAt(1, blendedStrength);
-        cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
-        cmd->EndPass();
-    }
-
-    void BloomGaussianBlurVerticalPass::Resize(uint32_t width, uint32_t height)
-    {
-        Init();
-        UpdateDescriptorSets();
-    }
-
-    void BloomGaussianBlurVerticalPass::Destroy()
-    {
-        m_displayRT = nullptr;
-        m_gaussianBlurHorizontalRT = nullptr;
+        if (m_stage != composite)
+            DestroySceneRenderTarget(m_output);
+        m_output = nullptr;
+        m_inputs.clear();
     }
 } // namespace pe

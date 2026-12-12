@@ -59,6 +59,9 @@ namespace pe
         ProbeGizmos,    // editor: GI and screen probes as lit spheres (draw_gi_probes, draw_screen_probes)
         ClusterVisResolve,
         VirtualShadowMap,
+        BloomDown2,
+        BloomDown3,
+        BloomDown4,
         Count
     };
 
@@ -100,6 +103,9 @@ namespace pe
         IRenderPassComponent *tonemap = nullptr;
         IRenderPassComponent *colorGrading = nullptr;
         IRenderPassComponent *bloomBrightFilter = nullptr;
+        IRenderPassComponent *bloomDown2 = nullptr;
+        IRenderPassComponent *bloomDown3 = nullptr;
+        IRenderPassComponent *bloomDown4 = nullptr;
         IRenderPassComponent *bloomGaussianBlurHorizontal = nullptr;
         IRenderPassComponent *bloomGaussianBlurVertical = nullptr;
         IRenderPassComponent *dof = nullptr;

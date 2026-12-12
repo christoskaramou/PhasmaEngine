@@ -458,14 +458,20 @@ namespace pe
         if (it == renderTargets.end())
             return false;
 
-        Image *image = it->second;
+        DestroySceneRenderTarget(it->second);
+        renderTargets.erase(it);
+        return true;
+    }
+
+    void DestroySceneRenderTarget(Image *&image)
+    {
+        if (!image)
+            return;
         auto &renderingImages = Settings::Get<SceneSettings>().rendering_images;
         renderingImages.erase(std::remove(renderingImages.begin(), renderingImages.end(), image), renderingImages.end());
         CommandBuffer::ClearFramebufferCache();
         Image::Destroy(image);
-        renderTargets.erase(it);
         g_renderTargetGeneration++;
-        return true;
     }
 
     Image *CreateSceneFSSampledImage(const std::string &name, Image *source)
