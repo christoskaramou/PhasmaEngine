@@ -4,6 +4,7 @@
 #ifndef PE_VISIBILITY_COMMON
 #define PE_VISIBILITY_COMMON
 #include "../Common/DeformedGeometry.hlsl"
+#include "../Compute/ClusterCommon.hlsl"
 
 static const uint PE_EDITOR_FLAG_MATERIALX = 32u; // Mesh_Constants.editorFlags: the mesh has a MaterialX material
 static const uint PE_EDITOR_FLAG_MATERIALX_FORWARD = 128u; // an alpha-blend/Transmission one (Scene::ComputeMeshConstants)
@@ -91,16 +92,6 @@ struct PeTriangle
     bool deformed;
 };
 
-float4x4 PeLoadMatrix(ByteAddressBuffer data, uint offset)
-{
-    float4x4 m;
-    m[0] = asfloat(data.Load4(offset + 0));
-    m[1] = asfloat(data.Load4(offset + 16));
-    m[2] = asfloat(data.Load4(offset + 32));
-    m[3] = asfloat(data.Load4(offset + 48));
-    return m;
-}
-
 // Scene vertex store: pe::Vertex, 96 bytes (position 0, uv 12, normals 20, tangent 32, color 48, joints 64, weights 80).
 PeVertex PeLoadVertex(ByteAddressBuffer geometry, uint verticesOffset, uint index)
 {
@@ -115,6 +106,28 @@ PeVertex PeLoadVertex(ByteAddressBuffer geometry, uint verticesOffset, uint inde
     v.normal = asfloat(geometry.Load3(o + 20u));
     v.tangent = asfloat(geometry.Load4(o + 32u));
     v.color = asfloat(geometry.Load4(o + 48u));
+    return v;
+}
+
+// Packed cluster vertex (8-byte position, 20-byte attributes), resident or streamed into the cluster page pool:
+// ClusterVisResolve.hlsl LoadVisVertex's decode. Never a sprite (Scene ComputeMeshEditorFlags).
+PeVertex PeLoadClusterVertex(ByteAddressBuffer positions, ByteAddressBuffer attributes, Mesh_Constants mc, uint index)
+{
+    const uint cv = uint(int(index) + mc.clusterVertexDelta);
+    const float3 aabbMin = float3(mc.aabbMinX, mc.aabbMinY, mc.aabbMinZ);
+    const float3 aabbMax = float3(mc.aabbMaxX, mc.aabbMaxY, mc.aabbMaxZ);
+    float tangentSign;
+
+    PeVertex v;
+    v.position = PeUnpackClusterPosition(positions.Load2(cv * 8u), aabbMin, aabbMax, tangentSign);
+
+    const uint4 attr = attributes.Load4(cv * 20u);
+    v.normal = PeDecodeOctSnorm16(attr.x);
+    v.tangent = float4(PeDecodeOctSnorm16(attr.y), tangentSign);
+    v.uv = asfloat(attr.zw);
+    v.nextUv = v.uv;
+    v.spriteBlend = 0.0;
+    v.color = PeUnpackRgba8(attributes.Load(cv * 20u + 16u));
     return v;
 }
 
@@ -148,21 +161,37 @@ bool PeDeformTriangle(inout PeTriangle t, ByteAddressBuffer deformation, uint4 v
 }
 
 // vis = uint4(drawId + 1, v0, v1, v2); frame data: viewProjection at byte 0 (DepthVS's GetViewProjection).
-PeTriangle PeLoadTriangle(ByteAddressBuffer geometry, ByteAddressBuffer frameData, ByteAddressBuffer deformation,
+// Clustered meshes with packed vertices index the cluster vertex buffers (their streamed vertices are in no other store).
+PeTriangle PeLoadTriangle(ByteAddressBuffer geometry,
+                          ByteAddressBuffer clusterPositions,
+                          ByteAddressBuffer clusterAttributes,
+                          ByteAddressBuffer frameData,
+                          ByteAddressBuffer deformation,
                           StructuredBuffer<Mesh_Constants> constants,
-                          uint verticesOffset, uint4 vis)
+                          uint verticesOffset,
+                          uint4 vis)
 {
     PeTriangle t;
     t.deformed = false;
     const uint id = vis.x - 1u;
-    t.world = PeLoadMatrix(frameData, constants[id].meshDataOffset);
+    const Mesh_Constants mc = constants[id];
+    t.world = PeLoadMatrix(frameData, mc.meshDataOffset);
     const float4x4 vp = PeLoadMatrix(frameData, 0u);
 
-    t.v0 = PeLoadVertex(geometry, verticesOffset, vis.y);
-    t.v1 = PeLoadVertex(geometry, verticesOffset, vis.z);
-    t.v2 = PeLoadVertex(geometry, verticesOffset, vis.w);
+    if ((mc.editorFlags & PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES) != 0u)
+    {
+        t.v0 = PeLoadClusterVertex(clusterPositions, clusterAttributes, mc, vis.y);
+        t.v1 = PeLoadClusterVertex(clusterPositions, clusterAttributes, mc, vis.z);
+        t.v2 = PeLoadClusterVertex(clusterPositions, clusterAttributes, mc, vis.w);
+    }
+    else
+    {
+        t.v0 = PeLoadVertex(geometry, verticesOffset, vis.y);
+        t.v1 = PeLoadVertex(geometry, verticesOffset, vis.z);
+        t.v2 = PeLoadVertex(geometry, verticesOffset, vis.w);
+    }
 
-    if ((constants[id].editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u && PeDeformTriangle(t, deformation, vis))
+    if ((mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u && PeDeformTriangle(t, deformation, vis))
     {
         return t;
     }
@@ -183,12 +212,6 @@ PeTriangle PeLoadTriangle(ByteAddressBuffer geometry, ByteAddressBuffer frameDat
 float2 PeNdcFromPixel(float2 pixelCentre, float2 size)
 {
     return pixelCentre / size * 2.0 - 1.0;
-}
-
-float3 PeSafeNormalize(float3 v)
-{
-    const float len2 = dot(v, v);
-    return len2 > 1e-12 ? v * rsqrt(len2) : float3(0.0, 0.0, 0.0);
 }
 
 // Perspective-correct barycentrics straight from clip space (homogeneous rasterisation, Olano & Greer 1997): the

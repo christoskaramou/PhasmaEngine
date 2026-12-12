@@ -212,6 +212,12 @@ namespace pe
         if (set->HasBinding(11))
             set->SetBuffer(11, m_bins);
 
+        Buffer *fallback = scene->GetBuffer(); // stands in for the cluster vertex buffers while clusters are off
+        if (set->HasBinding(12))
+            set->SetBuffer(12, scene->GetClusterPositionBuffer() ? scene->GetClusterPositionBuffer() : fallback);
+        if (set->HasBinding(13))
+            set->SetBuffer(13, scene->GetClusterAttributeBuffer() ? scene->GetClusterAttributeBuffer() : fallback);
+
         if (set->HasBinding(5))
             set->SetImageView(5, m_normal->GetUAV(0));
         if (set->HasBinding(6))

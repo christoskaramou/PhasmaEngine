@@ -905,6 +905,12 @@ namespace pe
                 const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.shadow);
                 static_cast<ShadowPass *>(components.shadow)->SyncMaskModules(*scene, enabled);
             }
+
+            if (components.virtualShadowMap)
+            {
+                auto *vsm = static_cast<VirtualShadowMapPass *>(components.virtualShadowMap);
+                vsm->SyncMaskModules(*scene, ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, vsm));
+            }
         }
 
         // Publish shadow cascades before consumers (LightPass, ReflectionPass, RayTracingPass) read them concurrently.

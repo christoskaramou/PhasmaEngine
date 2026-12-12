@@ -85,6 +85,13 @@ namespace pe
         set->SetBuffer(7, scene->GetMaterialByteBuffer());
         if (set->HasBinding(9))
             set->SetBuffer(9, scene->GetOpenPBRSkinningBinding(frame));
+
+        Buffer *fallback = scene->GetBuffer(); // stands in for the cluster vertex buffers while clusters are off
+        if (set->HasBinding(10))
+            set->SetBuffer(10, scene->GetClusterPositionBuffer() ? scene->GetClusterPositionBuffer() : fallback);
+        if (set->HasBinding(11))
+            set->SetBuffer(11, scene->GetClusterAttributeBuffer() ? scene->GetClusterAttributeBuffer() : fallback);
+
         set->SetImageView(8, m_debug->GetUAV(0));
         set->Update();
 

@@ -3746,6 +3746,11 @@ namespace pe
         BindMaterialBuffer(set, 18, scene->GetMaterialByteBuffer());
         BindMaterialBuffer(set, 20, scene->GetOpenPBRSkinningBinding(frame));
         BindMaterialBuffer(set, 21, GetGlobalComponent<MaterialThinPass>()->GetBins());
+
+        Buffer *fallback = scene->GetBuffer(); // stands in for the cluster vertex buffers while clusters are off
+        BindMaterialBuffer(set, 22, scene->GetClusterPositionBuffer() ? scene->GetClusterPositionBuffer() : fallback);
+        BindMaterialBuffer(set, 23, scene->GetClusterAttributeBuffer() ? scene->GetClusterAttributeBuffer() : fallback);
+
         if (set->HasBinding(19))
             set->SetImageView(19, m_viewportRT->GetUAV(0));
 
@@ -4102,20 +4107,13 @@ namespace pe
             out.boundFrames.assign(swapCount, false);
             if (!out.modulePassInfos.empty())
             {
+                // A frame whose scene, uniforms or OpenPBR sky are not ready yet (a scene load) stays unbound: Update binds
+                // it once they are, as it does every frame, and ExecutePass skips it until then.
                 for (uint32_t frame = 0; frame < swapCount; ++frame)
-                {
-                    if (!BindModulePassInfosFrame(out.modulePassInfos, frame, targetShadow, out.shadowFallbackViews))
-                    {
-                        out = {};
-                        LogShadowVariantFailure("MaterialShadePass",
-                                                clampedCascades,
-                                                clampedMapSize,
-                                                "descriptor binding unavailable");
-                        return false;
-                    }
-
-                    out.boundFrames[frame] = true;
-                }
+                    out.boundFrames[frame] = BindModulePassInfosFrame(out.modulePassInfos,
+                                                                      frame,
+                                                                      targetShadow,
+                                                                      out.shadowFallbackViews);
 
                 const std::vector<Attachment> &attachments = TargetAttachments();
                 for (const auto &[module, candidate] : out.modulePassInfos)

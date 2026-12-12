@@ -7,6 +7,9 @@
 #ifdef PE_CLUSTER_VERTEX_PULL
 #include "../Compute/ClusterCommon.hlsl"
 #endif
+#if defined(PE_MASK_FALLBACK) || (defined(PE_VSM_ALPHA_CUT) && defined(PE_GENERATED_MASK))
+#define PE_SHADOW_MASK_ELIGIBILITY 1
+#endif
 
 [[vk::push_constant]] PushConstants_Shadows pc;
 [[vk::binding(0, 0)]] ByteAddressBuffer data;
@@ -37,7 +40,7 @@ bool PeSkipsShadowCaster(Mesh_Constants mesh)
 #endif
 }
 
-#if (defined(PE_MASK_FALLBACK) || defined(PE_CLUSTER_VERTEX_PULL)) && defined(PE_DX12)
+#if (defined(PE_SHADOW_MASK_ELIGIBILITY) || defined(PE_CLUSTER_VERTEX_PULL)) && defined(PE_DX12)
 struct PeShadowDraw
 {
     uint indexCount;
@@ -129,7 +132,7 @@ void PePullShadowVertex(VS_INPUT_ShadowPull input,
 #define PE_SHADOW_VS_INPUT VS_INPUT_Depth
 #endif
 
-#ifdef PE_MASK_FALLBACK
+#ifdef PE_SHADOW_MASK_ELIGIBILITY
 [[vk::binding(3, 0)]] ByteAddressBuffer pe_deformed;
 
 bool PeShadowMaskEligible(PE_SHADOW_VS_INPUT input, float4 inWeights, uint4 inJoints)
@@ -151,7 +154,9 @@ bool PeShadowMaskEligible(PE_SHADOW_VS_INPUT input, float4 inWeights, uint4 inJo
     const float weightSum = inWeights[0] + inWeights[1] + inWeights[2] + inWeights[3];
     return !(pc.jointsCount > 0u && weightSum > 0.0);
 }
+#endif
 
+#ifdef PE_MASK_FALLBACK
 void mainLegacyPS(VS_OUTPUT_Position_Uv input)
 {
     const uint e0 = GetAttributeAtVertex(input.maskEligible, 0);
@@ -211,6 +216,11 @@ VS_OUTPUT_Position_Uv_ID mainVS(PE_SHADOW_VS_INPUT input)
 #endif
 
     output.uv = inUv;
+#ifdef PE_SHADOW_MASK_ELIGIBILITY
+    // VsmAlphaCutPS leaves eligible triangles of generated-mask casters to the module's shadow pass.
+    const bool maskEligible = PeUsesGeneratedMask(constants[id]) && PeShadowMaskEligible(input, inWeights, inJoints);
+    output.visEligible = maskEligible ? 1u : 0u;
+#endif
     const bool spriteFrameBlend = inJoints.w == SPRITE_FRAME_BLEND_MARKER;
     output.nextUv = spriteFrameBlend ? float2(asfloat(inJoints.x), asfloat(inJoints.y)) : inUv;
     output.spriteBlend = spriteFrameBlend ? asfloat(inJoints.z) : 0.0f;

@@ -12,6 +12,8 @@
 [[vk::binding(18, 0)]] ByteAddressBuffer pe_materialBytes;
 [[vk::binding(20, 0)]] ByteAddressBuffer pe_deformed;
 [[vk::binding(21, 0)]] ByteAddressBuffer pe_bins;
+[[vk::binding(22, 0)]] ByteAddressBuffer pe_clusterPositions;
+[[vk::binding(23, 0)]] ByteAddressBuffer pe_clusterAttributes;
 
 #ifdef PE_VIEWPORT_RGBA8
 [[vk::image_format("rgba8")]][[vk::binding(19, 0)]] RWTexture2D<float4> pe_viewportOut;

@@ -127,20 +127,21 @@ namespace pe
         }
     }
 
-    void OpenPBRMask::Update(Scene &scene)
+    // meshConstants: a pass-owned copy (VirtualShadowMapPass masks dynamic or static casters in it), else the scene's.
+    void OpenPBRMask::Update(Scene &scene, Buffer *meshConstants)
     {
         for (const auto &[module, variants] : m_modules)
         {
             for (const auto &info : variants)
             {
                 if (info)
-                    BindFrame(*info, scene);
+                    BindFrame(*info, scene, meshConstants);
             }
         }
     }
 
     // Set 1 is the RHI's shared scene texture table, written by Scene::UpdateImageViews.
-    void OpenPBRMask::BindFrame(PassInfo &info, Scene &scene)
+    void OpenPBRMask::BindFrame(PassInfo &info, Scene &scene, Buffer *meshConstants)
     {
         const uint32_t frame = RHII.GetFrameIndex();
         const auto &sets = info.GetDescriptors(frame);
@@ -148,7 +149,7 @@ namespace pe
         if (set->HasBinding(0))
             set->SetBuffer(0, scene.GetUniforms(frame));
         if (set->HasBinding(1))
-            set->SetBuffer(1, scene.GetMeshConstants());
+            set->SetBuffer(1, meshConstants ? meshConstants : scene.GetMeshConstants());
         if (set->HasBinding(2))
             set->SetBuffer(2, scene.GetIndirectAll());
         if (set->HasBinding(3))
@@ -203,7 +204,8 @@ namespace pe
     }
 
     void OpenPBRMask::Draw(CommandBuffer *cmd, Scene &scene, Buffer *indirect, Buffer *counters,
-                           uint32_t counter, uint32_t capacity, bool doubleSided, const mat4 *lightVP) const
+                           uint32_t counter, uint32_t capacity, bool doubleSided, const mat4 *lightVP,
+                           size_t indirectOffset) const
     {
         if (m_modules.empty())
             return;
@@ -214,14 +216,16 @@ namespace pe
         pc.verticesOffset = static_cast<uint32_t>(scene.GetVerticesOffset());
         pc.cameraPosition = vec4(scene.GetActiveCamera()->GetPosition(), 1.f);
         pc.lightViewProjection = lightVP ? *lightVP : mat4(1.f);
-        cmd->BindIndexBuffer(scene.GetBuffer(), 0);
-        cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetPositionsOffset());
-        scene.BindDrawIdBuffer(cmd);
 
         // ponytail: replay culled lists per module; change routing only after measuring module-count cost.
         for (const auto &[module, variants] : m_modules)
         {
+            // After the pipeline: DX12 takes the vertex stride from the bound one, and the caller's may pull vertices
+            // (VSM cluster pull has no vertex input). Repeat binds of the same buffers are skipped.
             cmd->BindPipeline(*variants[m_shadow || !doubleSided ? 0 : 1]);
+            cmd->BindIndexBuffer(scene.GetBuffer(), 0);
+            cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetPositionsOffset());
+            scene.BindDrawIdBuffer(cmd);
             if (m_shadow)
             {
                 const auto &settings = Settings::Get<SceneSettings>();
@@ -233,9 +237,9 @@ namespace pe
             cmd->SetConstants(pc);
             cmd->PushConstants();
             if (counters)
-                cmd->DrawIndexedIndirectCount(indirect, 0, counters, counter * sizeof(uint32_t), capacity);
+                cmd->DrawIndexedIndirectCount(indirect, indirectOffset, counters, counter * sizeof(uint32_t), capacity);
             else
-                cmd->DrawIndexedIndirect(indirect, 0, capacity);
+                cmd->DrawIndexedIndirect(indirect, indirectOffset, capacity);
         }
     }
 

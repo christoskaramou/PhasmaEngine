@@ -115,7 +115,7 @@ namespace pe
                 info.pFragShader = Shader::Create({.sourcePath = fragShaderPath,
                                                    .entryPoint = "mainPS",
                                                    .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                   .defines = std::vector<Define>{}});
+                                                   .defines = vertDefines});
             }
             else
             {
@@ -400,6 +400,19 @@ namespace pe
         const std::string shadowsVsPath = Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl";
         const std::string alphaCutPsPath = Path::RuntimeAssets + "Shaders/Shadows/VsmAlphaCutPS.hlsl";
 
+        // Generated-mask casters (ShadowPass::ShadowMasksEnabled): the alpha-cut pipelines leave their eligible
+        // triangles to m_masks / m_dynamicMasks.
+        m_maskEnabled = SceneUsesOpenPBR() && !SceneUsesWebProfile();
+        std::vector<Define> alphaCutDefines{Define{"PE_VSM_ALPHA_CUT", "1"}};
+        if (m_maskEnabled)
+        {
+            alphaCutDefines.push_back(Define{"PE_GENERATED_MASK", "1"});
+            alphaCutDefines.push_back(Define{"VISIBILITY", "1"});
+        }
+
+        std::vector<Define> alphaCutPullDefines = alphaCutDefines;
+        alphaCutPullDefines.push_back(Define{"PE_CLUSTER_VERTEX_PULL", "1"});
+
         ConfigureShadowRasterPassInfo(*m_passInfo, "vsm_shadows_pipeline", shadowsVsPath);
 
         if (!SceneUsesWebProfile())
@@ -418,7 +431,7 @@ namespace pe
             ConfigureShadowRasterPassInfo(*m_alphaCutClusterPullPassInfo,
                                           "vsm_alphacut_shadows_cluster_pull_pipeline",
                                           shadowsVsPath,
-                                          {Define{"PE_VSM_ALPHA_CUT", "1"}, Define{"PE_CLUSTER_VERTEX_PULL", "1"}},
+                                          alphaCutPullDefines,
                                           alphaCutPsPath);
 
             if (!m_dynamicClusterPullPassInfo)
@@ -435,7 +448,7 @@ namespace pe
             ConfigureShadowRasterPassInfo(*m_dynamicAlphaCutClusterPullPassInfo,
                                           "vsm_dynamic_alphacut_shadows_cluster_pull_pipeline",
                                           shadowsVsPath,
-                                          {Define{"PE_VSM_ALPHA_CUT", "1"}, Define{"PE_CLUSTER_VERTEX_PULL", "1"}},
+                                          alphaCutPullDefines,
                                           alphaCutPsPath);
         }
         else
@@ -452,7 +465,7 @@ namespace pe
         ConfigureShadowRasterPassInfo(*m_alphaCutPassInfo,
                                       "vsm_alphacut_shadows_pipeline",
                                       shadowsVsPath,
-                                      {Define{"PE_VSM_ALPHA_CUT", "1"}},
+                                      alphaCutDefines,
                                       alphaCutPsPath);
 
         if (!m_dynamicPassInfo)
@@ -466,7 +479,7 @@ namespace pe
         ConfigureShadowRasterPassInfo(*m_dynamicAlphaCutPassInfo,
                                       "vsm_dynamic_alphacut_shadows_pipeline",
                                       shadowsVsPath,
-                                      {Define{"PE_VSM_ALPHA_CUT", "1"}},
+                                      alphaCutDefines,
                                       alphaCutPsPath);
 
         if (!m_copyTilePassInfo)
@@ -542,6 +555,9 @@ namespace pe
                                  "vsm_dynamic_cluster_emit_pipeline",
                                  emitCsPath,
                                  shadowEmitDefines);
+
+        m_masks.Rebuild();
+        m_dynamicMasks.Rebuild();
     }
 
     void VirtualShadowMapPass::EnsurePerFrameBuffers()
@@ -825,7 +841,37 @@ namespace pe
         append(m_dynamicClusterTraversePassInfo);
         append(m_clusterEmitPassInfo);
         append(m_dynamicClusterEmitPassInfo);
+        m_masks.AppendPassInfos(passInfos);
+        m_dynamicMasks.AppendPassInfos(passInfos);
         return passInfos;
+    }
+
+    // ShadowPass::SyncMaskModules for the VSM: the alpha-cut pipelines follow the effective generated-mask route.
+    void VirtualShadowMapPass::SyncMaskModules(Scene &scene, bool enabled)
+    {
+        if (!enabled)
+        {
+            m_masks.Clear();
+            m_dynamicMasks.Clear();
+            return;
+        }
+
+        if (m_maskEnabled != (SceneUsesOpenPBR() && !SceneUsesWebProfile()))
+        {
+            for (PassInfo *info : GetPassInfos())
+            {
+                if (info)
+                {
+                    CommandBuffer::RetirePipelines(*info);
+                    info->DestroyShaders();
+                }
+            }
+
+            UpdatePassInfo();
+        }
+
+        m_masks.Sync(scene, true);
+        m_dynamicMasks.Sync(scene, true);
     }
 
     bool VirtualShadowMapPass::HasLiveResources() const
@@ -891,6 +937,46 @@ namespace pe
             sets[1]->SetSampler(1, scene.GetDefaultSampler());
             sets[1]->Update();
         }
+    }
+
+    // The page's alpha-cut casters through their generated mask modules: the page's bin and its overflow replay when
+    // BinBucketDraws binned the level, else the level's whole culled list.
+    void VirtualShadowMapPass::DrawMaskCasters(CommandBuffer *cmd,
+                                               const OpenPBRMask &masks,
+                                               const mat4 &vp,
+                                               uint32_t frame,
+                                               uint32_t page,
+                                               bool binned,
+                                               Buffer *alphaCutIndirect,
+                                               Buffer *counters) const
+    {
+        const uint32_t capacity = m_scene->GetIndirectCapacity();
+        if (!binned)
+        {
+            masks.Draw(cmd, *m_scene, alphaCutIndirect, counters, 3u, capacity, true, &vp);
+            return;
+        }
+
+        const size_t binOffset = static_cast<size_t>(page) *
+                                 kVsmMaxAlphaCutDrawsPerPage *
+                                 PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        masks.Draw(cmd,
+                   *m_scene,
+                   m_binAlphaCutIndirect[frame],
+                   m_binAlphaCutCounters[frame],
+                   page,
+                   kVsmMaxAlphaCutDrawsPerPage,
+                   true,
+                   &vp,
+                   binOffset);
+        masks.Draw(cmd,
+                   *m_scene,
+                   alphaCutIndirect,
+                   m_binAlphaCutCounters[frame],
+                   kVsmMaxDirtyPagesPerLevel + page,
+                   capacity,
+                   true,
+                   &vp);
     }
 
     void VirtualShadowMapPass::UpdateFrameDescriptors(uint32_t frame, Scene *scene)
@@ -2826,7 +2912,7 @@ namespace pe
         m_scene->DispatchShadowCull(cmd,
                                     m_cullPassInfo.get(),
                                     planes,
-                                    false,
+                                    m_maskEnabled,
                                     texelSizeWorld,
                                     clusterPipelines,
                                     true,
@@ -3003,6 +3089,15 @@ namespace pe
                                                   3u * sizeof(uint32_t),
                                                   m_scene->GetIndirectCapacity());
                 }
+
+                DrawMaskCasters(cmd,
+                                m_masks,
+                                pc.vp,
+                                frame,
+                                p,
+                                useAlphaCutBinning && p < kVsmMaxDirtyPagesPerLevel,
+                                alphaCutIndirect,
+                                counters);
             }
 
             if (drawVoxels)
@@ -3498,6 +3593,8 @@ namespace pe
             if (!dynamicMc)
                 return;
 
+            m_dynamicMasks.Update(*m_scene, dynamicMc);
+
             std::array<ClusterPullDecision, kVsmTotalLevels> batchDecisions{};
             bool needDynPullOpaque = false;
             bool needDynOrdOpaque = false;
@@ -3592,7 +3689,7 @@ namespace pe
                 m_scene->DispatchShadowCull(cmd,
                                             m_dynamicCullPassInfo.get(),
                                             planes,
-                                            false,
+                                            m_maskEnabled,
                                             LevelTexelSizeWorld(level) * 2.0f,
                                             dynClusterPipelines,
                                             true,
@@ -3661,7 +3758,7 @@ namespace pe
                     }
                 }
 
-                auto setupPageDraw = [&](const DirtyPage &dp)
+                auto beginPage = [&](const DirtyPage &dp) -> mat4
                 {
                     const float vx = static_cast<float>(dp.physX * kVsmPageSize);
                     const float vy = static_cast<float>(dp.physY * kVsmPageSize);
@@ -3675,9 +3772,13 @@ namespace pe
                                                          static_cast<float>(dp.localX + 1u) * invPages,
                                                          static_cast<float>(dp.localY) * invPages,
                                                          static_cast<float>(dp.localY + 1u) * invPages);
+                    return pageCrop * levelVP;
+                };
 
+                auto setupPageDraw = [&](const DirtyPage &dp)
+                {
                     PushConstants_Shadows pc{};
-                    pc.vp = pageCrop * levelVP;
+                    pc.vp = beginPage(dp);
                     pc.jointsCount = maxJoints;
                     cmd->SetConstants(pc);
                     cmd->PushConstants();
@@ -3768,6 +3869,21 @@ namespace pe
                                                           m_scene->GetIndirectCapacity());
                         }
                     }
+
+                    for (uint32_t p = 0u; p < batch.pages.size() && m_dynamicMasks.GetModuleCount() > 0u; ++p)
+                    {
+                        if (batch.hasAlphaCut[p] == 0u)
+                            continue;
+
+                        DrawMaskCasters(cmd,
+                                        m_dynamicMasks,
+                                        beginPage(batch.pages[p]),
+                                        frame,
+                                        p,
+                                        useAlphaCutBinning && p < kVsmMaxDirtyPagesPerLevel,
+                                        alphaCutIndirect,
+                                        counters);
+                    }
                 }
 
                 for (const DirtyPage &dp : batch.pages)
@@ -3783,6 +3899,10 @@ namespace pe
             return;
         }
 
+        // ponytail: this CPU path (no indirect-count draws or no dynamic cull pipeline) draws no MaterialX generated-mask
+        // casters: the alpha-cut pipelines leave their eligible triangles to m_dynamicMasks, which replays indirect lists
+        // only. Ceiling: moving mask casters cast no VSM shadow here. Upgrade: per-item m_dynamicMasks draws (a direct
+        // DrawIndexed entry on OpenPBRMask) for items with PeUsesGeneratedMask.
         if (anyDynamicCaster && m_dynamicPassInfo && m_dynamicPassInfo->pVertShader)
         {
             const bool hasDynamicAlphaCutPipeline =
@@ -4064,6 +4184,15 @@ namespace pe
 
         const uint32_t frame = RHII.GetFrameIndex();
         const uint64_t fullInvVersion = m_scene->GetShadowFullInvalidationVersion();
+
+        // Mask modules build asynchronously (SceneRendererCore::SyncModulePipelines): static pages cached before a
+        // module arrived lack its casters.
+        if (m_masks.GetModuleCount() != m_maskModuleCount)
+        {
+            m_maskModuleCount = m_masks.GetModuleCount();
+            m_pendingFullInvalidate = true;
+        }
+
         const uint64_t transformVersion = m_scene->GetTransformVersion();
 
         const bool sceneInvalidated = m_pendingSceneInvalidated ||
@@ -4154,6 +4283,7 @@ namespace pe
             return;
         }
 
+        m_masks.Prepare(cmd, *m_scene);
         ProcessPageRequests(frame, invalidate);
 
         const bool tableChanged = m_cpuPageTableDirty || !m_pageTableUploadedOnce;
@@ -4196,6 +4326,7 @@ namespace pe
         {
             RefreshAlphaCutCasterPresence();
             Buffer *staticMc = SyncStaticMeshConstants(cmd, frame);
+            m_masks.Update(*m_scene, staticMc);
             const bool hasAlphaCutCandidate = m_hasAlphaCutCasters && m_scene->GetShadowIndirectMask(frame) != nullptr;
             bool needStaticPullOpaque = false;
             bool needStaticOrdOpaque = false;
@@ -4340,6 +4471,9 @@ namespace pe
         RetireAndResetPassInfo(m_dynamicClusterTraversePassInfo);
         RetireAndResetPassInfo(m_clusterEmitPassInfo);
         RetireAndResetPassInfo(m_dynamicClusterEmitPassInfo);
+        m_masks.Clear();
+        m_dynamicMasks.Clear();
+        m_maskModuleCount = 0;
 
         for (PhysicalPageSlot &slot : m_physicalSlots)
             slot = {};

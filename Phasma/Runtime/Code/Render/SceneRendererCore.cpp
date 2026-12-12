@@ -21,6 +21,7 @@
 #include "RenderPasses/DepthPass.h"
 #include "RenderPasses/DepthLatePass.h"
 #include "RenderPasses/ShadowPass.h"
+#include "RenderPasses/VirtualShadowMapPass.h"
 
 namespace pe
 {
@@ -306,10 +307,13 @@ namespace pe
 
         // The mask owners sync later in the frame (UpdateSceneRenderGraphPassComponents); those that did last frame want
         // the scene's mask modules.
+        auto *vsm = static_cast<VirtualShadowMapPass *>(m_scenePasses.virtualShadowMap);
         OpenPBRMask *masks[] = {
             m_scenePasses.depth ? &static_cast<DepthPass *>(m_scenePasses.depth)->GetMasks() : nullptr,
             m_scenePasses.depthLate ? &static_cast<DepthLatePass *>(m_scenePasses.depthLate)->GetMasks() : nullptr,
             m_scenePasses.shadow ? &static_cast<ShadowPass *>(m_scenePasses.shadow)->GetMasks() : nullptr,
+            vsm ? &vsm->GetMasks() : nullptr,
+            vsm ? &vsm->GetDynamicMasks() : nullptr,
         };
         for (OpenPBRMask *mask : masks)
         {

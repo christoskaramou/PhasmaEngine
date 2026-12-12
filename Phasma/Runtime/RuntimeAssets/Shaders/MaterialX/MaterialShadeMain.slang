@@ -32,8 +32,14 @@ bool PeShadedPixel(uint2 pixel, uint2 size, out uint4 vis)
 // The surface point at `at`'s centre on the pixel's own triangle, with the per-pixel state the generated code reads.
 PeSurfacePoint PeBeginPixel(uint4 vis, uint2 pixel, uint2 at, uint2 size)
 {
-    const PeTriangle tri = PeLoadTriangle(pe_geometry, pe_frameData, pe_deformed,
-                                         pe_constants, pc.vertices_offset, vis);
+    const PeTriangle tri = PeLoadTriangle(pe_geometry,
+                                          pe_clusterPositions,
+                                          pe_clusterAttributes,
+                                          pe_frameData,
+                                          pe_deformed,
+                                          pe_constants,
+                                          pc.vertices_offset,
+                                          vis);
     PeSurfacePoint sp = PeSurfaceAt(tri, float2(at) + 0.5, float2(size));
     PeBendLimbNormal(tri, pe_view_direction(sp.P), sp);
 

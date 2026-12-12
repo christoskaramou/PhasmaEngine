@@ -32,7 +32,14 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
     if (!PeMatchesModule(pe_materialBytes, mc, pc.moduleIndex))
         return;
 
-    const PeTriangle tri = PeLoadTriangle(pe_geometry, pe_frameData, pe_deformed, pe_constants, pc.verticesOffset, vis);
+    const PeTriangle tri = PeLoadTriangle(pe_geometry,
+                                          pe_clusterPositions,
+                                          pe_clusterAttributes,
+                                          pe_frameData,
+                                          pe_deformed,
+                                          pe_constants,
+                                          pc.verticesOffset,
+                                          vis);
     const PeSurfacePoint sp = PeSurfaceAt(tri, float2(lanePixel) + 0.5, float2(size));
 
     const uint offset = mc.materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;

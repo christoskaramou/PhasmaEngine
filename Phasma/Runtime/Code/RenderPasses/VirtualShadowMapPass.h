@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "OpenPBRMask.h"
+
 namespace pe
 {
     class Buffer;
@@ -109,6 +111,10 @@ namespace pe
         [[nodiscard]] Buffer *GetUniform(uint32_t frame) const;
         [[nodiscard]] VsmStats GetStats() const;
         void SetScene(Scene *scene) { m_scene = scene; }
+        // MaterialX opacity-mask casters draw through their generated mask module, once per mesh-constants copy.
+        OpenPBRMask &GetMasks() { return m_masks; }
+        OpenPBRMask &GetDynamicMasks() { return m_dynamicMasks; }
+        void SyncMaskModules(Scene &scene, bool enabled);
 
     private:
         struct WorldPageKey
@@ -261,6 +267,14 @@ namespace pe
         void InvalidatePointSlot(uint32_t pointSlot);
         void BindScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
         void BindAlphaCutScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
+        void DrawMaskCasters(CommandBuffer *cmd,
+                             const OpenPBRMask &masks,
+                             const mat4 &vp,
+                             uint32_t frame,
+                             uint32_t page,
+                             bool binned,
+                             Buffer *alphaCutIndirect,
+                             Buffer *counters) const;
         void UpdateFrameDescriptors(uint32_t frame, Scene *scene);
         [[nodiscard]] ClusterPullDecision EvaluateClusterPull(float texelSizeWorld,
                                                               const PassInfo *cullPass,
@@ -443,6 +457,10 @@ namespace pe
         uint64_t m_alphaCutPresenceMeshConstantsVersion = ~0ull;
         uint32_t m_lastReqScanHits = 0u;
         bool m_hasAlphaCutCasters = false;
+        OpenPBRMask m_masks;        // static pages: VsmStaticMeshConstants hides dynamic casters
+        OpenPBRMask m_dynamicMasks; // dynamic pages: VsmDynamicMeshConstants hides static casters
+        bool m_maskEnabled = false;
+        size_t m_maskModuleCount = 0;
         bool m_cacheInitialized = false;
         bool m_pendingFullInvalidate = false;
         bool m_pendingSceneInvalidated = false;

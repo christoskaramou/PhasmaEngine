@@ -25,6 +25,8 @@ struct PushConstants_MaterialThin
 [[vk::binding(4, 0)]] ByteAddressBuffer pe_materialBytes;
 [[vk::binding(10, 0)]] ByteAddressBuffer pe_deformed;
 [[vk::binding(11, 0)]] ByteAddressBuffer pe_bins;
+[[vk::binding(12, 0)]] ByteAddressBuffer pe_clusterPositions;
+[[vk::binding(13, 0)]] ByteAddressBuffer pe_clusterAttributes;
 
 #ifdef PE_NORMAL_RGBA32F
 [[vk::image_format("rgba32f")]][[vk::binding(5, 0)]] RWTexture2D<float4> pe_normalOut;

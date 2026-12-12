@@ -3377,8 +3377,7 @@ namespace pe
         return m_geometryDirty ||
                m_clustersEnabled != wantClusters ||
                m_clusterStreamingEnabled != wantStreaming ||
-               (wantStreaming && m_clusterPagePoolMb != clampedPoolMb) ||
-               (wantStreaming && m_clusterOpenPbrActive != SceneUsesOpenPBR());
+               (wantStreaming && m_clusterPagePoolMb != clampedPoolMb);
     }
 
     namespace
@@ -3499,10 +3498,8 @@ namespace pe
         const auto &settings = Settings::Get<SceneSettings>();
         const bool enabled = settings.cluster_geometry && !SceneUsesWebProfile();
         const bool streaming = enabled && settings.cluster_streaming;
-        const bool openPbrActive = SceneUsesOpenPBR();
         m_clustersEnabled = enabled;
         m_clusterStreamingEnabled = streaming;
-        m_clusterOpenPbrActive = openPbrActive;
         m_clusterPagePoolMb = std::clamp(settings.cluster_page_pool_mb, 1u, 1024u);
 
         if (m_clusterStreaming)
@@ -3591,7 +3588,7 @@ namespace pe
             if (mesh.vertexOffset > m_vertexStore.size() || mesh.vertexCount > m_vertexStore.size() - mesh.vertexOffset ||
                 mesh.indexOffset > m_indexStore.size() || mesh.indexCount > m_indexStore.size() - mesh.indexOffset)
                 continue;
-            const bool allowStreamedVertices = useClusterVis && !mesh.skinned && !openPbrActive;
+            const bool allowStreamedVertices = useClusterVis && !mesh.skinned;
             const std::array<uint32_t, 5> cacheKey{mesh.vertexOffset,
                                                    mesh.vertexCount,
                                                    mesh.indexOffset,

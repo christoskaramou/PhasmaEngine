@@ -24,6 +24,8 @@ struct PushConstants_VisibilityDebug
 [[vk::binding(6, 0)]] StructuredBuffer<MaterialGpuData> pe_materialTable;
 [[vk::binding(7, 0)]] ByteAddressBuffer pe_materialBytes;
 [[vk::binding(9, 0)]] ByteAddressBuffer pe_deformed;
+[[vk::binding(10, 0)]] ByteAddressBuffer pe_clusterPositions;
+[[vk::binding(11, 0)]] ByteAddressBuffer pe_clusterAttributes;
 [[vk::image_format("rgba8")]][[vk::binding(8, 0)]] RWTexture2D<float4> pe_debug;
 
 [[vk::binding(0, 1)]] SamplerState pe_materialSampler;
@@ -93,7 +95,14 @@ void mainCS(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    const PeTriangle tri = PeLoadTriangle(pe_geometry, pe_frameData, pe_deformed, pe_constants, pc.verticesOffset, vis);
+    const PeTriangle tri = PeLoadTriangle(pe_geometry,
+                                          pe_clusterPositions,
+                                          pe_clusterAttributes,
+                                          pe_frameData,
+                                          pe_deformed,
+                                          pe_constants,
+                                          pc.verticesOffset,
+                                          vis);
     const PeSurfacePoint sp = PeSurfaceAt(tri, float2(lanePixel) + 0.5, float2(size));
     const float3 albedo = PeGBufferAlbedo(vis.x - 1u, sp);
     if (!owner)
