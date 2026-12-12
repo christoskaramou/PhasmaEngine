@@ -59,40 +59,20 @@ SpotLight LoadSpotLight(uint index)
     return light;
 }
 
-bool ProjectToScreen(float3 worldPos, out float2 screenPos)
+bool SphereOverlapsTile(float3 center, float radius, float2 ndcMin, float2 ndcMax)
 {
-    float4 clip = mul(float4(worldPos, 1.0f), cb_viewProj);
-    if (abs(clip.w) < FLT_EPSILON)
-        return false;
+    // Pull the four inward clip-space tile planes back into world space.
+    // Testing before dividing by w also handles spheres crossing the eye.
+    float4 clip = mul(float4(center, 1.0f), cb_viewProj);
+    float4x4 columns = transpose(cb_viewProj);
+    float3 x = columns[0].xyz;
+    float3 y = columns[1].xyz;
+    float3 w = columns[3].xyz;
 
-    float2 uv = NdcToUv(clip.xy / clip.w);
-    screenPos = uv * cb_framebufferAndTiles.xy;
-    return true;
-}
-
-bool SphereOverlapsTile(float3 center, float radius, float2 tileMin, float2 tileMax)
-{
-    float2 centerScreen;
-    if (!ProjectToScreen(center, centerScreen))
-        return true;
-
-    float2 rightScreen;
-    float2 upScreen;
-    bool rightOk = ProjectToScreen(center + normalize(cb_cameraRight.xyz) * radius, rightScreen);
-    bool upOk = ProjectToScreen(center + normalize(cb_cameraUp.xyz) * radius, upScreen);
-
-    float screenRadius = max(cb_framebufferAndTiles.x, cb_framebufferAndTiles.y);
-    if (rightOk && upOk)
-        screenRadius = max(distance(centerScreen, rightScreen), distance(centerScreen, upScreen));
-
-    float2 radius2 = float2(screenRadius, screenRadius);
-    float2 lightMin = centerScreen - radius2;
-    float2 lightMax = centerScreen + radius2;
-
-    return lightMax.x >= tileMin.x &&
-           lightMin.x <= tileMax.x &&
-           lightMax.y >= tileMin.y &&
-           lightMin.y <= tileMax.y;
+    float4 distances = float4(clip.xy - ndcMin * clip.w, ndcMax * clip.w - clip.xy);
+    float4 scales = float4(length(x - ndcMin.x * w), length(y - ndcMin.y * w),
+                           length(x - ndcMax.x * w), length(y - ndcMax.y * w));
+    return all(distances >= -radius * scales);
 }
 
 [numthreads(64, 1, 1)]
@@ -119,10 +99,13 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     float2 tileMin = float2(groupId.xy) * FORWARD_PLUS_TILE_SIZE;
     float2 tileMax = min(tileMin + FORWARD_PLUS_TILE_SIZE, cb_framebufferAndTiles.xy);
 
+    float2 ndcMin = UvToNdc(tileMin / cb_framebufferAndTiles.xy);
+    float2 ndcMax = UvToNdc(tileMax / cb_framebufferAndTiles.xy);
+
     for (uint i = groupThreadId.x; i < cb_numPointLights; i += 64)
     {
         PointLight light = LoadPointLight(i);
-        if (SphereOverlapsTile(light.position.xyz, light.position.w, tileMin, tileMax))
+        if (SphereOverlapsTile(light.position.xyz, light.position.w, ndcMin, ndcMax))
         {
             uint slot;
             InterlockedAdd(gs_pointCount, 1, slot);
@@ -136,7 +119,7 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     for (uint j = groupThreadId.x; j < cb_numSpotLights; j += 64)
     {
         SpotLight light = LoadSpotLight(j);
-        if (SphereOverlapsTile(light.position.xyz, light.position.w, tileMin, tileMax))
+        if (SphereOverlapsTile(light.position.xyz, light.position.w, ndcMin, ndcMax))
         {
             uint slot;
             InterlockedAdd(gs_spotCount, 1, slot);
