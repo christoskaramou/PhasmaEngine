@@ -2,6 +2,7 @@
 
 #include <webgpu/webgpu.h>
 #include "ErrorScope.h"
+#include "Utils.h"
 #include "WGPULimits.h"
 #include "API/RHITypes.h"
 #include "API/Semaphore.h"
@@ -114,9 +115,14 @@ struct WGPUDeviceImpl
     bool supportsDepthClipEnable = false;
     WGPUDescriptorBufferState descriptorBuffer;
 
-    // dispatchWorkgroupsIndirect validation (ComputePass.cpp), created at the first indirect dispatch.
+    // dispatchWorkgroupsIndirect validation (ComputePass.cpp) and DX12 null RTV (RenderPass.cpp).
     PeBackendHandle indirectValidationLayout = 0;
     PeBackendHandle indirectValidationPipeline = 0;
+    PeBackendHandle dx12DispatchIndirectSignature = 0;
+    PeBackendHandle dx12IndirectValidationRootSig = 0;
+    PeBackendHandle dx12IndirectValidationPso = 0;
+    PeBackendHandle dx12NullRtvHeap = 0;
+    uint64_t dx12NullRtvHandle = 0;
     std::mutex indirectValidationMutex;
 
     std::string adapterVendor;
@@ -194,7 +200,8 @@ namespace pwgpu
     {
         if (!device || !message)
             return;
-        device->reportError(WGPUErrorType_Validation, WGPUStringView{message, WGPU_STRLEN});
+
+        device->reportError(WGPUErrorType_Validation, ToStringView(message));
     }
 
     inline bool IsQueueSerialPending(WGPUDeviceImpl *device, uint64_t serial)

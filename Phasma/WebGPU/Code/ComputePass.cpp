@@ -14,6 +14,16 @@
 #include "API/Vulkan/RHI_Vulkan.h"
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
 
+#if defined(PE_WIN32)
+#include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12RhiImpl.h"
+#include "dxcapi.h"
+#include <d3d12.h>
+#include <wrl/client.h>
+#endif
+
+#undef MemoryBarrier
+
 extern "C" void wgpuComputePipelineAddRef(WGPUComputePipeline);
 extern "C" void wgpuComputePipelineRelease(WGPUComputePipeline);
 extern "C" void wgpuBindGroupAddRef(WGPUBindGroup);
@@ -24,12 +34,21 @@ extern "C" void wgpuQuerySetRelease(WGPUQuerySet);
 namespace
 {
     // §13.7: encoder errors fire at finish() (first wins, bubbled by pass.end).
-    void ReportPassValidation(WGPUComputePassEncoder cpe, const char *msg)
+    void ReportPassError(WGPUComputePassEncoder cpe, WGPUErrorType type, const char *msg)
     {
         if (!cpe)
             return;
+
         if (cpe->deferredErrorMessage.empty())
+        {
+            cpe->deferredErrorType = type;
             cpe->deferredErrorMessage = msg ? msg : "";
+        }
+    }
+
+    void ReportPassValidation(WGPUComputePassEncoder cpe, const char *msg)
+    {
+        ReportPassError(cpe, WGPUErrorType_Validation, msg);
     }
 
     bool PassOpen(WGPUComputePassEncoder cpe, const char *apiName)
@@ -178,53 +197,85 @@ namespace
             cpe->cmd->ImageBarriers(imageBarriers);
     }
 
-    // dispatchWorkgroupsIndirect, queue timeline: a workgroup count above maxComputeWorkgroupsPerDimension makes the
-    // dispatch do nothing. Only the GPU knows the counts, so this one-thread shader copies them into scratch indirect
-    // arguments, or zeros when any is over the limit, and the dispatch reads those. Built offline from:
+    // dispatchWorkgroupsIndirect, queue timeline: a workgroup count above maxComputeWorkgroupsPerDimension,
+    // or a total workgroup / invocation count exceeding UINT32_MAX when linear_indexing built-ins are used,
+    // makes the dispatch do nothing. Only the GPU knows the counts, so this one-thread shader copies them
+    // into scratch indirect arguments, or zeros when invalid, and the dispatch reads those. Built offline from:
     //
-    //     struct Params { uint64_t source; uint64_t destination; uint limit; };
+    //     struct Params { uint64_t source; uint64_t destination; uint limit; uint maxTotalWorkgroups; };
     //     [[vk::push_constant]] Params params;
     //
     //     [numthreads(1, 1, 1)]
     //     void main()
     //     {
     //         const uint3 counts = vk::RawBufferLoad<uint3>(params.source, 4);
-    //         const bool valid = all(counts <= params.limit);
+    //         bool valid = all(counts <= params.limit);
+    //         if (valid && params.maxTotalWorkgroups != 0u && all(counts != 0u))
+    //         {
+    //             const uint64_t xy = (uint64_t)counts.x * (uint64_t)counts.y;
+    //             const uint64_t maxTotal = (uint64_t)params.maxTotalWorkgroups;
+    //             if (xy > maxTotal / (uint64_t)counts.z)
+    //                 valid = false;
+    //         }
     //         vk::RawBufferStore<uint3>(params.destination, valid ? counts : uint3(0, 0, 0), 4);
     //     }
     //
-    // with dxc -T cs_6_0 -E main -spirv -fspv-target-env=vulkan1.2 -O3 (DXC 1.9.0.5347, Vulkan SDK 1.4.350.0).
+    // with dxc -T cs_6_0 -E main -spirv -fspv-target-env=vulkan1.2 -O3 (Vulkan SDK 1.4.350.0).
     // clang-format off
     constexpr uint32_t kIndirectValidationSpirv[] = {
-        0x07230203, 0x00010500, 0x000e0000, 0x00000024, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
+        0x07230203, 0x00010500, 0x000e0000, 0x00000047, 0x00000000, 0x00020011, 0x00000001, 0x00020011,
         0x0000000b, 0x00020011, 0x000014e3, 0x0003000e, 0x000014e4, 0x00000001, 0x0006000f, 0x00000005,
         0x00000001, 0x6e69616d, 0x00000000, 0x00000002, 0x00060010, 0x00000001, 0x00000011, 0x00000001,
         0x00000001, 0x00000001, 0x00030003, 0x00000005, 0x00000258, 0x00090005, 0x00000003, 0x65707974,
         0x7375502e, 0x6e6f4368, 0x6e617473, 0x61502e74, 0x736d6172, 0x00000000, 0x00050006, 0x00000003,
         0x00000000, 0x72756f73, 0x00006563, 0x00060006, 0x00000003, 0x00000001, 0x74736564, 0x74616e69,
-        0x006e6f69, 0x00050006, 0x00000003, 0x00000002, 0x696d696c, 0x00000074, 0x00040005, 0x00000002,
+        0x006e6f69, 0x00050006, 0x00000003, 0x00000002, 0x696d696c, 0x00000074, 0x00080006, 0x00000003,
+        0x00000003, 0x5478616d, 0x6c61746f, 0x6b726f57, 0x756f7267, 0x00007370, 0x00040005, 0x00000002,
         0x61726170, 0x0000736d, 0x00040005, 0x00000001, 0x6e69616d, 0x00000000, 0x00050048, 0x00000003,
         0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x00000003, 0x00000001, 0x00000023, 0x00000008,
-        0x00050048, 0x00000003, 0x00000002, 0x00000023, 0x00000010, 0x00030047, 0x00000003, 0x00000002,
-        0x00040015, 0x00000004, 0x00000020, 0x00000001, 0x0004002b, 0x00000004, 0x00000005, 0x00000000,
-        0x0004002b, 0x00000004, 0x00000006, 0x00000002, 0x0004002b, 0x00000004, 0x00000007, 0x00000001,
-        0x00040015, 0x00000008, 0x00000020, 0x00000000, 0x0004002b, 0x00000008, 0x00000009, 0x00000000,
-        0x00040017, 0x0000000a, 0x00000008, 0x00000003, 0x0006002c, 0x0000000a, 0x0000000b, 0x00000009,
-        0x00000009, 0x00000009, 0x00040015, 0x0000000c, 0x00000040, 0x00000000, 0x0005001e, 0x00000003,
-        0x0000000c, 0x0000000c, 0x00000008, 0x00040020, 0x0000000d, 0x00000009, 0x00000003, 0x00020013,
-        0x0000000e, 0x00030021, 0x0000000f, 0x0000000e, 0x00020014, 0x00000010, 0x00040020, 0x00000011,
-        0x00000009, 0x0000000c, 0x00040020, 0x00000012, 0x000014e5, 0x0000000a, 0x00040020, 0x00000013,
-        0x00000009, 0x00000008, 0x00040017, 0x00000014, 0x00000010, 0x00000003, 0x0004003b, 0x0000000d,
-        0x00000002, 0x00000009, 0x00050036, 0x0000000e, 0x00000001, 0x00000000, 0x0000000f, 0x000200f8,
-        0x00000015, 0x00050041, 0x00000011, 0x00000016, 0x00000002, 0x00000005, 0x0004003d, 0x0000000c,
-        0x00000017, 0x00000016, 0x0004007c, 0x00000012, 0x00000018, 0x00000017, 0x0006003d, 0x0000000a,
-        0x00000019, 0x00000018, 0x00000002, 0x00000004, 0x00050041, 0x00000013, 0x0000001a, 0x00000002,
-        0x00000006, 0x0004003d, 0x00000008, 0x0000001b, 0x0000001a, 0x00060050, 0x0000000a, 0x0000001c,
-        0x0000001b, 0x0000001b, 0x0000001b, 0x000500b2, 0x00000014, 0x0000001d, 0x00000019, 0x0000001c,
-        0x0004009b, 0x00000010, 0x0000001e, 0x0000001d, 0x00050041, 0x00000011, 0x0000001f, 0x00000002,
-        0x00000007, 0x0004003d, 0x0000000c, 0x00000020, 0x0000001f, 0x00060050, 0x00000014, 0x00000021,
-        0x0000001e, 0x0000001e, 0x0000001e, 0x000600a9, 0x0000000a, 0x00000022, 0x00000021, 0x00000019,
-        0x0000000b, 0x0004007c, 0x00000012, 0x00000023, 0x00000020, 0x0005003e, 0x00000023, 0x00000022,
+        0x00050048, 0x00000003, 0x00000002, 0x00000023, 0x00000010, 0x00050048, 0x00000003, 0x00000003,
+        0x00000023, 0x00000014, 0x00030047, 0x00000003, 0x00000002, 0x00040015, 0x00000004, 0x00000020,
+        0x00000001, 0x0004002b, 0x00000004, 0x00000005, 0x00000000, 0x0004002b, 0x00000004, 0x00000006,
+        0x00000002, 0x00020014, 0x00000007, 0x0003002a, 0x00000007, 0x00000008, 0x0004002b, 0x00000004,
+        0x00000009, 0x00000003, 0x00040015, 0x0000000a, 0x00000020, 0x00000000, 0x0004002b, 0x0000000a,
+        0x0000000b, 0x00000000, 0x00040017, 0x0000000c, 0x0000000a, 0x00000003, 0x0006002c, 0x0000000c,
+        0x0000000d, 0x0000000b, 0x0000000b, 0x0000000b, 0x0004002b, 0x00000004, 0x0000000e, 0x00000001,
+        0x00040015, 0x0000000f, 0x00000040, 0x00000000, 0x0006001e, 0x00000003, 0x0000000f, 0x0000000f,
+        0x0000000a, 0x0000000a, 0x00040020, 0x00000010, 0x00000009, 0x00000003, 0x00020013, 0x00000011,
+        0x00030021, 0x00000012, 0x00000011, 0x00040020, 0x00000013, 0x00000007, 0x0000000c, 0x00040020,
+        0x00000014, 0x00000009, 0x0000000f, 0x00040020, 0x00000015, 0x000014e5, 0x0000000c, 0x00040020,
+        0x00000016, 0x00000009, 0x0000000a, 0x00040017, 0x00000017, 0x00000007, 0x00000003, 0x00040020,
+        0x00000018, 0x00000007, 0x0000000a, 0x0004003b, 0x00000010, 0x00000002, 0x00000009, 0x00050036,
+        0x00000011, 0x00000001, 0x00000000, 0x00000012, 0x000200f8, 0x00000019, 0x0004003b, 0x00000013,
+        0x0000001a, 0x00000007, 0x00050041, 0x00000014, 0x0000001b, 0x00000002, 0x00000005, 0x0004003d,
+        0x0000000f, 0x0000001c, 0x0000001b, 0x0004007c, 0x00000015, 0x0000001d, 0x0000001c, 0x0006003d,
+        0x0000000c, 0x0000001e, 0x0000001d, 0x00000002, 0x00000004, 0x0003003e, 0x0000001a, 0x0000001e,
+        0x00050041, 0x00000016, 0x0000001f, 0x00000002, 0x00000006, 0x0004003d, 0x0000000a, 0x00000020,
+        0x0000001f, 0x00060050, 0x0000000c, 0x00000021, 0x00000020, 0x00000020, 0x00000020, 0x000500b2,
+        0x00000017, 0x00000022, 0x0000001e, 0x00000021, 0x0004009b, 0x00000007, 0x00000023, 0x00000022,
+        0x000300f7, 0x00000024, 0x00000000, 0x000400fa, 0x00000023, 0x00000025, 0x00000024, 0x000200f8,
+        0x00000025, 0x00050041, 0x00000016, 0x00000026, 0x00000002, 0x00000009, 0x0004003d, 0x0000000a,
+        0x00000027, 0x00000026, 0x000500ab, 0x00000007, 0x00000028, 0x00000027, 0x0000000b, 0x000200f9,
+        0x00000024, 0x000200f8, 0x00000024, 0x000700f5, 0x00000007, 0x00000029, 0x00000008, 0x00000019,
+        0x00000028, 0x00000025, 0x000300f7, 0x0000002a, 0x00000000, 0x000400fa, 0x00000029, 0x0000002b,
+        0x0000002a, 0x000200f8, 0x0000002b, 0x000500ab, 0x00000017, 0x0000002c, 0x0000001e, 0x0000000d,
+        0x0004009b, 0x00000007, 0x0000002d, 0x0000002c, 0x000200f9, 0x0000002a, 0x000200f8, 0x0000002a,
+        0x000700f5, 0x00000007, 0x0000002e, 0x00000008, 0x00000024, 0x0000002d, 0x0000002b, 0x000300f7,
+        0x0000002f, 0x00000000, 0x000400fa, 0x0000002e, 0x00000030, 0x0000002f, 0x000200f8, 0x00000030,
+        0x00050041, 0x00000018, 0x00000031, 0x0000001a, 0x00000005, 0x0004003d, 0x0000000a, 0x00000032,
+        0x00000031, 0x00040071, 0x0000000f, 0x00000033, 0x00000032, 0x00050041, 0x00000018, 0x00000034,
+        0x0000001a, 0x0000000e, 0x0004003d, 0x0000000a, 0x00000035, 0x00000034, 0x00040071, 0x0000000f,
+        0x00000036, 0x00000035, 0x00050084, 0x0000000f, 0x00000037, 0x00000033, 0x00000036, 0x00050041,
+        0x00000016, 0x00000038, 0x00000002, 0x00000009, 0x0004003d, 0x0000000a, 0x00000039, 0x00000038,
+        0x00040071, 0x0000000f, 0x0000003a, 0x00000039, 0x00050041, 0x00000018, 0x0000003b, 0x0000001a,
+        0x00000006, 0x0004003d, 0x0000000a, 0x0000003c, 0x0000003b, 0x00040071, 0x0000000f, 0x0000003d,
+        0x0000003c, 0x00050086, 0x0000000f, 0x0000003e, 0x0000003a, 0x0000003d, 0x000500ac, 0x00000007,
+        0x0000003f, 0x00000037, 0x0000003e, 0x000600a9, 0x00000007, 0x00000040, 0x0000003f, 0x00000008,
+        0x00000023, 0x000200f9, 0x0000002f, 0x000200f8, 0x0000002f, 0x000700f5, 0x00000007, 0x00000041,
+        0x00000023, 0x0000002a, 0x00000040, 0x00000030, 0x00050041, 0x00000014, 0x00000042, 0x00000002,
+        0x0000000e, 0x0004003d, 0x0000000f, 0x00000043, 0x00000042, 0x00060050, 0x00000017, 0x00000044,
+        0x00000041, 0x00000041, 0x00000041, 0x000600a9, 0x0000000c, 0x00000045, 0x00000044, 0x0000001e,
+        0x0000000d, 0x0004007c, 0x00000015, 0x00000046, 0x00000043, 0x0005003e, 0x00000046, 0x00000045,
         0x00000002, 0x00000004, 0x000100fd, 0x00010038,
     };
     // clang-format on
@@ -234,7 +285,7 @@ namespace
         uint64_t source = 0;
         uint64_t destination = 0;
         uint32_t limit = 0;
-        uint32_t padding = 0;
+        uint32_t maxTotalWorkgroups = 0;
     };
 
     // The validation pipeline, created once per device at its first indirect dispatch.
@@ -314,6 +365,15 @@ namespace
         params.source = source->peBuffer->GetDeviceAddress() + offset;
         params.destination = arguments->GetDeviceAddress();
         params.limit = device->limits.maxComputeWorkgroupsPerDimension;
+        if (cpe->pipeline->usesGlobalInvocationIndex)
+        {
+            const uint64_t inv = cpe->pipeline->workgroupInvocations ? cpe->pipeline->workgroupInvocations : 1;
+            params.maxTotalWorkgroups = static_cast<uint32_t>(0xFFFFFFFFull / inv);
+        }
+        else if (cpe->pipeline->usesWorkgroupIndex)
+        {
+            params.maxTotalWorkgroups = 0xFFFFFFFFu;
+        }
 
         const vk::PipelineLayout layout{PeFromBackendHandle<VkPipelineLayout>(device->indirectValidationLayout)};
         const vk::Pipeline pipeline{PeFromBackendHandle<VkPipeline>(device->indirectValidationPipeline)};
@@ -345,6 +405,265 @@ namespace
         pwgpu::BindWebGPUComputePipeline(cpe->cmd, cpe->pipeline, &cpe->bindingCache);
         return arguments;
     }
+
+#if defined(PE_WIN32)
+    ID3D12CommandSignature *EnsureDx12DispatchIndirectSignature(WGPUDeviceImpl *device)
+    {
+        if (!device || !device->rhi)
+            return nullptr;
+
+        std::lock_guard<std::mutex> lock(device->indirectValidationMutex);
+        if (device->dx12DispatchIndirectSignature)
+            return PeFromBackendHandle<ID3D12CommandSignature *>(device->dx12DispatchIndirectSignature);
+
+        auto *dx12 = static_cast<pe::Dx12RhiImpl *>(device->rhi->GetImpl());
+        ID3D12Device *d3dDevice = dx12 ? dx12->GetDevice() : nullptr;
+        if (!d3dDevice)
+            return nullptr;
+
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+
+        D3D12_COMMAND_SIGNATURE_DESC desc{};
+        desc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+        desc.NumArgumentDescs = 1;
+        desc.pArgumentDescs = &argument;
+
+        ID3D12CommandSignature *sig = nullptr;
+        if (FAILED(d3dDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&sig))) || !sig)
+            return nullptr;
+
+        device->dx12DispatchIndirectSignature = PeToBackendHandle(sig);
+        return sig;
+    }
+
+    struct Dx12IndirectValidationParams
+    {
+        uint32_t limit = 0;
+        uint32_t maxTotalWorkgroups = 0;
+        uint32_t srcOffset = 0;
+    };
+
+    bool CompileDx12IndirectValidationShader(Microsoft::WRL::ComPtr<IDxcBlob> &outDxil)
+    {
+        static constexpr char kDx12IndirectValidationHlsl[] = R"HLSL(
+cbuffer Params : register(b0)
+{
+    uint limit;
+    uint maxTotalWorkgroups;
+    uint srcOffset;
+};
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+
+[RootSignature("RootFlags(0), RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0)")]
+[numthreads(1, 1, 1)]
+void main()
+{
+    const uint3 counts = src.Load3(srcOffset);
+    bool valid = all(counts <= limit);
+    if (valid && maxTotalWorkgroups != 0u && all(counts != 0u))
+    {
+        if (counts.x > maxTotalWorkgroups / counts.y)
+            valid = false;
+        else
+        {
+            const uint xy = counts.x * counts.y;
+            if (xy > maxTotalWorkgroups / counts.z)
+                valid = false;
+        }
+    }
+    dst.Store3(0, valid ? counts : uint3(0, 0, 0));
+}
+)HLSL";
+
+        Microsoft::WRL::ComPtr<IDxcUtils> utils;
+        if (FAILED(DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&utils))) || !utils)
+            return false;
+
+        Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
+        if (FAILED(DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler)
+            return false;
+
+        Microsoft::WRL::ComPtr<IDxcBlobEncoding> source;
+        const HRESULT blobHr = utils->CreateBlob(
+            kDx12IndirectValidationHlsl,
+            static_cast<UINT32>(sizeof(kDx12IndirectValidationHlsl) - 1),
+            CP_UTF8,
+            &source);
+        if (FAILED(blobHr) || !source)
+            return false;
+
+        DxcBuffer sourceBuffer{};
+        sourceBuffer.Ptr = source->GetBufferPointer();
+        sourceBuffer.Size = source->GetBufferSize();
+        sourceBuffer.Encoding = 0;
+
+        LPCWSTR dxcArgs[] = {L"-T", L"cs_6_0", L"-E", L"main", L"-O3"};
+        Microsoft::WRL::ComPtr<IDxcResult> result;
+        const HRESULT compileHr = compiler->Compile(
+            &sourceBuffer,
+            dxcArgs,
+            static_cast<UINT32>(std::size(dxcArgs)),
+            nullptr,
+            IID_PPV_ARGS(&result));
+        if (FAILED(compileHr) || !result)
+            return false;
+
+        HRESULT compileStatus = S_OK;
+        result->GetStatus(&compileStatus);
+        if (FAILED(compileStatus))
+            return false;
+
+        result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&outDxil), nullptr);
+        return outDxil && outDxil->GetBufferPointer() && outDxil->GetBufferSize() > 0;
+    }
+
+    bool EnsureDx12IndirectValidationPipeline(WGPUDeviceImpl *device)
+    {
+        if (!device || !device->rhi)
+            return false;
+
+        std::lock_guard<std::mutex> lock(device->indirectValidationMutex);
+        if (device->dx12IndirectValidationRootSig && device->dx12IndirectValidationPso)
+            return true;
+
+        auto *dx12 = static_cast<pe::Dx12RhiImpl *>(device->rhi->GetImpl());
+        ID3D12Device *d3dDevice = dx12 ? dx12->GetDevice() : nullptr;
+        if (!d3dDevice)
+            return false;
+
+        Microsoft::WRL::ComPtr<IDxcBlob> dxil;
+        if (!CompileDx12IndirectValidationShader(dxil))
+            return false;
+
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig;
+        const HRESULT rootHr = d3dDevice->CreateRootSignature(
+            0, dxil->GetBufferPointer(), dxil->GetBufferSize(), IID_PPV_ARGS(&rootSig));
+        if (FAILED(rootHr) || !rootSig)
+            return false;
+
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = rootSig.Get();
+        psoDesc.CS.pShaderBytecode = dxil->GetBufferPointer();
+        psoDesc.CS.BytecodeLength = dxil->GetBufferSize();
+
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+        const HRESULT psoHr = d3dDevice->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+        if (FAILED(psoHr) || !pso)
+            return false;
+
+        device->dx12IndirectValidationRootSig = PeToBackendHandle(rootSig.Detach());
+        device->dx12IndirectValidationPso = PeToBackendHandle(pso.Detach());
+        return true;
+    }
+
+    pe::Buffer *ValidatedDx12IndirectArguments(WGPUComputePassEncoder cpe,
+                                               WGPUBufferImpl *source,
+                                               uint64_t offset)
+    {
+        if (!cpe || !cpe->parent || !cpe->device || !source || !source->peBuffer)
+            return nullptr;
+
+        WGPUDeviceImpl *device = cpe->device;
+        if (!EnsureDx12IndirectValidationPipeline(device))
+            return nullptr;
+
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(cpe->cmd);
+        ID3D12GraphicsCommandList *list = dxCmd ? dxCmd->Get() : nullptr;
+        ID3D12Resource *srcRes = pe::GetDx12BufferResource(source->peBuffer);
+        if (!list || !srcRes)
+            return nullptr;
+
+        pe::Buffer *arguments = nullptr;
+        try
+        {
+            arguments = pe::Buffer::Create({
+                .size = 16,
+                .usage = PE_BUFFER_USAGE_INDIRECT_BUFFER | PE_BUFFER_USAGE_STORAGE_BUFFER,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "wgpu_dx12_indirect_dispatch_arguments",
+            });
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+        if (!arguments)
+            return nullptr;
+
+        cpe->parent->retained.nativeBuffers.push_back(arguments);
+
+        ID3D12Resource *dstRes = pe::GetDx12BufferResource(arguments);
+        if (!dstRes)
+            return nullptr;
+
+        const uint64_t alignedBase = offset & ~255ull;
+        const uint32_t localOffset = static_cast<uint32_t>(offset - alignedBase);
+
+        Dx12IndirectValidationParams params{};
+        params.limit = device->limits.maxComputeWorkgroupsPerDimension;
+        params.srcOffset = localOffset;
+        if (cpe->pipeline->usesGlobalInvocationIndex)
+        {
+            const uint64_t inv =
+                cpe->pipeline->workgroupInvocations ? cpe->pipeline->workgroupInvocations : 1;
+            params.maxTotalWorkgroups = static_cast<uint32_t>(0xFFFFFFFFull / inv);
+        }
+        else if (cpe->pipeline->usesWorkgroupIndex)
+        {
+            params.maxTotalWorkgroups = 0xFFFFFFFFu;
+        }
+
+        pe::BufferBarrierInfo srcBarrier{};
+        srcBarrier.buffer = source->peBuffer;
+        srcBarrier.stageMask = PE_STAGE_COMPUTE_SHADER;
+        srcBarrier.accessMask = PE_ACCESS_SHADER_READ;
+        cpe->cmd->BufferBarrier(srcBarrier);
+
+        pe::BufferBarrierInfo dstBarrier{};
+        dstBarrier.buffer = arguments;
+        dstBarrier.stageMask = PE_STAGE_COMPUTE_SHADER;
+        dstBarrier.accessMask = PE_ACCESS_SHADER_WRITE;
+        cpe->cmd->BufferBarrier(dstBarrier);
+        dxCmd->FlushBarriers();
+
+        auto *valRootSig = PeFromBackendHandle<ID3D12RootSignature *>(
+            device->dx12IndirectValidationRootSig);
+        auto *valPso = PeFromBackendHandle<ID3D12PipelineState *>(
+            device->dx12IndirectValidationPso);
+
+        list->SetComputeRootSignature(valRootSig);
+        list->SetPipelineState(valPso);
+        list->SetComputeRoot32BitConstants(0, 3, &params, 0);
+        list->SetComputeRootShaderResourceView(1, srcRes->GetGPUVirtualAddress() + alignedBase);
+        list->SetComputeRootUnorderedAccessView(2, dstRes->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+
+        pe::BufferBarrierInfo toIndirect{};
+        toIndirect.buffer = arguments;
+        toIndirect.stageMask = PE_STAGE_DRAW_INDIRECT;
+        toIndirect.accessMask = PE_ACCESS_INDIRECT_COMMAND_READ;
+        cpe->cmd->BufferBarrier(toIndirect);
+        dxCmd->FlushBarriers();
+
+        cpe->bindingCache.computePipeline = nullptr;
+        cpe->bindingCache.computeBindGroups.clear();
+        pwgpu::BindWebGPUComputePipeline(cpe->cmd, cpe->pipeline, &cpe->bindingCache);
+        if (cpe->pipeline->layout)
+        {
+            pwgpu::RebindWebGPUCompatibleBindGroups(
+                cpe->cmd,
+                pwgpu::PipelineBindingPoint::Compute,
+                cpe->pipeline->layout,
+                cpe->currentBindGroups,
+                &cpe->currentDynamicOffsets,
+                &cpe->bindingCache);
+        }
+
+        return arguments;
+    }
+#endif
 } // namespace
 
 extern "C"
@@ -634,6 +953,54 @@ extern "C"
                 return false;
             }
         }
+
+        for (const pwgpu::ShaderMinBufferBinding &req : cpe->pipeline->shaderMinBufferSizes)
+        {
+            if (req.minSize == 0)
+                continue;
+
+            if (req.group >= cpe->currentBindGroups.size())
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "compute pass: bind group %u required for shader buffer binding %u "
+                              "is not set",
+                              req.group, req.binding);
+                ReportPassValidation(cpe, buf);
+                cpe->invalid = true;
+                return false;
+            }
+
+            WGPUBindGroupImpl *bg = cpe->currentBindGroups[req.group];
+            if (!bg || bg->invalid)
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "compute pass: bind group %u required for shader buffer binding %u "
+                              "is null or invalid",
+                              req.group, req.binding);
+                ReportPassValidation(cpe, buf);
+                cpe->invalid = true;
+                return false;
+            }
+
+            auto it = bg->boundBufferSizes.find(req.binding);
+            if (it == bg->boundBufferSizes.end() || it->second < req.minSize)
+            {
+                const uint64_t actual = (it == bg->boundBufferSizes.end()) ? 0 : it->second;
+                char buf[224];
+                std::snprintf(buf, sizeof(buf),
+                              "compute pass: buffer at group %u binding %u size (%llu) is smaller "
+                              "than shader minimum binding size (%llu)",
+                              req.group, req.binding,
+                              static_cast<unsigned long long>(actual),
+                              static_cast<unsigned long long>(req.minSize));
+                ReportPassValidation(cpe, buf);
+                cpe->invalid = true;
+                return false;
+            }
+        }
+
         return true;
     }
 
@@ -728,23 +1095,29 @@ extern "C"
         }
 
         constexpr uint64_t kU32Max = 0xFFFFFFFFull;
-        const uint64_t countProduct = (uint64_t)x * (uint64_t)y * (uint64_t)z;
-        if (countProduct > kU32Max)
+        if (x != 0 && y != 0 && z != 0)
         {
-            cpe->invalid = true;
-            ReportPassValidation(
-                cpe,
-                "dispatchWorkgroups: workgroupCountX*Y*Z exceeds 2^32-1 (workgroup_index overflow)");
-            return;
-        }
-        const uint64_t invocations = cpe->pipeline->workgroupInvocations ? cpe->pipeline->workgroupInvocations : 1;
-        if (invocations != 0 && countProduct > kU32Max / invocations)
-        {
-            cpe->invalid = true;
-            ReportPassValidation(
-                cpe,
-                "dispatchWorkgroups: workgroupCount*workgroupSize exceeds 2^32-1 (global_invocation_index overflow)");
-            return;
+            const uint64_t xy = static_cast<uint64_t>(x) * static_cast<uint64_t>(y);
+            if (cpe->pipeline->usesWorkgroupIndex && xy > kU32Max / static_cast<uint64_t>(z))
+            {
+                cpe->invalid = true;
+                ReportPassValidation(
+                    cpe,
+                    "dispatchWorkgroups: workgroupCountX*Y*Z exceeds 2^32-1 (workgroup_index overflow)");
+                return;
+            }
+
+            const uint64_t invocations =
+                cpe->pipeline->workgroupInvocations ? cpe->pipeline->workgroupInvocations : 1;
+            const uint64_t maxTotalForGlobal = kU32Max / invocations;
+            if (cpe->pipeline->usesGlobalInvocationIndex && xy > maxTotalForGlobal / static_cast<uint64_t>(z))
+            {
+                cpe->invalid = true;
+                ReportPassValidation(
+                    cpe,
+                    "dispatchWorkgroups: workgroupCount*workgroupSize exceeds 2^32-1 (global_invocation_index overflow)");
+                return;
+            }
         }
 
         if (!ValidateBindGroupCompat(cpe) || !ValidateImmediates(cpe))
@@ -752,7 +1125,7 @@ extern "C"
 
         ValidateDispatchUsageScope(cpe);
         EmitDispatchResourceBarriers(cpe);
-        pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates);
+        pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates, true);
 
         if (!pwgpu::DispatchWebGPUCompute(cpe->cmd, x, y, z))
             cpe->invalid = true;
@@ -826,10 +1199,54 @@ extern "C"
         if (!ValidateBindGroupCompat(cpe) || !ValidateImmediates(cpe))
             return;
 
-        // ponytail: pe::CommandBuffer has no DispatchIndirect; DX12 needs an indirect
-        // command signature path before this can be neutral. Fail the pass instead of
-        // recording through the Vulkan handle on another backend.
-        if (pe::GetRHI().GetApi() != PE_GRAPHICS_API_VULKAN)
+        const PeGraphicsApi api =
+            (cpe->device && cpe->device->rhi) ? cpe->device->rhi->GetApi() : pe::GetRHI().GetApi();
+        if (api == PE_GRAPHICS_API_DX12)
+        {
+#if defined(PE_WIN32)
+            ID3D12CommandSignature *cmdSig = EnsureDx12DispatchIndirectSignature(cpe->device);
+            pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(cpe->cmd);
+            ID3D12Resource *indirectRes = pe::GetDx12BufferResource(buffer->peBuffer);
+            if (!cmdSig || !dxCmd || !dxCmd->Get() || !indirectRes)
+            {
+                ReportPassError(
+                    cpe,
+                    WGPUErrorType_Internal,
+                    "wgpuComputePassEncoderDispatchWorkgroupsIndirect: DX12 indirect dispatch resources unavailable");
+                cpe->invalid = true;
+                return;
+            }
+
+            ValidateDispatchUsageScope(cpe, buffer);
+            EmitDispatchResourceBarriers(cpe, buffer);
+
+            pe::Buffer *arguments = ValidatedDx12IndirectArguments(cpe, buffer, offset);
+            if (!arguments)
+            {
+                ReportPassError(
+                    cpe,
+                    WGPUErrorType_Internal,
+                    "wgpuComputePassEncoderDispatchWorkgroupsIndirect: DX12 indirect dispatch validation unavailable");
+                cpe->invalid = true;
+                return;
+            }
+
+            pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates, true);
+            dxCmd->Get()->ExecuteIndirect(
+                cmdSig, 1, pe::GetDx12BufferResource(arguments), 0, nullptr, 0);
+
+            wgpuBufferAddRef(buffer);
+            cpe->usedBuffers.push_back(buffer);
+            return;
+#else
+            ReportPassValidation(cpe,
+                                 "wgpuComputePassEncoderDispatchWorkgroupsIndirect: DX12 backend is Windows-only");
+            cpe->invalid = true;
+            return;
+#endif
+        }
+
+        if (api != PE_GRAPHICS_API_VULKAN)
         {
             ReportPassValidation(cpe,
                                  "wgpuComputePassEncoderDispatchWorkgroupsIndirect: not supported on "
@@ -843,17 +1260,21 @@ extern "C"
 
         pwgpu::FlushPendingBarriers(cpe->cmd);
 
-        // ponytail: without device addresses (no bufferDeviceAddress) the counts are dispatched unchecked; such a
-        // device needs a descriptor-bound variant of the validation shader.
         vk::CommandBuffer vkCmd = pe::GetVulkanCommandBuffer(cpe->cmd);
         pe::Buffer *arguments = ValidatedIndirectArguments(cpe, buffer, offset);
+        if (!arguments)
+        {
+            ReportPassError(
+                cpe,
+                WGPUErrorType_Internal,
+                "wgpuComputePassEncoderDispatchWorkgroupsIndirect: Vulkan indirect dispatch validation unavailable");
+            cpe->invalid = true;
+            return;
+        }
 
         // After the validation dispatch, whose own push constants replace the ones of the pass.
-        pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates);
-        if (arguments)
-            vkCmd.dispatchIndirect(pe::GetVulkanBuffer(arguments), 0);
-        else
-            vkCmd.dispatchIndirect(pe::GetVulkanBuffer(buffer->peBuffer), offset);
+        pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates, true);
+        vkCmd.dispatchIndirect(pe::GetVulkanBuffer(arguments), 0);
 
         wgpuBufferAddRef(buffer);
         cpe->usedBuffers.push_back(buffer);
@@ -891,7 +1312,10 @@ extern "C"
         {
             cpe->parent->invalid = true;
             if (cpe->parent->deferredErrorMessage.empty() && !cpe->deferredErrorMessage.empty())
+            {
+                cpe->parent->deferredErrorType = cpe->deferredErrorType;
                 cpe->parent->deferredErrorMessage = cpe->deferredErrorMessage;
+            }
         }
         // Submit-time validity propagates regardless of finish-time invalid.
         if (cpe->deferredResourceError && cpe->parent)
@@ -903,8 +1327,10 @@ extern "C"
         if (cpe->timestampQuerySet && cpe->endTimestampIndex != UINT32_MAX &&
             cpe->timestampQuerySet->backendQueryPool != 0)
         {
-            pwgpu::WriteWebGPUTimestamp(cpe->cmd, cpe->timestampQuerySet,
-                                        cpe->endTimestampIndex);
+            if (pwgpu::WriteWebGPUTimestamp(cpe->cmd, cpe->timestampQuerySet,
+                                            cpe->endTimestampIndex) &&
+                cpe->parent)
+                cpe->parent->RecordQueryWrite(cpe->timestampQuerySet, cpe->endTimestampIndex);
         }
 
         if (cpe->parent)
@@ -974,7 +1400,36 @@ extern "C"
 
 void pwgpu::DestroyIndirectDispatchValidation(WGPUDeviceImpl *device)
 {
-    if (!device || !device->indirectValidationPipeline)
+    if (!device)
+        return;
+
+#if defined(PE_WIN32)
+    if (device->dx12IndirectValidationPso)
+    {
+        auto *pso = PeFromBackendHandle<ID3D12PipelineState *>(
+            device->dx12IndirectValidationPso);
+        pso->Release();
+        device->dx12IndirectValidationPso = 0;
+    }
+
+    if (device->dx12IndirectValidationRootSig)
+    {
+        auto *rootSig = PeFromBackendHandle<ID3D12RootSignature *>(
+            device->dx12IndirectValidationRootSig);
+        rootSig->Release();
+        device->dx12IndirectValidationRootSig = 0;
+    }
+
+    if (device->dx12DispatchIndirectSignature)
+    {
+        auto *sig = PeFromBackendHandle<ID3D12CommandSignature *>(
+            device->dx12DispatchIndirectSignature);
+        sig->Release();
+        device->dx12DispatchIndirectSignature = 0;
+    }
+#endif
+
+    if (!device->indirectValidationPipeline)
         return;
 
     vk::Device vkDevice = pe::VulkanRhi::Device();

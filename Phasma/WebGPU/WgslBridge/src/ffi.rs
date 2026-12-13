@@ -25,6 +25,7 @@ pub struct NagaBindingView {
     pub kind: *const c_char,
     pub format: *const c_char,
     pub access: *const c_char,
+    pub min_binding_size: u64,
 }
 
 #[repr(C)]
@@ -36,6 +37,8 @@ pub struct NagaEntryPointView {
     pub statically_used_count: usize,
     pub immediate_size: u32,
     pub immediate_slots: u64,
+    pub uses_workgroup_index: bool,
+    pub uses_global_invocation_index: bool,
 }
 
 #[repr(C)]
@@ -75,6 +78,7 @@ struct BindingOwned {
     kind: Option<CString>,
     format: Option<CString>,
     access: Option<CString>,
+    min_binding_size: u64,
 }
 
 struct EntryPointOwned {
@@ -84,6 +88,8 @@ struct EntryPointOwned {
     statically_used_views: Vec<NagaBindingView>,
     immediate_size: u32,
     immediate_slots: u64,
+    uses_workgroup_index: bool,
+    uses_global_invocation_index: bool,
 }
 
 struct OverrideOwned {
@@ -158,6 +164,7 @@ impl BindingOwned {
             kind: make_optional_cstring(binding.kind),
             format: make_optional_cstring(binding.format),
             access: make_optional_cstring(binding.access),
+            min_binding_size: binding.min_binding_size,
         }
     }
 
@@ -169,6 +176,7 @@ impl BindingOwned {
             kind: opt_ptr(&self.kind),
             format: opt_ptr(&self.format),
             access: opt_ptr(&self.access),
+            min_binding_size: self.min_binding_size,
         }
     }
 }
@@ -188,6 +196,8 @@ impl EntryPointOwned {
             statically_used_views,
             immediate_size: entry_point.immediate_size,
             immediate_slots: entry_point.immediate_slots,
+            uses_workgroup_index: entry_point.uses_workgroup_index,
+            uses_global_invocation_index: entry_point.uses_global_invocation_index,
         }
     }
 
@@ -203,6 +213,8 @@ impl EntryPointOwned {
             statically_used_count: self.statically_used_views.len(),
             immediate_size: self.immediate_size,
             immediate_slots: self.immediate_slots,
+            uses_workgroup_index: self.uses_workgroup_index,
+            uses_global_invocation_index: self.uses_global_invocation_index,
         }
     }
 }
@@ -438,6 +450,8 @@ pub unsafe extern "C" fn naga_result_entry_point(
             statically_used_count: 0,
             immediate_size: 0,
             immediate_slots: 0,
+            uses_workgroup_index: false,
+            uses_global_invocation_index: false,
         });
     unsafe {
         *out = view;
@@ -474,6 +488,7 @@ pub unsafe extern "C" fn naga_result_comparison_sampler(
             kind: ptr::null(),
             format: ptr::null(),
             access: ptr::null(),
+            min_binding_size: 0,
         });
     unsafe {
         *out = view;

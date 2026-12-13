@@ -82,12 +82,13 @@ namespace pwgpu
         {
             ownedArgs.clear();
             args.clear();
-            ownedArgs.reserve(8);
+            ownedArgs.reserve(9);
             ownedArgs.emplace_back(L"-T");
             ownedArgs.emplace_back(profile ? profile : L"");
             ownedArgs.emplace_back(L"-E");
             ownedArgs.emplace_back(Utf8ToWide(entryPoint ? entryPoint : ""));
             ownedArgs.emplace_back(DXC_ARG_PACK_MATRIX_COLUMN_MAJOR);
+            ownedArgs.emplace_back(L"-enable-16bit-types");
 
 #if PE_DEBUG_MODE
             ownedArgs.emplace_back(DXC_ARG_DEBUG);
@@ -268,10 +269,10 @@ namespace pwgpu
                                                 const wchar_t *profile,
                                                 const std::string &dxcVersion)
         {
-            static constexpr uint32_t kDx12WebGPUDxilCacheVersion = 1;
+            static constexpr uint32_t kDx12WebGPUDxilCacheVersion = 2;
             static constexpr uint32_t kDx12WebGPUCbvRegisterShiftVersion = 2;
             static constexpr std::string_view kDx12WebGPUNagaBridgeVersion =
-                "naga-29.0.1-spv-to-hlsl-semantic-cbv-shift-sampler-cap64-vector-select2-demote-kill-y-up";
+                "naga-29.0.1-spv-to-hlsl-semantic-cbv-shift-sampler-cap64-vector-select2-demote-kill-y-up-immediates-f16";
 
             DxilCacheSha256 hash;
             HashDxilCacheString(hash, "PhasmaWebGPU.DX12.DXIL");
@@ -433,7 +434,8 @@ namespace pwgpu
             return out.str();
         }
 
-        DXGI_FORMAT ToDxgiTextureFormat(WGPUTextureFormat format)
+        DXGI_FORMAT ToDxgiTextureFormat(WGPUTextureFormat format,
+                                        const WGPUDeviceImpl *device = nullptr)
         {
             switch (format)
             {
@@ -445,6 +447,10 @@ namespace pwgpu
                 return DXGI_FORMAT_R8_UINT;
             case WGPUTextureFormat_R8Sint:
                 return DXGI_FORMAT_R8_SINT;
+            case WGPUTextureFormat_R16Unorm:
+                return DXGI_FORMAT_R16_UNORM;
+            case WGPUTextureFormat_R16Snorm:
+                return DXGI_FORMAT_R16_SNORM;
             case WGPUTextureFormat_R16Uint:
                 return DXGI_FORMAT_R16_UINT;
             case WGPUTextureFormat_R16Sint:
@@ -465,6 +471,10 @@ namespace pwgpu
                 return DXGI_FORMAT_R32_UINT;
             case WGPUTextureFormat_R32Sint:
                 return DXGI_FORMAT_R32_SINT;
+            case WGPUTextureFormat_RG16Unorm:
+                return DXGI_FORMAT_R16G16_UNORM;
+            case WGPUTextureFormat_RG16Snorm:
+                return DXGI_FORMAT_R16G16_SNORM;
             case WGPUTextureFormat_RG16Uint:
                 return DXGI_FORMAT_R16G16_UINT;
             case WGPUTextureFormat_RG16Sint:
@@ -485,6 +495,8 @@ namespace pwgpu
                 return DXGI_FORMAT_B8G8R8A8_UNORM;
             case WGPUTextureFormat_BGRA8UnormSrgb:
                 return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            case WGPUTextureFormat_RGB10A2Uint:
+                return DXGI_FORMAT_R10G10B10A2_UINT;
             case WGPUTextureFormat_RGB10A2Unorm:
                 return DXGI_FORMAT_R10G10B10A2_UNORM;
             case WGPUTextureFormat_RG11B10Ufloat:
@@ -495,6 +507,10 @@ namespace pwgpu
                 return DXGI_FORMAT_R32G32_UINT;
             case WGPUTextureFormat_RG32Sint:
                 return DXGI_FORMAT_R32G32_SINT;
+            case WGPUTextureFormat_RGBA16Unorm:
+                return DXGI_FORMAT_R16G16B16A16_UNORM;
+            case WGPUTextureFormat_RGBA16Snorm:
+                return DXGI_FORMAT_R16G16B16A16_SNORM;
             case WGPUTextureFormat_RGBA16Uint:
                 return DXGI_FORMAT_R16G16B16A16_UINT;
             case WGPUTextureFormat_RGBA16Sint:
@@ -507,12 +523,18 @@ namespace pwgpu
                 return DXGI_FORMAT_R32G32B32A32_UINT;
             case WGPUTextureFormat_RGBA32Sint:
                 return DXGI_FORMAT_R32G32B32A32_SINT;
+            case WGPUTextureFormat_Stencil8:
+                if (device && device->resolvedStencil8 == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                    return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+                return DXGI_FORMAT_D24_UNORM_S8_UINT;
             case WGPUTextureFormat_Depth16Unorm:
                 return DXGI_FORMAT_D16_UNORM;
             case WGPUTextureFormat_Depth24Plus:
             case WGPUTextureFormat_Depth32Float:
                 return DXGI_FORMAT_D32_FLOAT;
             case WGPUTextureFormat_Depth24PlusStencil8:
+                if (device && device->resolvedDepth24PlusStencil8 == VK_FORMAT_D32_SFLOAT_S8_UINT)
+                    return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
                 return DXGI_FORMAT_D24_UNORM_S8_UINT;
             case WGPUTextureFormat_Depth32FloatStencil8:
                 return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
@@ -607,6 +629,9 @@ namespace pwgpu
                 return DXGI_FORMAT_R10G10B10A2_UNORM;
             case WGPUVertexFormat_Unorm8x4BGRA:
                 return DXGI_FORMAT_B8G8R8A8_UNORM;
+            case WGPUVertexFormat_Snorm10_10_10_2:
+                // ponytail: DXGI has no native R10G10B10A2_SNORM format; upgrade path is vertex-pulling / shader unpack.
+                return DXGI_FORMAT_UNKNOWN;
             default:
                 return DXGI_FORMAT_UNKNOWN;
             }
@@ -1019,7 +1044,7 @@ namespace pwgpu
             for (uint32_t slot = 0; slot < descriptor.vertex.bufferCount; ++slot)
             {
                 const auto &vbuf = descriptor.vertex.buffers[slot];
-                if (vbuf.attributeCount == 0 && vbuf.arrayStride == 0)
+                if (IsNullVertexBufferLayout(vbuf))
                     continue;
 
                 vk::VertexInputBindingDescription binding{};
@@ -1153,10 +1178,8 @@ namespace pwgpu
                     return s;
                 };
 
-                uint32_t stencilRead = ds.stencilReadMask ? ds.stencilReadMask : 0xFFFFFFFFu;
-                uint32_t stencilWrite = ds.stencilWriteMask ? ds.stencilWriteMask : 0xFFFFFFFFu;
-                depthStencilState.front = mapFace(ds.stencilFront, stencilRead, stencilWrite);
-                depthStencilState.back = mapFace(ds.stencilBack, stencilRead, stencilWrite);
+                depthStencilState.front = mapFace(ds.stencilFront, ds.stencilReadMask, ds.stencilWriteMask);
+                depthStencilState.back = mapFace(ds.stencilBack, ds.stencilReadMask, ds.stencilWriteMask);
             }
 
             std::vector<vk::PipelineColorBlendAttachmentState> blendAttachments;
@@ -1340,18 +1363,25 @@ namespace pwgpu
             for (uint32_t slot = 0; slot < descriptor.vertex.bufferCount; ++slot)
             {
                 const WGPUVertexBufferLayout &vbuf = descriptor.vertex.buffers[slot];
-                if (vbuf.attributeCount == 0 && vbuf.arrayStride == 0)
+                if (IsNullVertexBufferLayout(vbuf))
                     continue;
 
                 for (size_t a = 0; a < vbuf.attributeCount; ++a)
                 {
                     const WGPUVertexAttribute &attr = vbuf.attributes[a];
+                    const DXGI_FORMAT attrFormat = VertexFormatToDxgi(attr.format);
+                    if (attrFormat == DXGI_FORMAT_UNKNOWN)
+                    {
+                        return InternalError(
+                            "createRenderPipeline: vertex format has no native DXGI equivalent");
+                    }
+
                     semanticNames.push_back("LOC");
 
                     D3D12_INPUT_ELEMENT_DESC element{};
                     element.SemanticName = semanticNames.back().c_str();
                     element.SemanticIndex = attr.shaderLocation;
-                    element.Format = VertexFormatToDxgi(attr.format);
+                    element.Format = attrFormat;
                     element.InputSlot = slot;
                     element.AlignedByteOffset = static_cast<UINT>(attr.offset);
                     element.InputSlotClass =
@@ -1373,6 +1403,19 @@ namespace pwgpu
                 inputElements.empty() ? nullptr : inputElements.data(),
                 static_cast<UINT>(inputElements.size())};
             gpso.PrimitiveTopologyType = ToDx12TopologyType(desc.primitiveTopology);
+            if (IsStripTopology(desc.primitiveTopology))
+            {
+                if (descriptor.primitive.stripIndexFormat == WGPUIndexFormat_Uint16)
+                    gpso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+                else if (descriptor.primitive.stripIndexFormat == WGPUIndexFormat_Uint32)
+                    gpso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+                else
+                    gpso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            }
+            else
+            {
+                gpso.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            }
 
             D3D12_BLEND_DESC blendDesc{};
             blendDesc.AlphaToCoverageEnable =
@@ -1393,7 +1436,7 @@ namespace pwgpu
                         ToDx12BlendAttachment(descriptor.fragment->targets[i]);
             }
             gpso.BlendState = blendDesc;
-            gpso.SampleMask = descriptor.multisample.mask ? descriptor.multisample.mask : UINT_MAX;
+            gpso.SampleMask = descriptor.multisample.mask;
 
             D3D12_RASTERIZER_DESC rasterizer{};
             rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
@@ -1441,10 +1484,8 @@ namespace pwgpu
                         ? WGPUCompareFunction_Always
                         : ds.depthCompare);
                 depthStencil.StencilEnable = HasStencilAspect(ds.format) ? TRUE : FALSE;
-                depthStencil.StencilReadMask =
-                    static_cast<UINT8>(ds.stencilReadMask ? ds.stencilReadMask : 0xFFu);
-                depthStencil.StencilWriteMask =
-                    static_cast<UINT8>(ds.stencilWriteMask ? ds.stencilWriteMask : 0xFFu);
+                depthStencil.StencilReadMask = static_cast<UINT8>(ds.stencilReadMask & 0xFFu);
+                depthStencil.StencilWriteMask = static_cast<UINT8>(ds.stencilWriteMask & 0xFFu);
 
                 auto mapFace = [](const WGPUStencilFaceState &face) -> D3D12_DEPTH_STENCILOP_DESC
                 {
@@ -1481,10 +1522,10 @@ namespace pwgpu
                     D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
                 for (UINT i = 0; i < gpso.NumRenderTargets; ++i)
                     gpso.RTVFormats[i] =
-                        ToDxgiTextureFormat(descriptor.fragment->targets[i].format);
+                        ToDxgiTextureFormat(descriptor.fragment->targets[i].format, desc.device);
             }
             gpso.DSVFormat = desc.hasDepthStencil
-                                 ? ToDxgiTextureFormat(descriptor.depthStencil->format)
+                                 ? ToDxgiTextureFormat(descriptor.depthStencil->format, desc.device)
                                  : DXGI_FORMAT_UNKNOWN;
             gpso.SampleDesc.Count = desc.sampleCount ? desc.sampleCount : 1;
             gpso.SampleDesc.Quality = 0;

@@ -92,6 +92,8 @@ namespace
             return a.featureSupport.textureCompressionASTC;
         case WGPUFeatureName_TextureCompressionASTCSliced3D:
             return a.textureCompressionASTCSliced3D;
+        case WGPUFeatureName_TextureCompressionUnaligned:
+            return a.textureCompressionUnaligned;
         case WGPUFeatureName_IndirectFirstInstance:
             return a.featureSupport.drawIndirectFirstInstance;
         case WGPUFeatureName_TimestampQuery:
@@ -125,6 +127,8 @@ namespace
             return a.primitiveIndex;
         case WGPUFeatureName_Subgroups:
             return a.chainedCaps.subgroups;
+        case WGPUFeatureName_AtomicVec2uMinMax:
+            return a.atomicVec2uMinMax;
         default:
             return false;
         }
@@ -140,6 +144,7 @@ namespace
             WGPUFeatureName_TextureCompressionETC2,
             WGPUFeatureName_TextureCompressionASTC,
             WGPUFeatureName_TextureCompressionASTCSliced3D,
+            WGPUFeatureName_TextureCompressionUnaligned,
             WGPUFeatureName_IndirectFirstInstance,
             WGPUFeatureName_TimestampQuery,
             WGPUFeatureName_ShaderF16,
@@ -156,6 +161,7 @@ namespace
             WGPUFeatureName_TextureComponentSwizzle,
             WGPUFeatureName_PrimitiveIndex,
             WGPUFeatureName_Subgroups,
+            WGPUFeatureName_AtomicVec2uMinMax,
         };
         for (WGPUFeatureName f : kCandidates)
         {
@@ -207,6 +213,7 @@ void pwgpu_PopulateAdapterFeatureCache(WGPUAdapterImpl &a)
 
         a.depth32FloatStencil8 = fmtSupportsDepth(VK_FORMAT_D32_SFLOAT_S8_UINT);
         a.primitiveIndex = a.featureSupport.geometryShader;
+        a.atomicVec2uMinMax = a.rhi && a.rhi->GetCaps().atomicInt64;
 
         auto fmtBlendable = [&](VkFormat fmt) -> bool
         {
@@ -342,6 +349,10 @@ void pwgpu_PopulateAdapterFeatureCache(WGPUAdapterImpl &a)
         a.textureCompressionASTCSliced3D =
             a.featureSupport.textureCompressionASTC &&
             supports3DSampled(VK_FORMAT_ASTC_4x4_UNORM_BLOCK);
+        a.textureCompressionUnaligned =
+            (a.featureSupport.textureCompressionBC && a.textureCompressionBcFullySupported) ||
+            a.featureSupport.textureCompressionETC2 ||
+            a.featureSupport.textureCompressionASTC;
     }
 #if defined(PE_WIN32)
     else if (a.rhi && a.rhi->GetApi() == PE_GRAPHICS_API_DX12)
@@ -443,14 +454,19 @@ void pwgpu_PopulateAdapterFeatureCache(WGPUAdapterImpl &a)
             a.textureCompressionBcFullySupported &&
             Dx12FormatSupports(device, DXGI_FORMAT_BC1_UNORM, D3D12_FORMAT_SUPPORT1_TEXTURE3D);
         a.textureCompressionASTCSliced3D = false;
+        // D3D12 requires mip-0 width and height of BC textures to be multiples of 4.
+        a.textureCompressionUnaligned = false;
         // D3D12 pixel shaders can consume SV_PrimitiveID directly, which is
         // enough for WebGPU's optional primitive-index feature.
         a.primitiveIndex = true;
+        // ponytail: keep atomicVec2uMinMax false on DX12 until D3D12_OPTIONS9/11 + SM 6.6 InterlockedMin64/Max64 is wired and verified.
+        a.atomicVec2uMinMax = false;
     }
 #endif
     else
     {
         a.textureCompressionBcFullySupported = a.featureSupport.textureCompressionBC;
+        a.textureCompressionUnaligned = false;
         a.primitiveIndex = a.featureSupport.geometryShader;
     }
 
@@ -492,22 +508,19 @@ extern "C"
         if (adapter->supportedFeatures.empty())
             pwgpu_PopulateAdapterFeatureCache(*adapter);
 
-        features->featureCount = adapter->supportedFeatures.size();
-        features->features = adapter->supportedFeatures.empty()
-                                 ? nullptr
-                                 : adapter->supportedFeatures.data();
+        pwgpu::FillOwnedFeatures(adapter->supportedFeatures, features);
     }
 
     WGPUStatus wgpuAdapterGetInfo(WGPUAdapter adapter, WGPUAdapterInfo *info)
     {
-        if (!adapter || !info)
+        if (!adapter || !info || info->nextInChain != nullptr)
             return WGPUStatus_Error;
 
         info->nextInChain = nullptr;
-        info->vendor = pwgpu::ToStringView(adapter->vendorName);
-        info->architecture = pwgpu::ToStringView(adapter->architecture);
-        info->device = pwgpu::ToStringView(adapter->deviceName);
-        info->description = pwgpu::ToStringView(adapter->driverDescription);
+        info->vendor = pwgpu::AllocOwnedStringView(adapter->vendorName);
+        info->architecture = pwgpu::AllocOwnedStringView(adapter->architecture);
+        info->device = pwgpu::AllocOwnedStringView(adapter->deviceName);
+        info->description = pwgpu::AllocOwnedStringView(adapter->driverDescription);
         info->backendType = adapter->backendType;
         info->adapterType = adapter->adapterType;
         info->vendorID = adapter->adapterInfo.vendorId;
@@ -520,7 +533,7 @@ extern "C"
 
     WGPUStatus wgpuAdapterGetLimits(WGPUAdapter adapter, WGPULimits *limits)
     {
-        if (!adapter || !adapter->rhi || !limits)
+        if (!adapter || !adapter->rhi || !limits || limits->nextInChain != nullptr)
             return WGPUStatus_Error;
         pwgpu::FillLimitsFromCore(*limits, adapter->rhi->GetGpuLimits(), adapter->rhi->GetApi());
         return WGPUStatus_Success;
@@ -539,21 +552,50 @@ extern "C"
     {
         WGPUInstanceImpl *inst = adapter ? adapter->instance : nullptr;
 
-        // Helper: register an error callback into the instance's future registry.
+        // Helper: register an error callback into the instance's future registry
+        // and fire deviceLostCallbackInfo with FailedCreation per webgpu.h.
         auto trackError = [&](const char *msg) -> WGPUFuture
         {
-            if (!inst || !callbackInfo.callback)
-                return inst ? inst->futures.NextId() : WGPUFuture{0};
-            auto cb = callbackInfo.callback;
-            auto u1 = callbackInfo.userdata1;
-            auto u2 = callbackInfo.userdata2;
-            std::string captured(msg);
-            return inst->futures.TrackEvent(callbackInfo.mode,
-                                            [cb, u1, u2, captured]()
-                                            {
-                                                WGPUStringView sv{captured.c_str(), captured.size()};
-                                                cb(WGPURequestDeviceStatus_Error, nullptr, sv, u1, u2);
-                                            });
+            WGPUFuture future{0};
+            if (inst && callbackInfo.callback)
+            {
+                auto cb = callbackInfo.callback;
+                auto u1 = callbackInfo.userdata1;
+                auto u2 = callbackInfo.userdata2;
+                std::string captured(msg);
+                future = inst->futures.TrackEvent(callbackInfo.mode,
+                                                  [cb, u1, u2, captured]()
+                                                  {
+                                                      WGPUStringView sv{captured.c_str(), captured.size()};
+                                                      cb(WGPURequestDeviceStatus_Error, nullptr, sv, u1, u2);
+                                                  });
+            }
+            else if (inst)
+            {
+                future = inst->futures.NextId();
+            }
+
+            if (descriptor && descriptor->deviceLostCallbackInfo.callback)
+            {
+                auto lostCb = descriptor->deviceLostCallbackInfo.callback;
+                auto lostU1 = descriptor->deviceLostCallbackInfo.userdata1;
+                auto lostU2 = descriptor->deviceLostCallbackInfo.userdata2;
+                WGPUCallbackMode lostMode = descriptor->deviceLostCallbackInfo.mode;
+                std::string capturedLost(msg);
+                auto invokeLost = [lostCb, lostU1, lostU2, capturedLost]()
+                {
+                    WGPUDevice nullDevice = nullptr;
+                    WGPUStringView sv{capturedLost.c_str(), capturedLost.size()};
+                    lostCb(&nullDevice, WGPUDeviceLostReason_FailedCreation, sv, lostU1, lostU2);
+                };
+
+                if (inst)
+                    inst->futures.TrackEvent(lostMode, std::move(invokeLost));
+                else
+                    invokeLost();
+            }
+
+            return future;
         };
 
         if (!adapter || adapter->consumed)

@@ -18,6 +18,7 @@
 #include "ComputePipeline.h"
 #include "CommandEncoder.h"
 #include "ComputePass.h"
+#include "RenderPass.h"
 #include "DescriptorBuffer.h"
 #include "Instance.h"
 #include "RenderBundle.h"
@@ -129,7 +130,8 @@ namespace
                                 std::set<pwgpu::BindingKey> &usedOut,
                                 std::set<std::string> *usedNamesOut = nullptr,
                                 std::set<pwgpu::BindingResourceKey> *usedResourcesOut = nullptr,
-                                pwgpu::BindingTextureFormatMap *storageTextureFormatsOut = nullptr)
+                                pwgpu::BindingTextureFormatMap *storageTextureFormatsOut = nullptr,
+                                std::unordered_map<uint64_t, uint64_t> *wgslMinBindingSizesOut = nullptr)
     {
         if (!module || !module->reflection.present)
             return false;
@@ -151,6 +153,13 @@ namespace
                             TextureFormatFromReflectionString(b.format);
                         if (format != WGPUTextureFormat_Undefined)
                             (*storageTextureFormatsOut)[{b.group, b.binding}] = format;
+                    }
+                    if (wgslMinBindingSizesOut && b.minBindingSize > 0)
+                    {
+                        const uint64_t key = (static_cast<uint64_t>(b.group) << 32) | b.binding;
+                        uint64_t &slot = (*wgslMinBindingSizesOut)[key];
+                        if (b.minBindingSize > slot)
+                            slot = b.minBindingSize;
                     }
                 }
                 return true;
@@ -211,9 +220,10 @@ namespace
             return;
         for (const auto &b : module->reflection.comparisonSamplers)
             cmpOut.insert({b.group, b.binding});
+        stage.wgslMinBindingSizes.clear();
         stage.staticallyUsedAuthoritative =
             PopulateStaticallyUsed(module, entryPoint, usedOut, &usedNamesOut, &usedResourcesOut,
-                                   &storageTextureFormatsOut);
+                                   &storageTextureFormatsOut, &stage.wgslMinBindingSizes);
         stage.staticallyUsed = &usedOut;
         stage.staticallyUsedNames = &usedNamesOut;
         stage.staticallyUsedResources = &usedResourcesOut;
@@ -233,9 +243,10 @@ namespace
     {
         if (!module || !module->reflection.present)
             return;
+        stage.wgslMinBindingSizes.clear();
         stage.staticallyUsedAuthoritative =
             PopulateStaticallyUsed(module, entryPoint, usedOut, &usedNamesOut, &usedResourcesOut,
-                                   &storageTextureFormatsOut);
+                                   &storageTextureFormatsOut, &stage.wgslMinBindingSizes);
         stage.staticallyUsed = &usedOut;
         stage.staticallyUsedNames = &usedNamesOut;
         stage.staticallyUsedResources = &usedResourcesOut;
@@ -427,6 +438,7 @@ namespace
             {"dual_source_blending", WGPUFeatureName_DualSourceBlending},
             {"subgroups", WGPUFeatureName_Subgroups},
             {"primitive_index", WGPUFeatureName_PrimitiveIndex},
+            {"atomic_vec2u_min_max", WGPUFeatureName_AtomicVec2uMinMax},
         };
 
         auto isIdentChar = [](char c)
@@ -921,6 +933,7 @@ void pwgpu::ReleaseDevice(WGPUDeviceImpl *device)
             pe::Buffer::Destroy(device->descriptorBuffer.buffer);
 
         pwgpu::DestroyIndirectDispatchValidation(device);
+        pwgpu::DestroyDx12RenderPassResources(device);
         WGPUInstance inst = device->instance;
         delete device;
         if (inst)
@@ -1028,31 +1041,34 @@ extern "C"
     {
         if (!features)
             return;
+
         features->featureCount = 0;
         features->features = nullptr;
         if (!device)
             return;
-        features->featureCount = device->features.size();
-        features->features = device->features.empty() ? nullptr : device->features.data();
+
+        pwgpu::FillOwnedFeatures(device->features, features);
     }
 
     WGPUStatus wgpuDeviceGetLimits(WGPUDevice device, WGPULimits *limits)
     {
-        if (!device || !limits)
+        if (!device || !limits || limits->nextInChain != nullptr)
             return WGPUStatus_Error;
+
         *limits = device->limits;
         return WGPUStatus_Success;
     }
 
     WGPUStatus wgpuDeviceGetAdapterInfo(WGPUDevice device, WGPUAdapterInfo *info)
     {
-        if (!device || !info)
+        if (!device || !info || info->nextInChain != nullptr)
             return WGPUStatus_Error;
+
         info->nextInChain = nullptr;
-        info->vendor = pwgpu::ToStringView(device->adapterVendor);
-        info->architecture = pwgpu::ToStringView(device->adapterArchitecture);
-        info->device = pwgpu::ToStringView(device->adapterDeviceName);
-        info->description = pwgpu::ToStringView(device->adapterDescription);
+        info->vendor = pwgpu::AllocOwnedStringView(device->adapterVendor);
+        info->architecture = pwgpu::AllocOwnedStringView(device->adapterArchitecture);
+        info->device = pwgpu::AllocOwnedStringView(device->adapterDeviceName);
+        info->description = pwgpu::AllocOwnedStringView(device->adapterDescription);
         info->adapterType = device->adapterType;
         info->backendType = device->adapterBackend;
         info->vendorID = device->adapterVendorID;
@@ -1132,11 +1148,16 @@ extern "C"
             auto cb = callbackInfo.callback;
             auto u1 = callbackInfo.userdata1;
             auto u2 = callbackInfo.userdata2;
-            return inst->futures.TrackEvent(callbackInfo.mode,
-                                            [cb, u1, u2]()
-                                            {
-                                                cb(WGPUPopErrorScopeStatus_Error, WGPUErrorType_NoError, {nullptr, 0}, u1, u2);
-                                            });
+            return inst->futures.TrackEvent(
+                callbackInfo.mode,
+                [cb, u1, u2]()
+                {
+                    cb(WGPUPopErrorScopeStatus_Error,
+                       WGPUErrorType_NoError,
+                       pwgpu::ToStringView("popErrorScope: error scope stack is empty"),
+                       u1,
+                       u2);
+                });
         }
 
         if (!inst || !callbackInfo.callback)
@@ -1529,12 +1550,15 @@ extern "C"
                 return makeInvalid("format does not support 3D textures");
         }
 
-        uint32_t blockW, blockH;
-        pwgpu::GetTexelBlockSize(fmt, blockW, blockH);
-        if (w % blockW != 0)
-            return makeInvalid("width must be a multiple of texel block width");
-        if (h % blockH != 0)
-            return makeInvalid("height must be a multiple of texel block height");
+        if (!DeviceHasFeature(device, WGPUFeatureName_TextureCompressionUnaligned))
+        {
+            uint32_t blockW, blockH;
+            pwgpu::GetTexelBlockSize(fmt, blockW, blockH);
+            if (w % blockW != 0)
+                return makeInvalid("width must be a multiple of texel block width");
+            if (h % blockH != 0)
+                return makeInvalid("height must be a multiple of texel block height");
+        }
 
         const bool tier1 = DeviceHasFeature(device, WGPUFeatureName_TextureFormatsTier1);
 
@@ -1585,6 +1609,8 @@ extern "C"
         {
             if (usage != (WGPUTextureUsage_TransientAttachment | WGPUTextureUsage_RenderAttachment))
                 return makeInvalid("TRANSIENT_ATTACHMENT must combine only with RENDER_ATTACHMENT");
+            if (descriptor->viewFormatCount != 0)
+                return makeInvalid("TRANSIENT_ATTACHMENT requires viewFormats to be empty");
             if (dim != WGPUTextureDimension_2D)
                 return makeInvalid("TRANSIENT_ATTACHMENT requires dimension 2d");
             if (mips != 1)
@@ -1724,10 +1750,20 @@ extern "C"
 
         // WebGPU §5.2 zero-init on first use; vkCmdClearColor/DepthStencilImage needs eTransferDst.
         // The Vulkan spec places no sample-count restriction on vkCmdClearColorImage, so MSAA
-        // images are cleared the same way.
+        // images are cleared the same way. On DX12, depth/stencil textures (including
+        // Depth24PlusStencil8 whose depth plane has no copyable footprint format) also need
+        // ALLOW_DEPTH_STENCIL so RecordDx12AttachmentZeroClear can zero-initialize every plane.
         const bool zeroInitViaClearImage = true;
         if (zeroInitViaClearImage)
             peUsage |= PE_IMAGE_USAGE_TRANSFER_DST;
+        if (pwgpu::IsDepthStencilFormat(fmt) &&
+            device->rhi &&
+            device->rhi->GetApi() == PE_GRAPHICS_API_DX12)
+        {
+            peUsage |= PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
+            if (!(usage & WGPUTextureUsage_RenderAttachment))
+                imageDesc.clearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
 
         imageDesc.usage = peUsage;
 
@@ -2112,6 +2148,9 @@ extern "C"
 
         std::unordered_set<uint32_t> seenBindings;
 
+        if (descriptor->entryCount > 0 && !descriptor->entries)
+            return makeInvalid("entryCount > 0 but entries is null");
+
         bgl->entries.reserve(descriptor->entryCount);
 
         for (size_t i = 0; i < descriptor->entryCount; ++i)
@@ -2175,6 +2214,11 @@ extern "C"
                 if (resolved.buffer.type == WGPUBufferBindingType_Undefined)
                     resolved.buffer.type = WGPUBufferBindingType_Uniform;
 
+                if (resolved.buffer.type != WGPUBufferBindingType_Uniform &&
+                    resolved.buffer.type != WGPUBufferBindingType_Storage &&
+                    resolved.buffer.type != WGPUBufferBindingType_ReadOnlyStorage)
+                    return makeInvalid("invalid buffer binding type");
+
                 if (src.visibility & WGPUShaderStage_Vertex)
                 {
                     if (resolved.buffer.type != WGPUBufferBindingType_Uniform &&
@@ -2218,6 +2262,11 @@ extern "C"
                 if (resolved.sampler.type == WGPUSamplerBindingType_Undefined)
                     resolved.sampler.type = WGPUSamplerBindingType_Filtering;
 
+                if (resolved.sampler.type != WGPUSamplerBindingType_Filtering &&
+                    resolved.sampler.type != WGPUSamplerBindingType_NonFiltering &&
+                    resolved.sampler.type != WGPUSamplerBindingType_Comparison)
+                    return makeInvalid("invalid sampler binding type");
+
                 if (src.visibility & WGPUShaderStage_Vertex)
                     vertexCounters.samplers++;
                 if (src.visibility & WGPUShaderStage_Fragment)
@@ -2232,6 +2281,31 @@ extern "C"
                     resolved.texture.sampleType = WGPUTextureSampleType_Float;
                 if (resolved.texture.viewDimension == WGPUTextureViewDimension_Undefined)
                     resolved.texture.viewDimension = WGPUTextureViewDimension_2D;
+
+                switch (resolved.texture.sampleType)
+                {
+                case WGPUTextureSampleType_Float:
+                case WGPUTextureSampleType_UnfilterableFloat:
+                case WGPUTextureSampleType_Depth:
+                case WGPUTextureSampleType_Sint:
+                case WGPUTextureSampleType_Uint:
+                    break;
+                default:
+                    return makeInvalid("invalid texture sampleType");
+                }
+
+                switch (resolved.texture.viewDimension)
+                {
+                case WGPUTextureViewDimension_1D:
+                case WGPUTextureViewDimension_2D:
+                case WGPUTextureViewDimension_2DArray:
+                case WGPUTextureViewDimension_Cube:
+                case WGPUTextureViewDimension_CubeArray:
+                case WGPUTextureViewDimension_3D:
+                    break;
+                default:
+                    return makeInvalid("invalid texture viewDimension");
+                }
 
                 if (resolved.texture.multisampled)
                 {
@@ -2256,9 +2330,24 @@ extern "C"
                 if (resolved.storageTexture.viewDimension == WGPUTextureViewDimension_Undefined)
                     resolved.storageTexture.viewDimension = WGPUTextureViewDimension_2D;
 
-                if (resolved.storageTexture.viewDimension == WGPUTextureViewDimension_Cube ||
-                    resolved.storageTexture.viewDimension == WGPUTextureViewDimension_CubeArray)
+                if (resolved.storageTexture.access != WGPUStorageTextureAccess_WriteOnly &&
+                    resolved.storageTexture.access != WGPUStorageTextureAccess_ReadOnly &&
+                    resolved.storageTexture.access != WGPUStorageTextureAccess_ReadWrite)
+                    return makeInvalid("invalid storageTexture access");
+
+                switch (resolved.storageTexture.viewDimension)
+                {
+                case WGPUTextureViewDimension_1D:
+                case WGPUTextureViewDimension_2D:
+                case WGPUTextureViewDimension_2DArray:
+                case WGPUTextureViewDimension_3D:
+                    break;
+                case WGPUTextureViewDimension_Cube:
+                case WGPUTextureViewDimension_CubeArray:
                     return makeInvalid("storageTexture viewDimension must not be cube or cube-array");
+                default:
+                    return makeInvalid("invalid storageTexture viewDimension");
+                }
 
                 {
                     const bool tier1Bgl =
@@ -2521,6 +2610,9 @@ extern "C"
         // marks the bind group invalid after every createBindGroup check has passed.
         bool destroyedResource = false;
 
+        if (descriptor->entryCount > 0 && !descriptor->entries)
+            return makeInvalid("entryCount > 0 but entries is null");
+
         std::unordered_set<uint32_t> seenBindings;
         for (size_t i = 0; i < descriptor->entryCount; ++i)
         {
@@ -2541,9 +2633,18 @@ extern "C"
 
             const WGPUBindGroupLayoutEntryResolved &le = *it->second;
 
-            bool hasBuf = (entry.buffer != nullptr);
-            bool hasSamp = (entry.sampler != nullptr);
-            bool hasTexView = (entry.textureView != nullptr);
+            const bool hasBuf = (entry.buffer != nullptr);
+            const bool hasSamp = (entry.sampler != nullptr);
+            const bool hasTexView = (entry.textureView != nullptr);
+            const WGPUExternalTextureBindingEntry *extEntry = GetExternalTextureBindingEntry(entry);
+            const bool hasExtTex = (extEntry != nullptr && extEntry->externalTexture != nullptr);
+            const int resourceCount =
+                static_cast<int>(hasBuf) +
+                static_cast<int>(hasSamp) +
+                static_cast<int>(hasTexView) +
+                static_cast<int>(hasExtTex);
+            if (resourceCount != 1)
+                return makeInvalid("bind group entry must set exactly one resource");
 
             if (le.buffer.type != WGPUBufferBindingType_BindingNotUsed)
             {
@@ -2601,6 +2702,8 @@ extern "C"
                             (offset % limits.minStorageBufferOffsetAlignment) != 0)
                             return makeInvalid("buffer binding offset not aligned to minStorageBufferOffsetAlignment");
                     }
+
+                    bg->boundBufferSizes[entry.binding] = size;
                 }
             }
             else if (le.sampler.type != WGPUSamplerBindingType_BindingNotUsed)
@@ -3004,6 +3107,9 @@ extern "C"
         uint32_t dynamicUniformBuffers = 0;
         uint32_t dynamicStorageBuffers = 0;
 
+        if (descriptor->bindGroupLayoutCount > 0 && !descriptor->bindGroupLayouts)
+            return makeInvalid("bindGroupLayoutCount > 0 but bindGroupLayouts is null");
+
         pl->bindGroupLayouts.resize(descriptor->bindGroupLayoutCount, nullptr);
 
         for (size_t i = 0; i < descriptor->bindGroupLayoutCount; ++i)
@@ -3293,22 +3399,28 @@ extern "C"
     // ======================================================================
     // ======================================================================
 
-    static WGPUComputePipeline MakeInvalidComputePipeline(WGPUDevice device, const char *label)
+    static WGPUComputePipeline MakeInvalidComputePipeline(WGPUDevice device,
+                                                          const char *label,
+                                                          bool internalError = false)
     {
         auto *cp = new WGPUComputePipelineImpl();
         cp->device = device;
         cp->invalid = true;
+        cp->internalError = internalError;
         if (label)
             cp->label = label;
         pwgpu::RetainDevice(device);
         return cp;
     }
 
-    static WGPURenderPipeline MakeInvalidRenderPipeline(WGPUDevice device, const char *label)
+    static WGPURenderPipeline MakeInvalidRenderPipeline(WGPUDevice device,
+                                                        const char *label,
+                                                        bool internalError = false)
     {
         auto *rp = new WGPURenderPipelineImpl();
         rp->device = device;
         rp->invalid = true;
+        rp->internalError = internalError;
         if (label)
             rp->label = label;
         pwgpu::RetainDevice(device);
@@ -3368,6 +3480,16 @@ extern "C"
         {
             device->reportError(WGPUErrorType_Validation,
                                 pwgpu::ToStringView("createRenderPipeline: depthStencil.format must be a depth-stencil format"));
+            return false;
+        }
+
+        if (ds.format == WGPUTextureFormat_Depth32FloatStencil8 &&
+            !DeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8))
+        {
+            device->reportError(
+                WGPUErrorType_Validation,
+                pwgpu::ToStringView(
+                    "createRenderPipeline: depth32float-stencil8 requires depth32float-stencil8 feature"));
             return false;
         }
 
@@ -3486,6 +3608,22 @@ extern "C"
                                            const WGPUVertexBufferLayout &buf,
                                            std::set<uint32_t> &usedLocations)
     {
+        if (buf.stepMode != WGPUVertexStepMode_Undefined &&
+            buf.stepMode != WGPUVertexStepMode_Vertex &&
+            buf.stepMode != WGPUVertexStepMode_Instance)
+        {
+            device->reportError(WGPUErrorType_Validation,
+                                pwgpu::ToStringView("createRenderPipeline: invalid vertex buffer stepMode"));
+            return false;
+        }
+
+        if (buf.attributeCount > 0 && !buf.attributes)
+        {
+            device->reportError(WGPUErrorType_Validation,
+                                pwgpu::ToStringView("createRenderPipeline: attributeCount > 0 but attributes is null"));
+            return false;
+        }
+
         const auto &limits = device->limits;
         if (buf.arrayStride > limits.maxVertexBufferArrayStride)
         {
@@ -3513,7 +3651,8 @@ extern "C"
 
             if (buf.arrayStride == 0)
             {
-                if (attr.offset + byteSize > limits.maxVertexBufferArrayStride)
+                if (byteSize > limits.maxVertexBufferArrayStride ||
+                    attr.offset > limits.maxVertexBufferArrayStride - byteSize)
                 {
                     device->reportError(WGPUErrorType_Validation,
                                         pwgpu::ToStringView("createRenderPipeline: attribute exceeds maxVertexBufferArrayStride (zero stride)"));
@@ -3522,7 +3661,8 @@ extern "C"
             }
             else
             {
-                if (attr.offset + byteSize > buf.arrayStride)
+                if (byteSize > buf.arrayStride ||
+                    attr.offset > buf.arrayStride - byteSize)
                 {
                     device->reportError(WGPUErrorType_Validation,
                                         pwgpu::ToStringView("createRenderPipeline: attribute offset+size exceeds arrayStride"));
@@ -3711,6 +3851,7 @@ extern "C"
             return MakeInvalidComputePipeline(device, labelStr);
         }
 
+        std::vector<pwgpu::ShaderMinBufferBinding> shaderMinBufferSizes;
         if (autoLayout)
         {
             std::vector<pwgpu::AutoLayoutStageInput> stages(1);
@@ -3725,7 +3866,8 @@ extern "C"
             AttachReflectionToStage(stages[0], shaderModule, csUsedAuto, csUsedNamesAuto,
                                     csUsedResourcesAuto, csStorageFormatsAuto, entryPointName);
             std::string errMsg;
-            pipeLayout = pwgpu::BuildAutoPipelineLayout(device, stages, immediates.LayoutSize(), errMsg);
+            pipeLayout = pwgpu::BuildAutoPipelineLayout(
+                device, stages, immediates.LayoutSize(), errMsg, &shaderMinBufferSizes);
             if (!pipeLayout)
             {
                 std::string full = "createComputePipeline: " + errMsg;
@@ -3747,7 +3889,8 @@ extern "C"
             pwgpu::BindingTextureFormatMap csStorageFormats;
             AttachReflectionToStage(compatStages[0], shaderModule, csUsed, csUsedNames,
                                     csUsedResources, csStorageFormats, csCmp, entryPointName);
-            std::string compatErr = pwgpu::ValidateExplicitLayoutCompat(pipeLayout, compatStages);
+            std::string compatErr =
+                pwgpu::ValidateExplicitLayoutCompat(pipeLayout, compatStages, &shaderMinBufferSizes);
             if (!compatErr.empty())
             {
                 device->reportError(WGPUErrorType_Validation,
@@ -3825,7 +3968,8 @@ extern "C"
                                 pwgpu::ToStringView(backendPipeline.message));
             if (autoLayout)
                 wgpuPipelineLayoutRelease(pipeLayout);
-            return MakeInvalidComputePipeline(device, labelStr);
+            return MakeInvalidComputePipeline(
+                device, labelStr, backendPipeline.errorType == WGPUErrorType_Internal);
         }
 
         auto *cp = new WGPUComputePipelineImpl();
@@ -3837,6 +3981,19 @@ extern "C"
         cp->entryPoint = entryPointName;
         cp->immediateSlots = immediates.slots;
         cp->workgroupInvocations = pipelineWorkgroupInvocations;
+        if (shaderModule && shaderModule->reflection.present)
+        {
+            for (const auto &ep : shaderModule->reflection.entryPoints)
+            {
+                if (ep.name == entryPointName && ep.stage == "compute")
+                {
+                    cp->usesWorkgroupIndex = ep.usesWorkgroupIndex;
+                    cp->usesGlobalInvocationIndex = ep.usesGlobalInvocationIndex;
+                    break;
+                }
+            }
+        }
+        cp->shaderMinBufferSizes = std::move(shaderMinBufferSizes);
         pwgpu::RetainDevice(device);
         // Auto-built layout already has refCount=1 owned by cp; only AddRef for user-supplied layout.
         if (!autoLayout)
@@ -3862,16 +4019,19 @@ extern "C"
         auto cb = callbackInfo.callback;
         auto u1 = callbackInfo.userdata1;
         auto u2 = callbackInfo.userdata2;
-        return inst->futures.TrackEvent(callbackInfo.mode,
-                                        [cb, u1, u2, cp, device]()
-                                        {
-                                            const bool valid = cp && !cp->invalid;
-                                            const bool lost = device && device->destroyed;
-                                            auto status = (valid || lost)
-                                                              ? WGPUCreatePipelineAsyncStatus_Success
-                                                              : WGPUCreatePipelineAsyncStatus_ValidationError;
-                                            cb(status, cp, {nullptr, 0}, u1, u2);
-                                        });
+        return inst->futures.TrackEvent(
+            callbackInfo.mode,
+            [cb, u1, u2, cp, device]()
+            {
+                const bool valid = cp && !cp->invalid;
+                const bool lost = device && device->destroyed;
+                WGPUCreatePipelineAsyncStatus status = WGPUCreatePipelineAsyncStatus_ValidationError;
+                if (valid || lost)
+                    status = WGPUCreatePipelineAsyncStatus_Success;
+                else if (cp && cp->internalError)
+                    status = WGPUCreatePipelineAsyncStatus_InternalError;
+                cb(status, cp, {nullptr, 0}, u1, u2);
+            });
     }
 
     // ======================================================================
@@ -4051,13 +4211,20 @@ extern "C"
             return MakeInvalidRenderPipeline(device, labelStr);
         }
 
+        if (descriptor->vertex.bufferCount > 0 && !descriptor->vertex.buffers)
+        {
+            device->reportError(WGPUErrorType_Validation,
+                                pwgpu::ToStringView("createRenderPipeline: vertex.bufferCount > 0 but buffers is null"));
+            return MakeInvalidRenderPipeline(device, labelStr);
+        }
+
         uint32_t totalAttributes = 0;
         std::set<uint32_t> usedShaderLocations;
         std::map<uint32_t, WGPUVertexFormat> locationToFormat;
         for (size_t i = 0; i < descriptor->vertex.bufferCount; ++i)
         {
             const auto &vbuf = descriptor->vertex.buffers[i];
-            if (vbuf.attributeCount == 0 && vbuf.arrayStride == 0)
+            if (pwgpu::IsNullVertexBufferLayout(vbuf))
                 continue; // null slot
             if (!ValidateVertexBufferLayout(device, vbuf, usedShaderLocations))
                 return MakeInvalidRenderPipeline(device, labelStr);
@@ -4214,6 +4381,7 @@ extern "C"
             return MakeInvalidRenderPipeline(device, labelStr);
         }
 
+        std::vector<pwgpu::ShaderMinBufferBinding> shaderMinBufferSizes;
         if (autoLayout)
         {
             std::vector<pwgpu::AutoLayoutStageInput> stageInputs;
@@ -4241,7 +4409,8 @@ extern "C"
                                         fsUsedNamesAuto, fsUsedResourcesAuto,
                                         fsStorageFormatsAuto, fragEntry);
             std::string errMsg;
-            pipeLayout = pwgpu::BuildAutoPipelineLayout(device, stageInputs, immediates.LayoutSize(), errMsg);
+            pipeLayout = pwgpu::BuildAutoPipelineLayout(
+                device, stageInputs, immediates.LayoutSize(), errMsg, &shaderMinBufferSizes);
             if (!pipeLayout)
             {
                 std::string full = "createRenderPipeline: " + errMsg;
@@ -4266,7 +4435,8 @@ extern "C"
             if (hasFragment)
                 AttachReflectionToStage(compatStages[1], fragModuleSrc, fsUsed, fsUsedNames,
                                         fsUsedResources, fsStorageFormats, fsCmp, fragEntry);
-            std::string compatErr = pwgpu::ValidateExplicitLayoutCompat(pipeLayout, compatStages);
+            std::string compatErr =
+                pwgpu::ValidateExplicitLayoutCompat(pipeLayout, compatStages, &shaderMinBufferSizes);
             if (!compatErr.empty())
             {
                 device->reportError(WGPUErrorType_Validation,
@@ -4284,94 +4454,37 @@ extern "C"
             }
         }
 
-        // Validate inter-stage interface: every fragment varying input must be provided
-        // by a vertex varying output with the same location and compatible type.
-        if (hasFragment)
+        // Validate inter-stage interface (§10.3.1): vertex output checks run even
+        // when no fragment stage is present; fragment checks run when hasFragment.
         {
-            std::map<uint32_t, pwgpu::VaryingInfo> vertVaryingOuts, fragVaryingIns;
-            std::string reflErr;
-            const bool gotVert = pwgpu::GetVaryingInfos(*vertSpirv, vertEntry, kExecVertex,
-                                                        false, vertVaryingOuts, reflErr);
-            const bool gotFrag = pwgpu::GetVaryingInfos(*fragSpirv, fragEntry,
-                                                        kExecFragment, true, fragVaryingIns, reflErr);
-            if (gotVert && gotFrag)
+            std::map<uint32_t, pwgpu::VaryingInfo> vertVaryingOuts;
+            std::string vertReflErr;
+            const bool gotVert = pwgpu::GetVaryingInfos(
+                *vertSpirv, vertEntry, kExecVertex, false, vertVaryingOuts, vertReflErr);
+            if (gotVert)
             {
-                for (const auto &[loc, fragInfo] : fragVaryingIns)
-                {
-                    auto it = vertVaryingOuts.find(loc);
-                    if (it == vertVaryingOuts.end())
-                    {
-                        device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "createRenderPipeline: fragment shader input location has no "
-                                "matching vertex shader output at the same location"));
-                        return MakeInvalidRenderPipeline(device, labelStr);
-                    }
-                    const auto &vertInfo = it->second;
-                    if (fragInfo.baseType != pwgpu::ShaderOutputBaseType::Unknown &&
-                        vertInfo.baseType != pwgpu::ShaderOutputBaseType::Unknown &&
-                        fragInfo.baseType != vertInfo.baseType)
-                    {
-                        device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "createRenderPipeline: fragment shader input type does not "
-                                "match vertex shader output type at the same location"));
-                        return MakeInvalidRenderPipeline(device, labelStr);
-                    }
-                    if (fragInfo.vecSize != vertInfo.vecSize && fragInfo.vecSize != 0 &&
-                        vertInfo.vecSize != 0)
-                    {
-                        device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "createRenderPipeline: fragment shader input component count "
-                                "does not match vertex shader output at the same location"));
-                        return MakeInvalidRenderPipeline(device, labelStr);
-                    }
-                    // Interpolation must match exactly
-                    if (fragInfo.isFlat != vertInfo.isFlat ||
-                        fragInfo.isNoPerspective != vertInfo.isNoPerspective ||
-                        fragInfo.isCentroid != vertInfo.isCentroid ||
-                        fragInfo.isSample != vertInfo.isSample)
-                    {
-                        device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "createRenderPipeline: interpolation attributes of fragment "
-                                "shader input do not match vertex shader output at the same "
-                                "location"));
-                        return MakeInvalidRenderPipeline(device, labelStr);
-                    }
-                }
-
-                // maxInterStageShaderVariables limit checks (spec §10.3.1)
                 const uint32_t deviceMaxInterStage = device->limits.maxInterStageShaderVariables;
 
-                // Spec §10.3.1: if the vertex shader declares @builtin(clip_distances)
-                // with array size N, decrement both maxVertexShaderOutputVariables and
-                // maxVertexShaderOutputLocation by ceil(N / 4). This effectively reduces
-                // the usable inter-stage ceiling from both sides (vertex output and
-                // fragment input) because clip_distances travels across the inter-stage
-                // interface even though it is not a user-defined varying.
                 uint32_t clipSlots = 0;
                 {
                     std::string cdErr;
-                    uint32_t n = pwgpu::CountVertexClipDistancesArraySize(
-                        *vertSpirv, vertEntry, cdErr);
+                    const uint32_t n =
+                        pwgpu::CountVertexClipDistancesArraySize(*vertSpirv, vertEntry, cdErr);
                     if (n > 0)
                         clipSlots = (n + 3u) / 4u;
                 }
-                const uint32_t maxInterStageNow =
-                    (clipSlots < deviceMaxInterStage) ? (deviceMaxInterStage - clipSlots) : 0u;
 
-                // Vertex: each output location must be < maxInterStageShaderVariables
-                // (reduced by clip_distances slots if present).
+                // Spec §10.3.1: clip_distances decrements both maxVertexShaderOutputVariables
+                // and maxVertexShaderOutputLocation by ceil(N / 4), but does NOT reduce
+                // maxFragmentShaderInputVariables.
+                const uint32_t maxVertLocLimit =
+                    (clipSlots < deviceMaxInterStage) ? (deviceMaxInterStage - clipSlots) : 0u;
                 for (const auto &[loc, _] : vertVaryingOuts)
                 {
-                    if (loc >= maxInterStageNow)
+                    if (loc >= maxVertLocLimit)
                     {
+                        if (autoLayout)
+                            wgpuPipelineLayoutRelease(pipeLayout);
                         device->reportError(
                             WGPUErrorType_Validation,
                             pwgpu::ToStringView(
@@ -4381,17 +4494,13 @@ extern "C"
                     }
                 }
 
-                // Vertex: total user-defined output count ≤ maxInterStageShaderVariables
-                // (point-list topology implicitly uses 1 slot for point_size;
-                //  clip_distances consumes ceil(N/4) additional slots)
-                uint32_t maxVertOut = maxInterStageNow;
-                if (descriptor->primitive.topology == WGPUPrimitiveTopology_PointList)
-                {
-                    if (maxVertOut > 0)
-                        maxVertOut -= 1;
-                }
+                uint32_t maxVertOut = maxVertLocLimit;
+                if (primTopology == WGPUPrimitiveTopology_PointList && maxVertOut > 0)
+                    maxVertOut -= 1;
                 if (vertVaryingOuts.size() > maxVertOut)
                 {
+                    if (autoLayout)
+                        wgpuPipelineLayoutRelease(pipeLayout);
                     device->reportError(
                         WGPUErrorType_Validation,
                         pwgpu::ToStringView(
@@ -4400,42 +4509,109 @@ extern "C"
                     return MakeInvalidRenderPipeline(device, labelStr);
                 }
 
-                // Fragment: each input location must be < maxInterStageShaderVariables
-                // (reduced by clip_distances slots if present).
-                for (const auto &[loc, _] : fragVaryingIns)
+                if (hasFragment)
                 {
-                    if (loc >= maxInterStageNow)
+                    std::map<uint32_t, pwgpu::VaryingInfo> fragVaryingIns;
+                    std::string fragReflErr;
+                    const bool gotFrag = pwgpu::GetVaryingInfos(
+                        *fragSpirv, fragEntry, kExecFragment, true, fragVaryingIns, fragReflErr);
+                    if (gotFrag)
                     {
-                        device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "createRenderPipeline: fragment shader input location exceeds "
-                                "maxInterStageShaderVariables - 1"));
-                        return MakeInvalidRenderPipeline(device, labelStr);
-                    }
-                }
+                        for (const auto &[loc, fragInfo] : fragVaryingIns)
+                        {
+                            auto it = vertVaryingOuts.find(loc);
+                            if (it == vertVaryingOuts.end())
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView(
+                                        "createRenderPipeline: fragment shader input location has no "
+                                        "matching vertex shader output at the same location"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
 
-                // Fragment: user-defined input count ≤ maxInterStageShaderVariables
-                // minus inter-stage builtins (front_facing, sample_index, etc.)
-                // and minus clip_distances slots.
-                uint32_t interStageBuiltinCount = 0;
-                {
-                    std::string bErr;
-                    pwgpu::CountFragmentInterStageBuiltins(*fragSpirv, fragEntry,
-                                                           interStageBuiltinCount, bErr);
-                }
-                const uint32_t maxFragIn =
-                    (interStageBuiltinCount < maxInterStageNow)
-                        ? maxInterStageNow - interStageBuiltinCount
-                        : 0;
-                if (fragVaryingIns.size() > maxFragIn)
-                {
-                    device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView(
-                            "createRenderPipeline: fragment shader user-defined input count "
-                            "exceeds maxInterStageShaderVariables"));
-                    return MakeInvalidRenderPipeline(device, labelStr);
+                            const auto &vertInfo = it->second;
+                            if (fragInfo.baseType != pwgpu::ShaderOutputBaseType::Unknown &&
+                                vertInfo.baseType != pwgpu::ShaderOutputBaseType::Unknown &&
+                                fragInfo.baseType != vertInfo.baseType)
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView(
+                                        "createRenderPipeline: fragment shader input type does not "
+                                        "match vertex shader output type at the same location"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
+
+                            if (fragInfo.vecSize != vertInfo.vecSize &&
+                                fragInfo.vecSize != 0 &&
+                                vertInfo.vecSize != 0)
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView(
+                                        "createRenderPipeline: fragment shader input component count "
+                                        "does not match vertex shader output at the same location"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
+
+                            if (fragInfo.isFlat != vertInfo.isFlat ||
+                                fragInfo.isNoPerspective != vertInfo.isNoPerspective ||
+                                fragInfo.isCentroid != vertInfo.isCentroid ||
+                                fragInfo.isSample != vertInfo.isSample)
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView(
+                                        "createRenderPipeline: interpolation attributes of fragment "
+                                        "shader input do not match vertex shader output at the same "
+                                        "location"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
+
+                            if (loc >= deviceMaxInterStage)
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView(
+                                        "createRenderPipeline: fragment shader input location exceeds "
+                                        "maxInterStageShaderVariables - 1"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
+                        }
+
+                        uint32_t interStageBuiltinCount = 0;
+                        {
+                            std::string bErr;
+                            pwgpu::CountFragmentInterStageBuiltins(
+                                *fragSpirv, fragEntry, interStageBuiltinCount, bErr);
+                        }
+                        const uint32_t maxFragIn =
+                            (interStageBuiltinCount < deviceMaxInterStage)
+                                ? (deviceMaxInterStage - interStageBuiltinCount)
+                                : 0u;
+                        if (fragVaryingIns.size() > maxFragIn)
+                        {
+                            if (autoLayout)
+                                wgpuPipelineLayoutRelease(pipeLayout);
+                            device->reportError(
+                                WGPUErrorType_Validation,
+                                pwgpu::ToStringView(
+                                    "createRenderPipeline: fragment shader user-defined input count "
+                                    "exceeds maxInterStageShaderVariables"));
+                            return MakeInvalidRenderPipeline(device, labelStr);
+                        }
+                    }
                 }
             }
         }
@@ -4447,15 +4623,41 @@ extern "C"
         {
             if (descriptor->fragment->targetCount > limits.maxColorAttachments)
             {
+                if (autoLayout)
+                    wgpuPipelineLayoutRelease(pipeLayout);
                 device->reportError(WGPUErrorType_Validation,
                                     pwgpu::ToStringView("createRenderPipeline: fragment.targetCount exceeds maxColorAttachments"));
                 return MakeInvalidRenderPipeline(device, labelStr);
             }
 
-            std::map<uint32_t, pwgpu::FragmentOutputInfo> fragOutInfos;
+            if (descriptor->fragment->targetCount > 0 && !descriptor->fragment->targets)
+            {
+                if (autoLayout)
+                    wgpuPipelineLayoutRelease(pipeLayout);
+                device->reportError(
+                    WGPUErrorType_Validation,
+                    pwgpu::ToStringView("createRenderPipeline: fragment.targetCount > 0 but targets is null"));
+                return MakeInvalidRenderPipeline(device, labelStr);
+            }
+
+            std::vector<pwgpu::FragmentOutputInfo> fragOutInfos;
             {
                 std::string reflErr;
                 pwgpu::GetFragmentOutputTypes(*fragSpirv, fragEntry, fragOutInfos, reflErr);
+            }
+
+            for (const auto &outInfo : fragOutInfos)
+            {
+                if (outInfo.location >= limits.maxColorAttachments)
+                {
+                    if (autoLayout)
+                        wgpuPipelineLayoutRelease(pipeLayout);
+                    device->reportError(
+                        WGPUErrorType_Validation,
+                        pwgpu::ToStringView(
+                            "createRenderPipeline: fragment shader output location >= maxColorAttachments"));
+                    return MakeInvalidRenderPipeline(device, labelStr);
+                }
             }
 
             // §10.3.6: dual-source blend factors require the fragment shader to
@@ -4509,10 +4711,15 @@ extern "C"
                 {
                     auto fmtType = pwgpu::GetColorFormatSampleType(ct.format);
                     uint32_t fmtChannels = pwgpu::GetColorFormatChannelCount(ct.format);
-                    auto it = fragOutInfos.find(static_cast<uint32_t>(i));
-                    if (it != fragOutInfos.end())
+                    bool hasBlendSrc0 = false;
+                    for (const auto &outInfo : fragOutInfos)
                     {
-                        const auto &outInfo = it->second;
+                        if (outInfo.location != static_cast<uint32_t>(i))
+                            continue;
+
+                        if (outInfo.blendSrc == 0)
+                            hasBlendSrc0 = true;
+
                         if (fmtType != pwgpu::ColorSampleType::Unknown &&
                             outInfo.baseType != pwgpu::ShaderOutputBaseType::Unknown)
                         {
@@ -4534,6 +4741,8 @@ extern "C"
                             }
                             if (!match)
                             {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
                                 device->reportError(
                                     WGPUErrorType_Validation,
                                     pwgpu::ToStringView("createRenderPipeline: fragment shader output type "
@@ -4541,8 +4750,11 @@ extern "C"
                                 return MakeInvalidRenderPipeline(device, labelStr);
                             }
                         }
+
                         if (fmtChannels > 0 && outInfo.vecSize < fmtChannels)
                         {
+                            if (autoLayout)
+                                wgpuPipelineLayoutRelease(pipeLayout);
                             device->reportError(
                                 WGPUErrorType_Validation,
                                 pwgpu::ToStringView("createRenderPipeline: fragment shader output has fewer "
@@ -4550,13 +4762,15 @@ extern "C"
                             return MakeInvalidRenderPipeline(device, labelStr);
                         }
                     }
-                    else if (ct.writeMask != 0)
+
+                    if (ct.writeMask != 0 && !hasBlendSrc0)
                     {
-                        // No shader output at this location — writeMask must be 0
+                        if (autoLayout)
+                            wgpuPipelineLayoutRelease(pipeLayout);
                         device->reportError(
                             WGPUErrorType_Validation,
                             pwgpu::ToStringView("createRenderPipeline: color target has non-zero writeMask "
-                                                "but fragment shader has no output at this location"));
+                                                "but fragment shader has no @blend_src(0) output at this location"));
                         return MakeInvalidRenderPipeline(device, labelStr);
                     }
                 }
@@ -4607,14 +4821,18 @@ extern "C"
                                          : ct.blend->color.dstFactor;
                     if (readsSrcAlpha(colorSrcF) || readsSrcAlpha(colorDstF))
                     {
-                        auto outIt = fragOutInfos.find(static_cast<uint32_t>(i));
-                        if (outIt != fragOutInfos.end() && outIt->second.vecSize < 4)
+                        for (const auto &outInfo : fragOutInfos)
                         {
-                            device->reportError(
-                                WGPUErrorType_Validation,
-                                pwgpu::ToStringView("createRenderPipeline: color blend factor reads "
-                                                    "src-alpha but fragment output is not vec4"));
-                            return MakeInvalidRenderPipeline(device, labelStr);
+                            if (outInfo.location == static_cast<uint32_t>(i) && outInfo.vecSize < 4)
+                            {
+                                if (autoLayout)
+                                    wgpuPipelineLayoutRelease(pipeLayout);
+                                device->reportError(
+                                    WGPUErrorType_Validation,
+                                    pwgpu::ToStringView("createRenderPipeline: color blend factor reads "
+                                                        "src-alpha but fragment output is not vec4"));
+                                return MakeInvalidRenderPipeline(device, labelStr);
+                            }
                         }
                     }
 
@@ -4666,11 +4884,31 @@ extern "C"
                 }
             }
 
-            if (usesDualSourceBlending && descriptor->fragment->targetCount > 1)
+            if (usesDualSourceBlending)
             {
-                device->reportError(WGPUErrorType_Validation,
-                                    pwgpu::ToStringView("createRenderPipeline: dual-source blending requires exactly 1 color target"));
-                return MakeInvalidRenderPipeline(device, labelStr);
+                if (descriptor->fragment->targetCount > 1)
+                {
+                    if (autoLayout)
+                        wgpuPipelineLayoutRelease(pipeLayout);
+                    device->reportError(
+                        WGPUErrorType_Validation,
+                        pwgpu::ToStringView("createRenderPipeline: dual-source blending requires exactly 1 color target"));
+                    return MakeInvalidRenderPipeline(device, labelStr);
+                }
+
+                for (const auto &outInfo : fragOutInfos)
+                {
+                    if (outInfo.location != 0)
+                    {
+                        if (autoLayout)
+                            wgpuPipelineLayoutRelease(pipeLayout);
+                        device->reportError(
+                            WGPUErrorType_Validation,
+                            pwgpu::ToStringView(
+                                "createRenderPipeline: dual-source blending forbids fragment outputs at location >= 1"));
+                        return MakeInvalidRenderPipeline(device, labelStr);
+                    }
+                }
             }
 
             {
@@ -4755,7 +4993,8 @@ extern "C"
                                 pwgpu::ToStringView(backendPipeline.message));
             if (autoLayout)
                 wgpuPipelineLayoutRelease(pipeLayout);
-            return MakeInvalidRenderPipeline(device, labelStr);
+            return MakeInvalidRenderPipeline(
+                device, labelStr, backendPipeline.errorType == WGPUErrorType_Internal);
         }
 
         auto *rp = new WGPURenderPipelineImpl();
@@ -4768,6 +5007,8 @@ extern "C"
         rp->sampleCount = msCount;
         rp->vertexEntryPoint = vertEntry;
         rp->primitiveTopology = primTopology;
+        rp->stripIndexFormat = descriptor->primitive.stripIndexFormat;
+        rp->shaderMinBufferSizes = std::move(shaderMinBufferSizes);
         if (hasFragment)
             rp->fragmentEntryPoint = fragEntry;
 
@@ -4776,14 +5017,15 @@ extern "C"
         {
             const auto &vbuf = descriptor->vertex.buffers[s];
             auto &info = rp->vertexBufferLayouts[s];
-            if (vbuf.attributeCount == 0 && vbuf.arrayStride == 0)
+            if (pwgpu::IsNullVertexBufferLayout(vbuf))
             {
                 info.used = false;
                 continue;
             }
             info.used = true;
             info.arrayStride = vbuf.arrayStride;
-            info.stepMode = vbuf.stepMode;
+            info.stepMode =
+                vbuf.stepMode == WGPUVertexStepMode_Undefined ? WGPUVertexStepMode_Vertex : vbuf.stepMode;
             uint64_t lastStride = 0;
             for (size_t a = 0; a < vbuf.attributeCount; ++a)
             {
@@ -4860,16 +5102,19 @@ extern "C"
         auto u1 = callbackInfo.userdata1;
         auto u2 = callbackInfo.userdata2;
 
-        return inst->futures.TrackEvent(callbackInfo.mode,
-                                        [cb, u1, u2, rp, device]()
-                                        {
-                                            const bool valid = rp && !rp->invalid;
-                                            const bool lost = device && device->destroyed;
-                                            auto status = (valid || lost)
-                                                              ? WGPUCreatePipelineAsyncStatus_Success
-                                                              : WGPUCreatePipelineAsyncStatus_ValidationError;
-                                            cb(status, rp, {nullptr, 0}, u1, u2);
-                                        });
+        return inst->futures.TrackEvent(
+            callbackInfo.mode,
+            [cb, u1, u2, rp, device]()
+            {
+                const bool valid = rp && !rp->invalid;
+                const bool lost = device && device->destroyed;
+                WGPUCreatePipelineAsyncStatus status = WGPUCreatePipelineAsyncStatus_ValidationError;
+                if (valid || lost)
+                    status = WGPUCreatePipelineAsyncStatus_Success;
+                else if (rp && rp->internalError)
+                    status = WGPUCreatePipelineAsyncStatus_InternalError;
+                cb(status, rp, {nullptr, 0}, u1, u2);
+            });
     }
 
     WGPUCommandEncoder wgpuDeviceCreateCommandEncoder(WGPUDevice device, WGPUCommandEncoderDescriptor const *descriptor)
@@ -4966,6 +5211,10 @@ extern "C"
             hasAnyAttachment = true;
             if (!pwgpu::IsDepthStencilFormat(descriptor->depthStencilFormat))
                 return makeInvalid("createRenderBundleEncoder: depthStencilFormat is not a depth-stencil format");
+            if (descriptor->depthStencilFormat == WGPUTextureFormat_Depth32FloatStencil8 &&
+                !DeviceHasFeature(device, WGPUFeatureName_Depth32FloatStencil8))
+                return makeInvalid(
+                    "createRenderBundleEncoder: depth32float-stencil8 requires depth32float-stencil8 feature");
         }
 
         if (!hasAnyAttachment)
@@ -4994,10 +5243,11 @@ extern "C"
         if (!DeviceCanCreate(device, descriptor, "wgpuDeviceCreateQuerySet", true))
             return nullptr;
 
-        auto makeInvalid = [&](const char *msg) -> WGPUQuerySet
+        auto makeInvalid = [&](const char *msg,
+                               WGPUErrorType errorType = WGPUErrorType_Validation) -> WGPUQuerySet
         {
             if (msg)
-                device->reportError(WGPUErrorType_Validation, pwgpu::ToStringView(msg));
+                device->reportError(errorType, pwgpu::ToStringView(msg));
             auto *qs = new WGPUQuerySetImpl();
             qs->device = device;
             pwgpu::RetainDevice(device);
@@ -5037,7 +5287,7 @@ extern "C"
             pwgpu::QueryBackendResult backend =
                 pwgpu::CreateWebGPUQuerySetBackend(device, descriptor->type, descriptor->count);
             if (!backend.Succeeded())
-                return makeInvalid(backend.message.c_str());
+                return makeInvalid(backend.message.c_str(), WGPUErrorType_OutOfMemory);
             backendQueryPool = backend.backendQueryPool;
         }
 

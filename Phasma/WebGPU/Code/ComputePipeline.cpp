@@ -40,18 +40,40 @@ extern "C"
     {
         if (!cp)
             return nullptr;
+
         WGPUDeviceImpl *device = cp->device;
+
+        auto makeBgl = [&](bool invalid) -> WGPUBindGroupLayout
+        {
+            auto *bgl = new WGPUBindGroupLayoutImpl();
+            bgl->device = device;
+            bgl->invalid = invalid;
+            pwgpu::RetainDevice(device);
+            return bgl;
+        };
+
+        if (cp->invalid || !cp->layout)
+        {
+            if (device)
+            {
+                device->reportError(WGPUErrorType_Validation,
+                                    pwgpu::ToStringView("getBindGroupLayout: pipeline is invalid"));
+            }
+            return makeBgl(true);
+        }
+
         if (device && groupIndex >= device->limits.maxBindGroups)
         {
             device->reportError(WGPUErrorType_Validation,
                                 pwgpu::ToStringView("getBindGroupLayout: index out of bounds"));
-            return nullptr;
+            return makeBgl(true);
         }
-        if (!cp->layout || groupIndex >= cp->layout->bindGroupLayouts.size())
-            return nullptr;
+
+        if (groupIndex >= cp->layout->bindGroupLayouts.size() || !cp->layout->bindGroupLayouts[groupIndex])
+            return makeBgl(false);
+
         WGPUBindGroupLayout bgl = cp->layout->bindGroupLayouts[groupIndex];
-        if (bgl)
-            wgpuBindGroupLayoutAddRef(bgl);
+        wgpuBindGroupLayoutAddRef(bgl);
         return bgl;
     }
 

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <unordered_map>
 #include <webgpu/webgpu.h>
+#include "PipelineBinding.h"
 
 namespace pe
 {
@@ -49,6 +51,7 @@ namespace pwgpu
         const std::set<BindingResourceKey> *staticallyUsedResources = nullptr;
         const BindingTextureFormatMap *storageTextureFormats = nullptr;
         bool staticallyUsedAuthoritative = false;
+        std::unordered_map<uint64_t, uint64_t> wgslMinBindingSizes;
     };
 
     struct LayoutCompatStageInput
@@ -63,15 +66,21 @@ namespace pwgpu
         const BindingTextureFormatMap *storageTextureFormats = nullptr;
         bool staticallyUsedAuthoritative = false;
         const std::set<BindingKey> *comparisonSamplers = nullptr;
+        std::unordered_map<uint64_t, uint64_t> wgslMinBindingSizes;
     };
-    std::string ValidateExplicitLayoutCompat(const WGPUPipelineLayoutImpl *layout, const std::vector<LayoutCompatStageInput> &stages);
+    std::string ValidateExplicitLayoutCompat(
+        const WGPUPipelineLayoutImpl *layout,
+        const std::vector<LayoutCompatStageInput> &stages,
+        std::vector<ShaderMinBufferBinding> *outMinBufferSizes = nullptr);
 
     std::string ValidateTextureSamplerPairs(const std::vector<uint32_t> &spirv, const WGPUPipelineLayoutImpl *layout);
 
-    WGPUPipelineLayoutImpl *BuildAutoPipelineLayout(WGPUDeviceImpl *device,
-                                                    const std::vector<AutoLayoutStageInput> &stages,
-                                                    uint32_t immediateSize,
-                                                    std::string &errMsg);
+    WGPUPipelineLayoutImpl *BuildAutoPipelineLayout(
+        WGPUDeviceImpl *device,
+        const std::vector<AutoLayoutStageInput> &stages,
+        uint32_t immediateSize,
+        std::string &errMsg,
+        std::vector<ShaderMinBufferBinding> *outMinBufferSizes = nullptr);
 
     struct ComputeWorkgroupInfo
     {
@@ -103,10 +112,12 @@ namespace pwgpu
     {
         ShaderOutputBaseType baseType = ShaderOutputBaseType::Unknown;
         uint32_t vecSize = 0;
+        uint32_t location = 0;
+        uint32_t blendSrc = 0;
     };
     bool GetFragmentOutputTypes(const std::vector<uint32_t> &spirv,
                                 const std::string &entryPoint,
-                                std::map<uint32_t, FragmentOutputInfo> &outInfos,
+                                std::vector<FragmentOutputInfo> &outInfos,
                                 std::string &errMsg);
 
     struct VertexInputInfo

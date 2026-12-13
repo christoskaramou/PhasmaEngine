@@ -19,6 +19,7 @@ extern "C"
         const char *kind;
         const char *format;
         const char *access;
+        uint64_t min_binding_size;
     } NagaBindingView;
 
     typedef struct NagaEntryPointView
@@ -29,6 +30,8 @@ extern "C"
         size_t statically_used_count;
         uint32_t immediate_size;
         uint64_t immediate_slots;
+        bool uses_workgroup_index;
+        bool uses_global_invocation_index;
     } NagaEntryPointView;
 
     typedef struct NagaOverrideView

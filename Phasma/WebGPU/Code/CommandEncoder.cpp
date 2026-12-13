@@ -14,11 +14,15 @@
 #include "API/Image.h"
 #include "API/ImageView.h"
 #include "API/Buffer.h"
+#include "API/Queue.h"
 #include "API/RHI.h"
 #include "API/Vulkan/RHI_Vulkan.h"
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
 #if defined(PE_WIN32)
+#include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12ImageImpl.h"
 #include "API/DX12/Dx12ImageViewImpl.h"
+#include "API/DX12/Dx12Translate.h"
 #endif
 
 #undef MemoryBarrier
@@ -223,11 +227,13 @@ namespace
     {
         if (mipLevel >= tex->mipLevelCount)
             return false;
-        WGPUExtent3D mip = MipExtent(tex, mipLevel);
+
+        WGPUExtent3D mip = PhysicalMipExtent(tex, mipLevel);
         if (origin.x != 0 || origin.y != 0 || origin.z != 0)
             return false;
         if (copySize.width != mip.width || copySize.height != mip.height)
             return false;
+
         uint32_t fullDepth = (tex->dimension == WGPUTextureDimension_3D)
                                  ? mip.depthOrArrayLayers
                                  : tex->size.depthOrArrayLayers;
@@ -242,7 +248,7 @@ namespace
         if (tex->dimension == WGPUTextureDimension_3D)
             return IsFullMipRegion(tex, mipLevel, origin, copySize);
 
-        const WGPUExtent3D mip = MipExtent(tex, mipLevel);
+        const WGPUExtent3D mip = PhysicalMipExtent(tex, mipLevel);
         return origin.x == 0 && origin.y == 0 &&
                copySize.width == mip.width && copySize.height == mip.height;
     }
@@ -288,6 +294,805 @@ namespace
             PE_WARN("[WebGPU] beginRenderPass: failed to create DX12 RTV slice view for 3D attachment %zu", attachmentIndex);
             return nullptr;
         }
+    }
+
+    UINT CalcDx12Subresource(UINT mipSlice, UINT arraySlice, UINT planeSlice, UINT mipLevels, UINT arraySize)
+    {
+        return mipSlice + arraySlice * mipLevels + planeSlice * mipLevels * arraySize;
+    }
+
+    uint64_t AlignUpU64(uint64_t value, uint64_t alignment)
+    {
+        return (value + alignment - 1) & ~(alignment - 1);
+    }
+
+    bool Dx12CopyPlaneAndFormat(WGPUTextureImpl *tex,
+                                WGPUTextureAspect aspect,
+                                UINT &outPlaneSlice,
+                                DXGI_FORMAT &outFootprintFormat)
+    {
+        if (!tex || !tex->image)
+            return false;
+
+        const DXGI_FORMAT viewFmt = pe::Dx12ImageImpl::From(tex->image)->GetViewFormat();
+        if (aspect == WGPUTextureAspect_StencilOnly || tex->format == WGPUTextureFormat_Stencil8)
+        {
+            if (viewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+                outPlaneSlice = 1;
+                outFootprintFormat = DXGI_FORMAT_R8_UINT;
+                return true;
+            }
+            return false;
+        }
+
+        if (aspect == WGPUTextureAspect_DepthOnly || pwgpu::HasDepthAspect(tex->format))
+        {
+            outPlaneSlice = 0;
+            if (viewFmt == DXGI_FORMAT_D16_UNORM)
+            {
+                outFootprintFormat = DXGI_FORMAT_R16_UNORM;
+                return true;
+            }
+            if (viewFmt == DXGI_FORMAT_D32_FLOAT ||
+                viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+                outFootprintFormat = DXGI_FORMAT_R32_FLOAT;
+                return true;
+            }
+            return false;
+        }
+
+        outPlaneSlice = 0;
+        outFootprintFormat = viewFmt;
+        return viewFmt != DXGI_FORMAT_UNKNOWN;
+    }
+
+    UINT Dx12PlaneCountForCopy(WGPUTextureImpl *tex)
+    {
+        if (!tex || !tex->image)
+            return 1;
+
+        const DXGI_FORMAT viewFmt = pe::Dx12ImageImpl::From(tex->image)->GetViewFormat();
+        if (viewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            return 2;
+
+        return 1;
+    }
+
+    void CopyDx12BufferRows(ID3D12GraphicsCommandList *list,
+                            ID3D12Resource *srcRes,
+                            uint64_t srcBaseOffset,
+                            uint64_t srcSliceStride,
+                            uint64_t srcRowPitch,
+                            ID3D12Resource *dstRes,
+                            uint64_t dstBaseOffset,
+                            uint64_t dstSliceStride,
+                            uint64_t dstRowPitch,
+                            uint32_t copyDepth,
+                            uint32_t heightInBlocks,
+                            uint64_t rowBytes)
+    {
+        const bool tightlyPacked =
+            (heightInBlocks == 1) || (srcRowPitch == rowBytes && dstRowPitch == rowBytes);
+        if (tightlyPacked)
+        {
+            const uint64_t sliceBytes = static_cast<uint64_t>(heightInBlocks) * rowBytes;
+            for (uint32_t z = 0; z < copyDepth; ++z)
+            {
+                list->CopyBufferRegion(
+                    dstRes,
+                    dstBaseOffset + static_cast<uint64_t>(z) * dstSliceStride,
+                    srcRes,
+                    srcBaseOffset + static_cast<uint64_t>(z) * srcSliceStride,
+                    sliceBytes);
+            }
+            return;
+        }
+
+        for (uint32_t z = 0; z < copyDepth; ++z)
+        {
+            const uint64_t srcSliceBase = srcBaseOffset + static_cast<uint64_t>(z) * srcSliceStride;
+            const uint64_t dstSliceBase = dstBaseOffset + static_cast<uint64_t>(z) * dstSliceStride;
+            for (uint32_t row = 0; row < heightInBlocks; ++row)
+            {
+                list->CopyBufferRegion(
+                    dstRes,
+                    dstSliceBase + static_cast<uint64_t>(row) * dstRowPitch,
+                    srcRes,
+                    srcSliceBase + static_cast<uint64_t>(row) * srcRowPitch,
+                    rowBytes);
+            }
+        }
+    }
+
+    bool RecordDx12CopyBufferToTexture(WGPUCommandEncoder enc,
+                                       WGPUTexelCopyBufferInfo const *src,
+                                       WGPUTexelCopyTextureInfo const *dst,
+                                       WGPUExtent3D const *copySize,
+                                       uint32_t blockW,
+                                       uint32_t blockH,
+                                       uint32_t footprint)
+    {
+        UINT planeSlice = 0;
+        DXGI_FORMAT footprintFormat = DXGI_FORMAT_UNKNOWN;
+        if (!Dx12CopyPlaneAndFormat(dst->texture, dst->aspect, planeSlice, footprintFormat))
+            return false;
+
+        pe::Dx12ImageImpl *dstImg = pe::Dx12ImageImpl::From(dst->texture->image);
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(enc->cmd);
+        ID3D12GraphicsCommandList *list = dxCmd->Get();
+        if (!dstImg || !dstImg->GetResource() || !list)
+            return false;
+
+        const bool is3D = (dst->texture->dimension == WGPUTextureDimension_3D);
+        const bool isDepthStencil = pwgpu::IsDepthStencilFormat(dst->texture->format);
+        const uint32_t widthInBlocks = (copySize->width + blockW - 1) / blockW;
+        const uint32_t heightInBlocks = (copySize->height + blockH - 1) / blockH;
+        const uint32_t physCopyW = widthInBlocks * blockW;
+        const uint32_t physCopyH = heightInBlocks * blockH;
+        const uint32_t copyDepth = copySize->depthOrArrayLayers;
+        const uint64_t rowBytes = static_cast<uint64_t>(widthInBlocks) * footprint;
+
+        const uint32_t mipW = std::max(1u, dst->texture->size.width >> dst->mipLevel);
+        const uint32_t mipH = std::max(1u, dst->texture->size.height >> dst->mipLevel);
+        const bool isFullSubresource =
+            dst->origin.x == 0 && dst->origin.y == 0 && physCopyW == mipW && physCopyH == mipH;
+
+        const bool bprProvided = (src->layout.bytesPerRow != WGPU_COPY_STRIDE_UNDEFINED);
+        const bool rpiProvided = (src->layout.rowsPerImage != WGPU_COPY_STRIDE_UNDEFINED);
+        const uint64_t srcRowPitch = bprProvided ? static_cast<uint64_t>(src->layout.bytesPerRow) : rowBytes;
+        const uint32_t srcRowsPerImage = rpiProvided ? src->layout.rowsPerImage : heightInBlocks;
+        const uint64_t dxRowPitch = AlignUpU64(srcRowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        const uint64_t srcLayerStride = srcRowPitch * srcRowsPerImage;
+
+        const uint32_t layerCount = is3D ? 1u : copyDepth;
+        const uint32_t footprintDepth = is3D ? copyDepth : 1u;
+        const uint32_t dstMipLevels = dst->texture->image->GetMipLevels();
+        const uint32_t dstArrayLayers = dst->texture->image->GetArrayLayers();
+
+        const bool directOffsetAligned =
+            (src->layout.offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) == 0;
+        const bool directLayersAligned =
+            (layerCount <= 1) || (srcLayerStride % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) == 0;
+        const bool direct3DLayoutOk =
+            !is3D || (copyDepth <= 1) || (srcRowsPerImage == heightInBlocks);
+        const bool directPitchFits =
+            bprProvided || (src->layout.offset + dxRowPitch <= src->buffer->size);
+        const bool directRowPitchAligned = (heightInBlocks <= 1) || (srcRowPitch == dxRowPitch);
+        const bool directDepthStencilOk = !isDepthStencil || isFullSubresource;
+        const bool canDirect = directOffsetAligned && directLayersAligned && direct3DLayoutOk &&
+                               directPitchFits && directRowPitchAligned && directDepthStencilOk;
+
+        if (canDirect)
+        {
+            pe::BufferBarrierInfo srcBarrier{};
+            srcBarrier.buffer = src->buffer->peBuffer;
+            srcBarrier.stageMask = PE_STAGE_TRANSFER;
+            srcBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            enc->cmd->BufferBarrier(srcBarrier);
+
+            pe::ImageBarrierInfo dstBarrier{};
+            dstBarrier.image = dst->texture->image;
+            dstBarrier.stageFlags = PE_STAGE_TRANSFER;
+            dstBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            dstBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            dstBarrier.baseMipLevel = dst->mipLevel;
+            dstBarrier.mipLevels = 1;
+            dstBarrier.baseArrayLayer = is3D ? 0u : dst->origin.z;
+            dstBarrier.arrayLayers = layerCount;
+            enc->cmd->ImageBarrier(dstBarrier);
+            dxCmd->FlushBarriers();
+
+            ID3D12Resource *srcRes = pe::GetDx12BufferResource(src->buffer->peBuffer);
+            for (uint32_t layer = 0; layer < layerCount; ++layer)
+            {
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = srcRes;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint.Offset =
+                    src->layout.offset + static_cast<uint64_t>(layer) * srcLayerStride;
+                srcLoc.PlacedFootprint.Footprint.Format = footprintFormat;
+                srcLoc.PlacedFootprint.Footprint.Width = physCopyW;
+                srcLoc.PlacedFootprint.Footprint.Height = physCopyH;
+                srcLoc.PlacedFootprint.Footprint.Depth = footprintDepth;
+                srcLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(dxRowPitch);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = dstImg->GetResource();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = CalcDx12Subresource(
+                    dst->mipLevel, is3D ? 0u : (dst->origin.z + layer),
+                    planeSlice, dstMipLevels, dstArrayLayers);
+
+                if (isDepthStencil)
+                {
+                    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                }
+                else
+                {
+                    D3D12_BOX srcBox{};
+                    srcBox.left = 0;
+                    srcBox.top = 0;
+                    srcBox.front = 0;
+                    srcBox.right = physCopyW;
+                    srcBox.bottom = physCopyH;
+                    srcBox.back = footprintDepth;
+
+                    list->CopyTextureRegion(&dstLoc, dst->origin.x, dst->origin.y,
+                                            is3D ? dst->origin.z : 0u, &srcLoc, &srcBox);
+                }
+            }
+            return true;
+        }
+
+        const bool preserveExisting = isDepthStencil && !isFullSubresource;
+        const uint32_t stageW = preserveExisting ? mipW : physCopyW;
+        const uint32_t stageH = preserveExisting ? mipH : physCopyH;
+        const uint32_t stageHeightInBlocks = preserveExisting ? mipH : heightInBlocks;
+        const uint64_t stageRowBytes =
+            preserveExisting ? (static_cast<uint64_t>(mipW) * footprint) : rowBytes;
+        const uint64_t stageRowPitch = AlignUpU64(stageRowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        const uint64_t scratchSliceBytes =
+            (stageHeightInBlocks > 1 ? static_cast<uint64_t>(stageHeightInBlocks - 1) * stageRowPitch : 0) +
+            stageRowBytes;
+        const uint64_t scratchSliceStride =
+            AlignUpU64(std::max(scratchSliceBytes, stageRowPitch), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        const uint64_t totalScratchBytes = scratchSliceStride * copyDepth;
+
+        pe::Buffer *scratch = nullptr;
+        try
+        {
+            scratch = pe::Buffer::Create({
+                .size = static_cast<size_t>(totalScratchBytes),
+                .usage = PE_BUFFER_USAGE_TRANSFER_SRC | PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "wgpu_dx12_b2t_scratch",
+            });
+        }
+        catch (...)
+        {
+            return false;
+        }
+        if (!scratch)
+            return false;
+
+        enc->retained.nativeBuffers.push_back(scratch);
+
+        ID3D12Resource *scratchRes = pe::GetDx12BufferResource(scratch);
+        ID3D12Resource *srcRes = pe::GetDx12BufferResource(src->buffer->peBuffer);
+
+        if (preserveExisting)
+        {
+            pe::ImageBarrierInfo dstReadBarrier{};
+            dstReadBarrier.image = dst->texture->image;
+            dstReadBarrier.stageFlags = PE_STAGE_TRANSFER;
+            dstReadBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            dstReadBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            dstReadBarrier.baseMipLevel = dst->mipLevel;
+            dstReadBarrier.mipLevels = 1;
+            dstReadBarrier.baseArrayLayer = dst->origin.z;
+            dstReadBarrier.arrayLayers = layerCount;
+            enc->cmd->ImageBarrier(dstReadBarrier);
+
+            pe::BufferBarrierInfo scratchWriteBarrier{};
+            scratchWriteBarrier.buffer = scratch;
+            scratchWriteBarrier.stageMask = PE_STAGE_TRANSFER;
+            scratchWriteBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            enc->cmd->BufferBarrier(scratchWriteBarrier);
+            dxCmd->FlushBarriers();
+
+            for (uint32_t z = 0; z < copyDepth; ++z)
+            {
+                D3D12_TEXTURE_COPY_LOCATION existingLoc{};
+                existingLoc.pResource = dstImg->GetResource();
+                existingLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                existingLoc.SubresourceIndex = CalcDx12Subresource(
+                    dst->mipLevel, dst->origin.z + z,
+                    planeSlice, dstMipLevels, dstArrayLayers);
+
+                D3D12_TEXTURE_COPY_LOCATION scratchLoc{};
+                scratchLoc.pResource = scratchRes;
+                scratchLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                scratchLoc.PlacedFootprint.Offset = static_cast<uint64_t>(z) * scratchSliceStride;
+                scratchLoc.PlacedFootprint.Footprint.Format = footprintFormat;
+                scratchLoc.PlacedFootprint.Footprint.Width = stageW;
+                scratchLoc.PlacedFootprint.Footprint.Height = stageH;
+                scratchLoc.PlacedFootprint.Footprint.Depth = 1;
+                scratchLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(stageRowPitch);
+
+                list->CopyTextureRegion(&scratchLoc, 0, 0, 0, &existingLoc, nullptr);
+            }
+
+            // Separate the readback CopyTextureRegion writes from the subsequent patch CopyBufferRegion writes.
+            pe::BufferBarrierInfo scratchSyncBarrier{};
+            scratchSyncBarrier.buffer = scratch;
+            scratchSyncBarrier.stageMask = PE_STAGE_TRANSFER;
+            scratchSyncBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            enc->cmd->BufferBarrier(scratchSyncBarrier);
+            dxCmd->FlushBarriers();
+        }
+
+        pe::BufferBarrierInfo srcReadBarrier{};
+        srcReadBarrier.buffer = src->buffer->peBuffer;
+        srcReadBarrier.stageMask = PE_STAGE_TRANSFER;
+        srcReadBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+        enc->cmd->BufferBarrier(srcReadBarrier);
+
+        pe::BufferBarrierInfo scratchPatchBarrier{};
+        scratchPatchBarrier.buffer = scratch;
+        scratchPatchBarrier.stageMask = PE_STAGE_TRANSFER;
+        scratchPatchBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        enc->cmd->BufferBarrier(scratchPatchBarrier);
+        dxCmd->FlushBarriers();
+
+        const uint64_t dstBaseOffset =
+            preserveExisting
+                ? (static_cast<uint64_t>(dst->origin.y) * stageRowPitch +
+                   static_cast<uint64_t>(dst->origin.x) * footprint)
+                : 0ull;
+        CopyDx12BufferRows(list,
+                           srcRes,
+                           src->layout.offset,
+                           srcLayerStride,
+                           srcRowPitch,
+                           scratchRes,
+                           dstBaseOffset,
+                           scratchSliceStride,
+                           stageRowPitch,
+                           copyDepth,
+                           heightInBlocks,
+                           rowBytes);
+
+        pe::BufferBarrierInfo scratchBarrier{};
+        scratchBarrier.buffer = scratch;
+        scratchBarrier.stageMask = PE_STAGE_TRANSFER;
+        scratchBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+        enc->cmd->BufferBarrier(scratchBarrier);
+
+        pe::ImageBarrierInfo dstBarrier{};
+        dstBarrier.image = dst->texture->image;
+        dstBarrier.stageFlags = PE_STAGE_TRANSFER;
+        dstBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        dstBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        dstBarrier.baseMipLevel = dst->mipLevel;
+        dstBarrier.mipLevels = 1;
+        dstBarrier.baseArrayLayer = is3D ? 0u : dst->origin.z;
+        dstBarrier.arrayLayers = layerCount;
+        enc->cmd->ImageBarrier(dstBarrier);
+        dxCmd->FlushBarriers();
+
+        for (uint32_t z = 0; z < copyDepth; ++z)
+        {
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = scratchRes;
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint.Offset = static_cast<uint64_t>(z) * scratchSliceStride;
+            srcLoc.PlacedFootprint.Footprint.Format = footprintFormat;
+            srcLoc.PlacedFootprint.Footprint.Width = stageW;
+            srcLoc.PlacedFootprint.Footprint.Height = stageH;
+            srcLoc.PlacedFootprint.Footprint.Depth = 1;
+            srcLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(stageRowPitch);
+
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = dstImg->GetResource();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = CalcDx12Subresource(
+                dst->mipLevel, is3D ? 0u : (dst->origin.z + z),
+                planeSlice, dstMipLevels, dstArrayLayers);
+
+            if (isDepthStencil)
+            {
+                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            }
+            else
+            {
+                D3D12_BOX srcBox{};
+                srcBox.left = 0;
+                srcBox.top = 0;
+                srcBox.front = 0;
+                srcBox.right = physCopyW;
+                srcBox.bottom = physCopyH;
+                srcBox.back = 1;
+
+                list->CopyTextureRegion(&dstLoc, dst->origin.x, dst->origin.y,
+                                        is3D ? (dst->origin.z + z) : 0u, &srcLoc, &srcBox);
+            }
+        }
+        return true;
+    }
+
+    bool RecordDx12CopyTextureToBuffer(WGPUCommandEncoder enc,
+                                       WGPUTexelCopyTextureInfo const *src,
+                                       WGPUTexelCopyBufferInfo const *dst,
+                                       WGPUExtent3D const *copySize,
+                                       uint32_t blockW,
+                                       uint32_t blockH,
+                                       uint32_t footprint)
+    {
+        UINT planeSlice = 0;
+        DXGI_FORMAT footprintFormat = DXGI_FORMAT_UNKNOWN;
+        if (!Dx12CopyPlaneAndFormat(src->texture, src->aspect, planeSlice, footprintFormat))
+            return false;
+
+        pe::Dx12ImageImpl *srcImg = pe::Dx12ImageImpl::From(src->texture->image);
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(enc->cmd);
+        ID3D12GraphicsCommandList *list = dxCmd->Get();
+        if (!srcImg || !srcImg->GetResource() || !list)
+            return false;
+
+        const bool is3D = (src->texture->dimension == WGPUTextureDimension_3D);
+        const bool isDepthStencil = pwgpu::IsDepthStencilFormat(src->texture->format);
+        const uint32_t widthInBlocks = (copySize->width + blockW - 1) / blockW;
+        const uint32_t heightInBlocks = (copySize->height + blockH - 1) / blockH;
+        const uint32_t physCopyW = widthInBlocks * blockW;
+        const uint32_t physCopyH = heightInBlocks * blockH;
+        const uint32_t copyDepth = copySize->depthOrArrayLayers;
+        const uint64_t rowBytes = static_cast<uint64_t>(widthInBlocks) * footprint;
+
+        const uint32_t mipW = std::max(1u, src->texture->size.width >> src->mipLevel);
+        const uint32_t mipH = std::max(1u, src->texture->size.height >> src->mipLevel);
+        const bool isFullSubresource =
+            src->origin.x == 0 && src->origin.y == 0 && physCopyW == mipW && physCopyH == mipH;
+
+        const bool bprProvided = (dst->layout.bytesPerRow != WGPU_COPY_STRIDE_UNDEFINED);
+        const bool rpiProvided = (dst->layout.rowsPerImage != WGPU_COPY_STRIDE_UNDEFINED);
+        const uint64_t dstRowPitch = bprProvided ? static_cast<uint64_t>(dst->layout.bytesPerRow) : rowBytes;
+        const uint32_t dstRowsPerImage = rpiProvided ? dst->layout.rowsPerImage : heightInBlocks;
+        const uint64_t dxRowPitch = AlignUpU64(dstRowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        const uint64_t dstLayerStride = dstRowPitch * dstRowsPerImage;
+
+        const uint32_t layerCount = is3D ? 1u : copyDepth;
+        const uint32_t footprintDepth = is3D ? copyDepth : 1u;
+        const uint32_t srcMipLevels = src->texture->image->GetMipLevels();
+        const uint32_t srcArrayLayers = src->texture->image->GetArrayLayers();
+
+        const bool directOffsetAligned =
+            (dst->layout.offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) == 0;
+        const bool directLayersAligned =
+            (layerCount <= 1) || (dstLayerStride % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) == 0;
+        const bool direct3DLayoutOk =
+            !is3D || (copyDepth <= 1) || (dstRowsPerImage == heightInBlocks);
+        const bool directPitchFits =
+            bprProvided || (dst->layout.offset + dxRowPitch <= dst->buffer->size);
+        const bool directRowPitchAligned = (heightInBlocks <= 1) || (dstRowPitch == dxRowPitch);
+        const bool directDepthStencilOk = !isDepthStencil || isFullSubresource;
+        const bool canDirect = directOffsetAligned && directLayersAligned && direct3DLayoutOk &&
+                               directPitchFits && directRowPitchAligned && directDepthStencilOk;
+
+        if (canDirect)
+        {
+            pe::ImageBarrierInfo srcBarrier{};
+            srcBarrier.image = src->texture->image;
+            srcBarrier.stageFlags = PE_STAGE_TRANSFER;
+            srcBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            srcBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            srcBarrier.baseMipLevel = src->mipLevel;
+            srcBarrier.mipLevels = 1;
+            srcBarrier.baseArrayLayer = is3D ? 0u : src->origin.z;
+            srcBarrier.arrayLayers = layerCount;
+            enc->cmd->ImageBarrier(srcBarrier);
+
+            pe::BufferBarrierInfo dstBarrier{};
+            dstBarrier.buffer = dst->buffer->peBuffer;
+            dstBarrier.stageMask = PE_STAGE_TRANSFER;
+            dstBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            enc->cmd->BufferBarrier(dstBarrier);
+            dxCmd->FlushBarriers();
+
+            ID3D12Resource *dstRes = pe::GetDx12BufferResource(dst->buffer->peBuffer);
+            for (uint32_t layer = 0; layer < layerCount; ++layer)
+            {
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = srcImg->GetResource();
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = CalcDx12Subresource(
+                    src->mipLevel, is3D ? 0u : (src->origin.z + layer),
+                    planeSlice, srcMipLevels, srcArrayLayers);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = dstRes;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dstLoc.PlacedFootprint.Offset =
+                    dst->layout.offset + static_cast<uint64_t>(layer) * dstLayerStride;
+                dstLoc.PlacedFootprint.Footprint.Format = footprintFormat;
+                dstLoc.PlacedFootprint.Footprint.Width = physCopyW;
+                dstLoc.PlacedFootprint.Footprint.Height = physCopyH;
+                dstLoc.PlacedFootprint.Footprint.Depth = footprintDepth;
+                dstLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(dxRowPitch);
+
+                if (isDepthStencil)
+                {
+                    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                }
+                else
+                {
+                    D3D12_BOX srcBox{};
+                    srcBox.left = src->origin.x;
+                    srcBox.top = src->origin.y;
+                    srcBox.front = is3D ? src->origin.z : 0u;
+                    srcBox.right = src->origin.x + physCopyW;
+                    srcBox.bottom = src->origin.y + physCopyH;
+                    srcBox.back = is3D ? (src->origin.z + copyDepth) : 1u;
+
+                    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
+                }
+            }
+
+            pe::BufferTrackInfo &trackInfo = dst->buffer->peBuffer->GetTrackInfo();
+            trackInfo.stageMask = PE_STAGE_TRANSFER;
+            trackInfo.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            return true;
+        }
+
+        const bool stageFullMip = isDepthStencil;
+        const uint32_t stageW = stageFullMip ? mipW : physCopyW;
+        const uint32_t stageH = stageFullMip ? mipH : physCopyH;
+        const uint32_t stageHeightInBlocks = stageFullMip ? mipH : heightInBlocks;
+        const uint64_t stageRowBytes =
+            stageFullMip ? (static_cast<uint64_t>(mipW) * footprint) : rowBytes;
+        const uint64_t stageRowPitch = AlignUpU64(stageRowBytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        const uint64_t scratchSliceBytes =
+            (stageHeightInBlocks > 1 ? static_cast<uint64_t>(stageHeightInBlocks - 1) * stageRowPitch : 0) +
+            stageRowBytes;
+        const uint64_t scratchSliceStride =
+            AlignUpU64(std::max(scratchSliceBytes, stageRowPitch), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        const uint64_t totalScratchBytes = scratchSliceStride * copyDepth;
+
+        pe::Buffer *scratch = nullptr;
+        try
+        {
+            scratch = pe::Buffer::Create({
+                .size = static_cast<size_t>(totalScratchBytes),
+                .usage = PE_BUFFER_USAGE_TRANSFER_SRC | PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "wgpu_dx12_t2b_scratch",
+            });
+        }
+        catch (...)
+        {
+            return false;
+        }
+        if (!scratch)
+            return false;
+
+        enc->retained.nativeBuffers.push_back(scratch);
+
+        pe::ImageBarrierInfo srcBarrier{};
+        srcBarrier.image = src->texture->image;
+        srcBarrier.stageFlags = PE_STAGE_TRANSFER;
+        srcBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+        srcBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        srcBarrier.baseMipLevel = src->mipLevel;
+        srcBarrier.mipLevels = 1;
+        srcBarrier.baseArrayLayer = is3D ? 0u : src->origin.z;
+        srcBarrier.arrayLayers = layerCount;
+        enc->cmd->ImageBarrier(srcBarrier);
+
+        pe::BufferBarrierInfo scratchBarrier{};
+        scratchBarrier.buffer = scratch;
+        scratchBarrier.stageMask = PE_STAGE_TRANSFER;
+        scratchBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        enc->cmd->BufferBarrier(scratchBarrier);
+        dxCmd->FlushBarriers();
+
+        ID3D12Resource *scratchRes = pe::GetDx12BufferResource(scratch);
+        for (uint32_t z = 0; z < copyDepth; ++z)
+        {
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = srcImg->GetResource();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = CalcDx12Subresource(
+                src->mipLevel, is3D ? 0u : (src->origin.z + z),
+                planeSlice, srcMipLevels, srcArrayLayers);
+
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = scratchRes;
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint.Offset = static_cast<uint64_t>(z) * scratchSliceStride;
+            dstLoc.PlacedFootprint.Footprint.Format = footprintFormat;
+            dstLoc.PlacedFootprint.Footprint.Width = stageW;
+            dstLoc.PlacedFootprint.Footprint.Height = stageH;
+            dstLoc.PlacedFootprint.Footprint.Depth = 1;
+            dstLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(stageRowPitch);
+
+            if (isDepthStencil)
+            {
+                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            }
+            else
+            {
+                D3D12_BOX srcBox{};
+                srcBox.left = src->origin.x;
+                srcBox.top = src->origin.y;
+                srcBox.front = is3D ? (src->origin.z + z) : 0u;
+                srcBox.right = src->origin.x + physCopyW;
+                srcBox.bottom = src->origin.y + physCopyH;
+                srcBox.back = is3D ? (src->origin.z + z + 1u) : 1u;
+
+                list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
+            }
+        }
+
+        pe::BufferBarrierInfo scratchReadBarrier{};
+        scratchReadBarrier.buffer = scratch;
+        scratchReadBarrier.stageMask = PE_STAGE_TRANSFER;
+        scratchReadBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+        enc->cmd->BufferBarrier(scratchReadBarrier);
+
+        pe::BufferBarrierInfo dstWriteBarrier{};
+        dstWriteBarrier.buffer = dst->buffer->peBuffer;
+        dstWriteBarrier.stageMask = PE_STAGE_TRANSFER;
+        dstWriteBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        enc->cmd->BufferBarrier(dstWriteBarrier);
+        dxCmd->FlushBarriers();
+
+        ID3D12Resource *dstRes = pe::GetDx12BufferResource(dst->buffer->peBuffer);
+        const uint64_t srcBaseOffset =
+            stageFullMip
+                ? (static_cast<uint64_t>(src->origin.y) * stageRowPitch +
+                   static_cast<uint64_t>(src->origin.x) * footprint)
+                : 0ull;
+        CopyDx12BufferRows(list,
+                           scratchRes,
+                           srcBaseOffset,
+                           scratchSliceStride,
+                           stageRowPitch,
+                           dstRes,
+                           dst->layout.offset,
+                           dstLayerStride,
+                           dstRowPitch,
+                           copyDepth,
+                           heightInBlocks,
+                           rowBytes);
+
+        pe::BufferTrackInfo &trackInfo = dst->buffer->peBuffer->GetTrackInfo();
+        trackInfo.stageMask = PE_STAGE_TRANSFER;
+        trackInfo.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        return true;
+    }
+
+    bool RecordDx12CopyTextureToTexture(WGPUCommandEncoder enc,
+                                        WGPUTexelCopyTextureInfo const *src,
+                                        WGPUTexelCopyTextureInfo const *dst,
+                                        WGPUExtent3D const *copySize)
+    {
+        pe::Dx12ImageImpl *srcImg = pe::Dx12ImageImpl::From(src->texture->image);
+        pe::Dx12ImageImpl *dstImg = pe::Dx12ImageImpl::From(dst->texture->image);
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(enc->cmd);
+        ID3D12GraphicsCommandList *list = dxCmd->Get();
+        if (!srcImg || !srcImg->GetResource() || !dstImg || !dstImg->GetResource() || !list)
+            return false;
+
+        const bool is3D = (src->texture->dimension == WGPUTextureDimension_3D);
+        uint32_t blockW = 1;
+        uint32_t blockH = 1;
+        pwgpu::GetTexelBlockSize(src->texture->format, blockW, blockH);
+        const uint32_t physCopyW = ((copySize->width + blockW - 1) / blockW) * blockW;
+        const uint32_t physCopyH = ((copySize->height + blockH - 1) / blockH) * blockH;
+
+        const uint32_t layerCount = is3D ? 1u : copySize->depthOrArrayLayers;
+        const UINT planeCount = Dx12PlaneCountForCopy(src->texture);
+        const uint32_t srcMipLevels = src->texture->image->GetMipLevels();
+        const uint32_t srcArrayLayers = src->texture->image->GetArrayLayers();
+        const uint32_t dstMipLevels = dst->texture->image->GetMipLevels();
+        const uint32_t dstArrayLayers = dst->texture->image->GetArrayLayers();
+        const bool multisampled = src->texture->sampleCount > 1;
+        const bool sameImage = (src->texture->image == dst->texture->image);
+
+        std::vector<D3D12_RESOURCE_BARRIER> intraRestoreBarriers;
+        if (sameImage)
+        {
+            // Dx12ImageImpl tracks one resource-wide state. Transition the whole resource to
+            // COPY_SOURCE, temporarily transition only the disjoint destination subresources
+            // to COPY_DEST, then restore them to COPY_SOURCE after the copy.
+            pe::ImageBarrierInfo srcBarrier{};
+            srcBarrier.image = src->texture->image;
+            srcBarrier.stageFlags = PE_STAGE_TRANSFER;
+            srcBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            srcBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            srcBarrier.baseMipLevel = src->mipLevel;
+            srcBarrier.mipLevels = 1;
+            srcBarrier.baseArrayLayer = is3D ? 0u : src->origin.z;
+            srcBarrier.arrayLayers = layerCount;
+            enc->cmd->ImageBarrier(srcBarrier);
+            dxCmd->FlushBarriers();
+
+            std::vector<D3D12_RESOURCE_BARRIER> toDst;
+            toDst.reserve(static_cast<size_t>(planeCount) * layerCount);
+            intraRestoreBarriers.reserve(static_cast<size_t>(planeCount) * layerCount);
+            for (UINT plane = 0; plane < planeCount; ++plane)
+            {
+                for (uint32_t layer = 0; layer < layerCount; ++layer)
+                {
+                    const UINT dstSub = CalcDx12Subresource(
+                        dst->mipLevel, is3D ? 0u : (dst->origin.z + layer),
+                        plane, dstMipLevels, dstArrayLayers);
+
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = dstImg->GetResource();
+                    b.Transition.Subresource = dstSub;
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    toDst.push_back(b);
+
+                    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                    intraRestoreBarriers.push_back(b);
+                }
+            }
+            if (!toDst.empty())
+                list->ResourceBarrier(static_cast<UINT>(toDst.size()), toDst.data());
+        }
+        else
+        {
+            std::vector<pe::ImageBarrierInfo> barriers(2);
+            barriers[0].image = src->texture->image;
+            barriers[0].stageFlags = PE_STAGE_TRANSFER;
+            barriers[0].accessMask = PE_ACCESS_TRANSFER_READ;
+            barriers[0].layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barriers[0].baseMipLevel = src->mipLevel;
+            barriers[0].mipLevels = 1;
+            barriers[0].baseArrayLayer = is3D ? 0u : src->origin.z;
+            barriers[0].arrayLayers = layerCount;
+
+            barriers[1].image = dst->texture->image;
+            barriers[1].stageFlags = PE_STAGE_TRANSFER;
+            barriers[1].accessMask = PE_ACCESS_TRANSFER_WRITE;
+            barriers[1].layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barriers[1].baseMipLevel = dst->mipLevel;
+            barriers[1].mipLevels = 1;
+            barriers[1].baseArrayLayer = is3D ? 0u : dst->origin.z;
+            barriers[1].arrayLayers = layerCount;
+
+            enc->cmd->ImageBarriers(barriers);
+            dxCmd->FlushBarriers();
+        }
+
+        D3D12_BOX srcBox{};
+        srcBox.left = src->origin.x;
+        srcBox.top = src->origin.y;
+        srcBox.front = is3D ? src->origin.z : 0u;
+        srcBox.right = src->origin.x + physCopyW;
+        srcBox.bottom = src->origin.y + physCopyH;
+        srcBox.back = is3D ? (src->origin.z + copySize->depthOrArrayLayers) : 1u;
+
+        const bool wholeSubresourceOnly =
+            multisampled || pwgpu::IsDepthStencilFormat(src->texture->format);
+        const UINT dstX = wholeSubresourceOnly ? 0u : dst->origin.x;
+        const UINT dstY = wholeSubresourceOnly ? 0u : dst->origin.y;
+        const UINT dstZ = (wholeSubresourceOnly || !is3D) ? 0u : dst->origin.z;
+
+        for (UINT plane = 0; plane < planeCount; ++plane)
+        {
+            for (uint32_t layer = 0; layer < layerCount; ++layer)
+            {
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = srcImg->GetResource();
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = CalcDx12Subresource(
+                    src->mipLevel, is3D ? 0u : (src->origin.z + layer),
+                    plane, srcMipLevels, srcArrayLayers);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = dstImg->GetResource();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex = CalcDx12Subresource(
+                    dst->mipLevel, is3D ? 0u : (dst->origin.z + layer),
+                    plane, dstMipLevels, dstArrayLayers);
+
+                list->CopyTextureRegion(&dstLoc, dstX, dstY, dstZ, &srcLoc,
+                                        wholeSubresourceOnly ? nullptr : &srcBox);
+            }
+        }
+
+        if (!intraRestoreBarriers.empty())
+            list->ResourceBarrier(static_cast<UINT>(intraRestoreBarriers.size()),
+                                  intraRestoreBarriers.data());
+
+        return true;
     }
 #endif
 
@@ -342,6 +1147,142 @@ namespace
             if (endY != mip.height && (copySize.height % blockH) != 0)
                 return false;
         }
+        return true;
+    }
+
+    // Vulkan forbids direct vkCmdCopyImage2 when a compressed copy hits an unaligned
+    // edge with different remainders on src and dst (VUID-VkCopyImageInfo2-srcImage-01728 /
+    // dstImage-01732). Stage through a tightly-packed GPU scratch buffer in that case.
+    bool RecordVulkanStagedCompressedT2T(WGPUCommandEncoder enc,
+                                         WGPUTexelCopyTextureInfo const *src,
+                                         WGPUTexelCopyTextureInfo const *dst,
+                                         WGPUExtent3D const *copySize,
+                                         uint32_t srcCopyW,
+                                         uint32_t srcCopyH,
+                                         uint32_t dstCopyW,
+                                         uint32_t dstCopyH,
+                                         vk::ImageAspectFlags srcAspect,
+                                         vk::ImageAspectFlags dstAspect,
+                                         uint32_t blockW,
+                                         uint32_t blockH)
+    {
+        const uint32_t footprint = pwgpu::TexelBlockCopyFootprint(src->texture->format, src->aspect);
+        if (footprint == 0)
+            return false;
+
+        const uint32_t widthInBlocks = (copySize->width + blockW - 1) / blockW;
+        const uint32_t heightInBlocks = (copySize->height + blockH - 1) / blockH;
+        const uint64_t scratchBytes =
+            static_cast<uint64_t>(widthInBlocks) * heightInBlocks *
+            copySize->depthOrArrayLayers * footprint;
+        if (scratchBytes == 0)
+            return true;
+
+        pe::Buffer *scratch = nullptr;
+        try
+        {
+            scratch = pe::Buffer::Create({
+                .size = static_cast<size_t>(scratchBytes),
+                .usage = PE_BUFFER_USAGE_TRANSFER_SRC | PE_BUFFER_USAGE_TRANSFER_DST,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "wgpu_vk_t2t_compressed_scratch",
+            });
+        }
+        catch (...)
+        {
+            return false;
+        }
+        if (!scratch)
+            return false;
+
+        enc->retained.nativeBuffers.push_back(scratch);
+
+        const bool src3D = (src->texture->dimension == WGPUTextureDimension_3D);
+        const bool dst3D = (dst->texture->dimension == WGPUTextureDimension_3D);
+        const uint32_t srcBaseLayer = src3D ? 0u : src->origin.z;
+        const uint32_t srcLayerCount = src3D ? 1u : copySize->depthOrArrayLayers;
+        const uint32_t dstBaseLayer = dst3D ? 0u : dst->origin.z;
+        const uint32_t dstLayerCount = dst3D ? 1u : copySize->depthOrArrayLayers;
+
+        std::vector<pe::ImageBarrierInfo> barriers(2);
+        barriers[0].image = src->texture->image;
+        barriers[0].stageFlags = PE_STAGE_TRANSFER;
+        barriers[0].accessMask = PE_ACCESS_TRANSFER_READ;
+        barriers[0].layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barriers[0].baseMipLevel = src->mipLevel;
+        barriers[0].mipLevels = 1;
+        barriers[0].baseArrayLayer = srcBaseLayer;
+        barriers[0].arrayLayers = srcLayerCount;
+
+        barriers[1].image = dst->texture->image;
+        barriers[1].stageFlags = PE_STAGE_TRANSFER;
+        barriers[1].accessMask = PE_ACCESS_TRANSFER_WRITE;
+        barriers[1].layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barriers[1].baseMipLevel = dst->mipLevel;
+        barriers[1].mipLevels = 1;
+        barriers[1].baseArrayLayer = dstBaseLayer;
+        barriers[1].arrayLayers = dstLayerCount;
+        enc->cmd->ImageBarriers(barriers);
+
+        pe::BufferBarrierInfo scratchWrite{};
+        scratchWrite.buffer = scratch;
+        scratchWrite.stageMask = PE_STAGE_TRANSFER;
+        scratchWrite.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        enc->cmd->BufferBarrier(scratchWrite);
+
+        vk::BufferImageCopy2 srcRegion{};
+        srcRegion.imageSubresource.aspectMask = srcAspect;
+        srcRegion.imageSubresource.mipLevel = src->mipLevel;
+        srcRegion.imageSubresource.baseArrayLayer = srcBaseLayer;
+        srcRegion.imageSubresource.layerCount = srcLayerCount;
+        srcRegion.imageOffset = vk::Offset3D{
+            static_cast<int32_t>(src->origin.x),
+            static_cast<int32_t>(src->origin.y),
+            src3D ? static_cast<int32_t>(src->origin.z) : 0};
+        srcRegion.imageExtent = vk::Extent3D{
+            srcCopyW,
+            srcCopyH,
+            src3D ? copySize->depthOrArrayLayers : 1};
+
+        vk::CopyImageToBufferInfo2 t2bInfo{};
+        t2bInfo.srcImage = pe::GetVulkanImage(src->texture->image);
+        t2bInfo.srcImageLayout = vk::ImageLayout::eTransferSrcOptimal;
+        t2bInfo.dstBuffer = pe::GetVulkanBuffer(scratch);
+        t2bInfo.regionCount = 1;
+        t2bInfo.pRegions = &srcRegion;
+
+        pwgpu::FlushPendingBarriers(enc->cmd);
+        pe::GetVulkanCommandBuffer(enc->cmd).copyImageToBuffer2(t2bInfo);
+
+        pe::BufferBarrierInfo scratchRead{};
+        scratchRead.buffer = scratch;
+        scratchRead.stageMask = PE_STAGE_TRANSFER;
+        scratchRead.accessMask = PE_ACCESS_TRANSFER_READ;
+        enc->cmd->BufferBarrier(scratchRead);
+
+        vk::BufferImageCopy2 dstRegion{};
+        dstRegion.imageSubresource.aspectMask = dstAspect;
+        dstRegion.imageSubresource.mipLevel = dst->mipLevel;
+        dstRegion.imageSubresource.baseArrayLayer = dstBaseLayer;
+        dstRegion.imageSubresource.layerCount = dstLayerCount;
+        dstRegion.imageOffset = vk::Offset3D{
+            static_cast<int32_t>(dst->origin.x),
+            static_cast<int32_t>(dst->origin.y),
+            dst3D ? static_cast<int32_t>(dst->origin.z) : 0};
+        dstRegion.imageExtent = vk::Extent3D{
+            dstCopyW,
+            dstCopyH,
+            dst3D ? copySize->depthOrArrayLayers : 1};
+
+        vk::CopyBufferToImageInfo2 b2tInfo{};
+        b2tInfo.srcBuffer = pe::GetVulkanBuffer(scratch);
+        b2tInfo.dstImage = pe::GetVulkanImage(dst->texture->image);
+        b2tInfo.dstImageLayout = vk::ImageLayout::eTransferDstOptimal;
+        b2tInfo.regionCount = 1;
+        b2tInfo.pRegions = &dstRegion;
+
+        pwgpu::FlushPendingBarriers(enc->cmd);
+        pe::GetVulkanCommandBuffer(enc->cmd).copyBufferToImage2(b2tInfo);
         return true;
     }
 } // namespace
@@ -566,7 +1507,18 @@ extern "C"
             {
                 enc->cmd->End();
                 enc->cmd->Return();
+                enc->cmd = nullptr;
             }
+            for (auto &seg : enc->segments)
+            {
+                if (seg.kind == WGPUCommandSegment::Kind::CommandBuffer && seg.cmd)
+                {
+                    seg.cmd->Return();
+                    seg.cmd = nullptr;
+                }
+            }
+            enc->segments.clear();
+            enc->activeQueryOps.clear();
             delete enc;
         }
     }
@@ -1094,23 +2046,26 @@ extern "C"
                 tw->beginningOfPassWriteIndex < tw->querySet->count &&
                 tw->querySet->backendQueryPool != 0)
             {
-                pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
-                                           tw->beginningOfPassWriteIndex, 1);
+                if (pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
+                                               tw->beginningOfPassWriteIndex, 1))
+                    enc->RecordQueryReset(tw->querySet, tw->beginningOfPassWriteIndex, 1);
             }
             if (tw->endOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                 tw->endOfPassWriteIndex < tw->querySet->count &&
                 tw->querySet->backendQueryPool != 0)
             {
-                pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
-                                           tw->endOfPassWriteIndex, 1);
+                if (pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
+                                               tw->endOfPassWriteIndex, 1))
+                    enc->RecordQueryReset(tw->querySet, tw->endOfPassWriteIndex, 1);
             }
 
             if (tw->beginningOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                 tw->beginningOfPassWriteIndex < tw->querySet->count)
             {
                 rpe->beginTimestampIndex = tw->beginningOfPassWriteIndex;
-                pwgpu::WriteWebGPUTimestamp(enc->cmd, tw->querySet,
-                                            tw->beginningOfPassWriteIndex);
+                if (pwgpu::WriteWebGPUTimestamp(enc->cmd, tw->querySet,
+                                                tw->beginningOfPassWriteIndex))
+                    enc->RecordQueryWrite(tw->querySet, tw->beginningOfPassWriteIndex);
             }
             if (tw->endOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                 tw->endOfPassWriteIndex < tw->querySet->count)
@@ -1629,23 +2584,26 @@ extern "C"
                     tw->beginningOfPassWriteIndex < tw->querySet->count &&
                     tw->querySet->backendQueryPool != 0)
                 {
-                    pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
-                                               tw->beginningOfPassWriteIndex, 1);
+                    if (pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
+                                                   tw->beginningOfPassWriteIndex, 1))
+                        enc->RecordQueryReset(tw->querySet, tw->beginningOfPassWriteIndex, 1);
                 }
                 if (tw->endOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                     tw->endOfPassWriteIndex < tw->querySet->count &&
                     tw->querySet->backendQueryPool != 0)
                 {
-                    pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
-                                               tw->endOfPassWriteIndex, 1);
+                    if (pwgpu::ResetWebGPUQuerySet(enc->cmd, tw->querySet,
+                                                   tw->endOfPassWriteIndex, 1))
+                        enc->RecordQueryReset(tw->querySet, tw->endOfPassWriteIndex, 1);
                 }
 
                 if (tw->beginningOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                     tw->beginningOfPassWriteIndex < tw->querySet->count)
                 {
                     cpe->beginTimestampIndex = tw->beginningOfPassWriteIndex;
-                    pwgpu::WriteWebGPUTimestamp(enc->cmd, tw->querySet,
-                                                tw->beginningOfPassWriteIndex);
+                    if (pwgpu::WriteWebGPUTimestamp(enc->cmd, tw->querySet,
+                                                    tw->beginningOfPassWriteIndex))
+                        enc->RecordQueryWrite(tw->querySet, tw->beginningOfPassWriteIndex);
                 }
                 if (tw->endOfPassWriteIndex != WGPU_QUERY_SET_INDEX_UNDEFINED &&
                     tw->endOfPassWriteIndex < tw->querySet->count)
@@ -1682,12 +2640,22 @@ extern "C"
         enc->finished = true;
 
         if (enc->cmd)
+        {
             enc->cmd->End();
+
+            WGPUCommandSegment finalSeg{};
+            finalSeg.kind = WGPUCommandSegment::Kind::CommandBuffer;
+            finalSeg.cmd = enc->cmd;
+            finalSeg.queryOps = std::move(enc->activeQueryOps);
+            enc->activeQueryOps.clear();
+            enc->segments.push_back(std::move(finalSeg));
+            enc->cmd = nullptr;
+        }
 
         auto *cb = new WGPUCommandBufferImpl();
         cb->device = enc->device;
-        cb->cmd = enc->cmd;
-        enc->cmd = nullptr;
+        cb->segments = std::move(enc->segments);
+        enc->segments.clear();
         cb->invalid = enc->invalid;
         cb->deferredResourceError = enc->deferredResourceError;
 
@@ -1701,7 +2669,7 @@ extern "C"
             const std::string &msg = enc->deferredErrorMessage.empty()
                                          ? std::string("CommandEncoder.finish(): encoder is invalid")
                                          : enc->deferredErrorMessage;
-            enc->device->reportError(WGPUErrorType_Validation, pwgpu::ToStringView(msg.c_str()));
+            enc->device->reportError(enc->deferredErrorType, pwgpu::ToStringView(msg.c_str()));
         }
         return cb;
     }
@@ -2049,9 +3017,14 @@ extern "C"
         region.imageSubresource.mipLevel = dst->mipLevel;
         region.imageSubresource.baseArrayLayer = (dst->texture->dimension == WGPUTextureDimension_3D) ? 0 : dst->origin.z;
         region.imageSubresource.layerCount = (dst->texture->dimension == WGPUTextureDimension_3D) ? 1 : copySize->depthOrArrayLayers;
+        // Clamp to logical mip bounds for unaligned/small compressed mips where physical
+        // copySize exceeds logical mip extent (VUID-VkCopyBufferToImageInfo2-imageOffset-00200).
+        const WGPUExtent3D dstMip = MipExtent(dst->texture, dst->mipLevel);
+        const uint32_t copyExtentW = std::min(copySize->width, dstMip.width - dst->origin.x);
+        const uint32_t copyExtentH = std::min(copySize->height, dstMip.height - dst->origin.y);
         region.imageOffset = vk::Offset3D{static_cast<int32_t>(dst->origin.x), static_cast<int32_t>(dst->origin.y),
                                           (dst->texture->dimension == WGPUTextureDimension_3D) ? static_cast<int32_t>(dst->origin.z) : 0};
-        region.imageExtent = vk::Extent3D{copySize->width, copySize->height,
+        region.imageExtent = vk::Extent3D{copyExtentW, copyExtentH,
                                           (dst->texture->dimension == WGPUTextureDimension_3D) ? copySize->depthOrArrayLayers : 1};
 
         // §23.x lazy initialization: partial writes to an uninitialized subresource must
@@ -2068,39 +3041,59 @@ extern "C"
                                               dstBaseLayer, dstLayerCount, dstAspects);
         }
 
-        pe::MemoryBarrierInfo mb{};
-        mb.srcStageMask = PE_STAGE_ALL_COMMANDS;
-        mb.srcAccessMask = PE_ACCESS_MEMORY_WRITE;
-        mb.dstStageMask = PE_STAGE_TRANSFER;
-        mb.dstAccessMask = PE_ACCESS_TRANSFER_READ | PE_ACCESS_TRANSFER_WRITE;
-        enc->cmd->MemoryBarrier(mb);
+        const bool dx12Backend =
+            enc->device && enc->device->rhi
+                ? enc->device->rhi->GetApi() == PE_GRAPHICS_API_DX12
+                : pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
+        if (dx12Backend)
+        {
+#if defined(PE_WIN32)
+            if (!RecordDx12CopyBufferToTexture(enc, src, dst, copySize, blockW, blockH, footprint))
+            {
+                fail("DX12 copyBufferToTexture failed for this texture format/aspect");
+                return;
+            }
+#else
+            fail("DX12 backend is unavailable on this platform");
+            return;
+#endif
+        }
+        else
+        {
+            pe::MemoryBarrierInfo mb{};
+            mb.srcStageMask = PE_STAGE_ALL_COMMANDS;
+            mb.srcAccessMask = PE_ACCESS_MEMORY_WRITE;
+            mb.dstStageMask = PE_STAGE_TRANSFER;
+            mb.dstAccessMask = PE_ACCESS_TRANSFER_READ | PE_ACCESS_TRANSFER_WRITE;
+            enc->cmd->MemoryBarrier(mb);
 
-        pe::ImageBarrierInfo barrier{};
-        barrier.image = dst->texture->image;
-        barrier.stageFlags = PE_STAGE_TRANSFER;
-        barrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
-        barrier.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        barrier.baseMipLevel = dst->mipLevel;
-        barrier.mipLevels = 1;
-        barrier.baseArrayLayer = region.imageSubresource.baseArrayLayer;
-        barrier.arrayLayers = region.imageSubresource.layerCount;
-        enc->cmd->ImageBarrier(barrier);
+            pe::ImageBarrierInfo barrier{};
+            barrier.image = dst->texture->image;
+            barrier.stageFlags = PE_STAGE_TRANSFER;
+            barrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            barrier.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.baseMipLevel = dst->mipLevel;
+            barrier.mipLevels = 1;
+            barrier.baseArrayLayer = region.imageSubresource.baseArrayLayer;
+            barrier.arrayLayers = region.imageSubresource.layerCount;
+            enc->cmd->ImageBarrier(barrier);
 
-        vk::CopyBufferToImageInfo2 copyInfo{};
-        copyInfo.srcBuffer = pe::GetVulkanBuffer(src->buffer->peBuffer);
-        copyInfo.dstImage = pe::GetVulkanImage(dst->texture->image);
-        copyInfo.dstImageLayout = vk::ImageLayout::eTransferDstOptimal;
+            vk::CopyBufferToImageInfo2 copyInfo{};
+            copyInfo.srcBuffer = pe::GetVulkanBuffer(src->buffer->peBuffer);
+            copyInfo.dstImage = pe::GetVulkanImage(dst->texture->image);
+            copyInfo.dstImageLayout = vk::ImageLayout::eTransferDstOptimal;
 
-        // Depth and stencil blocks are one texel, so a layer is rows of bufferRowLength texels.
-        const uint64_t rowTexels = region.bufferRowLength ? region.bufferRowLength : copySize->width;
-        const uint64_t layerRows = region.bufferImageHeight ? region.bufferImageHeight : copySize->height;
-        const std::vector<vk::BufferImageCopy2> regions =
-            pwgpu::SplitDepthStencilLayers(region, rowTexels * footprint * layerRows);
-        copyInfo.regionCount = static_cast<uint32_t>(regions.size());
-        copyInfo.pRegions = regions.data();
+            // Depth and stencil blocks are one texel, so a layer is rows of bufferRowLength texels.
+            const uint64_t rowTexels = region.bufferRowLength ? region.bufferRowLength : copySize->width;
+            const uint64_t layerRows = region.bufferImageHeight ? region.bufferImageHeight : copySize->height;
+            const std::vector<vk::BufferImageCopy2> regions =
+                pwgpu::SplitDepthStencilLayers(region, rowTexels * footprint * layerRows);
+            copyInfo.regionCount = static_cast<uint32_t>(regions.size());
+            copyInfo.pRegions = regions.data();
 
-        pwgpu::FlushPendingBarriers(enc->cmd);
-        pe::GetVulkanCommandBuffer(enc->cmd).copyBufferToImage2(copyInfo);
+            pwgpu::FlushPendingBarriers(enc->cmd);
+            pe::GetVulkanCommandBuffer(enc->cmd).copyBufferToImage2(copyInfo);
+        }
 
         // §23.x: post-copy the touched (mip, [baseLayer..baseLayer+layerCount)) range is
         // fully initialized — full-coverage writes overwrite it; partial writes follow a
@@ -2272,37 +3265,62 @@ extern "C"
         region.imageSubresource.mipLevel = src->mipLevel;
         region.imageSubresource.baseArrayLayer = (src->texture->dimension == WGPUTextureDimension_3D) ? 0 : src->origin.z;
         region.imageSubresource.layerCount = (src->texture->dimension == WGPUTextureDimension_3D) ? 1 : copySize->depthOrArrayLayers;
+        // Clamp to logical mip bounds for unaligned/small compressed mips where physical
+        // copySize exceeds logical mip extent (VUID-VkCopyImageToBufferInfo2-imageOffset-00197).
+        const WGPUExtent3D srcMip = MipExtent(src->texture, src->mipLevel);
+        const uint32_t copyExtentW = std::min(copySize->width, srcMip.width - src->origin.x);
+        const uint32_t copyExtentH = std::min(copySize->height, srcMip.height - src->origin.y);
         region.imageOffset = vk::Offset3D{static_cast<int32_t>(src->origin.x), static_cast<int32_t>(src->origin.y),
                                           (src->texture->dimension == WGPUTextureDimension_3D) ? static_cast<int32_t>(src->origin.z) : 0};
-        region.imageExtent = vk::Extent3D{copySize->width, copySize->height,
+        region.imageExtent = vk::Extent3D{copyExtentW, copyExtentH,
                                           (src->texture->dimension == WGPUTextureDimension_3D) ? copySize->depthOrArrayLayers : 1};
 
-        pe::ImageBarrierInfo imgBarrier{};
-        imgBarrier.image = src->texture->image;
-        imgBarrier.stageFlags = PE_STAGE_TRANSFER;
-        imgBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
-        imgBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        imgBarrier.baseMipLevel = src->mipLevel;
-        imgBarrier.mipLevels = 1;
-        imgBarrier.baseArrayLayer = region.imageSubresource.baseArrayLayer;
-        imgBarrier.arrayLayers = region.imageSubresource.layerCount;
-        enc->cmd->ImageBarrier(imgBarrier);
+        const bool dx12Backend =
+            enc->device && enc->device->rhi
+                ? enc->device->rhi->GetApi() == PE_GRAPHICS_API_DX12
+                : pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
+        if (dx12Backend)
+        {
+#if defined(PE_WIN32)
+            if (!RecordDx12CopyTextureToBuffer(enc, src, dst, copySize, blockW, blockH, footprint))
+            {
+                fail("DX12 copyTextureToBuffer failed for this texture format/aspect");
+                return;
+            }
+#else
+            fail("DX12 backend is unavailable on this platform");
+            return;
+#endif
+        }
+        else
+        {
+            pe::ImageBarrierInfo imgBarrier{};
+            imgBarrier.image = src->texture->image;
+            imgBarrier.stageFlags = PE_STAGE_TRANSFER;
+            imgBarrier.accessMask = PE_ACCESS_TRANSFER_READ;
+            imgBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            imgBarrier.baseMipLevel = src->mipLevel;
+            imgBarrier.mipLevels = 1;
+            imgBarrier.baseArrayLayer = region.imageSubresource.baseArrayLayer;
+            imgBarrier.arrayLayers = region.imageSubresource.layerCount;
+            enc->cmd->ImageBarrier(imgBarrier);
 
-        pe::BufferBarrierInfo bufBarrier{};
-        bufBarrier.buffer = dst->buffer->peBuffer;
-        bufBarrier.stageMask = PE_STAGE_TRANSFER;
-        bufBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
-        enc->cmd->BufferBarrier(bufBarrier);
+            pe::BufferBarrierInfo bufBarrier{};
+            bufBarrier.buffer = dst->buffer->peBuffer;
+            bufBarrier.stageMask = PE_STAGE_TRANSFER;
+            bufBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            enc->cmd->BufferBarrier(bufBarrier);
 
-        vk::CopyImageToBufferInfo2 copyInfo{};
-        copyInfo.srcImage = pe::GetVulkanImage(src->texture->image);
-        copyInfo.srcImageLayout = vk::ImageLayout::eTransferSrcOptimal;
-        copyInfo.dstBuffer = pe::GetVulkanBuffer(dst->buffer->peBuffer);
-        copyInfo.regionCount = 1;
-        copyInfo.pRegions = &region;
+            vk::CopyImageToBufferInfo2 copyInfo{};
+            copyInfo.srcImage = pe::GetVulkanImage(src->texture->image);
+            copyInfo.srcImageLayout = vk::ImageLayout::eTransferSrcOptimal;
+            copyInfo.dstBuffer = pe::GetVulkanBuffer(dst->buffer->peBuffer);
+            copyInfo.regionCount = 1;
+            copyInfo.pRegions = &region;
 
-        pwgpu::FlushPendingBarriers(enc->cmd);
-        pe::GetVulkanCommandBuffer(enc->cmd).copyImageToBuffer2(copyInfo);
+            pwgpu::FlushPendingBarriers(enc->cmd);
+            pe::GetVulkanCommandBuffer(enc->cmd).copyImageToBuffer2(copyInfo);
+        }
         if (dst->buffer)
             enc->retained.UseBuffer(dst->buffer);
         if (src->texture)
@@ -2490,7 +3508,6 @@ extern "C"
 
         // §23.x: dst-side lazy init for partial writes. Full-coverage overwrites skip the
         // clear; partial writes need a zero-clear first so unwritten texels read as zero.
-        const bool dstFullCoverage = IsFullMipRegion(dst->texture, dst->mipLevel, dst->origin, *copySize);
         const uint32_t dstBaseLayer = dst3D ? 0u : dst->origin.z;
         const uint32_t dstLayerCount = dst3D ? 1u : copySize->depthOrArrayLayers;
         auto dstAspects = pwgpu::AspectsForView(dst->texture->format, dst->aspect);
@@ -2507,17 +3524,54 @@ extern "C"
                 : pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
         if (dx12Backend)
         {
-            const bool srcFullCoverage = IsFullMipRegion(src->texture, src->mipLevel, src->origin, *copySize);
-            if (!srcFullCoverage || !dstFullCoverage ||
-                src->mipLevel != 0 || dst->mipLevel != 0 ||
-                src->texture->mipLevelCount != dst->texture->mipLevelCount ||
-                src->texture->size.depthOrArrayLayers != dst->texture->size.depthOrArrayLayers)
+#if defined(PE_WIN32)
+            if (!RecordDx12CopyTextureToTexture(enc, src, dst, copySize))
             {
-                fail("DX12 backend currently supports only whole-texture copyTextureToTexture regions");
+                fail("DX12 copyTextureToTexture failed");
+                return;
+            }
+#else
+            fail("DX12 backend is unavailable on this platform");
+            return;
+#endif
+
+            pwgpu::MarkRangeInitialized(dst->texture, dst->mipLevel, 1,
+                                        dstBaseLayer, dstLayerCount, dstAspects);
+            enc->retained.UseTexture(src->texture);
+            enc->retained.UseTexture(dst->texture);
+            return;
+        }
+
+        uint32_t blockW = 1;
+        uint32_t blockH = 1;
+        pwgpu::GetTexelBlockSize(src->texture->format, blockW, blockH);
+
+        const WGPUExtent3D srcMip = MipExtent(src->texture, src->mipLevel);
+        const WGPUExtent3D dstMip = MipExtent(dst->texture, dst->mipLevel);
+        const uint32_t srcCopyW = std::min(copySize->width, srcMip.width - src->origin.x);
+        const uint32_t srcCopyH = std::min(copySize->height, srcMip.height - src->origin.y);
+        const uint32_t dstCopyW = std::min(copySize->width, dstMip.width - dst->origin.x);
+        const uint32_t dstCopyH = std::min(copySize->height, dstMip.height - dst->origin.y);
+        const uint32_t commonW = std::min(srcCopyW, dstCopyW);
+        const uint32_t commonH = std::min(srcCopyH, dstCopyH);
+
+        const bool srcExtentValid =
+            (commonW % blockW == 0 || src->origin.x + commonW == srcMip.width) &&
+            (commonH % blockH == 0 || src->origin.y + commonH == srcMip.height);
+        const bool dstExtentValid =
+            (commonW % blockW == 0 || dst->origin.x + commonW == dstMip.width) &&
+            (commonH % blockH == 0 || dst->origin.y + commonH == dstMip.height);
+
+        if ((blockW > 1 || blockH > 1) && (!srcExtentValid || !dstExtentValid))
+        {
+            if (!RecordVulkanStagedCompressedT2T(enc, src, dst, copySize,
+                                                 srcCopyW, srcCopyH, dstCopyW, dstCopyH,
+                                                 srcAspect, dstAspect, blockW, blockH))
+            {
+                fail("Vulkan staged compressed copyTextureToTexture failed");
                 return;
             }
 
-            enc->cmd->CopyImage(src->texture->image, dst->texture->image);
             pwgpu::MarkRangeInitialized(dst->texture, dst->mipLevel, 1,
                                         dstBaseLayer, dstLayerCount, dstAspects);
             enc->retained.UseTexture(src->texture);
@@ -2538,7 +3592,7 @@ extern "C"
         region.dstSubresource.layerCount = dst3D ? 1 : copySize->depthOrArrayLayers;
         region.dstOffset = vk::Offset3D{static_cast<int32_t>(dst->origin.x), static_cast<int32_t>(dst->origin.y),
                                         dst3D ? static_cast<int32_t>(dst->origin.z) : 0};
-        region.extent = vk::Extent3D{copySize->width, copySize->height,
+        region.extent = vk::Extent3D{commonW, commonH,
                                      (src3D || dst3D) ? copySize->depthOrArrayLayers : 1};
 
         std::vector<pe::ImageBarrierInfo> barriers(2);
@@ -2653,12 +3707,67 @@ extern "C"
         enc->retained.querySets.push_back(querySet);
         enc->retained.UseBuffer(dst);
 
-        // Destroyed resources defer to queue.submit() per spec.
+        // Destroyed resources defer to queue.submit() per spec; zero-count resolves are no-ops.
         if (querySet->destroyed || querySet->backendQueryPool == 0 ||
-            dst->internalState == BufferInternalState::Destroyed || !dst->peBuffer)
+            dst->internalState == BufferInternalState::Destroyed || !dst->peBuffer ||
+            queryCount == 0)
             return;
 
-        pwgpu::ResolveWebGPUQuerySet(enc->cmd, querySet, firstQuery, queryCount, dst, dstOffset);
+        // Close any active debug groups on the current segment before splitting so each
+        // underlying pe::CommandBuffer keeps a balanced debug-region stack.
+        for (size_t i = 0; i < enc->debugGroupStack.size(); ++i)
+            enc->cmd->EndDebugRegion();
+
+        // Prepare dst state across the segment boundary so subsequent commands in the next
+        // segment see dst in transfer-write / COPY_DEST after the deferred resolve executes.
+        const bool dx12Backend =
+            enc->device && enc->device->rhi
+                ? enc->device->rhi->GetApi() == PE_GRAPHICS_API_DX12
+                : pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
+        if (dx12Backend)
+        {
+            pe::BufferBarrierInfo dstBarrier{};
+            dstBarrier.buffer = dst->peBuffer;
+            dstBarrier.stageMask = PE_STAGE_TRANSFER;
+            dstBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+            enc->cmd->BufferBarrier(dstBarrier);
+        }
+        else
+        {
+            pe::BufferTrackInfo &trackInfo = dst->peBuffer->GetTrackInfo();
+            trackInfo.stageMask = PE_STAGE_TRANSFER;
+            trackInfo.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        }
+
+        // End the current command buffer segment and enqueue a DeferredResolve segment so
+        // wgpuQueueSubmit resolves against exact submit-timeline query availability.
+        enc->cmd->End();
+
+        WGPUCommandSegment cmdSeg{};
+        cmdSeg.kind = WGPUCommandSegment::Kind::CommandBuffer;
+        cmdSeg.cmd = enc->cmd;
+        cmdSeg.queryOps = std::move(enc->activeQueryOps);
+        enc->activeQueryOps.clear();
+        enc->segments.push_back(std::move(cmdSeg));
+        enc->cmd = nullptr;
+
+        WGPUCommandSegment resolveSeg{};
+        resolveSeg.kind = WGPUCommandSegment::Kind::DeferredResolve;
+        resolveSeg.querySet = querySet;
+        resolveSeg.firstQuery = firstQuery;
+        resolveSeg.queryCount = queryCount;
+        resolveSeg.dst = dst;
+        resolveSeg.dstOffset = dstOffset;
+        enc->segments.push_back(std::move(resolveSeg));
+
+        if (enc->device && enc->device->peQueue)
+        {
+            pe::CommandBuffer *nextCmd = enc->device->peQueue->AcquireCommandBuffer();
+            nextCmd->Begin();
+            for (const std::string &groupLabel : enc->debugGroupStack)
+                nextCmd->BeginDebugRegion(groupLabel);
+            enc->cmd = nextCmd;
+        }
     }
 
     void wgpuCommandEncoderWriteTimestamp(WGPUCommandEncoder enc, WGPUQuerySet querySet, uint32_t queryIndex)
@@ -2698,8 +3807,10 @@ extern "C"
             return;
 
         // Per VUID-vkCmdWriteTimestamp2-None-03864: reset the slot before reuse.
-        pwgpu::ResetWebGPUQuerySet(enc->cmd, querySet, queryIndex, 1);
-        pwgpu::WriteWebGPUTimestamp(enc->cmd, querySet, queryIndex);
+        if (pwgpu::ResetWebGPUQuerySet(enc->cmd, querySet, queryIndex, 1))
+            enc->RecordQueryReset(querySet, queryIndex, 1);
+        if (pwgpu::WriteWebGPUTimestamp(enc->cmd, querySet, queryIndex))
+            enc->RecordQueryWrite(querySet, queryIndex);
     }
 
     void wgpuCommandEncoderInsertDebugMarker(WGPUCommandEncoder enc, WGPUStringView markerLabel)
@@ -2713,8 +3824,11 @@ extern "C"
     {
         if (!EncoderOpen(enc, "wgpuCommandEncoderPushDebugGroup"))
             return;
+
+        std::string label = pwgpu::ToString(groupLabel);
         enc->debugGroupDepth++;
-        enc->cmd->BeginDebugRegion(pwgpu::ToString(groupLabel));
+        enc->debugGroupStack.push_back(label);
+        enc->cmd->BeginDebugRegion(label);
     }
 
     void wgpuCommandEncoderPopDebugGroup(WGPUCommandEncoder enc)
@@ -2728,6 +3842,8 @@ extern "C"
             return;
         }
         enc->debugGroupDepth--;
+        if (!enc->debugGroupStack.empty())
+            enc->debugGroupStack.pop_back();
         enc->cmd->EndDebugRegion();
     }
 
@@ -2750,8 +3866,8 @@ extern "C"
         if (cb->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
             cb->retained.ReleaseAll();
-            if (cb->cmd && !cb->submitted)
-                cb->cmd->Return();
+            if (!cb->submitted)
+                cb->ReturnUnsubmittedCommandBuffers();
             delete cb;
         }
     }

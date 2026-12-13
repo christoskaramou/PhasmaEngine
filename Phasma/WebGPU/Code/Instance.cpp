@@ -148,6 +148,30 @@ namespace
         }
     }
 
+    static constexpr size_t kTimedWaitAnyMaxCount = 64;
+
+    static constexpr WGPUInstanceFeatureName kSupportedInstanceFeatures[] = {
+        WGPUInstanceFeatureName_TimedWaitAny,
+        WGPUInstanceFeatureName_ShaderSourceSPIRV,
+    };
+
+    static constexpr WGPUWGSLLanguageFeatureName kSupportedWGSLLanguageFeatures[] = {
+        WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures,
+        WGPUWGSLLanguageFeatureName_Packed4x8IntegerDotProduct,
+        WGPUWGSLLanguageFeatureName_UnrestrictedPointerParameters,
+        WGPUWGSLLanguageFeatureName_PointerCompositeAccess,
+        WGPUWGSLLanguageFeatureName_UniformBufferStandardLayout,
+        WGPUWGSLLanguageFeatureName_SubgroupId,
+        WGPUWGSLLanguageFeatureName_TextureAndSamplerLet,
+        WGPUWGSLLanguageFeatureName_SubgroupUniformity,
+        WGPUWGSLLanguageFeatureName_TextureFormatsTier1,
+        WGPUWGSLLanguageFeatureName_LinearIndexing,
+        WGPUWGSLLanguageFeatureName_ImmediateAddressSpace,
+        WGPUWGSLLanguageFeatureName_BufferView,
+        WGPUWGSLLanguageFeatureName_SwizzleAssignment,
+        WGPUWGSLLanguageFeatureName_FragmentDepth,
+    };
+
 } // namespace
 
 extern "C"
@@ -155,7 +179,32 @@ extern "C"
 
     WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const *descriptor)
     {
-        (void)descriptor;
+        if (descriptor)
+        {
+            if (descriptor->nextInChain != nullptr)
+                return nullptr;
+
+            if (descriptor->requiredFeatureCount > 0)
+            {
+                if (!descriptor->requiredFeatures)
+                    return nullptr;
+
+                for (size_t i = 0; i < descriptor->requiredFeatureCount; ++i)
+                {
+                    if (wgpuHasInstanceFeature(descriptor->requiredFeatures[i]) != WGPU_TRUE)
+                        return nullptr;
+                }
+            }
+
+            if (descriptor->requiredLimits)
+            {
+                if (descriptor->requiredLimits->nextInChain != nullptr)
+                    return nullptr;
+
+                if (descriptor->requiredLimits->timedWaitAnyMaxCount > kTimedWaitAnyMaxCount)
+                    return nullptr;
+            }
+        }
 
         bool bootstrapped = EnsureRhiInitialized();
         if (!bootstrapped)
@@ -214,51 +263,54 @@ extern "C"
     {
         if (!features)
             return;
-        static const WGPUInstanceFeatureName s_instanceFeatures[] = {
-            WGPUInstanceFeatureName_ShaderSourceSPIRV,
-        };
-        features->featureCount = 1;
-        features->features = s_instanceFeatures;
+
+        constexpr size_t count = sizeof(kSupportedInstanceFeatures) / sizeof(kSupportedInstanceFeatures[0]);
+        auto *arr = new WGPUInstanceFeatureName[count];
+        std::memcpy(arr, kSupportedInstanceFeatures, count * sizeof(WGPUInstanceFeatureName));
+        features->featureCount = count;
+        features->features = arr;
     }
 
     WGPUStatus wgpuGetInstanceLimits(WGPUInstanceLimits *limits)
     {
-        if (!limits)
+        if (!limits || limits->nextInChain != nullptr)
             return WGPUStatus_Error;
-        limits->nextInChain = nullptr;
-        limits->timedWaitAnyMaxCount = 0;
+
+        limits->timedWaitAnyMaxCount = kTimedWaitAnyMaxCount;
         return WGPUStatus_Success;
     }
 
     WGPUBool wgpuHasInstanceFeature(WGPUInstanceFeatureName feature)
     {
-        // We support SPIR-V shader sources natively (Vulkan backend)
-        if (feature == WGPUInstanceFeatureName_ShaderSourceSPIRV)
-            return WGPU_TRUE;
+        for (WGPUInstanceFeatureName supported : kSupportedInstanceFeatures)
+        {
+            if (supported == feature)
+                return WGPU_TRUE;
+        }
         return WGPU_FALSE;
     }
 
-    // *FreeMembers are no-ops: the arrays we expose are static, not heap-allocated.
-    // The symbols must exist for ABI compatibility.
-
     void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo adapterInfo)
     {
-        (void)adapterInfo;
+        delete[] adapterInfo.vendor.data;
+        delete[] adapterInfo.architecture.data;
+        delete[] adapterInfo.device.data;
+        delete[] adapterInfo.description.data;
     }
 
     void wgpuSupportedFeaturesFreeMembers(WGPUSupportedFeatures supportedFeatures)
     {
-        (void)supportedFeatures;
+        delete[] supportedFeatures.features;
     }
 
     void wgpuSupportedInstanceFeaturesFreeMembers(WGPUSupportedInstanceFeatures supportedInstanceFeatures)
     {
-        (void)supportedInstanceFeatures;
+        delete[] supportedInstanceFeatures.features;
     }
 
     void wgpuSupportedWGSLLanguageFeaturesFreeMembers(WGPUSupportedWGSLLanguageFeatures supportedWGSLLanguageFeatures)
     {
-        (void)supportedWGSLLanguageFeatures;
+        delete[] supportedWGSLLanguageFeatures.features;
     }
 
     void wgpuSurfaceCapabilitiesFreeMembers(WGPUSurfaceCapabilities surfaceCapabilities)
@@ -270,19 +322,35 @@ extern "C"
 
     WGPUBool wgpuInstanceHasWGSLLanguageFeature(WGPUInstance instance, WGPUWGSLLanguageFeatureName feature)
     {
-        (void)instance;
-        (void)feature;
+        if (!instance)
+            return WGPU_FALSE;
+
+        for (WGPUWGSLLanguageFeatureName supported : kSupportedWGSLLanguageFeatures)
+        {
+            if (supported == feature)
+                return WGPU_TRUE;
+        }
         return WGPU_FALSE;
     }
 
     void wgpuInstanceGetWGSLLanguageFeatures(WGPUInstance instance, WGPUSupportedWGSLLanguageFeatures *features)
     {
-        (void)instance;
-        if (features)
+        if (!features)
+            return;
+
+        if (!instance)
         {
             features->featureCount = 0;
             features->features = nullptr;
+            return;
         }
+
+        constexpr size_t count =
+            sizeof(kSupportedWGSLLanguageFeatures) / sizeof(kSupportedWGSLLanguageFeatures[0]);
+        auto *arr = new WGPUWGSLLanguageFeatureName[count];
+        std::memcpy(arr, kSupportedWGSLLanguageFeatures, count * sizeof(WGPUWGSLLanguageFeatureName));
+        features->featureCount = count;
+        features->features = arr;
     }
 
     void wgpuInstanceProcessEvents(WGPUInstance instance)

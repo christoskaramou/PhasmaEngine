@@ -55,6 +55,17 @@ namespace
         surface->swapchain = surface->rhi->GetSwapchain();
     }
 
+    void ExpireCurrentTexture(WGPUSurfaceImpl *surface)
+    {
+        if (surface->currentTexture)
+        {
+            wgpuTextureDestroy(surface->currentTexture);
+            wgpuTextureRelease(surface->currentTexture);
+            surface->currentTexture = nullptr;
+        }
+        surface->currentImageIndex = UINT32_MAX;
+    }
+
     // The RHI creates no swapchain for a WebGPU-owned window and a live one never follows the
     // window size or present mode; mirrors RuntimeSceneRenderer::Resize.
     void RebuildSwapchain(WGPUSurfaceImpl *surface, const WGPUSurfaceConfiguration *config)
@@ -92,8 +103,7 @@ extern "C"
             return;
         if (surface->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
-            if (surface->currentTexture)
-                wgpuTextureRelease(surface->currentTexture);
+            ExpireCurrentTexture(surface);
             delete surface->acquireSemaphore;
             if (surface->device)
                 pwgpu::ReleaseDevice(surface->device);
@@ -141,12 +151,7 @@ extern "C"
             }
         }
 
-        if (surface->currentTexture)
-        {
-            wgpuTextureRelease(surface->currentTexture);
-            surface->currentTexture = nullptr;
-        }
-        surface->currentImageIndex = UINT32_MAX;
+        ExpireCurrentTexture(surface);
 
         if (surface->surface && surface->rhi)
         {
@@ -176,12 +181,7 @@ extern "C"
         if (!surface)
             return;
 
-        if (surface->currentTexture)
-        {
-            wgpuTextureRelease(surface->currentTexture);
-            surface->currentTexture = nullptr;
-        }
-        surface->currentImageIndex = UINT32_MAX;
+        ExpireCurrentTexture(surface);
 
         if (surface->device)
         {
@@ -195,10 +195,12 @@ extern "C"
     WGPUStatus wgpuSurfaceGetCapabilities(WGPUSurface surface, WGPUAdapter adapter,
                                           WGPUSurfaceCapabilities *capabilities)
     {
-        if (!capabilities)
+        if (!capabilities || capabilities->nextInChain != nullptr)
             return WGPUStatus_Error;
         if (!surface || !adapter)
             return WGPUStatus_Error;
+
+        RefreshNativeSurface(surface);
 
         std::vector<WGPUPresentMode> presentModes;
 
@@ -234,17 +236,11 @@ extern "C"
                 formats.push_back(surfFmt);
         }
 
-        auto addIfMissing = [&formats](WGPUTextureFormat fmt)
+        if (formats.empty())
         {
-            for (auto &f : formats)
-            {
-                if (f == fmt)
-                    return;
-            }
-            formats.push_back(fmt);
-        };
-        addIfMissing(WGPUTextureFormat_BGRA8Unorm);
-        addIfMissing(WGPUTextureFormat_RGBA8Unorm);
+            formats.push_back(WGPUTextureFormat_BGRA8Unorm);
+            formats.push_back(WGPUTextureFormat_RGBA8Unorm);
+        }
 
         auto *fmtArr = new WGPUTextureFormat[formats.size()];
         std::memcpy(fmtArr, formats.data(), formats.size() * sizeof(WGPUTextureFormat));
@@ -255,6 +251,10 @@ extern "C"
         auto *amArr = new WGPUCompositeAlphaMode[1];
         amArr[0] = WGPUCompositeAlphaMode_Opaque;
 
+        capabilities->usages =
+            WGPUTextureUsage_RenderAttachment |
+            WGPUTextureUsage_CopySrc |
+            WGPUTextureUsage_CopyDst;
         capabilities->formatCount = formats.size();
         capabilities->formats = fmtArr;
         capabilities->presentModeCount = presentModes.size();
@@ -427,9 +427,7 @@ extern "C"
             }
         }
 
-        wgpuTextureRelease(surface->currentTexture);
-        surface->currentTexture = nullptr;
-        surface->currentImageIndex = UINT32_MAX;
+        ExpireCurrentTexture(surface);
 
         return WGPUStatus_Success;
     }

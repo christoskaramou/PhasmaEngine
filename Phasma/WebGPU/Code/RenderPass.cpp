@@ -17,7 +17,11 @@
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
 #if defined(PE_WIN32)
 #include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12ImageViewImpl.h"
+#include "API/DX12/Dx12RhiImpl.h"
 #endif
+
+#include <cmath>
 
 extern "C" void wgpuRenderPipelineAddRef(WGPURenderPipeline);
 extern "C" void wgpuRenderPipelineRelease(WGPURenderPipeline);
@@ -108,6 +112,79 @@ namespace
                 return false;
             }
         }
+
+        for (const pwgpu::ShaderMinBufferBinding &req : rpe->pipeline->shaderMinBufferSizes)
+        {
+            if (req.minSize == 0)
+                continue;
+
+            if (req.group >= rpe->currentBindGroups.size())
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "render pass: bind group %u required for shader buffer binding %u "
+                              "is not set",
+                              req.group, req.binding);
+                ReportPassValidation(rpe, buf);
+                rpe->invalid = true;
+                return false;
+            }
+
+            WGPUBindGroupImpl *bg = rpe->currentBindGroups[req.group];
+            if (!bg || bg->invalid)
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "render pass: bind group %u required for shader buffer binding %u "
+                              "is null or invalid",
+                              req.group, req.binding);
+                ReportPassValidation(rpe, buf);
+                rpe->invalid = true;
+                return false;
+            }
+
+            auto it = bg->boundBufferSizes.find(req.binding);
+            if (it == bg->boundBufferSizes.end() || it->second < req.minSize)
+            {
+                const uint64_t actual = (it == bg->boundBufferSizes.end()) ? 0 : it->second;
+                char buf[224];
+                std::snprintf(buf, sizeof(buf),
+                              "render pass: buffer at group %u binding %u size (%llu) is smaller "
+                              "than shader minimum binding size (%llu)",
+                              req.group, req.binding,
+                              static_cast<unsigned long long>(actual),
+                              static_cast<unsigned long long>(req.minSize));
+                ReportPassValidation(rpe, buf);
+                rpe->invalid = true;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool ValidateIndexedDrawState(const WGPURenderPipelineImpl *pipeline,
+                                  const WGPUBufferImpl *indexBuffer,
+                                  WGPUIndexFormat indexFormat,
+                                  const char *&outError)
+    {
+        if (!indexBuffer || indexFormat == WGPUIndexFormat_Undefined)
+        {
+            outError = "indexed draw: no index buffer is set";
+            return false;
+        }
+
+        const bool isStrip =
+            pipeline->primitiveTopology == WGPUPrimitiveTopology_LineStrip ||
+            pipeline->primitiveTopology == WGPUPrimitiveTopology_TriangleStrip;
+        if (isStrip &&
+            (pipeline->stripIndexFormat == WGPUIndexFormat_Undefined ||
+             pipeline->stripIndexFormat != indexFormat))
+        {
+            outError = "indexed draw: pipeline stripIndexFormat does not match bound index buffer format";
+            return false;
+        }
+
         return true;
     }
 
@@ -237,77 +314,156 @@ namespace
 
     // Vulkan dynamic rendering forbids barriers and query-pool resets inside the
     // scope, so mid-pass bind-group barriers / occlusion resets end it; the next
-    // draw-scope command reopens with loadOp=Load. DX12 records into an
-    // OMSetRenderTargets pass where barriers are legal, so nothing to suspend.
+    // draw-scope command reopens with loadOp=Load. On DX12 we unbind RTV/DSV
+    // cleanly without clearing bound pipeline/vertex/index state so mid-pass
+    // lazy-init and barriers execute outside active render target bindings.
     void SuspendRendering(WGPURenderPassEncoder rpe)
     {
         if (!rpe || !rpe->renderingActive)
             return;
+
         if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
+        {
+#if defined(PE_WIN32)
+            pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(rpe->cmd);
+            dxCmd->FlushBarriers();
+            dxCmd->Get()->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+            rpe->renderingActive = false;
+            rpe->renderingActiveUsesSecondaryContents = false;
+#endif
             return;
+        }
+
         pe::GetVulkanCommandBuffer(rpe->cmd).endRendering();
         rpe->renderingActive = false;
         rpe->renderingActiveUsesSecondaryContents = false;
     }
 
-    PeStoreOp ToPeStoreOp(WGPURenderPassAttachmentStoreOp op)
+#if defined(PE_WIN32)
+    // ponytail: D3D12 ClearRenderTargetView takes FLOAT[4] even for integer RTVs,
+    // so 32-bit integer clear values above 2^24 lose precision in float conversion.
+    // Upgrade path: fullscreen integer-clear shader for R32Uint/R32Sint attachments.
+    void FillDx12ColorClear(float outColor[4], const WGPURenderPassAttachmentInfo &att)
     {
-        return op == WGPURenderPassAttachmentStoreOp::Store
-                   ? PE_STORE_OP_STORE
-                   : PE_STORE_OP_DONT_CARE;
+        auto convertChannel = [&](double v) -> float
+        {
+            switch (pwgpu::GetColorFormatSampleType(att.clearColorFormat))
+            {
+            case pwgpu::ColorSampleType::Uint:
+                return v < 0.0 ? 0.0f : static_cast<float>(std::trunc(v));
+            case pwgpu::ColorSampleType::Sint:
+                return static_cast<float>(std::trunc(v));
+            default:
+                return static_cast<float>(v);
+            }
+        };
+
+        outColor[0] = convertChannel(att.clearColor.r);
+        outColor[1] = convertChannel(att.clearColor.g);
+        outColor[2] = convertChannel(att.clearColor.b);
+        outColor[3] = convertChannel(att.clearColor.a);
     }
 
-    void SetDx12ColorClear(pe::Image *image, const WGPURenderPassAttachmentInfo &att)
+    D3D12_CPU_DESCRIPTOR_HANDLE EnsureDx12NullRtvHandle(WGPUDeviceImpl *device)
     {
-        if (!image || !att.hasClearColor)
-            return;
-        image->SetClearColor(vec4(static_cast<float>(att.clearColor.r),
-                                  static_cast<float>(att.clearColor.g),
-                                  static_cast<float>(att.clearColor.b),
-                                  static_cast<float>(att.clearColor.a)));
-    }
+        D3D12_CPU_DESCRIPTOR_HANDLE zero{};
+        if (!device || !device->rhi)
+            return zero;
 
-    void SetDx12DepthStencilClear(pe::Image *image,
-                                  const WGPURenderPassAttachmentInfo &depthAtt,
-                                  const WGPURenderPassAttachmentInfo &stencilAtt,
-                                  bool hasDepth,
-                                  bool hasStencil)
-    {
-        if (!image)
-            return;
+        std::lock_guard<std::mutex> lock(device->indirectValidationMutex);
+        if (device->dx12NullRtvHandle != 0)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE handle{};
+            handle.ptr = static_cast<SIZE_T>(device->dx12NullRtvHandle);
+            return handle;
+        }
 
-        vec4 clear = image->GetClearColor();
-        if (hasDepth && depthAtt.hasClearDepth)
-            clear[0] = depthAtt.clearDepth;
-        if (hasStencil && stencilAtt.hasClearStencil)
-            clear[1] = static_cast<float>(stencilAtt.clearStencil);
-        image->SetClearColor(clear);
+        auto *dx12 = static_cast<pe::Dx12RhiImpl *>(device->rhi->GetImpl());
+        ID3D12Device *d3dDevice = dx12 ? dx12->GetDevice() : nullptr;
+        if (!d3dDevice)
+            return zero;
+
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        heapDesc.NumDescriptors = 1;
+        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+
+        ID3D12DescriptorHeap *heap = nullptr;
+        if (FAILED(d3dDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap))) || !heap)
+            return zero;
+
+        const D3D12_CPU_DESCRIPTOR_HANDLE handle = heap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_RENDER_TARGET_VIEW_DESC nullDesc{};
+        nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nullDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        d3dDevice->CreateRenderTargetView(nullptr, &nullDesc, handle);
+
+        device->dx12NullRtvHeap = PeToBackendHandle(heap);
+        device->dx12NullRtvHandle = static_cast<uint64_t>(handle.ptr);
+        return handle;
     }
+#endif
 
     void OpenDx12RenderingIfNeeded(WGPURenderPassEncoder rpe)
     {
+#if defined(PE_WIN32)
         if (!rpe)
             return;
 
-        rpe->dx12OpenAttachments.clear();
-        rpe->dx12OpenAttachments.reserve(rpe->deferredColorAttachments.size() + 1);
+        const bool isReopen = rpe->renderingScopeWasOpened;
 
-        for (const auto &info : rpe->deferredColorAttachments)
+        std::vector<pe::ImageBarrierInfo> attachmentBarriers;
+        attachmentBarriers.reserve(rpe->deferredColorAttachments.size() + 1);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        bool rtvValid[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        uint32_t rtvCount = 0;
+        const size_t colorCount = std::min<size_t>(rpe->deferredColorAttachments.size(),
+                                                   D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+
+        for (size_t i = 0; i < colorCount; ++i)
         {
+            const auto &info = rpe->deferredColorAttachments[i];
             if (!info.textureView || !info.textureView->texture ||
                 !info.textureView->texture->image)
                 continue;
 
-            pe::Image *image = info.textureView->texture->image;
-            SetDx12ColorClear(image, info);
+            pe::ImageView *view = info.attachmentView
+                                      ? info.attachmentView
+                                      : pwgpu::RenderAttachmentImageView(info.textureView);
+            if (!view)
+                continue;
 
-            pe::Attachment att{};
-            att.image = image;
-            att.view = info.attachmentView ? info.attachmentView
-                                           : pwgpu::RenderAttachmentImageView(info.textureView);
-            att.loadOp = info.loadOp;
-            att.storeOp = ToPeStoreOp(info.storeOp);
-            rpe->dx12OpenAttachments.push_back(att);
+            pe::ImageBarrierInfo barrier{};
+            barrier.image = info.textureView->texture->image;
+            barrier.layout = PE_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+            barrier.stageFlags = PE_STAGE_COLOR_ATTACHMENT_OUTPUT;
+            barrier.accessMask = (!isReopen && info.loadOp == PE_LOAD_OP_CLEAR)
+                                     ? PE_ACCESS_COLOR_ATTACHMENT_WRITE
+                                     : (PE_ACCESS_COLOR_ATTACHMENT_READ | PE_ACCESS_COLOR_ATTACHMENT_WRITE);
+            barrier.baseMipLevel = info.textureView->baseMipLevel;
+            barrier.mipLevels = 1;
+            barrier.baseArrayLayer =
+                info.textureView->dimension == WGPUTextureViewDimension_3D ? 0u : info.textureView->baseArrayLayer;
+            barrier.arrayLayers = 1;
+            attachmentBarriers.push_back(barrier);
+
+            rtvHandles[i] = pe::Dx12ImageViewImpl::From(view)->GetCpuHandle();
+            rtvValid[i] = true;
+            rtvCount = static_cast<uint32_t>(i + 1);
+        }
+
+        // D3D12 requires a valid null RTV descriptor in every sparse gap before rtvCount.
+        D3D12_CPU_DESCRIPTOR_HANDLE nullRtv{};
+        for (uint32_t i = 0; i < rtvCount; ++i)
+        {
+            if (rtvValid[i])
+                continue;
+
+            if (nullRtv.ptr == 0)
+                nullRtv = EnsureDx12NullRtvHandle(rpe->device);
+
+            rtvHandles[i] = nullRtv;
         }
 
         const WGPURenderPassAttachmentInfo *dsInfo = nullptr;
@@ -316,41 +472,86 @@ namespace
         else if (rpe->deferredHasStencil)
             dsInfo = &rpe->deferredStencilAtt;
 
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle{};
+        bool hasDsv = false;
         if (dsInfo && dsInfo->textureView && dsInfo->textureView->texture &&
             dsInfo->textureView->texture->image)
         {
-            pe::Image *image = dsInfo->textureView->texture->image;
-            SetDx12DepthStencilClear(image,
-                                     rpe->deferredDepthAtt,
-                                     rpe->deferredStencilAtt,
-                                     rpe->deferredHasDepth,
-                                     rpe->deferredHasStencil);
+            pe::ImageView *view = pwgpu::RenderAttachmentImageView(dsInfo->textureView);
+            if (view)
+            {
+                // Dx12ImageViewImpl creates writable DSVs (D3D12_DSV_FLAG_NONE), so D3D12
+                // expects DEPTH_WRITE state while bound via OMSetRenderTargets.
+                pe::ImageBarrierInfo barrier{};
+                barrier.image = dsInfo->textureView->texture->image;
+                barrier.layout = PE_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                barrier.stageFlags = PE_STAGE_EARLY_FRAGMENT_TESTS | PE_STAGE_LATE_FRAGMENT_TESTS;
+                barrier.accessMask =
+                    PE_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ | PE_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
+                barrier.baseMipLevel = dsInfo->textureView->baseMipLevel;
+                barrier.mipLevels = 1;
+                barrier.baseArrayLayer = dsInfo->textureView->baseArrayLayer;
+                barrier.arrayLayers = dsInfo->textureView->arrayLayerCount;
+                attachmentBarriers.push_back(barrier);
 
-            pe::Attachment att{};
-            att.image = image;
-            att.view = pwgpu::RenderAttachmentImageView(dsInfo->textureView);
-            att.loadOp = rpe->deferredHasDepth ? rpe->deferredDepthAtt.loadOp
-                                               : PE_LOAD_OP_DONT_CARE;
-            att.storeOp = rpe->deferredHasDepth ? ToPeStoreOp(rpe->deferredDepthAtt.storeOp)
-                                                : PE_STORE_OP_DONT_CARE;
-            att.stencilLoadOp = rpe->deferredHasStencil ? rpe->deferredStencilAtt.loadOp
-                                                        : PE_LOAD_OP_DONT_CARE;
-            att.stencilStoreOp = rpe->deferredHasStencil
-                                     ? ToPeStoreOp(rpe->deferredStencilAtt.storeOp)
-                                     : PE_STORE_OP_DONT_CARE;
-            rpe->dx12OpenAttachments.push_back(att);
+                dsvHandle = pe::Dx12ImageViewImpl::From(view)->GetCpuHandle();
+                hasDsv = true;
+            }
         }
 
-        const std::string passName = rpe->label.empty() ? "webgpu_render_pass" : rpe->label;
-        rpe->cmd->BeginPass(static_cast<uint32_t>(rpe->dx12OpenAttachments.size()),
-                            rpe->dx12OpenAttachments.empty()
-                                ? nullptr
-                                : rpe->dx12OpenAttachments.data(),
-                            passName,
-                            false);
+        if (!attachmentBarriers.empty())
+            rpe->cmd->ImageBarriers(attachmentBarriers);
+
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(rpe->cmd);
+        dxCmd->FlushBarriers();
+
+        ID3D12GraphicsCommandList *list = dxCmd->Get();
+        list->OMSetRenderTargets(rtvCount,
+                                 rtvCount > 0 ? rtvHandles : nullptr,
+                                 FALSE,
+                                 hasDsv ? &dsvHandle : nullptr);
+
+        if (!isReopen)
+        {
+            for (size_t i = 0; i < colorCount; ++i)
+            {
+                const auto &info = rpe->deferredColorAttachments[i];
+                if (!rtvValid[i] || info.loadOp != PE_LOAD_OP_CLEAR)
+                    continue;
+
+                float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                if (info.hasClearColor)
+                    FillDx12ColorClear(clearColor, info);
+                list->ClearRenderTargetView(rtvHandles[i], clearColor, 0, nullptr);
+            }
+
+            if (hasDsv)
+            {
+                D3D12_CLEAR_FLAGS flags = static_cast<D3D12_CLEAR_FLAGS>(0);
+                if (rpe->deferredHasDepth && rpe->deferredDepthAtt.loadOp == PE_LOAD_OP_CLEAR)
+                    flags |= D3D12_CLEAR_FLAG_DEPTH;
+                if (rpe->deferredHasStencil && rpe->deferredStencilAtt.loadOp == PE_LOAD_OP_CLEAR)
+                    flags |= D3D12_CLEAR_FLAG_STENCIL;
+
+                if (flags != 0)
+                {
+                    const float depth = rpe->deferredDepthAtt.hasClearDepth
+                                            ? rpe->deferredDepthAtt.clearDepth
+                                            : 0.0f;
+                    const UINT8 stencil = rpe->deferredStencilAtt.hasClearStencil
+                                              ? static_cast<UINT8>(rpe->deferredStencilAtt.clearStencil & 0xffu)
+                                              : 0u;
+                    list->ClearDepthStencilView(dsvHandle, flags, depth, stencil, 0, nullptr);
+                }
+            }
+        }
+
         rpe->renderingActive = true;
         rpe->renderingActiveUsesSecondaryContents = false;
         rpe->renderingScopeWasOpened = true;
+#else
+        (void)rpe;
+#endif
     }
 
     // DX12 binds no resolve attachments, so each resolveTarget is filled after the pass ends.
@@ -362,6 +563,16 @@ namespace
             const WGPUTextureViewImpl *target = info.resolveTextureView;
             if (!target || !info.textureView)
                 continue;
+
+            // ponytail: core Dx12CommandBufferImpl::ResolveImage uses ResolveSubresource
+            // (average-only; D3D12 has no native sample-0 resolve mode, and base WebGPU
+            // forbids resolving integer formats). Upgrade path: sample-0 shader if integer
+            // resolve extensions are ever enabled.
+            if (!info.resolveAverage)
+            {
+                PE_WARN("[WebGPU] DX12 integer sample-0 resolve is not supported by ResolveSubresource");
+                continue;
+            }
 
             pe::Dx12CommandBufferImpl::From(rpe->cmd)->ResolveImage(info.textureView->texture->image,
                                                                     info.textureView->baseArrayLayer,
@@ -1227,7 +1438,7 @@ extern "C"
             return false;
         }
 
-        pwgpu::PushWebGPUImmediates(rpe->cmd, rpe->pipeline->layout, rpe->immediates);
+        pwgpu::PushWebGPUImmediates(rpe->cmd, rpe->pipeline->layout, rpe->immediates, false);
         return true;
     }
 
@@ -1261,11 +1472,22 @@ extern "C"
     {
         if (!RenderingActive(rpe, "wgpuRenderPassEncoderDrawIndexed"))
             return;
-        if (!rpe->indexBuffer || rpe->indexFormat == WGPUIndexFormat_Undefined)
+
+        if (!rpe->pipeline || rpe->bindingStateInvalidated)
         {
+            ReportPassValidation(rpe, "draw: no render pipeline is set");
             rpe->invalid = true;
             return;
         }
+
+        const char *indexErr = nullptr;
+        if (!ValidateIndexedDrawState(rpe->pipeline, rpe->indexBuffer, rpe->indexFormat, indexErr))
+        {
+            ReportPassValidation(rpe, indexErr);
+            rpe->invalid = true;
+            return;
+        }
+
         uint32_t indexSize = (rpe->indexFormat == WGPUIndexFormat_Uint16) ? 2u : 4u;
         uint64_t maxIndices = rpe->indexBufferSize / indexSize;
         uint64_t requiredEnd = static_cast<uint64_t>(firstIndex) + static_cast<uint64_t>(indexCount);
@@ -1274,12 +1496,7 @@ extern "C"
             rpe->invalid = true;
             return;
         }
-        if (!rpe->pipeline || rpe->bindingStateInvalidated)
-        {
-            ReportPassValidation(rpe, "draw: no render pipeline is set");
-            rpe->invalid = true;
-            return;
-        }
+
         if (!ValidateBindGroupCompat(rpe) || !ApplyImmediates(rpe))
             return;
         if (!ValidateDrawVertexState(rpe->pipeline->vertexBufferLayouts, rpe->boundVertexBuffers,
@@ -1460,6 +1677,15 @@ extern "C"
             rpe->invalid = true;
             return;
         }
+
+        const char *indexErr = nullptr;
+        if (!ValidateIndexedDrawState(rpe->pipeline, rpe->indexBuffer, rpe->indexFormat, indexErr))
+        {
+            ReportPassValidation(rpe, indexErr);
+            rpe->invalid = true;
+            return;
+        }
+
         if (!ValidateBindGroupCompat(rpe) || !ApplyImmediates(rpe))
             return;
         if (!ValidateDrawBindPresence(rpe->pipeline->vertexBufferLayouts, rpe->boundVertexBuffers))
@@ -1573,30 +1799,28 @@ extern "C"
             return;
         }
 
-        const bool isFirstQueryThisPass = rpe->usedOcclusionIndices.empty();
-
         rpe->occlusionQueryActive = true;
         rpe->activeOcclusionIndex = queryIndex;
         rpe->usedOcclusionIndices.insert(queryIndex);
 
-        // Pool is host-reset at createQuerySet (when hostQueryReset is available), but slots
-        // written by prior submits are left "available" and re-begin violates VUID-vkCmdBeginQuery-None-00807.
-        // Reset the full pool range once per pass on the first beginQuery, outside the
-        // rendering scope (vkCmdResetQueryPool is forbidden inside a pass); a scope
-        // already opened by earlier draws is suspended for it.
-        // A pass that binds occlusionQuerySet but never calls beginQuery emits no
-        // reset, preserving prior-submission slot data (multi_resolve CTS semantics).
-        if (isFirstQueryThisPass &&
-            rpe->occlusionQuerySet->backendQueryPool != 0 && rpe->occlusionQuerySet->count > 0)
+        // Reset only this query slot before reuse so slots written by earlier passes or
+        // submissions remain intact. Vulkan forbids vkCmdResetQueryPool inside dynamic
+        // rendering, so suspend the scope first; DX12 has no reset command.
+        if (rpe->occlusionQuerySet->backendQueryPool != 0)
         {
-            SuspendRendering(rpe);
-            pwgpu::ResetWebGPUQuerySet(rpe->cmd, rpe->occlusionQuerySet,
-                                       0, rpe->occlusionQuerySet->count);
+            if (pe::GetRHI().GetApi() != PE_GRAPHICS_API_DX12)
+                SuspendRendering(rpe);
+
+            if (pwgpu::ResetWebGPUQuerySet(rpe->cmd, rpe->occlusionQuerySet, queryIndex, 1) &&
+                rpe->parent)
+                rpe->parent->RecordQueryReset(rpe->occlusionQuerySet, queryIndex, 1);
         }
 
         OpenRenderingIfNeeded(rpe);
-        if (rpe->occlusionQuerySet->backendQueryPool != 0)
-            pwgpu::BeginWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, queryIndex);
+        if (rpe->occlusionQuerySet->backendQueryPool != 0 &&
+            pwgpu::BeginWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, queryIndex) &&
+            rpe->parent)
+            rpe->parent->RecordQueryWrite(rpe->occlusionQuerySet, queryIndex);
     }
 
     void wgpuRenderPassEncoderEndOcclusionQuery(WGPURenderPassEncoder rpe)
@@ -1880,8 +2104,11 @@ extern "C"
         {
             if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
             {
-                rpe->cmd->EndPass();
-                ResolveDx12Attachments(rpe);
+#if defined(PE_WIN32)
+                pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(rpe->cmd);
+                dxCmd->FlushBarriers();
+                dxCmd->Get()->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+#endif
             }
             else
             {
@@ -1891,11 +2118,19 @@ extern "C"
             rpe->renderingActiveUsesSecondaryContents = false;
         }
 
+        if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12 &&
+            rpe->renderingScopeWasOpened && !skipGpuWork)
+        {
+            ResolveDx12Attachments(rpe);
+        }
+
         if (rpe->timestampQuerySet && rpe->endTimestampIndex != UINT32_MAX &&
             rpe->endTimestampIndex < rpe->timestampQuerySet->count)
         {
-            pwgpu::WriteWebGPUTimestamp(rpe->cmd, rpe->timestampQuerySet,
-                                        rpe->endTimestampIndex);
+            if (pwgpu::WriteWebGPUTimestamp(rpe->cmd, rpe->timestampQuerySet,
+                                            rpe->endTimestampIndex) &&
+                rpe->parent)
+                rpe->parent->RecordQueryWrite(rpe->timestampQuerySet, rpe->endTimestampIndex);
         }
 
         if (rpe->parent)
@@ -1955,3 +2190,19 @@ extern "C"
     }
 
 } // extern "C"
+
+void pwgpu::DestroyDx12RenderPassResources(WGPUDeviceImpl *device)
+{
+    if (!device)
+        return;
+
+#if defined(PE_WIN32)
+    if (device->dx12NullRtvHeap)
+    {
+        auto *heap = PeFromBackendHandle<ID3D12DescriptorHeap *>(device->dx12NullRtvHeap);
+        heap->Release();
+        device->dx12NullRtvHeap = 0;
+        device->dx12NullRtvHandle = 0;
+    }
+#endif
+}

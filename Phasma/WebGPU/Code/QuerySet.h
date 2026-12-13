@@ -21,6 +21,7 @@ struct WGPUQuerySetImpl
     uint32_t count = 0;
     bool destroyed = false;
     bool invalid = false;
-    // Waiting on an unavailable slot can stall forever; resolveQuerySet copies only these.
-    std::unordered_set<uint32_t> beganIndices;
+    // Waiting on an unavailable slot can stall forever; resolveQuerySet copies only slots
+    // written by already-submitted GPU work (updated solely on the queue timeline in wgpuQueueSubmit).
+    std::unordered_set<uint32_t> submittedIndices;
 };

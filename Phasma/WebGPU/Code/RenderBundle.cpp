@@ -59,6 +59,79 @@ namespace
                 return false;
             }
         }
+
+        for (const pwgpu::ShaderMinBufferBinding &req : rbe->pipeline->shaderMinBufferSizes)
+        {
+            if (req.minSize == 0)
+                continue;
+
+            if (req.group >= rbe->currentBindGroups.size())
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "render bundle: bind group %u required for shader buffer binding %u "
+                              "is not set",
+                              req.group, req.binding);
+                ReportEncoderValidation(rbe, buf);
+                rbe->invalid = true;
+                return false;
+            }
+
+            WGPUBindGroupImpl *bg = rbe->currentBindGroups[req.group];
+            if (!bg || bg->invalid)
+            {
+                char buf[192];
+                std::snprintf(buf, sizeof(buf),
+                              "render bundle: bind group %u required for shader buffer binding %u "
+                              "is null or invalid",
+                              req.group, req.binding);
+                ReportEncoderValidation(rbe, buf);
+                rbe->invalid = true;
+                return false;
+            }
+
+            auto it = bg->boundBufferSizes.find(req.binding);
+            if (it == bg->boundBufferSizes.end() || it->second < req.minSize)
+            {
+                const uint64_t actual = (it == bg->boundBufferSizes.end()) ? 0 : it->second;
+                char buf[224];
+                std::snprintf(buf, sizeof(buf),
+                              "render bundle: buffer at group %u binding %u size (%llu) is smaller "
+                              "than shader minimum binding size (%llu)",
+                              req.group, req.binding,
+                              static_cast<unsigned long long>(actual),
+                              static_cast<unsigned long long>(req.minSize));
+                ReportEncoderValidation(rbe, buf);
+                rbe->invalid = true;
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool ValidateIndexedDrawState(const WGPURenderPipelineImpl *pipeline,
+                                  const WGPUBufferImpl *indexBuffer,
+                                  WGPUIndexFormat indexFormat,
+                                  const char *&outError)
+    {
+        if (!indexBuffer || indexFormat == WGPUIndexFormat_Undefined)
+        {
+            outError = "indexed draw: no index buffer is set";
+            return false;
+        }
+
+        const bool isStrip =
+            pipeline->primitiveTopology == WGPUPrimitiveTopology_LineStrip ||
+            pipeline->primitiveTopology == WGPUPrimitiveTopology_TriangleStrip;
+        if (isStrip &&
+            (pipeline->stripIndexFormat == WGPUIndexFormat_Undefined ||
+             pipeline->stripIndexFormat != indexFormat))
+        {
+            outError = "indexed draw: pipeline stripIndexFormat does not match bound index buffer format";
+            return false;
+        }
+
         return true;
     }
 
@@ -1006,7 +1079,7 @@ extern "C"
         // secondary command buffers are ever wanted. The retained pipeline keeps the layout alive.
         rbe->vulkanNativeEligible = false;
         rbe->commands.push_back([layout, immediates = rbe->immediates](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *)
-                                { pwgpu::PushWebGPUImmediates(cmd, layout, immediates); });
+                                { pwgpu::PushWebGPUImmediates(cmd, layout, immediates, false); });
         return true;
     }
 
@@ -1048,11 +1121,21 @@ extern "C"
     {
         if (!EncoderOpen(rbe, "wgpuRenderBundleEncoderDrawIndexed"))
             return;
-        if (!rbe->indexBuffer || rbe->indexFormat == WGPUIndexFormat_Undefined)
+
+        if (!rbe->pipeline)
         {
             rbe->invalid = true;
             return;
         }
+
+        const char *indexErr = nullptr;
+        if (!ValidateIndexedDrawState(rbe->pipeline, rbe->indexBuffer, rbe->indexFormat, indexErr))
+        {
+            ReportEncoderValidation(rbe, indexErr);
+            rbe->invalid = true;
+            return;
+        }
+
         uint32_t indexSize = (rbe->indexFormat == WGPUIndexFormat_Uint16) ? 2u : 4u;
         uint64_t maxIndices = rbe->indexBufferSize / indexSize;
         uint64_t requiredEnd = static_cast<uint64_t>(firstIndex) + static_cast<uint64_t>(indexCount);
@@ -1061,11 +1144,7 @@ extern "C"
             rbe->invalid = true;
             return;
         }
-        if (!rbe->pipeline)
-        {
-            rbe->invalid = true;
-            return;
-        }
+
         if (!ValidateBindGroupCompat(rbe) || !ApplyImmediates(rbe))
             return;
         if (!ValidateDrawVertexState(rbe->pipeline->vertexBufferLayouts, rbe->boundVertexBuffers,
@@ -1222,6 +1301,15 @@ extern "C"
             rbe->invalid = true;
             return;
         }
+
+        const char *indexErr = nullptr;
+        if (!ValidateIndexedDrawState(rbe->pipeline, rbe->indexBuffer, rbe->indexFormat, indexErr))
+        {
+            ReportEncoderValidation(rbe, indexErr);
+            rbe->invalid = true;
+            return;
+        }
+
         if (!ValidateBindGroupCompat(rbe) || !ApplyImmediates(rbe))
             return;
         if (!ValidateDrawBindPresence(rbe->pipeline->vertexBufferLayouts, rbe->boundVertexBuffers))

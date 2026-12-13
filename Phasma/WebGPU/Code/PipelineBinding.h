@@ -2,7 +2,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "API/RHITypes.h"
 
@@ -23,6 +25,13 @@ namespace pwgpu
     {
         Render,
         Compute
+    };
+
+    struct ShaderMinBufferBinding
+    {
+        uint32_t group = 0;
+        uint32_t binding = 0;
+        uint64_t minSize = 0;
     };
 
     struct WebGPUBindGroupCacheEntry
@@ -66,12 +75,16 @@ namespace pwgpu
         // The device-timeline steps of setImmediates. Returns false when the call must invalidate the encoder.
         bool Set(uint32_t maxImmediateSize, uint32_t offset, const void *bytes, size_t size)
         {
+            const uint32_t limit = maxImmediateSize < kMaxSize ? maxImmediateSize : kMaxSize;
             const bool aligned = offset % 4 == 0 && size % 4 == 0;
-            if (!aligned || offset > maxImmediateSize || size > maxImmediateSize - offset)
+            if (!aligned || offset > limit || size > limit - offset)
                 return false;
 
             if (size == 0)
                 return true;
+
+            if (!bytes)
+                return false;
 
             std::memcpy(data.data() + offset, bytes, size);
             for (size_t slot = offset / 4; slot < (offset + size) / 4; ++slot)
@@ -87,7 +100,8 @@ namespace pwgpu
     // Records the immediate data a layout declares, before a draw or dispatch (nothing for a layout without any).
     void PushWebGPUImmediates(pe::CommandBuffer *cmd,
                               const WGPUPipelineLayoutImpl *layout,
-                              const WebGPUImmediates &immediates);
+                              const WebGPUImmediates &immediates,
+                              bool isCompute);
 
     bool BindWebGPURenderPipeline(pe::CommandBuffer *cmd,
                                   WGPURenderPipelineImpl *pipeline,

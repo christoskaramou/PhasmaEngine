@@ -1,5 +1,6 @@
 #include "DescriptorBuffer.h"
 
+#include <algorithm>
 #include "BindGroup.h"
 #include "Device.h"
 #include "PipelineBinding.h"
@@ -8,6 +9,12 @@
 #include "API/RHI.h"
 #include "API/Vulkan/RHI_Vulkan.h"
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
+
+#if defined(PE_WIN32)
+#include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12RootSignature.h"
+#include <d3d12.h>
+#endif
 
 namespace pwgpu
 {
@@ -158,9 +165,45 @@ namespace pwgpu
 
     void PushWebGPUImmediates(pe::CommandBuffer *cmd,
                               const WGPUPipelineLayoutImpl *layout,
-                              const WebGPUImmediates &immediates)
+                              const WebGPUImmediates &immediates,
+                              bool isCompute)
     {
-        if (!cmd || !layout || layout->immediateSize == 0 || !layout->backendLayout)
+        if (!cmd || !layout || layout->immediateSize == 0)
+            return;
+
+        const PeGraphicsApi api =
+            (layout->device && layout->device->rhi) ? layout->device->rhi->GetApi() : pe::GetRHI().GetApi();
+        if (api == PE_GRAPHICS_API_DX12)
+        {
+#if defined(PE_WIN32)
+            ID3D12GraphicsCommandList *list = pe::GetDx12CommandList(cmd);
+            if (!list)
+                return;
+
+            const uint32_t clampedBytes =
+                std::min<uint32_t>(layout->immediateSize, WebGPUImmediates::kMaxSize);
+            const uint32_t numDwords = (clampedBytes + 3u) / 4u;
+            if (numDwords == 0)
+                return;
+
+            if (isCompute)
+            {
+                list->SetComputeRoot32BitConstants(
+                    pe::DX12_ROOT_CONSTANTS_INDEX, numDwords, immediates.data.data(), 0);
+            }
+            else
+            {
+                list->SetGraphicsRoot32BitConstants(
+                    pe::DX12_ROOT_CONSTANTS_INDEX, numDwords, immediates.data.data(), 0);
+            }
+#else
+            (void)immediates;
+            (void)isCompute;
+#endif
+            return;
+        }
+
+        if (!layout->backendLayout)
             return;
 
         const vk::PipelineLayout vkLayout{PeFromBackendHandle<VkPipelineLayout>(layout->backendLayout)};

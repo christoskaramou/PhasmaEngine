@@ -85,6 +85,7 @@ struct WGPUBindGroupImpl
         uint64_t bindingSize = 0;
     };
     std::vector<DynamicBinding> dynamicBindings;
+    std::unordered_map<uint32_t, uint64_t> boundBufferSizes;
 };
 
 bool BglGroupEquivalent(const WGPUBindGroupLayoutImpl *a, const WGPUBindGroupLayoutImpl *b);

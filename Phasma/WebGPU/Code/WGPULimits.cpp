@@ -62,8 +62,8 @@ namespace pwgpu
         out.maxComputeWorkgroupSizeZ = std::min(limits.maxComputeWorkgroupSizeZ, 64u);
         out.maxComputeWorkgroupsPerDimension = limits.maxComputeWorkgroupsPerDimension;
 
-        // ponytail: immediates are Vulkan push constants; DX12 needs a root-constant path before it can expose them.
-        out.maxImmediateSize = api == PE_GRAPHICS_API_VULKAN ? WebGPUImmediates::kMaxSize : 0;
+        (void)api;
+        out.maxImmediateSize = WebGPUImmediates::kMaxSize;
 
         const uint32_t perStage = out.maxSampledTexturesPerShaderStage +
                                   out.maxSamplersPerShaderStage +

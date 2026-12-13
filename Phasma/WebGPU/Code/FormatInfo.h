@@ -830,6 +830,7 @@ namespace pwgpu
         case WGPUVertexFormat_Sint32:
         case WGPUVertexFormat_Unorm10_10_10_2:
         case WGPUVertexFormat_Unorm8x4BGRA:
+        case WGPUVertexFormat_Snorm10_10_10_2:
             return 4;
         case WGPUVertexFormat_Uint16x4:
         case WGPUVertexFormat_Sint16x4:
@@ -851,6 +852,11 @@ namespace pwgpu
         default:
             return 0;
         }
+    }
+
+    inline bool IsNullVertexBufferLayout(const WGPUVertexBufferLayout &vbuf)
+    {
+        return vbuf.attributeCount == 0 && vbuf.stepMode == WGPUVertexStepMode_Undefined;
     }
 
     inline bool IsStripTopology(WGPUPrimitiveTopology t)
@@ -910,6 +916,8 @@ namespace pwgpu
         case WGPUTextureFormat_BGRA8UnormSrgb:
         case WGPUTextureFormat_RGB10A2Uint:
         case WGPUTextureFormat_RGB10A2Unorm:
+        case WGPUTextureFormat_RGBA16Unorm:
+        case WGPUTextureFormat_RGBA16Snorm:
         case WGPUTextureFormat_RGBA16Uint:
         case WGPUTextureFormat_RGBA16Sint:
         case WGPUTextureFormat_RGBA16Float:

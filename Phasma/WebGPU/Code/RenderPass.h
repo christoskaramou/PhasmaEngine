@@ -105,7 +105,6 @@ struct WGPURenderPassEncoderImpl
 
     std::vector<WGPUTextureViewImpl *> retainedViews;
     std::vector<pe::ImageView *> ownedSliceViews;
-    std::vector<pe::Attachment> dx12OpenAttachments;
 
     std::vector<WGPURenderPipelineImpl *> retainedPipelines;
     std::vector<WGPUBindGroupImpl *> retainedBindGroups;
@@ -129,3 +128,8 @@ struct WGPURenderPassEncoderImpl
 
     std::vector<VertexBufferBinding> boundVertexBuffers;
 };
+
+namespace pwgpu
+{
+    void DestroyDx12RenderPassResources(WGPUDeviceImpl *device);
+} // namespace pwgpu

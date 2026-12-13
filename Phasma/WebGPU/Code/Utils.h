@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include <webgpu/webgpu.h>
 #include "API/RHITypes.h"
 
@@ -30,7 +31,7 @@ namespace pwgpu
     {
         if (!str)
             return {nullptr, 0};
-        return {str, WGPU_STRLEN};
+        return {str, std::strlen(str)};
     }
 
     inline WGPUStringView ToStringView(const std::string &s)

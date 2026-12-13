@@ -12,6 +12,9 @@
 
 namespace pwgpu
 {
+    static uint64_t ComputeMinBufferBindingSize(const spirv_cross::Compiler &compiler,
+                                                const spirv_cross::Resource &resource);
+
     namespace
     {
         bool IsUniformDescriptorType(PeBindingType type)
@@ -411,6 +414,20 @@ namespace pwgpu
             return spirvFormat;
         }
 
+        template <typename StageInput>
+        uint64_t EffectiveMinBufferBindingSize(const StageInput &stage,
+                                               uint32_t set,
+                                               uint32_t binding,
+                                               uint64_t spirvMinSize)
+        {
+            const uint64_t key = (static_cast<uint64_t>(set) << 32) | binding;
+            auto it = stage.wgslMinBindingSizes.find(key);
+            if (it != stage.wgslMinBindingSizes.end() && it->second > 0)
+                return it->second;
+
+            return spirvMinSize;
+        }
+
         bool ReflectOneStage(const AutoLayoutStageInput &stage,
                              std::map<uint32_t, std::map<uint32_t, ReflectedBinding>> &merged,
                              std::string &errMsg)
@@ -573,6 +590,8 @@ namespace pwgpu
                                 return false;
                             }
                         }
+                        if (incoming.buffer.minBindingSize > slot.buffer.minBindingSize)
+                            slot.buffer.minBindingSize = incoming.buffer.minBindingSize;
                     }
                     if (slot.hasStorageTexture)
                     {
@@ -624,6 +643,8 @@ namespace pwgpu
                     ReflectedBinding rb = buildBase(set, bind);
                     rb.hasBuffer = true;
                     rb.buffer.type = WGPUBufferBindingType_Uniform;
+                    const uint64_t spirvMinSize = ComputeMinBufferBindingSize(compiler, r);
+                    rb.buffer.minBindingSize = EffectiveMinBufferBindingSize(stage, set, bind, spirvMinSize);
                     if (!mergeInto(set, bind, rb))
                         return false;
                 }
@@ -641,6 +662,8 @@ namespace pwgpu
                     rb.hasBuffer = true;
                     rb.buffer.type = readOnly ? WGPUBufferBindingType_ReadOnlyStorage
                                               : WGPUBufferBindingType_Storage;
+                    const uint64_t spirvMinSize = ComputeMinBufferBindingSize(compiler, r);
+                    rb.buffer.minBindingSize = EffectiveMinBufferBindingSize(stage, set, bind, spirvMinSize);
                     if (!mergeInto(set, bind, rb))
                         return false;
                 }
@@ -905,6 +928,27 @@ namespace pwgpu
         return ComputeNonArrayTypeAlignment(compiler, type);
     }
 
+    static uint64_t ComputeMinBufferBindingSize(const spirv_cross::Compiler &compiler,
+                                                const spirv_cross::Resource &resource)
+    {
+        const spirv_cross::SPIRType &blockType = compiler.get_type(resource.base_type_id);
+        if (blockType.basetype != spirv_cross::SPIRType::Struct || blockType.member_types.empty())
+            return 0;
+
+        uint64_t size = compiler.get_declared_struct_size_runtime_array(blockType, 1);
+
+        const bool isExplicitStruct =
+            blockType.member_types.size() > 1 ||
+            compiler.get_type(blockType.member_types[0]).basetype == spirv_cross::SPIRType::Struct;
+        if (isExplicitStruct)
+        {
+            const uint64_t structAlign = ComputeNonArrayTypeAlignment(compiler, blockType);
+            size = RoundUp(structAlign, size);
+        }
+
+        return size;
+    }
+
     bool GetComputeWorkgroupInfo(const std::vector<uint32_t> &spirv,
                                  const std::string &entryPoint,
                                  ComputeWorkgroupInfo &out,
@@ -1000,8 +1044,11 @@ namespace pwgpu
     }
 
     std::string ValidateExplicitLayoutCompat(const WGPUPipelineLayoutImpl *layout,
-                                             const std::vector<LayoutCompatStageInput> &stages)
+                                             const std::vector<LayoutCompatStageInput> &stages,
+                                             std::vector<ShaderMinBufferBinding> *outMinBufferSizes)
     {
+        std::map<BindingKey, uint64_t> minBufferSizes;
+
         for (const auto &stageIn : stages)
         {
             if (!stageIn.spirv || stageIn.spirv->empty())
@@ -1104,12 +1151,31 @@ namespace pwgpu
                 };
 
                 // BindingNotUsed (zero-init) and Undefined (user-default) both mean "not this kind".
-                auto isUniformBuf = [](const WGPUBindGroupLayoutEntryResolved &e,
-                                       const spirv_cross::Resource &) -> std::string
+                auto checkBufferMinSize = [&](const WGPUBindGroupLayoutEntryResolved &e,
+                                              const spirv_cross::Resource &r) -> std::string
+                {
+                    const uint32_t set = compiler.get_decoration(r.id, spv::DecorationDescriptorSet);
+                    const uint32_t binding = compiler.get_decoration(r.id, spv::DecorationBinding);
+                    const uint64_t spirvMinSize = ComputeMinBufferBindingSize(compiler, r);
+                    const uint64_t shaderMinSize =
+                        EffectiveMinBufferBindingSize(stageIn, set, binding, spirvMinSize);
+                    if (e.buffer.minBindingSize != 0 && e.buffer.minBindingSize < shaderMinSize)
+                        return "binding minBindingSize is smaller than shader's minimum buffer binding size";
+
+                    if (shaderMinSize > 0)
+                    {
+                        auto &slot = minBufferSizes[BindingKey{set, binding}];
+                        if (shaderMinSize > slot)
+                            slot = shaderMinSize;
+                    }
+                    return "";
+                };
+                auto isUniformBuf = [&](const WGPUBindGroupLayoutEntryResolved &e,
+                                        const spirv_cross::Resource &r) -> std::string
                 {
                     if (e.buffer.type != WGPUBufferBindingType_Uniform)
                         return "binding type mismatch: shader expects uniform buffer";
-                    return "";
+                    return checkBufferMinSize(e, r);
                 };
                 auto isStorageBuf = [&](const WGPUBindGroupLayoutEntryResolved &e,
                                         const spirv_cross::Resource &r) -> std::string
@@ -1122,7 +1188,7 @@ namespace pwgpu
                     bool layoutReadOnly = (e.buffer.type == WGPUBufferBindingType_ReadOnlyStorage);
                     if (shaderReadOnly != layoutReadOnly)
                         return "binding type mismatch: storage buffer access (read-only vs read-write) differs between shader and layout";
-                    return "";
+                    return checkBufferMinSize(e, r);
                 };
                 auto isSampler = [&](const WGPUBindGroupLayoutEntryResolved &e,
                                      const spirv_cross::Resource &r) -> std::string
@@ -1232,6 +1298,15 @@ namespace pwgpu
                 return "layout-compat validation: SPIR-V reflection threw an unknown exception";
             }
         }
+
+        if (outMinBufferSizes)
+        {
+            outMinBufferSizes->clear();
+            outMinBufferSizes->reserve(minBufferSizes.size());
+            for (const auto &[key, minSize] : minBufferSizes)
+                outMinBufferSizes->push_back({key.first, key.second, minSize});
+        }
+
         return "";
     }
 
@@ -1404,7 +1479,8 @@ namespace pwgpu
     WGPUPipelineLayoutImpl *BuildAutoPipelineLayout(WGPUDeviceImpl *device,
                                                     const std::vector<AutoLayoutStageInput> &stages,
                                                     uint32_t immediateSize,
-                                                    std::string &errMsg)
+                                                    std::string &errMsg,
+                                                    std::vector<ShaderMinBufferBinding> *outMinBufferSizes)
     {
         std::map<uint32_t, std::map<uint32_t, ReflectedBinding>> merged;
         for (const auto &s : stages)
@@ -1655,14 +1731,30 @@ namespace pwgpu
             wgpuPipelineLayoutRelease(pl);
             return nullptr;
         }
+
+        if (outMinBufferSizes)
+        {
+            outMinBufferSizes->clear();
+            for (const auto &setKv : merged)
+            {
+                for (const auto &kv : setKv.second)
+                {
+                    const ReflectedBinding &rb = kv.second;
+                    if (rb.hasBuffer && rb.buffer.minBindingSize > 0)
+                        outMinBufferSizes->push_back({setKv.first, rb.binding, rb.buffer.minBindingSize});
+                }
+            }
+        }
+
         return pl;
     }
 
     bool GetFragmentOutputTypes(const std::vector<uint32_t> &spirv,
                                 const std::string &entryPoint,
-                                std::map<uint32_t, FragmentOutputInfo> &outInfos,
+                                std::vector<FragmentOutputInfo> &outInfos,
                                 std::string &errMsg)
     {
+        outInfos.clear();
         if (spirv.empty())
         {
             errMsg = "empty SPIR-V";
@@ -1676,9 +1768,19 @@ namespace pwgpu
             const auto &outputs = compiler.get_shader_resources().stage_outputs;
             for (const auto &r : outputs)
             {
-                uint32_t loc = compiler.get_decoration(r.id, spv::DecorationLocation);
+                if (!compiler.has_decoration(r.id, spv::DecorationLocation))
+                    continue;
+
+                const uint32_t loc = compiler.get_decoration(r.id, spv::DecorationLocation);
+                const uint32_t blendSrc =
+                    compiler.has_decoration(r.id, spv::DecorationIndex)
+                        ? compiler.get_decoration(r.id, spv::DecorationIndex)
+                        : 0u;
                 const spirv_cross::SPIRType &t = compiler.get_type(r.type_id);
+
                 FragmentOutputInfo info{};
+                info.location = loc;
+                info.blendSrc = blendSrc;
                 info.vecSize = t.vecsize;
                 switch (t.basetype)
                 {
@@ -1698,7 +1800,7 @@ namespace pwgpu
                 default:
                     break;
                 }
-                outInfos[loc] = info;
+                outInfos.push_back(info);
             }
             return true;
         }

@@ -432,6 +432,8 @@ namespace pwgpu
             return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         case WGPUVertexFormat_Unorm8x4BGRA:
             return VK_FORMAT_B8G8R8A8_UNORM;
+        case WGPUVertexFormat_Snorm10_10_10_2:
+            return VK_FORMAT_A2B10G10R10_SNORM_PACK32;
         default:
             return VK_FORMAT_UNDEFINED;
         }

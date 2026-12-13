@@ -2,6 +2,7 @@
 
 #include <webgpu/webgpu.h>
 #include "API/RHITypes.h"
+#include "PipelineBinding.h"
 
 struct WGPUDeviceImpl;
 struct WGPUPipelineLayoutImpl;
@@ -13,6 +14,7 @@ struct WGPUComputePipelineImpl
     std::string label;
     WGPUDeviceImpl *device = nullptr;
     bool invalid = false;
+    bool internalError = false;
 
     PeBackendHandle backendPipeline = 0;
     WGPUPipelineLayoutImpl *layout = nullptr;
@@ -21,4 +23,7 @@ struct WGPUComputePipelineImpl
 
     std::string entryPoint;
     uint64_t workgroupInvocations = 1;
+    bool usesWorkgroupIndex = false;
+    bool usesGlobalInvocationIndex = false;
+    std::vector<pwgpu::ShaderMinBufferBinding> shaderMinBufferSizes;
 };

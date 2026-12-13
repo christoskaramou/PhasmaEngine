@@ -93,6 +93,1716 @@ static const char *BackendName(WGPUBackendType backend)
     }
 }
 
+static WGPUStringView sv(const char *text)
+{
+    return WGPUStringView{text, WGPU_STRLEN};
+}
+
+static WGPUShaderModule CreateWgslShader(WGPUDevice device, const char *label, const char *wgsl)
+{
+    WGPUShaderSourceWGSL source{};
+    source.chain.sType = WGPUSType_ShaderSourceWGSL;
+    source.code = sv(wgsl);
+
+    WGPUShaderModuleDescriptor desc{};
+    desc.label = sv(label);
+    desc.nextInChain = &source.chain;
+
+    return wgpuDeviceCreateShaderModule(device, &desc);
+}
+
+static bool ReadbackBuffer(WGPUInstance instance, WGPUBuffer buffer, void *dst, size_t size)
+{
+    bool mapDone = false;
+    WGPUBufferMapCallbackInfo mapCb{};
+    mapCb.mode = WGPUCallbackMode_AllowProcessEvents;
+    mapCb.callback = [](WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, void *u2)
+    {
+        (void)msg;
+        (void)u2;
+        *static_cast<bool *>(u1) = (status == WGPUMapAsyncStatus_Success);
+    };
+    mapCb.userdata1 = &mapDone;
+
+    WGPUFuture mapFuture = wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, size, mapCb);
+    WGPUFutureWaitInfo waitInfo{mapFuture, WGPU_FALSE};
+    wgpuInstanceWaitAny(instance, 1, &waitInfo, UINT64_MAX);
+
+    bool ok = false;
+    if (mapDone)
+    {
+        const void *data = wgpuBufferGetConstMappedRange(buffer, 0, size);
+        if (data)
+        {
+            std::memcpy(dst, data, size);
+            ok = true;
+        }
+
+        wgpuBufferUnmap(buffer);
+    }
+
+    return ok;
+}
+
+static void RunCApiAndProcsTest(WGPUInstance instance, WGPUAdapter adapter, WGPUDevice device)
+{
+    printf("\n--- 16. C API, ReturnedWithOwnership & Procs ---\n");
+
+    CHECK(wgpuGetProcAddress(sv("wgpuRenderPassEncoderSetImmediates")) != nullptr,
+          "wgpuGetProcAddress resolves wgpuRenderPassEncoderSetImmediates");
+    CHECK(wgpuGetProcAddress(sv("wgpuRenderPassEncoderSetBlendConstant")) != nullptr,
+          "wgpuGetProcAddress resolves wgpuRenderPassEncoderSetBlendConstant");
+
+    WGPUSupportedFeatures adapterFeatures{};
+    wgpuAdapterGetFeatures(adapter, &adapterFeatures);
+    CHECK(adapterFeatures.featureCount == 0 || adapterFeatures.features != nullptr,
+          "wgpuAdapterGetFeatures returns valid list");
+    wgpuSupportedFeaturesFreeMembers(adapterFeatures);
+
+    WGPUSupportedFeatures deviceFeatures{};
+    wgpuDeviceGetFeatures(device, &deviceFeatures);
+    CHECK(deviceFeatures.featureCount == 0 || deviceFeatures.features != nullptr,
+          "wgpuDeviceGetFeatures returns valid list");
+    wgpuSupportedFeaturesFreeMembers(deviceFeatures);
+
+    WGPUAdapterInfo deviceAdapterInfo{};
+    const WGPUStatus infoStatus = wgpuDeviceGetAdapterInfo(device, &deviceAdapterInfo);
+    CHECK(infoStatus == WGPUStatus_Success, "wgpuDeviceGetAdapterInfo succeeds");
+    CHECK(deviceAdapterInfo.device.length > 0 && deviceAdapterInfo.device.data != nullptr,
+          "wgpuDeviceGetAdapterInfo populates device name");
+    wgpuAdapterInfoFreeMembers(deviceAdapterInfo);
+
+    CHECK(wgpuInstanceHasWGSLLanguageFeature(
+              instance, WGPUWGSLLanguageFeatureName_ImmediateAddressSpace) == WGPU_TRUE,
+          "instance supports WGSL immediate_address_space");
+
+    WGPUSupportedWGSLLanguageFeatures wgslFeatures{};
+    wgpuInstanceGetWGSLLanguageFeatures(instance, &wgslFeatures);
+    bool listedImmediate = false;
+    for (size_t i = 0; i < wgslFeatures.featureCount; ++i)
+    {
+        if (wgslFeatures.features[i] == WGPUWGSLLanguageFeatureName_ImmediateAddressSpace)
+            listedImmediate = true;
+    }
+    CHECK(wgslFeatures.featureCount > 0 && wgslFeatures.features != nullptr,
+          "wgpuInstanceGetWGSLLanguageFeatures returns non-empty list");
+    CHECK(listedImmediate, "WGSL language features include ImmediateAddressSpace");
+    wgpuSupportedWGSLLanguageFeaturesFreeMembers(wgslFeatures);
+
+    WGPULimits adapterLimits{};
+    const WGPUStatus limitsStatus = wgpuAdapterGetLimits(adapter, &adapterLimits);
+    CHECK(limitsStatus == WGPUStatus_Success, "wgpuAdapterGetLimits succeeds");
+    CHECK(adapterLimits.maxImmediateSize >= 64, "adapter maxImmediateSize >= 64");
+}
+
+static void RunImmediatesComputeTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 17. Immediate Data Compute Round-Trip ---\n");
+
+    const char *wgsl = R"(
+requires immediate_address_space;
+struct Imm { a: u32, b: u32, c: u32, d: u32 };
+var<immediate> imm: Imm;
+@group(0) @binding(0) var<storage, read_write> outBuf: array<u32, 4>;
+@compute @workgroup_size(1) fn main() {
+    outBuf[0] = imm.a;
+    outBuf[1] = imm.b;
+    outBuf[2] = imm.c;
+    outBuf[3] = imm.d;
+}
+)";
+
+    const uint32_t expected[4] = {0x11223344u, 0x55667788u, 42u, 99u};
+    const uint64_t bufSize = sizeof(expected);
+
+    WGPUBufferDescriptor outDesc{};
+    outDesc.label = sv("imm_output");
+    outDesc.size = bufSize;
+    outDesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+    WGPUBuffer outBuf = wgpuDeviceCreateBuffer(device, &outDesc);
+    CHECK(outBuf != nullptr, "immediate output buffer created");
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("imm_readback");
+    readDesc.size = bufSize;
+    readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+    CHECK(readBuf != nullptr, "immediate readback buffer created");
+
+    WGPUShaderModule shader = CreateWgslShader(device, "imm_compute_shader", wgsl);
+    CHECK(shader != nullptr, "immediate compute shader created");
+
+    WGPUBindGroupLayoutEntry bglEntry{};
+    bglEntry.binding = 0;
+    bglEntry.visibility = WGPUShaderStage_Compute;
+    bglEntry.buffer.type = WGPUBufferBindingType_Storage;
+    bglEntry.buffer.minBindingSize = bufSize;
+
+    WGPUBindGroupLayoutDescriptor bglDesc{};
+    bglDesc.label = sv("imm_bgl");
+    bglDesc.entryCount = 1;
+    bglDesc.entries = &bglEntry;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bglDesc);
+    CHECK(bgl != nullptr, "immediate bind group layout created");
+
+    WGPUPipelineLayoutDescriptor plDesc{};
+    plDesc.label = sv("imm_pl");
+    plDesc.bindGroupLayoutCount = 1;
+    plDesc.bindGroupLayouts = &bgl;
+    plDesc.immediateSize = static_cast<uint32_t>(bufSize);
+    WGPUPipelineLayout pl = bgl ? wgpuDeviceCreatePipelineLayout(device, &plDesc) : nullptr;
+    CHECK(pl != nullptr, "immediate pipeline layout created");
+
+    WGPUComputePipelineDescriptor cpDesc{};
+    cpDesc.label = sv("imm_pipeline");
+    cpDesc.layout = pl;
+    cpDesc.compute.module = shader;
+    cpDesc.compute.entryPoint = sv("main");
+    WGPUComputePipeline pipeline = (shader && pl) ? wgpuDeviceCreateComputePipeline(device, &cpDesc) : nullptr;
+    CHECK(pipeline != nullptr, "immediate compute pipeline created");
+
+    WGPUBindGroupEntry bgEntry{};
+    bgEntry.binding = 0;
+    bgEntry.buffer = outBuf;
+    bgEntry.offset = 0;
+    bgEntry.size = bufSize;
+
+    WGPUBindGroupDescriptor bgDesc{};
+    bgDesc.label = sv("imm_bg");
+    bgDesc.layout = bgl;
+    bgDesc.entryCount = 1;
+    bgDesc.entries = &bgEntry;
+    WGPUBindGroup bg = (bgl && outBuf) ? wgpuDeviceCreateBindGroup(device, &bgDesc) : nullptr;
+    CHECK(bg != nullptr, "immediate bind group created");
+
+    if (pipeline && bg && outBuf && readBuf)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("imm_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        WGPUComputePassDescriptor passDesc{};
+        passDesc.label = sv("imm_pass");
+        WGPUComputePassEncoder pass =
+            encoder ? wgpuCommandEncoderBeginComputePass(encoder, &passDesc) : nullptr;
+
+        if (pass)
+        {
+            wgpuComputePassEncoderSetPipeline(pass, pipeline);
+            wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+            wgpuComputePassEncoderSetImmediates(pass, 0, expected, sizeof(expected));
+            wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
+            wgpuComputePassEncoderEnd(pass);
+        }
+
+        if (encoder)
+            wgpuCommandEncoderCopyBufferToBuffer(encoder, outBuf, 0, readBuf, 0, bufSize);
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("imm_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "immediate command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+            uint32_t actual[4] = {};
+            const bool mapped = ReadbackBuffer(instance, readBuf, actual, sizeof(actual));
+            CHECK(mapped, "immediate readback succeeded");
+
+            const bool matched = mapped &&
+                                 actual[0] == expected[0] &&
+                                 actual[1] == expected[1] &&
+                                 actual[2] == expected[2] &&
+                                 actual[3] == expected[3];
+            if (mapped && !matched)
+            {
+                fprintf(stderr,
+                        "  IMM MISMATCH: got {0x%08X, 0x%08X, %u, %u}, expected {0x%08X, 0x%08X, %u, %u}\n",
+                        actual[0], actual[1], actual[2], actual[3],
+                        expected[0], expected[1], expected[2], expected[3]);
+            }
+            CHECK(matched, "immediate data round-trip matches all 4 u32 values");
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (pass)
+            wgpuComputePassEncoderRelease(pass);
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (bg)
+        wgpuBindGroupRelease(bg);
+    if (pipeline)
+        wgpuComputePipelineRelease(pipeline);
+    if (pl)
+        wgpuPipelineLayoutRelease(pl);
+    if (bgl)
+        wgpuBindGroupLayoutRelease(bgl);
+    if (shader)
+        wgpuShaderModuleRelease(shader);
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (outBuf)
+        wgpuBufferRelease(outBuf);
+}
+
+static void RunDispatchIndirectComputeTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 18. DispatchWorkgroupsIndirect Compute Round-Trip ---\n");
+
+    const char *wgsl = R"(
+@group(0) @binding(0) var<storage, read_write> outBuf: array<u32, 4>;
+@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3u) {
+    outBuf[id.x] = id.x + 100u;
+}
+)";
+
+    const uint32_t indirectArgs[3] = {4u, 1u, 1u};
+    const uint64_t outSize = 4 * sizeof(uint32_t);
+
+    WGPUBufferDescriptor indirectDesc{};
+    indirectDesc.label = sv("indirect_args");
+    indirectDesc.size = sizeof(indirectArgs);
+    indirectDesc.usage = WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst;
+    WGPUBuffer indirectBuf = wgpuDeviceCreateBuffer(device, &indirectDesc);
+    CHECK(indirectBuf != nullptr, "indirect dispatch buffer created");
+
+    if (indirectBuf)
+        wgpuQueueWriteBuffer(queue, indirectBuf, 0, indirectArgs, sizeof(indirectArgs));
+
+    WGPUBufferDescriptor outDesc{};
+    outDesc.label = sv("indirect_output");
+    outDesc.size = outSize;
+    outDesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+    WGPUBuffer outBuf = wgpuDeviceCreateBuffer(device, &outDesc);
+    CHECK(outBuf != nullptr, "indirect output buffer created");
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("indirect_readback");
+    readDesc.size = outSize;
+    readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+    CHECK(readBuf != nullptr, "indirect readback buffer created");
+
+    WGPUShaderModule shader = CreateWgslShader(device, "indirect_compute_shader", wgsl);
+    CHECK(shader != nullptr, "indirect compute shader created");
+
+    WGPUBindGroupLayoutEntry bglEntry{};
+    bglEntry.binding = 0;
+    bglEntry.visibility = WGPUShaderStage_Compute;
+    bglEntry.buffer.type = WGPUBufferBindingType_Storage;
+    bglEntry.buffer.minBindingSize = outSize;
+
+    WGPUBindGroupLayoutDescriptor bglDesc{};
+    bglDesc.label = sv("indirect_bgl");
+    bglDesc.entryCount = 1;
+    bglDesc.entries = &bglEntry;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bglDesc);
+
+    WGPUPipelineLayoutDescriptor plDesc{};
+    plDesc.label = sv("indirect_pl");
+    plDesc.bindGroupLayoutCount = 1;
+    plDesc.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout pl = bgl ? wgpuDeviceCreatePipelineLayout(device, &plDesc) : nullptr;
+
+    WGPUComputePipelineDescriptor cpDesc{};
+    cpDesc.label = sv("indirect_pipeline");
+    cpDesc.layout = pl;
+    cpDesc.compute.module = shader;
+    cpDesc.compute.entryPoint = sv("main");
+    WGPUComputePipeline pipeline = (shader && pl) ? wgpuDeviceCreateComputePipeline(device, &cpDesc) : nullptr;
+    CHECK(pipeline != nullptr, "indirect compute pipeline created");
+
+    WGPUBindGroupEntry bgEntry{};
+    bgEntry.binding = 0;
+    bgEntry.buffer = outBuf;
+    bgEntry.offset = 0;
+    bgEntry.size = outSize;
+
+    WGPUBindGroupDescriptor bgDesc{};
+    bgDesc.label = sv("indirect_bg");
+    bgDesc.layout = bgl;
+    bgDesc.entryCount = 1;
+    bgDesc.entries = &bgEntry;
+    WGPUBindGroup bg = (bgl && outBuf) ? wgpuDeviceCreateBindGroup(device, &bgDesc) : nullptr;
+
+    if (pipeline && bg && indirectBuf && outBuf && readBuf)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("indirect_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        WGPUComputePassDescriptor passDesc{};
+        passDesc.label = sv("indirect_pass");
+        WGPUComputePassEncoder pass =
+            encoder ? wgpuCommandEncoderBeginComputePass(encoder, &passDesc) : nullptr;
+
+        if (pass)
+        {
+            wgpuComputePassEncoderSetPipeline(pass, pipeline);
+            wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+            wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, indirectBuf, 0);
+            wgpuComputePassEncoderEnd(pass);
+        }
+
+        if (encoder)
+            wgpuCommandEncoderCopyBufferToBuffer(encoder, outBuf, 0, readBuf, 0, outSize);
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("indirect_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "indirect dispatch command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+            uint32_t actual[4] = {};
+            const bool mapped = ReadbackBuffer(instance, readBuf, actual, sizeof(actual));
+            CHECK(mapped, "indirect dispatch readback succeeded");
+
+            const bool matched = mapped &&
+                                 actual[0] == 100u &&
+                                 actual[1] == 101u &&
+                                 actual[2] == 102u &&
+                                 actual[3] == 103u;
+            if (mapped && !matched)
+            {
+                fprintf(stderr,
+                        "  INDIRECT MISMATCH: got {%u, %u, %u, %u}, expected {100, 101, 102, 103}\n",
+                        actual[0], actual[1], actual[2], actual[3]);
+            }
+            CHECK(matched, "dispatchWorkgroupsIndirect produces {100, 101, 102, 103}");
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (pass)
+            wgpuComputePassEncoderRelease(pass);
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (bg)
+        wgpuBindGroupRelease(bg);
+    if (pipeline)
+        wgpuComputePipelineRelease(pipeline);
+    if (pl)
+        wgpuPipelineLayoutRelease(pl);
+    if (bgl)
+        wgpuBindGroupLayoutRelease(bgl);
+    if (shader)
+        wgpuShaderModuleRelease(shader);
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (outBuf)
+        wgpuBufferRelease(outBuf);
+    if (indirectBuf)
+        wgpuBufferRelease(indirectBuf);
+}
+
+static void RunTextureCopyRoundTripTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 19. Encoder Texture Copy Round-Trip ---\n");
+
+    constexpr uint32_t kMip1Dim = 4;
+    constexpr uint32_t kBytesPerRow = 256;
+    constexpr uint64_t kStagingSize = kBytesPerRow * kMip1Dim;
+
+    WGPUTextureDescriptor texDesc{};
+    texDesc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    texDesc.dimension = WGPUTextureDimension_2D;
+    texDesc.size = {8, 8, 1};
+    texDesc.format = WGPUTextureFormat_RGBA8Unorm;
+    texDesc.mipLevelCount = 2;
+    texDesc.sampleCount = 1;
+
+    texDesc.label = sv("copy_src_tex");
+    WGPUTexture srcTex = wgpuDeviceCreateTexture(device, &texDesc);
+    CHECK(srcTex != nullptr, "copy source texture created");
+
+    texDesc.label = sv("copy_dst_tex");
+    WGPUTexture dstTex = wgpuDeviceCreateTexture(device, &texDesc);
+    CHECK(dstTex != nullptr, "copy destination texture created");
+
+    auto patternByte = [](uint32_t x, uint32_t y, uint32_t channel) -> uint8_t
+    {
+        switch (channel)
+        {
+        case 0:
+            return static_cast<uint8_t>(16u + x * 32u + y * 8u);
+        case 1:
+            return static_cast<uint8_t>(40u + y * 48u);
+        case 2:
+            return static_cast<uint8_t>(100u + x * 25u);
+        default:
+            return static_cast<uint8_t>(200u + y * 10u + x);
+        }
+    };
+
+    WGPUBufferDescriptor uploadDesc{};
+    uploadDesc.label = sv("copy_upload_buf");
+    uploadDesc.size = kStagingSize;
+    uploadDesc.usage = WGPUBufferUsage_CopySrc;
+    uploadDesc.mappedAtCreation = WGPU_TRUE;
+    WGPUBuffer uploadBuf = wgpuDeviceCreateBuffer(device, &uploadDesc);
+    CHECK(uploadBuf != nullptr, "texture copy upload buffer created");
+
+    if (uploadBuf)
+    {
+        auto *dst = static_cast<uint8_t *>(wgpuBufferGetMappedRange(uploadBuf, 0, kStagingSize));
+        if (dst)
+        {
+            std::memset(dst, 0, kStagingSize);
+            for (uint32_t y = 0; y < kMip1Dim; ++y)
+            {
+                for (uint32_t x = 0; x < kMip1Dim; ++x)
+                {
+                    uint8_t *px = dst + y * kBytesPerRow + x * 4;
+                    for (uint32_t c = 0; c < 4; ++c)
+                        px[c] = patternByte(x, y, c);
+                }
+            }
+        }
+
+        wgpuBufferUnmap(uploadBuf);
+    }
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("copy_readback_buf");
+    readDesc.size = kStagingSize;
+    readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+    CHECK(readBuf != nullptr, "texture copy readback buffer created");
+
+    if (srcTex && dstTex && uploadBuf && readBuf)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("tex_copy_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        if (encoder)
+        {
+            WGPUTexelCopyBufferInfo bufSrc{};
+            bufSrc.buffer = uploadBuf;
+            bufSrc.layout.offset = 0;
+            bufSrc.layout.bytesPerRow = kBytesPerRow;
+            bufSrc.layout.rowsPerImage = kMip1Dim;
+
+            WGPUTexelCopyTextureInfo texUploadDst{};
+            texUploadDst.texture = srcTex;
+            texUploadDst.mipLevel = 1;
+            texUploadDst.origin = {0, 0, 0};
+            texUploadDst.aspect = WGPUTextureAspect_All;
+
+            const WGPUExtent3D mip1Extent{kMip1Dim, kMip1Dim, 1};
+            wgpuCommandEncoderCopyBufferToTexture(encoder, &bufSrc, &texUploadDst, &mip1Extent);
+
+            WGPUTexelCopyTextureInfo texCopySrc{};
+            texCopySrc.texture = srcTex;
+            texCopySrc.mipLevel = 1;
+            texCopySrc.origin = {1, 1, 0};
+            texCopySrc.aspect = WGPUTextureAspect_All;
+
+            WGPUTexelCopyTextureInfo texCopyDst{};
+            texCopyDst.texture = dstTex;
+            texCopyDst.mipLevel = 1;
+            texCopyDst.origin = {2, 1, 0};
+            texCopyDst.aspect = WGPUTextureAspect_All;
+
+            const WGPUExtent3D subExtent{2, 2, 1};
+            wgpuCommandEncoderCopyTextureToTexture(encoder, &texCopySrc, &texCopyDst, &subExtent);
+
+            WGPUTexelCopyTextureInfo readSrc{};
+            readSrc.texture = dstTex;
+            readSrc.mipLevel = 1;
+            readSrc.origin = {0, 0, 0};
+            readSrc.aspect = WGPUTextureAspect_All;
+
+            WGPUTexelCopyBufferInfo readDst{};
+            readDst.buffer = readBuf;
+            readDst.layout.offset = 0;
+            readDst.layout.bytesPerRow = kBytesPerRow;
+            readDst.layout.rowsPerImage = kMip1Dim;
+
+            wgpuCommandEncoderCopyTextureToBuffer(encoder, &readSrc, &readDst, &mip1Extent);
+        }
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("tex_copy_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "texture copy command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+            std::vector<uint8_t> pixels(kStagingSize, 0);
+            const bool mapped = ReadbackBuffer(instance, readBuf, pixels.data(), pixels.size());
+            CHECK(mapped, "texture copy readback succeeded");
+
+            bool subRegionOk = mapped;
+            bool untouchedZeroOk = mapped;
+            if (mapped)
+            {
+                for (uint32_t y = 0; y < kMip1Dim; ++y)
+                {
+                    for (uint32_t x = 0; x < kMip1Dim; ++x)
+                    {
+                        const uint8_t *px = pixels.data() + y * kBytesPerRow + x * 4;
+                        const bool inDestSubRegion = (x >= 2 && x < 4) && (y >= 1 && y < 3);
+                        for (uint32_t c = 0; c < 4; ++c)
+                        {
+                            if (inDestSubRegion)
+                            {
+                                const uint8_t exp = patternByte(x - 1, y, c);
+                                if (px[c] != exp)
+                                {
+                                    fprintf(stderr,
+                                            "  TEXCOPY MISMATCH at (%u,%u)[%u]: got %u, expected %u\n",
+                                            x, y, c, px[c], exp);
+                                    subRegionOk = false;
+                                }
+                            }
+                            else if (px[c] != 0)
+                            {
+                                untouchedZeroOk = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            CHECK(subRegionOk, "mip 1 2x2 sub-region copied with exact RGBA bytes");
+            CHECK(untouchedZeroOk, "untouched destination mip 1 texels remain zero");
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (uploadBuf)
+        wgpuBufferRelease(uploadBuf);
+    if (dstTex)
+        wgpuTextureRelease(dstTex);
+    if (srcTex)
+        wgpuTextureRelease(srcTex);
+}
+
+static WGPURenderPipeline CreateSparseStencilPipeline(WGPUDevice device,
+                                                      WGPUPipelineLayout layout,
+                                                      WGPUShaderModule shader,
+                                                      const char *label,
+                                                      const char *fragEntry,
+                                                      WGPUCompareFunction stencilCompare,
+                                                      WGPUStencilOperation stencilOp)
+{
+    WGPUColorTargetState targets[2] = {};
+    targets[0].format = WGPUTextureFormat_Undefined;
+    targets[1].format = WGPUTextureFormat_RGBA8Unorm;
+    targets[1].writeMask = WGPUColorWriteMask_All;
+
+    WGPUFragmentState fragment{};
+    fragment.module = shader;
+    fragment.entryPoint = sv(fragEntry);
+    fragment.targetCount = 2;
+    fragment.targets = targets;
+
+    WGPUStencilFaceState face{};
+    face.compare = stencilCompare;
+    face.failOp = stencilOp;
+    face.depthFailOp = stencilOp;
+    face.passOp = stencilOp;
+
+    WGPUDepthStencilState dsState{};
+    dsState.format = WGPUTextureFormat_Depth24PlusStencil8;
+    dsState.depthWriteEnabled = WGPUOptionalBool_False;
+    dsState.depthCompare = WGPUCompareFunction_Always;
+    dsState.stencilFront = face;
+    dsState.stencilBack = face;
+    dsState.stencilReadMask = 0xFFu;
+    dsState.stencilWriteMask = 0u;
+
+    WGPURenderPipelineDescriptor desc{};
+    desc.label = sv(label);
+    desc.layout = layout;
+    desc.vertex.module = shader;
+    desc.vertex.entryPoint = sv("vs_main");
+    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    desc.primitive.frontFace = WGPUFrontFace_CCW;
+    desc.primitive.cullMode = WGPUCullMode_None;
+    desc.depthStencil = &dsState;
+    desc.multisample.count = 1;
+    desc.multisample.mask = 0xFFFFFFFFu;
+    desc.multisample.alphaToCoverageEnabled = WGPU_FALSE;
+    desc.fragment = &fragment;
+
+    return wgpuDeviceCreateRenderPipeline(device, &desc);
+}
+
+static void RunSparseRenderPassAndStencilMaskTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 20. Sparse Render Pass + Explicit stencilWriteMask=0 ---\n");
+
+    const char *wgsl = R"(
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4f {
+    var pos = array<vec2f, 3>(
+        vec2f(-1.0, -1.0),
+        vec2f(3.0, -1.0),
+        vec2f(-1.0, 3.0),
+    );
+    return vec4f(pos[idx], 0.0, 1.0);
+}
+
+@fragment fn fs_blue() -> @location(1) vec4f {
+    return vec4f(0.0, 0.0, 1.0, 1.0);
+}
+
+@fragment fn fs_green() -> @location(1) vec4f {
+    return vec4f(0.0, 1.0, 0.0, 1.0);
+}
+)";
+
+    constexpr uint32_t kDim = 4;
+    constexpr uint32_t kBytesPerRow = 256;
+    constexpr uint64_t kReadbackSize = kBytesPerRow * kDim;
+
+    WGPUTextureDescriptor rtDesc{};
+    rtDesc.label = sv("sparse_rt");
+    rtDesc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    rtDesc.dimension = WGPUTextureDimension_2D;
+    rtDesc.size = {kDim, kDim, 1};
+    rtDesc.format = WGPUTextureFormat_RGBA8Unorm;
+    rtDesc.mipLevelCount = 1;
+    rtDesc.sampleCount = 1;
+    WGPUTexture rtTex = wgpuDeviceCreateTexture(device, &rtDesc);
+    WGPUTextureView rtView = rtTex ? wgpuTextureCreateView(rtTex, nullptr) : nullptr;
+    CHECK(rtTex != nullptr && rtView != nullptr, "sparse render target and view created");
+
+    WGPUTextureDescriptor dsDesc{};
+    dsDesc.label = sv("sparse_ds");
+    dsDesc.usage = WGPUTextureUsage_RenderAttachment;
+    dsDesc.dimension = WGPUTextureDimension_2D;
+    dsDesc.size = {kDim, kDim, 1};
+    dsDesc.format = WGPUTextureFormat_Depth24PlusStencil8;
+    dsDesc.mipLevelCount = 1;
+    dsDesc.sampleCount = 1;
+    WGPUTexture dsTex = wgpuDeviceCreateTexture(device, &dsDesc);
+    WGPUTextureView dsView = dsTex ? wgpuTextureCreateView(dsTex, nullptr) : nullptr;
+    CHECK(dsTex != nullptr && dsView != nullptr, "depth-stencil target and view created");
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("sparse_readback");
+    readDesc.size = kReadbackSize;
+    readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+
+    WGPUShaderModule shader = CreateWgslShader(device, "sparse_rt_shader", wgsl);
+    CHECK(shader != nullptr, "sparse render shader created");
+
+    WGPUPipelineLayoutDescriptor plDesc{};
+    plDesc.label = sv("sparse_empty_pl");
+    WGPUPipelineLayout emptyLayout = wgpuDeviceCreatePipelineLayout(device, &plDesc);
+
+    WGPURenderPipeline noWritePipeline =
+        (shader && emptyLayout)
+            ? CreateSparseStencilPipeline(device,
+                                          emptyLayout,
+                                          shader,
+                                          "sparse_stencil_mask0_pipeline",
+                                          "fs_blue",
+                                          WGPUCompareFunction_Always,
+                                          WGPUStencilOperation_Replace)
+            : nullptr;
+    CHECK(noWritePipeline != nullptr, "sparse render pipeline with stencilWriteMask=0 created");
+
+    WGPURenderPipeline verifyPipeline =
+        (shader && emptyLayout)
+            ? CreateSparseStencilPipeline(device,
+                                          emptyLayout,
+                                          shader,
+                                          "sparse_stencil_verify_pipeline",
+                                          "fs_green",
+                                          WGPUCompareFunction_Equal,
+                                          WGPUStencilOperation_Keep)
+            : nullptr;
+    CHECK(verifyPipeline != nullptr, "sparse render pipeline for stencil verification created");
+
+    if (rtView && dsView && readBuf && noWritePipeline && verifyPipeline)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("sparse_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        WGPURenderPassColorAttachment colorAttachments[2] = {};
+        colorAttachments[0].view = nullptr;
+        colorAttachments[0].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        colorAttachments[1].view = rtView;
+        colorAttachments[1].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+        colorAttachments[1].loadOp = WGPULoadOp_Clear;
+        colorAttachments[1].storeOp = WGPUStoreOp_Store;
+        colorAttachments[1].clearValue = {1.0, 0.0, 0.0, 1.0};
+
+        WGPURenderPassDepthStencilAttachment dsAttachment{};
+        dsAttachment.view = dsView;
+        dsAttachment.depthLoadOp = WGPULoadOp_Clear;
+        dsAttachment.depthStoreOp = WGPUStoreOp_Store;
+        dsAttachment.depthClearValue = 1.0f;
+        dsAttachment.depthReadOnly = WGPU_FALSE;
+        dsAttachment.stencilLoadOp = WGPULoadOp_Clear;
+        dsAttachment.stencilStoreOp = WGPUStoreOp_Store;
+        dsAttachment.stencilClearValue = 0x5Au;
+        dsAttachment.stencilReadOnly = WGPU_FALSE;
+
+        WGPURenderPassDescriptor passDesc{};
+        passDesc.label = sv("sparse_render_pass");
+        passDesc.colorAttachmentCount = 2;
+        passDesc.colorAttachments = colorAttachments;
+        passDesc.depthStencilAttachment = &dsAttachment;
+
+        WGPURenderPassEncoder pass =
+            encoder ? wgpuCommandEncoderBeginRenderPass(encoder, &passDesc) : nullptr;
+        CHECK(pass != nullptr, "sparse render pass begun");
+
+        if (pass)
+        {
+            // Draw 1 attempts to replace stencil with 0xFF; stencilWriteMask=0 must keep 0x5A.
+            wgpuRenderPassEncoderSetPipeline(pass, noWritePipeline);
+            wgpuRenderPassEncoderSetStencilReference(pass, 0xFFu);
+            wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+
+            // Draw 2 writes green to location(1) only if stencil remained 0x5A.
+            wgpuRenderPassEncoderSetPipeline(pass, verifyPipeline);
+            wgpuRenderPassEncoderSetStencilReference(pass, 0x5Au);
+            wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+            wgpuRenderPassEncoderEnd(pass);
+        }
+
+        if (encoder)
+        {
+            WGPUTexelCopyTextureInfo copySrc{};
+            copySrc.texture = rtTex;
+            copySrc.mipLevel = 0;
+            copySrc.origin = {0, 0, 0};
+            copySrc.aspect = WGPUTextureAspect_All;
+
+            WGPUTexelCopyBufferInfo copyDst{};
+            copyDst.buffer = readBuf;
+            copyDst.layout.offset = 0;
+            copyDst.layout.bytesPerRow = kBytesPerRow;
+            copyDst.layout.rowsPerImage = kDim;
+
+            const WGPUExtent3D extent{kDim, kDim, 1};
+            wgpuCommandEncoderCopyTextureToBuffer(encoder, &copySrc, &copyDst, &extent);
+        }
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("sparse_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "sparse render pass command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+            std::vector<uint8_t> pixels(kReadbackSize, 0);
+            const bool mapped = ReadbackBuffer(instance, readBuf, pixels.data(), pixels.size());
+            CHECK(mapped, "sparse render pass readback succeeded");
+
+            const uint8_t *px = pixels.data() + 2 * kBytesPerRow + 2 * 4;
+            const bool isGreen = mapped &&
+                                 px[0] == 0 &&
+                                 px[1] == 255 &&
+                                 px[2] == 0 &&
+                                 px[3] == 255;
+            if (mapped && !isGreen)
+            {
+                fprintf(stderr,
+                        "  SPARSE RT MISMATCH at (2,2): got (%u, %u, %u, %u), expected (0, 255, 0, 255)\n",
+                        px[0], px[1], px[2], px[3]);
+            }
+            CHECK(isGreen, "sparse colorAttachments[1] pixel (2,2) is green with stencilWriteMask=0 preserved");
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (pass)
+            wgpuRenderPassEncoderRelease(pass);
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (verifyPipeline)
+        wgpuRenderPipelineRelease(verifyPipeline);
+    if (noWritePipeline)
+        wgpuRenderPipelineRelease(noWritePipeline);
+    if (emptyLayout)
+        wgpuPipelineLayoutRelease(emptyLayout);
+    if (shader)
+        wgpuShaderModuleRelease(shader);
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (dsView)
+        wgpuTextureViewRelease(dsView);
+    if (dsTex)
+        wgpuTextureRelease(dsTex);
+    if (rtView)
+        wgpuTextureViewRelease(rtView);
+    if (rtTex)
+        wgpuTextureRelease(rtTex);
+}
+
+static WGPUBuffer CreateFilledStagingBuffer(WGPUDevice device,
+                                            WGPUQueue queue,
+                                            const char *label,
+                                            const void *data,
+                                            size_t size)
+{
+    WGPUBufferDescriptor desc{};
+    desc.label = sv(label);
+    desc.size = size;
+    desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(device, &desc);
+    if (buf && data && size > 0)
+        wgpuQueueWriteBuffer(queue, buf, 0, data, size);
+
+    return buf;
+}
+
+static bool RunIndirectDispatchOffsets(WGPUInstance instance,
+                                       WGPUDevice device,
+                                       WGPUQueue queue,
+                                       WGPUComputePipeline pipeline,
+                                       WGPUBindGroup bg,
+                                       WGPUBuffer indirectBuf,
+                                       WGPUBuffer outBuf,
+                                       WGPUBuffer readBuf,
+                                       const uint64_t *offsets,
+                                       size_t offsetCount,
+                                       uint32_t &outWord0)
+{
+    const uint32_t zeros[4] = {};
+    wgpuQueueWriteBuffer(queue, outBuf, 0, zeros, sizeof(zeros));
+
+    WGPUCommandEncoderDescriptor ceDesc{};
+    ceDesc.label = sv("indirect_val_encoder");
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+    WGPUComputePassDescriptor passDesc{};
+    passDesc.label = sv("indirect_val_pass");
+    WGPUComputePassEncoder pass =
+        encoder ? wgpuCommandEncoderBeginComputePass(encoder, &passDesc) : nullptr;
+
+    if (pass)
+    {
+        wgpuComputePassEncoderSetPipeline(pass, pipeline);
+        wgpuComputePassEncoderSetBindGroup(pass, 0, bg, 0, nullptr);
+        for (size_t i = 0; i < offsetCount; ++i)
+            wgpuComputePassEncoderDispatchWorkgroupsIndirect(pass, indirectBuf, offsets[i]);
+
+        wgpuComputePassEncoderEnd(pass);
+    }
+
+    if (encoder)
+        wgpuCommandEncoderCopyBufferToBuffer(encoder, outBuf, 0, readBuf, 0, sizeof(zeros));
+
+    WGPUCommandBufferDescriptor cbDesc{};
+    cbDesc.label = sv("indirect_val_cmd");
+    WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+
+    bool mapped = false;
+    if (cmdBuf)
+    {
+        wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+        uint32_t actual[4] = {};
+        mapped = ReadbackBuffer(instance, readBuf, actual, sizeof(actual));
+        if (mapped)
+            outWord0 = actual[0];
+
+        wgpuCommandBufferRelease(cmdBuf);
+    }
+
+    if (pass)
+        wgpuComputePassEncoderRelease(pass);
+    if (encoder)
+        wgpuCommandEncoderRelease(encoder);
+
+    return mapped;
+}
+
+static void RunDispatchIndirectValidationTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 21. DispatchWorkgroupsIndirect Validation & Overflow Skip ---\n");
+
+    WGPULimits deviceLimits{};
+    const WGPUStatus limitsStatus = wgpuDeviceGetLimits(device, &deviceLimits);
+    const uint32_t maxDim = deviceLimits.maxComputeWorkgroupsPerDimension;
+    CHECK(limitsStatus == WGPUStatus_Success && maxDim > 0,
+          "wgpuDeviceGetLimits returns maxComputeWorkgroupsPerDimension");
+
+    const char *wgsl = R"(
+@group(0) @binding(0) var<storage, read_write> outBuf: array<u32, 4>;
+@compute @workgroup_size(1)
+fn main(@builtin(workgroup_index) wi: u32) {
+    if (wi == 0u) {
+        outBuf[0] = 0xDEADBEEFu;
+    }
+}
+)";
+
+    const bool canTestOversized =
+        (limitsStatus == WGPUStatus_Success && maxDim > 0 && maxDim < UINT32_MAX);
+    const bool canTestOverflow =
+        (limitsStatus == WGPUStatus_Success &&
+         (static_cast<uint64_t>(maxDim) * static_cast<uint64_t>(maxDim) * 2ull) > 0xFFFFFFFFull);
+
+    const uint32_t indirectArgs[9] = {
+        canTestOversized ? (maxDim + 1u) : 0u,
+        1u,
+        1u,
+        maxDim,
+        maxDim,
+        2u,
+        1u,
+        1u,
+        1u,
+    };
+    const uint64_t outSize = 4 * sizeof(uint32_t);
+
+    WGPUBufferDescriptor indirectDesc{};
+    indirectDesc.label = sv("indirect_val_args");
+    indirectDesc.size = sizeof(indirectArgs);
+    indirectDesc.usage = WGPUBufferUsage_Indirect | WGPUBufferUsage_CopyDst;
+    WGPUBuffer indirectBuf = wgpuDeviceCreateBuffer(device, &indirectDesc);
+    CHECK(indirectBuf != nullptr, "indirect validation args buffer created");
+
+    if (indirectBuf)
+        wgpuQueueWriteBuffer(queue, indirectBuf, 0, indirectArgs, sizeof(indirectArgs));
+
+    WGPUBufferDescriptor outDesc{};
+    outDesc.label = sv("indirect_val_output");
+    outDesc.size = outSize;
+    outDesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer outBuf = wgpuDeviceCreateBuffer(device, &outDesc);
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("indirect_val_readback");
+    readDesc.size = outSize;
+    readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+
+    WGPUShaderModule shader = CreateWgslShader(device, "indirect_val_shader", wgsl);
+    CHECK(shader != nullptr, "indirect validation compute shader created");
+
+    WGPUBindGroupLayoutEntry bglEntry{};
+    bglEntry.binding = 0;
+    bglEntry.visibility = WGPUShaderStage_Compute;
+    bglEntry.buffer.type = WGPUBufferBindingType_Storage;
+    bglEntry.buffer.minBindingSize = outSize;
+
+    WGPUBindGroupLayoutDescriptor bglDesc{};
+    bglDesc.label = sv("indirect_val_bgl");
+    bglDesc.entryCount = 1;
+    bglDesc.entries = &bglEntry;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(device, &bglDesc);
+
+    WGPUPipelineLayoutDescriptor plDesc{};
+    plDesc.label = sv("indirect_val_pl");
+    plDesc.bindGroupLayoutCount = 1;
+    plDesc.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout pl = bgl ? wgpuDeviceCreatePipelineLayout(device, &plDesc) : nullptr;
+
+    WGPUComputePipelineDescriptor cpDesc{};
+    cpDesc.label = sv("indirect_val_pipeline");
+    cpDesc.layout = pl;
+    cpDesc.compute.module = shader;
+    cpDesc.compute.entryPoint = sv("main");
+    WGPUComputePipeline pipeline =
+        (shader && pl) ? wgpuDeviceCreateComputePipeline(device, &cpDesc) : nullptr;
+    CHECK(pipeline != nullptr, "indirect validation compute pipeline created");
+
+    WGPUBindGroupEntry bgEntry{};
+    bgEntry.binding = 0;
+    bgEntry.buffer = outBuf;
+    bgEntry.offset = 0;
+    bgEntry.size = outSize;
+
+    WGPUBindGroupDescriptor bgDesc{};
+    bgDesc.label = sv("indirect_val_bg");
+    bgDesc.layout = bgl;
+    bgDesc.entryCount = 1;
+    bgDesc.entries = &bgEntry;
+    WGPUBindGroup bg = (bgl && outBuf) ? wgpuDeviceCreateBindGroup(device, &bgDesc) : nullptr;
+
+    if (pipeline && bg && indirectBuf && outBuf && readBuf)
+    {
+        if (canTestOversized)
+        {
+            const uint64_t offset = 0;
+            uint32_t word0 = 0xFFFFFFFFu;
+            const bool mapped = RunIndirectDispatchOffsets(
+                instance, device, queue, pipeline, bg, indirectBuf, outBuf, readBuf, &offset, 1, word0);
+            if (mapped && word0 != 0u)
+                fprintf(stderr, "  INDIRECT OVERSIZED MISMATCH: got 0x%08X, expected 0x00000000\n", word0);
+            CHECK(mapped && word0 == 0u,
+                  "oversized indirect dispatch (maxDim+1) skipped (outBuf[0] == 0)");
+        }
+
+        if (canTestOverflow)
+        {
+            const uint64_t offset = 12;
+            uint32_t word0 = 0xFFFFFFFFu;
+            const bool mapped = RunIndirectDispatchOffsets(
+                instance, device, queue, pipeline, bg, indirectBuf, outBuf, readBuf, &offset, 1, word0);
+            if (mapped && word0 != 0u)
+                fprintf(stderr, "  INDIRECT OVERFLOW MISMATCH: got 0x%08X, expected 0x00000000\n", word0);
+            CHECK(mapped && word0 == 0u,
+                  "overflowing workgroup_index indirect dispatch at offset 12 skipped (outBuf[0] == 0)");
+        }
+
+        uint64_t seqOffsets[3] = {};
+        size_t seqCount = 0;
+        if (canTestOversized)
+            seqOffsets[seqCount++] = 0;
+        if (canTestOverflow)
+            seqOffsets[seqCount++] = 12;
+        seqOffsets[seqCount++] = 24;
+
+        uint32_t word0 = 0u;
+        const bool mapped = RunIndirectDispatchOffsets(
+            instance, device, queue, pipeline, bg, indirectBuf, outBuf, readBuf, seqOffsets, seqCount, word0);
+        if (mapped && word0 != 0xDEADBEEFu)
+            fprintf(stderr, "  INDIRECT VALID MISMATCH: got 0x%08X, expected 0xDEADBEEF\n", word0);
+        CHECK(mapped && word0 == 0xDEADBEEFu,
+              "valid indirect dispatch after skipped dispatches writes 0xDEADBEEF");
+    }
+
+    if (bg)
+        wgpuBindGroupRelease(bg);
+    if (pipeline)
+        wgpuComputePipelineRelease(pipeline);
+    if (pl)
+        wgpuPipelineLayoutRelease(pl);
+    if (bgl)
+        wgpuBindGroupLayoutRelease(bgl);
+    if (shader)
+        wgpuShaderModuleRelease(shader);
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (outBuf)
+        wgpuBufferRelease(outBuf);
+    if (indirectBuf)
+        wgpuBufferRelease(indirectBuf);
+}
+
+static void RunStagedCopyTextureToBufferPaddingTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 22. Staged CopyTextureToBuffer Destination Padding Preservation ---\n");
+
+    constexpr uint32_t kDim = 4;
+    constexpr uint32_t kRowBytes = kDim * 4;
+    constexpr uint32_t kBytesPerRow = 256;
+    constexpr uint64_t kDstOffset = 4;
+    constexpr uint64_t kBufSize = kDstOffset + static_cast<uint64_t>(kDim) * kBytesPerRow;
+    constexpr uint8_t kSentinel = 0xAAu;
+
+    WGPUTextureDescriptor texDesc{};
+    texDesc.label = sv("staged_t2b_tex");
+    texDesc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    texDesc.dimension = WGPUTextureDimension_2D;
+    texDesc.size = {kDim, kDim, 1};
+    texDesc.format = WGPUTextureFormat_RGBA8Unorm;
+    texDesc.mipLevelCount = 1;
+    texDesc.sampleCount = 1;
+    WGPUTexture tex = wgpuDeviceCreateTexture(device, &texDesc);
+    CHECK(tex != nullptr, "staged copyTextureToBuffer source texture created");
+
+    std::vector<uint8_t> uploadPixels(static_cast<size_t>(kDim) * kRowBytes, 0);
+    for (uint32_t y = 0; y < kDim; ++y)
+    {
+        for (uint32_t x = 0; x < kDim; ++x)
+        {
+            uint8_t *px = uploadPixels.data() + y * kRowBytes + x * 4;
+            px[0] = static_cast<uint8_t>(x * 16u + y);
+            px[1] = static_cast<uint8_t>(y * 32u);
+            px[2] = 0x55u;
+            px[3] = 0xFFu;
+        }
+    }
+
+    const WGPUExtent3D extent{kDim, kDim, 1};
+    if (tex)
+    {
+        WGPUTexelCopyTextureInfo writeDst{};
+        writeDst.texture = tex;
+        writeDst.mipLevel = 0;
+        writeDst.origin = {0, 0, 0};
+        writeDst.aspect = WGPUTextureAspect_All;
+
+        WGPUTexelCopyBufferLayout writeLayout{};
+        writeLayout.offset = 0;
+        writeLayout.bytesPerRow = kRowBytes;
+        writeLayout.rowsPerImage = kDim;
+
+        wgpuQueueWriteTexture(queue, &writeDst, uploadPixels.data(), uploadPixels.size(), &writeLayout, &extent);
+    }
+
+    std::vector<uint8_t> sentinelBytes(static_cast<size_t>(kBufSize), kSentinel);
+    WGPUBuffer sentinelBuf =
+        CreateFilledStagingBuffer(device, queue, "staged_t2b_sentinel", sentinelBytes.data(), sentinelBytes.size());
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("staged_t2b_readback");
+    readDesc.size = kBufSize;
+    readDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+    CHECK(sentinelBuf != nullptr && readBuf != nullptr, "staged copyTextureToBuffer buffers created");
+
+    if (tex && sentinelBuf && readBuf)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("staged_t2b_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        if (encoder)
+        {
+            wgpuCommandEncoderCopyBufferToBuffer(encoder, sentinelBuf, 0, readBuf, 0, kBufSize);
+
+            WGPUTexelCopyTextureInfo copySrc{};
+            copySrc.texture = tex;
+            copySrc.mipLevel = 0;
+            copySrc.origin = {0, 0, 0};
+            copySrc.aspect = WGPUTextureAspect_All;
+
+            WGPUTexelCopyBufferInfo copyDst{};
+            copyDst.buffer = readBuf;
+            copyDst.layout.offset = kDstOffset;
+            copyDst.layout.bytesPerRow = kBytesPerRow;
+            copyDst.layout.rowsPerImage = kDim;
+
+            wgpuCommandEncoderCopyTextureToBuffer(encoder, &copySrc, &copyDst, &extent);
+        }
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("staged_t2b_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "staged copyTextureToBuffer command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+
+            std::vector<uint8_t> actual(static_cast<size_t>(kBufSize), 0);
+            const bool mapped = ReadbackBuffer(instance, readBuf, actual.data(), actual.size());
+            CHECK(mapped, "staged copyTextureToBuffer readback succeeded");
+
+            bool leadingOk = mapped;
+            bool pixelsOk = mapped;
+            bool paddingOk = mapped;
+            if (mapped)
+            {
+                for (uint64_t i = 0; i < kDstOffset; ++i)
+                {
+                    if (actual[static_cast<size_t>(i)] != kSentinel)
+                    {
+                        fprintf(stderr, "  STAGED T2B LEADING MISMATCH at [%llu]: got 0x%02X, expected 0x%02X\n",
+                                static_cast<unsigned long long>(i),
+                                actual[static_cast<size_t>(i)],
+                                kSentinel);
+                        leadingOk = false;
+                        break;
+                    }
+                }
+
+                for (uint32_t y = 0; y < kDim; ++y)
+                {
+                    const size_t rowStart = static_cast<size_t>(kDstOffset) + static_cast<size_t>(y) * kBytesPerRow;
+                    for (uint32_t b = 0; b < kRowBytes; ++b)
+                    {
+                        const uint8_t got = actual[rowStart + b];
+                        const uint8_t exp = uploadPixels[static_cast<size_t>(y) * kRowBytes + b];
+                        if (got != exp)
+                        {
+                            fprintf(stderr, "  STAGED T2B PIXEL MISMATCH row %u byte %u: got 0x%02X, expected 0x%02X\n",
+                                    y, b, got, exp);
+                            pixelsOk = false;
+                            break;
+                        }
+                    }
+
+                    for (uint32_t b = kRowBytes; b < kBytesPerRow; ++b)
+                    {
+                        const uint8_t got = actual[rowStart + b];
+                        if (got != kSentinel)
+                        {
+                            fprintf(stderr,
+                                    "  STAGED T2B PADDING CLOBBERED row %u byte %u: got 0x%02X, expected 0x%02X\n",
+                                    y, b, got, kSentinel);
+                            paddingOk = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            CHECK(leadingOk, "leading 4 bytes before dstOffset remain 0xAA");
+            CHECK(pixelsOk, "all 4x4 RGBA8Unorm pixels match uploaded pattern at dstOffset=4");
+            CHECK(paddingOk, "all 240 row-padding bytes per row remain 0xAA");
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (sentinelBuf)
+        wgpuBufferRelease(sentinelBuf);
+    if (tex)
+        wgpuTextureRelease(tex);
+}
+
+static bool ReadbackDepthMip(WGPUInstance instance,
+                             WGPUDevice device,
+                             WGPUQueue queue,
+                             WGPUTexture srcTex,
+                             uint32_t mipLevel,
+                             uint32_t dim,
+                             uint64_t dstOffset,
+                             uint32_t bytesPerRow,
+                             uint8_t sentinelByte,
+                             std::vector<uint8_t> &outBytes)
+{
+    const uint64_t bufSize = dstOffset + static_cast<uint64_t>(dim) * bytesPerRow;
+    std::vector<uint8_t> sentinelData(static_cast<size_t>(bufSize), sentinelByte);
+    WGPUBuffer sentinelBuf =
+        CreateFilledStagingBuffer(device, queue, "ds_read_sentinel", sentinelData.data(), sentinelData.size());
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("ds_readback");
+    readDesc.size = bufSize;
+    readDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+
+    bool mapped = false;
+    if (sentinelBuf && readBuf)
+    {
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("ds_read_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        if (encoder)
+        {
+            wgpuCommandEncoderCopyBufferToBuffer(encoder, sentinelBuf, 0, readBuf, 0, bufSize);
+
+            WGPUTexelCopyTextureInfo copySrc{};
+            copySrc.texture = srcTex;
+            copySrc.mipLevel = mipLevel;
+            copySrc.origin = {0, 0, 0};
+            copySrc.aspect = WGPUTextureAspect_DepthOnly;
+
+            WGPUTexelCopyBufferInfo copyDst{};
+            copyDst.buffer = readBuf;
+            copyDst.layout.offset = dstOffset;
+            copyDst.layout.bytesPerRow = bytesPerRow;
+            copyDst.layout.rowsPerImage = dim;
+
+            const WGPUExtent3D extent{dim, dim, 1};
+            wgpuCommandEncoderCopyTextureToBuffer(encoder, &copySrc, &copyDst, &extent);
+        }
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("ds_read_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+            outBytes.assign(static_cast<size_t>(bufSize), 0);
+            mapped = ReadbackBuffer(instance, readBuf, outBytes.data(), outBytes.size());
+            wgpuCommandBufferRelease(cmdBuf);
+        }
+
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (sentinelBuf)
+        wgpuBufferRelease(sentinelBuf);
+
+    return mapped;
+}
+
+static bool VerifyDepthRowsZero(const std::vector<uint8_t> &bytes,
+                                uint32_t dim,
+                                uint64_t offset,
+                                uint32_t bytesPerRow,
+                                const char *tag)
+{
+    for (uint32_t y = 0; y < dim; ++y)
+    {
+        const size_t rowStart = static_cast<size_t>(offset) + static_cast<size_t>(y) * bytesPerRow;
+        for (uint32_t x = 0; x < dim; ++x)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, bytes.data() + rowStart + static_cast<size_t>(x) * 4, sizeof(bits));
+            if (bits != 0u)
+            {
+                fprintf(stderr, "  %s MISMATCH at (%u,%u): got 0x%08X, expected 0x00000000\n", tag, x, y, bits);
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+static void RunDepth32CopySubtests(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    constexpr uint32_t kMip0Dim = 4;
+    constexpr uint32_t kMip1Dim = 2;
+    constexpr uint32_t kBytesPerRow = 256;
+
+    WGPUTextureDescriptor dsDesc{};
+    dsDesc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    dsDesc.dimension = WGPUTextureDimension_2D;
+    dsDesc.size = {kMip0Dim, kMip0Dim, 1};
+    dsDesc.format = WGPUTextureFormat_Depth32Float;
+    dsDesc.mipLevelCount = 2;
+    dsDesc.sampleCount = 1;
+
+    dsDesc.label = sv("ds32_no_rt_1");
+    WGPUTexture dsTex1 = wgpuDeviceCreateTexture(device, &dsDesc);
+    dsDesc.label = sv("ds32_no_rt_2");
+    WGPUTexture dsTex2 = wgpuDeviceCreateTexture(device, &dsDesc);
+    CHECK(dsTex1 != nullptr && dsTex2 != nullptr,
+          "non-RenderAttachment 2-mip Depth32Float textures created");
+
+    if (dsTex1 && dsTex2)
+    {
+        // Test A: lazy zero-init + direct full mip 0 copyTextureToBuffer (offset=0).
+        std::vector<uint8_t> mip0Bytes;
+        const bool mappedA = ReadbackDepthMip(
+            instance, device, queue, dsTex1, 0, kMip0Dim, 0, kBytesPerRow, 0xFFu, mip0Bytes);
+        const bool zerosA = mappedA && VerifyDepthRowsZero(mip0Bytes, kMip0Dim, 0, kBytesPerRow, "DS32 TEST A");
+        CHECK(zerosA, "Depth32Float mip 0 lazy zero-init + direct copyTextureToBuffer reads 16x 0.0f");
+
+        // Test B: non-zero mip 1 (2x2) + staged copyTextureToBuffer (offset=4) + padding preservation.
+        constexpr uint64_t kStagedOffset = 4;
+        constexpr uint8_t kSentinel = 0xAAu;
+        constexpr uint32_t kMip1RowBytes = kMip1Dim * 4;
+
+        std::vector<uint8_t> mip1Bytes;
+        const bool mappedB = ReadbackDepthMip(
+            instance, device, queue, dsTex1, 1, kMip1Dim, kStagedOffset, kBytesPerRow, kSentinel, mip1Bytes);
+        const bool zerosB =
+            mappedB && VerifyDepthRowsZero(mip1Bytes, kMip1Dim, kStagedOffset, kBytesPerRow, "DS32 TEST B");
+
+        bool paddingB = mappedB;
+        if (mappedB)
+        {
+            for (uint64_t i = 0; i < kStagedOffset; ++i)
+            {
+                if (mip1Bytes[static_cast<size_t>(i)] != kSentinel)
+                {
+                    fprintf(stderr, "  DS32 TEST B LEADING MISMATCH at [%llu]: got 0x%02X, expected 0x%02X\n",
+                            static_cast<unsigned long long>(i),
+                            mip1Bytes[static_cast<size_t>(i)],
+                            kSentinel);
+                    paddingB = false;
+                    break;
+                }
+            }
+
+            for (uint32_t y = 0; y < kMip1Dim && paddingB; ++y)
+            {
+                const size_t rowStart =
+                    static_cast<size_t>(kStagedOffset) + static_cast<size_t>(y) * kBytesPerRow;
+                for (uint32_t b = kMip1RowBytes; b < kBytesPerRow; ++b)
+                {
+                    if (mip1Bytes[rowStart + b] != kSentinel)
+                    {
+                        fprintf(stderr,
+                                "  DS32 TEST B PADDING CLOBBERED row %u byte %u: got 0x%02X, expected 0x%02X\n",
+                                y, b, mip1Bytes[rowStart + b], kSentinel);
+                        paddingB = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        CHECK(zerosB, "Depth32Float mip 1 staged copyTextureToBuffer reads 4x 0.0f");
+        CHECK(paddingB, "Depth32Float mip 1 staged readback preserves leading 4 bytes and 248 padding bytes/row");
+
+        // Test C: full-mip copyTextureToTexture dsTex1 -> dsTex2 (mip 0 4x4) + readback.
+        WGPUCommandEncoderDescriptor ceDesc{};
+        ceDesc.label = sv("ds32_t2t_encoder");
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+        if (encoder)
+        {
+            WGPUTexelCopyTextureInfo t2tSrc{};
+            t2tSrc.texture = dsTex1;
+            t2tSrc.mipLevel = 0;
+            t2tSrc.origin = {0, 0, 0};
+            t2tSrc.aspect = WGPUTextureAspect_All;
+
+            WGPUTexelCopyTextureInfo t2tDst{};
+            t2tDst.texture = dsTex2;
+            t2tDst.mipLevel = 0;
+            t2tDst.origin = {0, 0, 0};
+            t2tDst.aspect = WGPUTextureAspect_All;
+
+            const WGPUExtent3D mip0Extent{kMip0Dim, kMip0Dim, 1};
+            wgpuCommandEncoderCopyTextureToTexture(encoder, &t2tSrc, &t2tDst, &mip0Extent);
+        }
+
+        WGPUCommandBufferDescriptor cbDesc{};
+        cbDesc.label = sv("ds32_t2t_cmd");
+        WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+        CHECK(cmdBuf != nullptr, "Depth32Float copyTextureToTexture command buffer finished");
+
+        if (cmdBuf)
+        {
+            wgpuQueueSubmit(queue, 1, &cmdBuf);
+            wgpuCommandBufferRelease(cmdBuf);
+
+            std::vector<uint8_t> dstBytes;
+            const bool mappedC = ReadbackDepthMip(
+                instance, device, queue, dsTex2, 0, kMip0Dim, 0, kBytesPerRow, 0xFFu, dstBytes);
+            const bool zerosC =
+                mappedC && VerifyDepthRowsZero(dstBytes, kMip0Dim, 0, kBytesPerRow, "DS32 TEST C");
+            CHECK(zerosC, "Depth32Float copyTextureToTexture dsTex1 -> dsTex2 reads 16x 0.0f");
+        }
+
+        if (encoder)
+            wgpuCommandEncoderRelease(encoder);
+    }
+
+    if (dsTex2)
+        wgpuTextureRelease(dsTex2);
+    if (dsTex1)
+        wgpuTextureRelease(dsTex1);
+}
+
+static bool ReadbackStencilMip(WGPUInstance instance,
+                               WGPUDevice device,
+                               WGPUQueue queue,
+                               WGPUTexture dsTex,
+                               WGPUBuffer sentinelBuf,
+                               WGPUBuffer readBuf,
+                               uint32_t dim,
+                               uint32_t bytesPerRow,
+                               WGPUBuffer optionalUploadBuf,
+                               uint64_t uploadOffset,
+                               std::vector<uint8_t> &outBytes)
+{
+    const uint64_t readSize = static_cast<uint64_t>(dim) * bytesPerRow;
+    const WGPUExtent3D extent{dim, dim, 1};
+
+    WGPUCommandEncoderDescriptor ceDesc{};
+    ceDesc.label = sv("ds24s8_stencil_encoder");
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, &ceDesc);
+
+    if (encoder)
+    {
+        if (optionalUploadBuf)
+        {
+            WGPUTexelCopyBufferInfo b2tSrc{};
+            b2tSrc.buffer = optionalUploadBuf;
+            b2tSrc.layout.offset = uploadOffset;
+            b2tSrc.layout.bytesPerRow = bytesPerRow;
+            b2tSrc.layout.rowsPerImage = dim;
+
+            WGPUTexelCopyTextureInfo b2tDst{};
+            b2tDst.texture = dsTex;
+            b2tDst.mipLevel = 0;
+            b2tDst.origin = {0, 0, 0};
+            b2tDst.aspect = WGPUTextureAspect_StencilOnly;
+
+            wgpuCommandEncoderCopyBufferToTexture(encoder, &b2tSrc, &b2tDst, &extent);
+        }
+
+        wgpuCommandEncoderCopyBufferToBuffer(encoder, sentinelBuf, 0, readBuf, 0, readSize);
+
+        WGPUTexelCopyTextureInfo t2bSrc{};
+        t2bSrc.texture = dsTex;
+        t2bSrc.mipLevel = 0;
+        t2bSrc.origin = {0, 0, 0};
+        t2bSrc.aspect = WGPUTextureAspect_StencilOnly;
+
+        WGPUTexelCopyBufferInfo t2bDst{};
+        t2bDst.buffer = readBuf;
+        t2bDst.layout.offset = 0;
+        t2bDst.layout.bytesPerRow = bytesPerRow;
+        t2bDst.layout.rowsPerImage = dim;
+
+        wgpuCommandEncoderCopyTextureToBuffer(encoder, &t2bSrc, &t2bDst, &extent);
+    }
+
+    WGPUCommandBufferDescriptor cbDesc{};
+    cbDesc.label = sv("ds24s8_stencil_cmd");
+    WGPUCommandBuffer cmdBuf = encoder ? wgpuCommandEncoderFinish(encoder, &cbDesc) : nullptr;
+
+    bool mapped = false;
+    if (cmdBuf)
+    {
+        wgpuQueueSubmit(queue, 1, &cmdBuf);
+        outBytes.assign(static_cast<size_t>(readSize), 0);
+        mapped = ReadbackBuffer(instance, readBuf, outBytes.data(), outBytes.size());
+        wgpuCommandBufferRelease(cmdBuf);
+    }
+
+    if (encoder)
+        wgpuCommandEncoderRelease(encoder);
+
+    return mapped;
+}
+
+static void RunStencilCopySubtest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    constexpr uint32_t kDim = 4;
+    constexpr uint32_t kBytesPerRow = 256;
+    constexpr uint64_t kReadSize = static_cast<uint64_t>(kDim) * kBytesPerRow;
+    constexpr uint64_t kStagedOffset = 4;
+    constexpr uint64_t kUploadSize = kStagedOffset + kReadSize;
+
+    WGPUTextureDescriptor dsDesc{};
+    dsDesc.label = sv("ds24s8_no_rt");
+    dsDesc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+    dsDesc.dimension = WGPUTextureDimension_2D;
+    dsDesc.size = {kDim, kDim, 1};
+    dsDesc.format = WGPUTextureFormat_Depth24PlusStencil8;
+    dsDesc.mipLevelCount = 1;
+    dsDesc.sampleCount = 1;
+    WGPUTexture dsTex = wgpuDeviceCreateTexture(device, &dsDesc);
+    CHECK(dsTex != nullptr, "non-RenderAttachment Depth24PlusStencil8 texture created");
+
+    std::vector<uint8_t> sentinelData(static_cast<size_t>(kReadSize), 0xFFu);
+    WGPUBuffer sentinelBuf =
+        CreateFilledStagingBuffer(device, queue, "ds24s8_sentinel", sentinelData.data(), sentinelData.size());
+
+    WGPUBufferDescriptor readDesc{};
+    readDesc.label = sv("ds24s8_readback");
+    readDesc.size = kReadSize;
+    readDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer readBuf = wgpuDeviceCreateBuffer(device, &readDesc);
+
+    WGPUBufferDescriptor uploadDesc{};
+    uploadDesc.label = sv("ds24s8_stencil_upload");
+    uploadDesc.size = kUploadSize;
+    uploadDesc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer uploadBuf = wgpuDeviceCreateBuffer(device, &uploadDesc);
+
+    if (dsTex && sentinelBuf && readBuf && uploadBuf)
+    {
+        // D1: lazy zero-init readback on StencilOnly aspect.
+        std::vector<uint8_t> stencilBytes;
+        const bool mappedZero = ReadbackStencilMip(
+            instance, device, queue, dsTex, sentinelBuf, readBuf, kDim, kBytesPerRow, nullptr, 0, stencilBytes);
+
+        bool zeroOk = mappedZero;
+        if (mappedZero)
+        {
+            for (uint32_t y = 0; y < kDim && zeroOk; ++y)
+            {
+                for (uint32_t x = 0; x < kDim; ++x)
+                {
+                    const uint8_t got = stencilBytes[static_cast<size_t>(y) * kBytesPerRow + x];
+                    if (got != 0u)
+                    {
+                        fprintf(stderr, "  STENCIL ZERO MISMATCH at (%u,%u): got 0x%02X, expected 0x00\n", x, y, got);
+                        zeroOk = false;
+                        break;
+                    }
+                }
+            }
+        }
+        CHECK(zeroOk, "Depth24PlusStencil8 StencilOnly lazy zero-init reads 16x 0x00");
+
+        // D2: direct (offset=0) and staged (offset=4) copyBufferToTexture on StencilOnly + readback.
+        auto verifyStencilUpload = [&](uint64_t uploadOffset, uint8_t baseVal, const char *checkMsg)
+        {
+            std::vector<uint8_t> uploadData(static_cast<size_t>(kUploadSize), 0u);
+            for (uint32_t y = 0; y < kDim; ++y)
+            {
+                for (uint32_t x = 0; x < kDim; ++x)
+                {
+                    uploadData[static_cast<size_t>(uploadOffset) + static_cast<size_t>(y) * kBytesPerRow + x] =
+                        static_cast<uint8_t>(baseVal + y * 16u + x);
+                }
+            }
+            wgpuQueueWriteBuffer(queue, uploadBuf, 0, uploadData.data(), uploadData.size());
+
+            std::vector<uint8_t> actual;
+            const bool mapped = ReadbackStencilMip(instance,
+                                                   device,
+                                                   queue,
+                                                   dsTex,
+                                                   sentinelBuf,
+                                                   readBuf,
+                                                   kDim,
+                                                   kBytesPerRow,
+                                                   uploadBuf,
+                                                   uploadOffset,
+                                                   actual);
+
+            bool matched = mapped;
+            if (mapped)
+            {
+                for (uint32_t y = 0; y < kDim && matched; ++y)
+                {
+                    for (uint32_t x = 0; x < kDim; ++x)
+                    {
+                        const uint8_t got = actual[static_cast<size_t>(y) * kBytesPerRow + x];
+                        const uint8_t exp = static_cast<uint8_t>(baseVal + y * 16u + x);
+                        if (got != exp)
+                        {
+                            fprintf(stderr,
+                                    "  STENCIL B2T (offset=%llu) MISMATCH at (%u,%u): got 0x%02X, expected 0x%02X\n",
+                                    static_cast<unsigned long long>(uploadOffset), x, y, got, exp);
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            CHECK(matched, checkMsg);
+        };
+
+        verifyStencilUpload(0, 0x50u, "Depth24PlusStencil8 direct copyBufferToTexture (offset=0) round-trips 16 stencil bytes");
+        verifyStencilUpload(kStagedOffset,
+                            0x10u,
+                            "Depth24PlusStencil8 staged copyBufferToTexture (offset=4) round-trips 16 stencil bytes");
+    }
+
+    if (uploadBuf)
+        wgpuBufferRelease(uploadBuf);
+    if (readBuf)
+        wgpuBufferRelease(readBuf);
+    if (sentinelBuf)
+        wgpuBufferRelease(sentinelBuf);
+    if (dsTex)
+        wgpuTextureRelease(dsTex);
+}
+
+static void RunDepthStencilLazyZeroAndCopyTest(WGPUInstance instance, WGPUDevice device, WGPUQueue queue)
+{
+    printf("\n--- 23. Non-RenderAttachment Depth/Stencil Lazy Zero-Init & Copies ---\n");
+
+    RunDepth32CopySubtests(instance, device, queue);
+    RunStencilCopySubtest(instance, device, queue);
+}
+
 int main(int argc, char *argv[])
 {
     pe::Log::Init();
@@ -983,9 +2693,20 @@ fn main() {
     if (multiTex)
         wgpuTextureRelease(multiTex);
 
-    // 16. Cleanup
+    // 16-23. Wave 1, Wave 2 & regression Vulkan + DX12 runtime verification tests
 
-    printf("\n--- 16. Cleanup ---\n");
+    RunCApiAndProcsTest(instance, adapter, device);
+    RunImmediatesComputeTest(instance, device, queue);
+    RunDispatchIndirectComputeTest(instance, device, queue);
+    RunTextureCopyRoundTripTest(instance, device, queue);
+    RunSparseRenderPassAndStencilMaskTest(instance, device, queue);
+    RunDispatchIndirectValidationTest(instance, device, queue);
+    RunStagedCopyTextureToBufferPaddingTest(instance, device, queue);
+    RunDepthStencilLazyZeroAndCopyTest(instance, device, queue);
+
+    // 24. Cleanup
+
+    printf("\n--- 24. Cleanup ---\n");
 
     wgpuDeviceDestroy(device);
     wgpuCommandBufferRelease(cmdBuf);

@@ -11,6 +11,8 @@
 #include "API/Command.h"
 #include "API/StagingManager.h"
 #if defined(PE_WIN32)
+#include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12ImageImpl.h"
 #include "API/DX12/Dx12ImageViewImpl.h"
 #endif
 
@@ -192,8 +194,30 @@ namespace pwgpu
     }
 
 #if defined(PE_WIN32)
+    static PeComponentSwizzle ToPeComponentSwizzle(WGPUComponentSwizzle s)
+    {
+        switch (s)
+        {
+        case WGPUComponentSwizzle_Zero:
+            return PE_COMPONENT_SWIZZLE_ZERO;
+        case WGPUComponentSwizzle_One:
+            return PE_COMPONENT_SWIZZLE_ONE;
+        case WGPUComponentSwizzle_R:
+            return PE_COMPONENT_SWIZZLE_R;
+        case WGPUComponentSwizzle_G:
+            return PE_COMPONENT_SWIZZLE_G;
+        case WGPUComponentSwizzle_B:
+            return PE_COMPONENT_SWIZZLE_B;
+        case WGPUComponentSwizzle_A:
+            return PE_COMPONENT_SWIZZLE_A;
+        default:
+            return PE_COMPONENT_SWIZZLE_IDENTITY;
+        }
+    }
+
     static pe::ImageView *CreateDx12TextureView(WGPUTextureImpl *texture,
                                                 const WGPUTextureViewDescriptor &resolved,
+                                                const WGPUTextureComponentSwizzle &swizzle,
                                                 pe::Dx12ImageViewKind kind,
                                                 const std::string &name)
     {
@@ -205,6 +229,10 @@ namespace pwgpu
         ivDesc.levelCount = resolved.mipLevelCount;
         ivDesc.baseArrayLayer = resolved.baseArrayLayer;
         ivDesc.layerCount = resolved.arrayLayerCount;
+        ivDesc.swizzleR = ToPeComponentSwizzle(swizzle.r);
+        ivDesc.swizzleG = ToPeComponentSwizzle(swizzle.g);
+        ivDesc.swizzleB = ToPeComponentSwizzle(swizzle.b);
+        ivDesc.swizzleA = ToPeComponentSwizzle(swizzle.a);
         return pe::Dx12ImageViewImpl::Create(texture->image, ivDesc, kind, name);
     }
 #endif
@@ -298,6 +326,103 @@ namespace pwgpu
     }
 
 #if defined(PE_WIN32)
+    static void RecordDx12AttachmentZeroClear(pe::CommandBuffer *cmd,
+                                              WGPUTextureImpl *tex,
+                                              const std::vector<std::pair<uint32_t, uint32_t>> &mipLayerPairs,
+                                              PeImageAspectFlags aspectMask,
+                                              bool isDepthStencil)
+    {
+        auto *dxCmd = pe::Dx12CommandBufferImpl::From(cmd);
+        ID3D12GraphicsCommandList *cmdList = dxCmd ? dxCmd->Get() : nullptr;
+        if (!cmdList)
+            return;
+
+        D3D12_CLEAR_FLAGS dsvFlags = static_cast<D3D12_CLEAR_FLAGS>(0);
+        if (isDepthStencil)
+        {
+            if ((aspectMask & PE_IMAGE_ASPECT_DEPTH) != 0 && HasDepthAspect(tex->format))
+                dsvFlags |= D3D12_CLEAR_FLAG_DEPTH;
+            if ((aspectMask & PE_IMAGE_ASPECT_STENCIL) != 0 && HasStencilAspect(tex->format))
+                dsvFlags |= D3D12_CLEAR_FLAG_STENCIL;
+            if (dsvFlags == 0)
+                return;
+        }
+
+        pe::ImageBarrierInfo barrier{};
+        barrier.image = tex->image;
+        if (isDepthStencil)
+        {
+            barrier.layout = PE_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            barrier.stageFlags = PE_STAGE_EARLY_FRAGMENT_TESTS | PE_STAGE_LATE_FRAGMENT_TESTS;
+            barrier.accessMask = PE_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
+        }
+        else
+        {
+            barrier.layout = PE_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+            barrier.stageFlags = PE_STAGE_COLOR_ATTACHMENT_OUTPUT;
+            barrier.accessMask = PE_ACCESS_COLOR_ATTACHMENT_WRITE;
+        }
+        cmd->ImageBarrier(barrier);
+        dxCmd->FlushBarriers();
+
+        std::vector<std::pair<uint32_t, uint32_t>> pairs = mipLayerPairs;
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+
+        static constexpr float kZeroColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const pe::Dx12ImageViewKind kind =
+            isDepthStencil ? pe::Dx12ImageViewKind::Dsv : pe::Dx12ImageViewKind::Rtv;
+
+        for (const auto &p : pairs)
+        {
+            pe::ImageViewDesc ivDesc{};
+            ivDesc.format = PE_FORMAT_UNDEFINED;
+            ivDesc.aspectMask = aspectMask;
+            ivDesc.baseMipLevel = p.first;
+            ivDesc.levelCount = 1;
+
+            if (tex->dimension == WGPUTextureDimension_1D)
+            {
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_1D;
+                ivDesc.baseArrayLayer = 0;
+                ivDesc.layerCount = 1;
+            }
+            else if (tex->dimension == WGPUTextureDimension_3D)
+            {
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_3D;
+                ivDesc.baseArrayLayer = 0;
+                ivDesc.layerCount = MipExtent(tex->size.depthOrArrayLayers, p.first);
+            }
+            else if (tex->image->GetArrayLayers() > 1)
+            {
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_2D_ARRAY;
+                ivDesc.baseArrayLayer = p.second;
+                ivDesc.layerCount = 1;
+            }
+            else
+            {
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_2D;
+                ivDesc.baseArrayLayer = 0;
+                ivDesc.layerCount = 1;
+            }
+
+            pe::ImageView *tmpView =
+                pe::Dx12ImageViewImpl::Create(tex->image, ivDesc, kind, "wgpu_zero_init");
+            if (!tmpView)
+                continue;
+
+            const D3D12_CPU_DESCRIPTOR_HANDLE handle =
+                pe::Dx12ImageViewImpl::From(tmpView)->GetCpuHandle();
+            if (isDepthStencil)
+                cmdList->ClearDepthStencilView(handle, dsvFlags, 0.0f, 0u, 0, nullptr);
+            else
+                cmdList->ClearRenderTargetView(handle, kZeroColor, 0, nullptr);
+
+            cmd->AddAfterWaitCallback([tmpView]() mutable
+                                      { pe::ImageView::Destroy(tmpView); });
+        }
+    }
+
     static bool RecordDx12ZeroCopy(pe::CommandBuffer *cmd, WGPUTextureImpl *tex,
                                    const std::vector<std::pair<uint32_t, uint32_t>> &mipLayerPairs,
                                    PeImageAspectFlags aspectMask)
@@ -335,6 +460,141 @@ namespace pwgpu
 
         return true;
     }
+
+    static bool RecordDx12DepthStencilZeroCopy(pe::CommandBuffer *cmd,
+                                               WGPUTextureImpl *tex,
+                                               const std::vector<std::pair<uint32_t, uint32_t>> &mipLayerPairs,
+                                               PeImageAspectFlags aspectMask)
+    {
+        auto *dxCmd = pe::Dx12CommandBufferImpl::From(cmd);
+        auto *dxImg = pe::Dx12ImageImpl::From(tex->image);
+        ID3D12GraphicsCommandList *cmdList = dxCmd ? dxCmd->Get() : nullptr;
+        if (!cmdList || !dxImg || !dxImg->GetResource() || tex->sampleCount != 1)
+            return false;
+
+        struct PlaneSpec
+        {
+            UINT planeSlice = 0;
+            DXGI_FORMAT footprintFormat = DXGI_FORMAT_UNKNOWN;
+            uint32_t bytesPerTexel = 0;
+        };
+
+        const DXGI_FORMAT viewFmt = dxImg->GetViewFormat();
+        std::vector<PlaneSpec> planes;
+
+        if ((aspectMask & PE_IMAGE_ASPECT_DEPTH) != 0 && HasDepthAspect(tex->format))
+        {
+            if (viewFmt == DXGI_FORMAT_D16_UNORM)
+                planes.push_back({0u, DXGI_FORMAT_R16_UNORM, 2u});
+            else if (viewFmt == DXGI_FORMAT_D32_FLOAT || viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                planes.push_back({0u, DXGI_FORMAT_R32_FLOAT, 4u});
+            else
+                return false;
+        }
+
+        if ((aspectMask & PE_IMAGE_ASPECT_STENCIL) != 0 && HasStencilAspect(tex->format))
+        {
+            if (viewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT || viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+                planes.push_back({1u, DXGI_FORMAT_R8_UINT, 1u});
+            else
+                return false;
+        }
+
+        if (planes.empty())
+            return true;
+
+        std::vector<std::pair<uint32_t, uint32_t>> pairs = mipLayerPairs;
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+
+        uint64_t maxBytes = 0;
+        for (const PlaneSpec &plane : planes)
+        {
+            for (const auto &p : pairs)
+            {
+                const uint32_t mipW = MipExtent(tex->size.width, p.first);
+                const uint32_t mipH = MipExtent(tex->size.height, p.first);
+                const uint64_t rowBytes = static_cast<uint64_t>(mipW) * plane.bytesPerTexel;
+                const uint64_t rowPitch =
+                    (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1ull) &
+                    ~(static_cast<uint64_t>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) - 1ull);
+                const uint64_t sliceBytes =
+                    (mipH > 1 ? static_cast<uint64_t>(mipH - 1) * rowPitch : 0ull) + rowBytes;
+                maxBytes = std::max(maxBytes, std::max(sliceBytes, rowPitch));
+            }
+        }
+        if (maxBytes == 0)
+            return true;
+
+        pe::Buffer *zeroBuf = nullptr;
+        try
+        {
+            zeroBuf = pe::Buffer::Create({
+                .size = static_cast<size_t>(maxBytes),
+                .usage = PE_BUFFER_USAGE_TRANSFER_SRC,
+                .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
+                .name = "wgpu_dx12_ds_zero_init",
+            });
+        }
+        catch (...)
+        {
+            return false;
+        }
+        if (!zeroBuf)
+            return false;
+
+        zeroBuf->Map();
+        zeroBuf->Zero();
+        zeroBuf->Flush();
+        zeroBuf->Unmap();
+
+        pe::ImageBarrierInfo dstBarrier{};
+        dstBarrier.image = tex->image;
+        dstBarrier.stageFlags = PE_STAGE_TRANSFER;
+        dstBarrier.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        dstBarrier.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        cmd->ImageBarrier(dstBarrier);
+        dxCmd->FlushBarriers();
+
+        ID3D12Resource *zeroRes = pe::GetDx12BufferResource(zeroBuf);
+        const UINT mipLevels = tex->image->GetMipLevels();
+        const UINT arrayLayers = tex->image->GetArrayLayers();
+
+        for (const PlaneSpec &plane : planes)
+        {
+            for (const auto &p : pairs)
+            {
+                const uint32_t mipW = MipExtent(tex->size.width, p.first);
+                const uint32_t mipH = MipExtent(tex->size.height, p.first);
+                const uint64_t rowBytes = static_cast<uint64_t>(mipW) * plane.bytesPerTexel;
+                const uint64_t rowPitch =
+                    (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1ull) &
+                    ~(static_cast<uint64_t>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) - 1ull);
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                srcLoc.pResource = zeroRes;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint.Offset = 0;
+                srcLoc.PlacedFootprint.Footprint.Format = plane.footprintFormat;
+                srcLoc.PlacedFootprint.Footprint.Width = mipW;
+                srcLoc.PlacedFootprint.Footprint.Height = mipH;
+                srcLoc.PlacedFootprint.Footprint.Depth = 1;
+                srcLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(rowPitch);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                dstLoc.pResource = dxImg->GetResource();
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dstLoc.SubresourceIndex =
+                    p.first + p.second * mipLevels + plane.planeSlice * mipLevels * arrayLayers;
+
+                cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            }
+        }
+
+        cmd->AddAfterWaitCallback([zeroBuf]() mutable
+                                  { pe::Buffer::Destroy(zeroBuf); });
+        return true;
+    }
 #endif
 
     // Records zeroing covering only the explicitly enumerated (mip, layer) subresources
@@ -350,18 +610,31 @@ namespace pwgpu
 #if defined(PE_WIN32)
         if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
         {
-            if ((aspectMask & (PE_IMAGE_ASPECT_DEPTH | PE_IMAGE_ASPECT_STENCIL)) != 0 &&
-                (tex->image->GetUsage() & PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) != 0)
+            if ((aspectMask & (PE_IMAGE_ASPECT_DEPTH | PE_IMAGE_ASPECT_STENCIL)) != 0)
             {
-                cmd->ClearDepthStencils({tex->image});
+                auto *dxImg = pe::Dx12ImageImpl::From(tex->image);
+                const bool hasAllowDepthStencil =
+                    dxImg && dxImg->GetResource() &&
+                    (dxImg->GetResource()->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+                if (hasAllowDepthStencil)
+                {
+                    RecordDx12AttachmentZeroClear(cmd, tex, mipLayerPairs, aspectMask, true);
+                }
+                else if (!RecordDx12DepthStencilZeroCopy(cmd, tex, mipLayerPairs, aspectMask))
+                {
+                    PE_WARN("[WebGPU] DX12 zero-init unavailable for depth/stencil texture '%s' without ALLOW_DEPTH_STENCIL",
+                            tex->label.c_str());
+                }
             }
             else if ((aspectMask & PE_IMAGE_ASPECT_COLOR) != 0 &&
                      (tex->image->GetUsage() & PE_IMAGE_USAGE_COLOR_ATTACHMENT) != 0)
             {
-                cmd->ClearColors({tex->image});
+                RecordDx12AttachmentZeroClear(cmd, tex, mipLayerPairs, aspectMask, false);
             }
             else
+            {
                 RecordDx12ZeroCopy(cmd, tex, mipLayerPairs, aspectMask);
+            }
             return;
         }
 #endif
@@ -1058,6 +1331,7 @@ extern "C"
                     {
                         slot = pwgpu::CreateDx12TextureView(texture,
                                                             resolved,
+                                                            view->swizzle,
                                                             kind,
                                                             viewName + suffix);
                         if (!slot)

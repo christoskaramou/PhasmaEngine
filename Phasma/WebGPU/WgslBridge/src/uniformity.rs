@@ -12,11 +12,10 @@ use naga::{
 
 const NON_UNIFORM: u64 = 1;
 
-// Differs between subgroups but not within one: @builtin(subgroup_id). Subgroup operations accept it (WGSL
-// subgroup_uniformity scope); everything else that needs uniformity treats it as non-uniform. The CTS expects
-// this even though the subgroup_uniformity language feature is not advertised.
-// ponytail: a summary keeps one requirement set, so a subgroup operation inside a called function still rejects a
-// subgroup_id-dependent argument; split the set per scope to lift that.
+// Differs between subgroups but not within one: @builtin(subgroup_id) and the 12 WGSL
+// subgroup-uniform subgroup builtins. Subgroup/quad operations accept it (WGSL subgroup_uniformity
+// scope); workgroup/draw operations (barriers, workgroupUniformLoad, derivatives) treat it as
+// non-uniform.
 const SUBGROUP_UNIFORM: u64 = 1 << 63;
 const ANY_NON_UNIFORM: u64 = NON_UNIFORM | SUBGROUP_UNIFORM;
 const MAX_PARAMS: usize = 31;
@@ -39,8 +38,10 @@ fn param_contents(k: usize) -> u64 {
 
 #[derive(Clone, Default)]
 struct Summary {
-    requires_uniform_call: bool,
-    required_args: u64,
+    requires_workgroup_call: bool,
+    required_workgroup_args: u64,
+    requires_subgroup_call: bool,
+    required_subgroup_args: u64,
     result: u64,
     control_after: u64,
     contents_out: Vec<u64>,
@@ -119,17 +120,24 @@ struct Walker<'a> {
     check_subgroups: bool,
     values: Vec<u64>,
     frames: Vec<Frame>,
-    required: u64,
-    requires_uniform_call: bool,
+    required_workgroup: u64,
+    requires_workgroup_call: bool,
+    required_subgroup: u64,
+    requires_subgroup_call: bool,
     result: u64,
     control_after: u64,
     contents_out: Vec<u64>,
 }
 
 impl Walker<'_> {
-    fn require(&mut self, mask: u64) {
-        self.requires_uniform_call = true;
-        self.required |= mask;
+    fn require_workgroup(&mut self, mask: u64) {
+        self.requires_workgroup_call = true;
+        self.required_workgroup |= mask;
+    }
+
+    fn require_subgroup(&mut self, mask: u64) {
+        self.requires_subgroup_call = true;
+        self.required_subgroup |= mask & !SUBGROUP_UNIFORM;
     }
 
     fn global_taint(&self, global: Handle<naga::GlobalVariable>) -> u64 {
@@ -146,11 +154,16 @@ impl Walker<'_> {
         }
     }
 
-    // WGSL "Uniformity": workgroup_id, num_workgroups, num_subgroups, and subgroup_size in a compute shader.
+    // WGSL "Uniformity": workgroup_id, num_workgroups, num_subgroups, workgroup_index (sentinel
+    // GeometryIndex), and subgroup_size in a compute shader are uniform; subgroup_id is uniform
+    // at subgroup scope only.
     fn binding_taint(&self, binding: Option<&Binding>) -> u64 {
         match binding {
             Some(Binding::BuiltIn(
-                BuiltIn::WorkGroupId | BuiltIn::NumWorkGroups | BuiltIn::NumSubgroups,
+                BuiltIn::WorkGroupId
+                | BuiltIn::NumWorkGroups
+                | BuiltIn::NumSubgroups
+                | BuiltIn::GeometryIndex,
             )) => 0,
             Some(Binding::BuiltIn(BuiltIn::SubgroupSize)) if self.is_compute_entry() => 0,
             Some(Binding::BuiltIn(BuiltIn::SubgroupId)) => SUBGROUP_UNIFORM,
@@ -393,8 +406,11 @@ impl Walker<'_> {
             out
         };
 
-        if summary.requires_uniform_call {
-            self.require(state.control | substitute(summary.required_args));
+        if summary.requires_workgroup_call {
+            self.require_workgroup(state.control | substitute(summary.required_workgroup_args));
+        }
+        if summary.requires_subgroup_call && self.check_subgroups {
+            self.require_subgroup(state.control | substitute(summary.required_subgroup_args));
         }
 
         state.control |= substitute(summary.control_after);
@@ -601,7 +617,7 @@ impl Walker<'_> {
                 state.alive = false;
             }
             Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
-                self.require(state.control)
+                self.require_workgroup(state.control)
             }
             Statement::Store { pointer, value } => {
                 let mask = self.value(*value) | self.value(*pointer) | state.control;
@@ -613,7 +629,7 @@ impl Walker<'_> {
                 }
             }
             Statement::WorkGroupUniformLoad { pointer, result } => {
-                self.require(state.control | self.value(*pointer));
+                self.require_workgroup(state.control | self.value(*pointer));
                 self.values[result.index()] = 0;
             }
             Statement::Call {
@@ -624,8 +640,8 @@ impl Walker<'_> {
             Statement::SubgroupBallot { result, .. }
             | Statement::SubgroupGather { result, .. }
             | Statement::SubgroupCollectiveOperation { result, .. } => {
-                // Without the subgroup_uniformity language feature, every subgroup and quad call needs
-                // uniform control flow, and so does the delta or mask of a relative shuffle.
+                // WGSL subgroup_uniformity: subgroup and quad calls require subgroup-uniform
+                // control flow, and relative shuffles also require a subgroup-uniform delta/mask.
                 if self.check_subgroups {
                     let mut mask = state.control;
                     if let Statement::SubgroupGather {
@@ -638,9 +654,28 @@ impl Walker<'_> {
                     {
                         mask |= self.value(*operand);
                     }
-                    self.require(mask & !SUBGROUP_UNIFORM);
+                    self.require_subgroup(mask);
                 }
-                self.values[result.index()] = NON_UNIFORM;
+
+                // WGSL §15.5.4: the 12 reduction/ballot/broadcast subgroup builtins return
+                // subgroup-uniform values (uniform in subgroup scope, non-uniform in workgroup/draw scope).
+                let subgroup_uniform_result = matches!(
+                    statement,
+                    Statement::SubgroupBallot { .. }
+                        | Statement::SubgroupGather {
+                            mode: GatherMode::Broadcast(_) | GatherMode::BroadcastFirst,
+                            ..
+                        }
+                        | Statement::SubgroupCollectiveOperation {
+                            collective_op: naga::CollectiveOperation::Reduce,
+                            ..
+                        }
+                );
+                self.values[result.index()] = if subgroup_uniform_result {
+                    SUBGROUP_UNIFORM | state.control
+                } else {
+                    NON_UNIFORM
+                };
             }
             _ => {}
         }
@@ -648,7 +683,7 @@ impl Walker<'_> {
 
     fn evaluate_or_collective(&mut self, handle: Handle<Expression>, state: &State) -> u64 {
         if self.is_derivative_operation(handle) && self.check_derivatives {
-            self.require(state.control);
+            self.require_workgroup(state.control);
         }
 
         self.evaluate(handle, state)
@@ -680,8 +715,10 @@ fn analyze_function(
         check_subgroups,
         values: vec![0; function.expressions.len()],
         frames: Vec::new(),
-        required: 0,
-        requires_uniform_call: false,
+        required_workgroup: 0,
+        requires_workgroup_call: false,
+        required_subgroup: 0,
+        requires_subgroup_call: false,
         result: 0,
         control_after: 0,
         contents_out: vec![0; function.arguments.len()],
@@ -704,10 +741,13 @@ fn analyze_function(
         }
     }
 
-    let violated = walker.required & ANY_NON_UNIFORM != 0;
+    let violated = (walker.required_workgroup & ANY_NON_UNIFORM != 0)
+        || (walker.required_subgroup & NON_UNIFORM != 0);
     let summary = Summary {
-        requires_uniform_call: walker.requires_uniform_call,
-        required_args: walker.required & !ANY_NON_UNIFORM,
+        requires_workgroup_call: walker.requires_workgroup_call,
+        required_workgroup_args: walker.required_workgroup & !ANY_NON_UNIFORM,
+        requires_subgroup_call: walker.requires_subgroup_call,
+        required_subgroup_args: walker.required_subgroup & !ANY_NON_UNIFORM,
         result: walker.result,
         control_after: walker.control_after,
         contents_out: walker.contents_out,
@@ -730,17 +770,32 @@ impl DiagnosticFilters {
             per_function: std::collections::HashMap::new(),
         };
 
-        for (position, _) in source.match_indices(rule) {
-            let Some(open) = source[..position].rfind("diagnostic") else {
+        let scan = crate::mask_comments_preserve_len(source);
+        let bytes = scan.as_bytes();
+        for (position, _) in scan.match_indices(rule) {
+            if position > 0 && crate::is_ident_char(bytes[position - 1]) {
+                continue;
+            }
+            if position + rule.len() < bytes.len()
+                && crate::is_ident_char(bytes[position + rule.len()])
+            {
+                continue;
+            }
+            let Some(open) = scan[..position].rfind("diagnostic") else {
                 continue;
             };
-            let checks = source[open..position].contains("error");
-            if !source[..open].trim_end().ends_with('@') && !source[..open].ends_with('@') {
+            let between = &scan[open + "diagnostic".len()..position];
+            if !between.contains('(') || between.contains(')') || between.contains(';') {
+                continue;
+            }
+
+            let checks = between.contains("error");
+            if !scan[..open].trim_end().ends_with('@') && !scan[..open].ends_with('@') {
                 filters.global_checks = checks;
                 continue;
             }
 
-            if let Some(name) = Self::scoped_function(source, position) {
+            if let Some(name) = Self::scoped_function(&scan, position) {
                 // Any lenient scope wins, so the coarse model never rejects a shader the spec accepts.
                 *filters
                     .per_function

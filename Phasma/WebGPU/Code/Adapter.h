@@ -46,10 +46,12 @@ struct WGPUAdapterImpl
     bool textureCompressionBcFullySupported = false;
     bool textureCompressionBCSliced3D = false;
     bool textureCompressionASTCSliced3D = false;
+    bool textureCompressionUnaligned = false;
     bool depth32FloatStencil8 = false;
     bool float32Blendable = false;
     bool textureComponentSwizzle = true;
     bool primitiveIndex = false;
+    bool atomicVec2uMinMax = false;
 
     std::string deviceName;
     std::string vendorName;

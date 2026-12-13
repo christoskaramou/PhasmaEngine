@@ -28,6 +28,7 @@ struct WGPUShaderReflectionMeta
         std::string kind;
         std::string format;
         std::string access;
+        uint64_t minBindingSize = 0;
     };
     struct EntryPoint
     {
@@ -37,6 +38,8 @@ struct WGPUShaderReflectionMeta
         // The statically used var<immediate>: SizeOf its store type and a bit per 32-bit slot holding data.
         uint32_t immediateSize = 0;
         uint64_t immediateSlots = 0;
+        bool usesWorkgroupIndex = false;
+        bool usesGlobalInvocationIndex = false;
     };
     // identifier = decimal(@id) if present, else name (§10.3.2.3).
     struct Override

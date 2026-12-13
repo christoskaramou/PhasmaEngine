@@ -7,6 +7,7 @@
 #include "FormatMap.h"
 #include "Instance.h"
 #include "QuerySet.h"
+#include "QueryCommands.h"
 #include "Utils.h"
 #include "API/Command.h"
 #include "API/Queue.h"
@@ -87,12 +88,16 @@ extern "C"
             return;
 
         // §22 device-lost: operations that send no message back skip their usual steps.
-        // Mark CBs submitted so later release is safe, then no-op silently (no validation).
+        // Return backing command buffers and mark CBs submitted so later release is safe.
         if (queue->device && queue->device->destroyed)
         {
             for (size_t i = 0; i < commandCount; ++i)
-                if (commands[i])
-                    commands[i]->submitted = true;
+            {
+                if (!commands[i])
+                    continue;
+                commands[i]->ReturnUnsubmittedCommandBuffers();
+                commands[i]->submitted = true;
+            }
             return;
         }
 
@@ -100,12 +105,17 @@ extern "C"
         if (queue->device)
             queue->device->ReclaimCompletedDeferredResources();
 
-        std::vector<pe::CommandBuffer *> cmds;
         std::vector<WGPUCommandBuffer> validCBs;
-        cmds.reserve(commandCount);
         validCBs.reserve(commandCount);
 
         bool submitInvalid = false;
+        auto failSubmit = [&](const char *msg)
+        {
+            if (!submitInvalid && queue->device)
+                queue->device->reportError(WGPUErrorType_Validation, pwgpu::ToStringView(msg));
+            submitInvalid = true;
+        };
+
         {
             std::unordered_set<WGPUCommandBuffer> seen;
             seen.reserve(commandCount);
@@ -116,83 +126,52 @@ extern "C"
                     continue;
                 if (!seen.insert(cb).second)
                 {
-                    if (queue->device)
-                        queue->device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "Submit: commandBuffers must be unique (duplicate entry)"));
-                    submitInvalid = true;
+                    failSubmit("Submit: commandBuffers must be unique (duplicate entry)");
                     break;
                 }
             }
         }
 
-        for (size_t i = 0; i < commandCount; ++i)
+        for (size_t i = 0; i < commandCount && !submitInvalid; ++i)
         {
             WGPUCommandBuffer cb = commands[i];
             if (!cb)
             {
-                if (queue->device)
-                    queue->device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView("Submit: command buffer is null"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer is null");
+                break;
             }
 
             if (cb->submitted)
             {
-                if (queue->device)
-                    queue->device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView("Submit: command buffer has already been submitted"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer has already been submitted");
+                break;
             }
 
             if (cb->invalid)
             {
-                if (queue->device)
-                    queue->device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView("Submit: command buffer is invalid"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer is invalid");
+                break;
             }
 
             // §3.3: bind group references a resource destroyed before submit.
             if (cb->deferredResourceError)
             {
-                if (queue->device)
-                    queue->device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView(
-                            "Submit: command buffer references a destroyed resource"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer references a destroyed resource");
+                break;
             }
 
             if (cb->device && queue->device && cb->device != queue->device)
             {
-                queue->device->reportError(
-                    WGPUErrorType_Validation,
-                    pwgpu::ToStringView(
-                        "Submit: command buffer belongs to a different device"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer belongs to a different device");
+                break;
             }
 
-            if (!cb->cmd)
+            if (cb->segments.empty())
             {
-                if (queue->device)
-                    queue->device->reportError(
-                        WGPUErrorType_Validation,
-                        pwgpu::ToStringView("Submit: command buffer has no backing command list"));
-                submitInvalid = true;
-                continue;
+                failSubmit("Submit: command buffer has no backing command list");
+                break;
             }
 
-            bool hasUnavailable = false;
             for (auto *buf : cb->retained.usedBuffers)
             {
                 if (!buf)
@@ -200,42 +179,25 @@ extern "C"
                 std::lock_guard<std::mutex> lock(buf->stateMutex);
                 if (buf->internalState != BufferInternalState::Available)
                 {
-                    hasUnavailable = true;
-                    if (queue->device)
-                        queue->device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "Submit: buffer [[internal state]] is not 'available'"));
+                    failSubmit("Submit: buffer [[internal state]] is not 'available'");
                     break;
                 }
             }
-            if (hasUnavailable)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
-            bool textureDestroyed = false;
             for (auto *tv : cb->retained.textureViews)
             {
                 if (!tv || !tv->texture)
                     continue;
                 if (tv->texture->destroyed || tv->texture->invalid)
                 {
-                    textureDestroyed = true;
-                    if (queue->device)
-                        queue->device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "Submit: command buffer references a destroyed texture"));
+                    failSubmit("Submit: command buffer references a destroyed texture");
                     break;
                 }
             }
-            if (textureDestroyed)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
             for (auto *tex : cb->retained.usedTextures)
             {
@@ -243,20 +205,12 @@ extern "C"
                     continue;
                 if (tex->destroyed || tex->invalid)
                 {
-                    textureDestroyed = true;
-                    if (queue->device)
-                        queue->device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "Submit: command buffer references a destroyed texture"));
+                    failSubmit("Submit: command buffer references a destroyed texture");
                     break;
                 }
             }
-            if (textureDestroyed)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
             auto scanBg = [&](WGPUBindGroupImpl *bg) -> bool
             {
@@ -270,11 +224,7 @@ extern "C"
                     std::lock_guard<std::mutex> lock(buf->stateMutex);
                     if (buf->internalState != BufferInternalState::Available)
                     {
-                        if (queue->device)
-                            queue->device->reportError(
-                                WGPUErrorType_Validation,
-                                pwgpu::ToStringView(
-                                    "Submit: bind group references a destroyed buffer"));
+                        failSubmit("Submit: bind group references a destroyed buffer");
                         return true;
                     }
                 }
@@ -284,51 +234,36 @@ extern "C"
                         continue;
                     if (use.view->texture->destroyed || use.view->texture->invalid)
                     {
-                        if (queue->device)
-                            queue->device->reportError(
-                                WGPUErrorType_Validation,
-                                pwgpu::ToStringView(
-                                    "Submit: bind group references a destroyed texture"));
+                        failSubmit("Submit: bind group references a destroyed texture");
                         return true;
                     }
                 }
                 return false;
             };
 
-            bool bgResourceBad = false;
             for (auto *bg : cb->retained.bindGroups)
             {
                 if (scanBg(bg))
-                {
-                    bgResourceBad = true;
                     break;
-                }
             }
-            if (!bgResourceBad)
+            if (submitInvalid)
+                break;
+
+            for (auto *rb : cb->retained.renderBundles)
             {
-                for (auto *rb : cb->retained.renderBundles)
+                if (!rb)
+                    continue;
+                for (auto *bg : rb->retainedBindGroups)
                 {
-                    if (!rb)
-                        continue;
-                    for (auto *bg : rb->retainedBindGroups)
-                    {
-                        if (scanBg(bg))
-                        {
-                            bgResourceBad = true;
-                            break;
-                        }
-                    }
-                    if (bgResourceBad)
+                    if (scanBg(bg))
                         break;
                 }
+                if (submitInvalid)
+                    break;
             }
-            if (bgResourceBad)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
-            bool bundleBufferBad = false;
             for (auto *rb : cb->retained.renderBundles)
             {
                 if (!rb)
@@ -340,63 +275,41 @@ extern "C"
                     std::lock_guard<std::mutex> lock(buf->stateMutex);
                     if (buf->internalState != BufferInternalState::Available)
                     {
-                        bundleBufferBad = true;
-                        if (queue->device)
-                            queue->device->reportError(
-                                WGPUErrorType_Validation,
-                                pwgpu::ToStringView(
-                                    "Submit: render bundle references a destroyed buffer"));
+                        failSubmit("Submit: render bundle references a destroyed buffer");
                         break;
                     }
                 }
-                if (bundleBufferBad)
+                if (submitInvalid)
                     break;
             }
-            if (bundleBufferBad)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
-            bool querySetBad = false;
             for (auto *qs : cb->retained.querySets)
             {
                 if (qs && qs->destroyed)
                 {
-                    querySetBad = true;
-                    if (queue->device)
-                        queue->device->reportError(
-                            WGPUErrorType_Validation,
-                            pwgpu::ToStringView(
-                                "Submit: command buffer references a destroyed query set"));
+                    failSubmit("Submit: command buffer references a destroyed query set");
                     break;
                 }
             }
-            if (querySetBad)
-            {
-                submitInvalid = true;
-                continue;
-            }
+            if (submitInvalid)
+                break;
 
-            cmds.push_back(cb->cmd);
             validCBs.push_back(cb);
         }
 
-        if (submitInvalid || cmds.empty())
+        if (submitInvalid || validCBs.empty())
         {
             // Submit failed — the cb will never execute, so return its backing
-            // pe::CommandBuffer to the RHI pool before marking submitted. Without
+            // pe::CommandBuffers to the RHI pool before marking submitted. Without
             // this, wgpuCommandBufferRelease sees submitted=true and skips Return,
             // leaking the CB + its cached GpuTimers + Event at RHI shutdown.
             for (size_t i = 0; i < commandCount; ++i)
             {
                 if (!commands[i])
                     continue;
-                if (commands[i]->cmd)
-                {
-                    commands[i]->cmd->Return();
-                    commands[i]->cmd = nullptr;
-                }
+                commands[i]->ReturnUnsubmittedCommandBuffers();
                 commands[i]->submitted = true;
             }
             return;
@@ -405,18 +318,70 @@ extern "C"
         for (auto *cb : validCBs)
             cb->submitted = true;
 
-        queue->peQueue->Submit(static_cast<uint32_t>(cmds.size()), cmds.data(), nullptr, nullptr);
+        std::vector<pe::CommandBuffer *> submitCmds;
+        std::vector<WGPUCommandBuffer> submitCmdOwners;
+        submitCmds.reserve(validCBs.size());
+        submitCmdOwners.reserve(validCBs.size());
+
+        // Replay segments in exact submission order: apply recorded query ops to the
+        // queue-timeline submittedIndices before recording any DeferredResolve segment.
+        for (auto *cb : validCBs)
+        {
+            bool attachedNative = false;
+            for (auto &seg : cb->segments)
+            {
+                if (seg.kind == WGPUCommandSegment::Kind::CommandBuffer)
+                {
+                    if (seg.cmd)
+                    {
+                        submitCmds.push_back(seg.cmd);
+                        submitCmdOwners.push_back(attachedNative ? nullptr : cb);
+                        attachedNative = true;
+                        seg.cmd = nullptr;
+                    }
+
+                    for (const WGPUQueryOp &op : seg.queryOps)
+                    {
+                        if (op.kind == WGPUQueryOp::Kind::Reset)
+                            pwgpu::MarkWebGPUQueryRangeReset(op.querySet, op.firstQuery, op.queryCount);
+                        else
+                            pwgpu::MarkWebGPUQueryWritten(op.querySet, op.firstQuery);
+                    }
+                }
+                else if (seg.kind == WGPUCommandSegment::Kind::DeferredResolve)
+                {
+                    pe::CommandBuffer *resolveCmd = queue->peQueue->AcquireCommandBuffer();
+                    resolveCmd->Begin();
+                    pwgpu::ResolveWebGPUQuerySet(resolveCmd, seg.querySet,
+                                                 seg.firstQuery, seg.queryCount,
+                                                 seg.dst, seg.dstOffset);
+                    resolveCmd->End();
+
+                    submitCmds.push_back(resolveCmd);
+                    submitCmdOwners.push_back(attachedNative ? nullptr : cb);
+                    attachedNative = true;
+                }
+            }
+        }
+
+        if (submitCmds.empty())
+            return;
+
+        queue->peQueue->Submit(static_cast<uint32_t>(submitCmds.size()), submitCmds.data(), nullptr, nullptr);
         const uint64_t serial = queue->peQueue->GetSubmissionCount();
 
         {
             std::lock_guard<std::mutex> lock(queue->pendingMutex);
-            for (size_t i = 0; i < cmds.size(); ++i)
+            for (size_t i = 0; i < submitCmds.size(); ++i)
             {
                 WGPUPendingSubmit pending{};
-                pending.cmd = cmds[i];
+                pending.cmd = submitCmds[i];
                 pending.serial = serial;
-                pending.nativeImageViews = std::move(validCBs[i]->retained.nativeImageViews);
-                pending.nativeBuffers = std::move(validCBs[i]->retained.nativeBuffers);
+                if (submitCmdOwners[i])
+                {
+                    pending.nativeImageViews = std::move(submitCmdOwners[i]->retained.nativeImageViews);
+                    pending.nativeBuffers = std::move(submitCmdOwners[i]->retained.nativeBuffers);
+                }
                 queue->pendingSubmits.push_back(std::move(pending));
             }
         }
@@ -472,7 +437,6 @@ extern "C"
                 if (tex)
                     tex->lastUsageSerial.store(serial, std::memory_order_release);
             }
-            cb->cmd = nullptr;
         }
     }
 
@@ -481,14 +445,13 @@ extern "C"
     void wgpuQueueWriteBuffer(WGPUQueue queue, WGPUBuffer buffer,
                               uint64_t bufferOffset, void const *data, size_t size)
     {
+        if (!queue)
+            return;
         if (!buffer)
             return;
-        if (queue)
-        {
-            queue->RecyclePendingSubmits();
-            if (queue->device)
-                queue->device->ReclaimCompletedDeferredResources();
-        }
+        queue->RecyclePendingSubmits();
+        if (queue->device)
+            queue->device->ReclaimCompletedDeferredResources();
 
         WGPUDeviceImpl *reportDevice =
             (queue && queue->device) ? queue->device : buffer->device;
@@ -560,6 +523,9 @@ extern "C"
             backing = buffer->peBuffer;
         }
 
+        if (size == 0)
+            return;
+
         // A host-visible buffer still in flight takes the staged GPU copy instead of
         // stalling the CPU on its last submission.
         // ponytail: DX12 upload heaps cannot be copy destinations, so that backend
@@ -621,13 +587,17 @@ extern "C"
 
     static bool IsDSWriteTextureAspectSupported(WGPUTextureFormat fmt, WGPUTextureAspect aspect)
     {
-        bool hasD = pwgpu::HasDepthAspect(fmt);
-        bool hasS = pwgpu::HasStencilAspect(fmt);
+        if (aspect == WGPUTextureAspect_Undefined)
+            aspect = WGPUTextureAspect_All;
+
+        const bool hasD = pwgpu::HasDepthAspect(fmt);
+        const bool hasS = pwgpu::HasStencilAspect(fmt);
         if (!hasD && !hasS)
-            return true;
-        bool all = (aspect == WGPUTextureAspect_All);
-        bool depth = (aspect == WGPUTextureAspect_DepthOnly);
-        bool sten = (aspect == WGPUTextureAspect_StencilOnly);
+            return aspect == WGPUTextureAspect_All;
+
+        const bool all = (aspect == WGPUTextureAspect_All);
+        const bool depth = (aspect == WGPUTextureAspect_DepthOnly);
+        const bool sten = (aspect == WGPUTextureAspect_StencilOnly);
         switch (fmt)
         {
         case WGPUTextureFormat_Stencil8:
@@ -643,7 +613,7 @@ extern "C"
         case WGPUTextureFormat_Depth32FloatStencil8:
             return sten;
         default:
-            return true;
+            return false;
         }
     }
 
@@ -658,9 +628,7 @@ extern "C"
     {
         if (!queue || !queue->peQueue)
             return;
-        queue->RecyclePendingSubmits();
-        if (queue->device)
-            queue->device->ReclaimCompletedDeferredResources();
+
         auto fail = [&](const char *msg)
         {
             if (queue->device)
@@ -669,6 +637,16 @@ extern "C"
                 queue->device->reportError(WGPUErrorType_Validation, pwgpu::ToStringView(full));
             }
         };
+
+        if (queue->device && queue->device->destroyed)
+        {
+            fail("device is destroyed");
+            return;
+        }
+
+        queue->RecyclePendingSubmits();
+        if (queue->device)
+            queue->device->ReclaimCompletedDeferredResources();
         if (!destination || !destination->texture || !dataLayout || !writeSize)
         {
             fail("null descriptor");
@@ -709,9 +687,11 @@ extern "C"
             fail("destination texture usage must include COPY_DST");
             return;
         }
-        if (!IsDSWriteTextureAspectSupported(destination->texture->format, destination->aspect))
+        const WGPUTextureAspect aspect =
+            (destination->aspect == WGPUTextureAspect_Undefined) ? WGPUTextureAspect_All : destination->aspect;
+        if (!IsDSWriteTextureAspectSupported(destination->texture->format, aspect))
         {
-            fail("aspect is not valid for writeTexture on this depth/stencil format");
+            fail("aspect is not valid for writeTexture on this texture format");
             return;
         }
         {
@@ -778,7 +758,7 @@ extern "C"
 
         uint32_t blockW, blockH;
         pwgpu::GetTexelBlockSize(fmt, blockW, blockH);
-        uint32_t footprint = pwgpu::TexelBlockCopyFootprint(fmt, destination->aspect);
+        uint32_t footprint = pwgpu::TexelBlockCopyFootprint(fmt, aspect);
         if (footprint == 0)
         {
             fail("format/aspect combination has no texel copy footprint");
@@ -825,7 +805,7 @@ extern "C"
         if (writeSize->width == 0 || writeSize->height == 0 || writeSize->depthOrArrayLayers == 0)
             return;
 
-        vk::ImageAspectFlags vkAspect = pwgpu::ToVkAspect(destination->aspect, fmt);
+        vk::ImageAspectFlags vkAspect = pwgpu::ToVkAspect(aspect, fmt);
 
         // §23.x lazy initialization: full-coverage write replaces the whole subresource;
         // partial write to an uninitialized subresource needs a zero-clear first so
@@ -834,15 +814,17 @@ extern "C"
         const uint32_t dstMipH = std::max(1u, destination->texture->size.height >> destination->mipLevel);
         const uint32_t dstMipD = is3D ? std::max(1u, destination->texture->size.depthOrArrayLayers >> destination->mipLevel)
                                       : destination->texture->size.depthOrArrayLayers;
+        const uint32_t dstPhysW = ((dstMipW + blockW - 1) / blockW) * blockW;
+        const uint32_t dstPhysH = ((dstMipH + blockH - 1) / blockH) * blockH;
         const bool dstFullCoverage =
             destination->origin.x == 0 && destination->origin.y == 0 &&
-            writeSize->width == dstMipW && writeSize->height == dstMipH &&
+            writeSize->width == dstPhysW && writeSize->height == dstPhysH &&
             (is3D
                  ? (destination->origin.z == 0 && writeSize->depthOrArrayLayers == dstMipD)
                  : (destination->origin.z + writeSize->depthOrArrayLayers <= dstMipD));
         const uint32_t dstBaseLayer = is3D ? 0u : destination->origin.z;
         const uint32_t dstLayerCount = is3D ? 1u : writeSize->depthOrArrayLayers;
-        auto dstAspects = pwgpu::AspectsForView(fmt, destination->aspect);
+        auto dstAspects = pwgpu::AspectsForView(fmt, aspect);
         const bool useDx12Upload = pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
         if (useDx12Upload)
         {
@@ -988,7 +970,11 @@ extern "C"
         region.imageOffset = vk::Offset3D{static_cast<int32_t>(destination->origin.x),
                                           static_cast<int32_t>(destination->origin.y),
                                           is3D ? static_cast<int32_t>(destination->origin.z) : 0};
-        region.imageExtent = vk::Extent3D{writeSize->width, writeSize->height,
+        // Clamp to logical mip bounds for small compressed mips where physical writeSize exceeds
+        // logical mip extent (VUID-VkCopyBufferToImageInfo2-imageOffset-00200).
+        const uint32_t copyExtentW = std::min(writeSize->width, dstMipW - destination->origin.x);
+        const uint32_t copyExtentH = std::min(writeSize->height, dstMipH - destination->origin.y);
+        region.imageExtent = vk::Extent3D{copyExtentW, copyExtentH,
                                           is3D ? writeSize->depthOrArrayLayers : 1};
 
         vk::CopyBufferToImageInfo2 copyInfo{};

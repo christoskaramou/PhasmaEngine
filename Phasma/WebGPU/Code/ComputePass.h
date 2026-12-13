@@ -22,6 +22,7 @@ struct WGPUComputePassEncoderImpl
     bool invalid = false;
     bool wasOpened = true;
     std::string deferredErrorMessage;
+    WGPUErrorType deferredErrorType = WGPUErrorType_Validation;
     bool deferredResourceError = false; // §3.3 destroyed resource — fires at submit
 
     WGPUComputePipelineImpl *pipeline = nullptr;

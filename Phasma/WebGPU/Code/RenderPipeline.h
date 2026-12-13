@@ -2,6 +2,7 @@
 
 #include <webgpu/webgpu.h>
 #include "API/RHITypes.h"
+#include "PipelineBinding.h"
 
 struct WGPUDeviceImpl;
 struct WGPUPipelineLayoutImpl;
@@ -30,6 +31,7 @@ struct WGPURenderPipelineImpl
     std::string label;
     WGPUDeviceImpl *device = nullptr;
     bool invalid = false;
+    bool internalError = false;
 
     PeBackendHandle backendPipeline = 0;
     WGPUPipelineLayoutImpl *layout = nullptr;
@@ -44,8 +46,10 @@ struct WGPURenderPipelineImpl
     std::string vertexEntryPoint;
     std::string fragmentEntryPoint;
     WGPUPrimitiveTopology primitiveTopology = WGPUPrimitiveTopology_TriangleList;
+    WGPUIndexFormat stripIndexFormat = WGPUIndexFormat_Undefined;
 
     std::vector<VertexBufferLayoutInfo> vertexBufferLayouts;
+    std::vector<pwgpu::ShaderMinBufferBinding> shaderMinBufferSizes;
 };
 
 // Bind-presence without stride arithmetic: indirect draws read counts from a GPU buffer.

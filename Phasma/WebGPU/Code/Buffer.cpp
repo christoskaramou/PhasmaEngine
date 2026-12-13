@@ -124,28 +124,57 @@ extern "C"
         if (!buffer)
             return;
 
+        WGPUBufferMapCallbackInfo pendingCallback{};
+        bool hadPending = false;
+        pe::Buffer *native = nullptr;
+        bool unmapNative = false;
         {
             std::lock_guard<std::mutex> lock(buffer->stateMutex);
             if (buffer->internalState == BufferInternalState::Destroyed)
                 return;
+
             buffer->internalState = BufferInternalState::Destroyed;
-        }
 
-        wgpuBufferUnmap(buffer);
-
-        {
-            std::lock_guard<std::mutex> lock(buffer->stateMutex);
-            if (pe::Buffer *native = buffer->peBuffer)
+            if (buffer->mapState == WGPUBufferMapState_Pending)
             {
-                buffer->peBuffer = nullptr;
-                const bool unmap = buffer->hostVisible;
-                pwgpu::DeferDestroy(buffer->device, [native, unmap]() mutable
-                                    {
-                                        if (unmap)
-                                            native->Unmap();
-                                        pe::Buffer::Destroy(native); });
+                pendingCallback = buffer->pendingCallback;
+                hadPending = true;
+                buffer->pendingCallback = {};
+                buffer->pendingOffset = 0;
+                buffer->pendingSize = 0;
+                buffer->pendingMode = WGPUMapMode_None;
+                ++buffer->mapGeneration;
+                buffer->mapState = WGPUBufferMapState_Unmapped;
+                buffer->mappedSubRanges.clear();
             }
+            else if (buffer->mapState == WGPUBufferMapState_Mapped)
+            {
+                buffer->mapState = WGPUBufferMapState_Unmapped;
+                buffer->mappedOffset = 0;
+                buffer->mappedSize = 0;
+                buffer->mappedMode = WGPUMapMode_None;
+                buffer->mappedSubRanges.clear();
+            }
+
+            buffer->shadowData.clear();
+            buffer->shadowData.shrink_to_fit();
+
+            native = buffer->peBuffer;
+            buffer->peBuffer = nullptr;
+            unmapNative = buffer->hostVisible;
         }
+
+        if (native)
+        {
+            pwgpu::DeferDestroy(buffer->device, [native, unmapNative]() mutable
+                                {
+                                    if (unmapNative)
+                                        native->Unmap();
+                                    pe::Buffer::Destroy(native); });
+        }
+
+        if (hadPending)
+            FireMapCallback(pendingCallback, WGPUMapAsyncStatus_Aborted, "Buffer destroyed");
     }
 
     uint64_t wgpuBufferGetSize(WGPUBuffer buffer)
@@ -370,6 +399,7 @@ extern "C"
         //      requires mapState to have transitioned to "pending"
         //      before being reset to "unmapped" via the map failure steps.
         bool earlyReject = false;
+        bool deviceLost = false;
         const char *earlyRejectMsg = nullptr;
         const char *validationError = nullptr;
         uint64_t mapGen = 0;
@@ -383,10 +413,12 @@ extern "C"
             }
             else
             {
-                // Pre-compute validation result so we can decide whether to
-                // schedule a success-path event or an error-path event, but
-                // mapState transitions to Pending now in either case.
-                if (buffer->invalid)
+                // Per WebGPU spec GPUBuffer.mapAsync device-timeline validation steps:
+                // check device validity FIRST (before buffer validity or destroyed state).
+                // A lost/destroyed device aborts without generating a validation error.
+                if (buffer->device && buffer->device->destroyed)
+                    deviceLost = true;
+                else if (buffer->invalid)
                     validationError = "mapAsync on invalid buffer";
                 else if (buffer->internalState != BufferInternalState::Available)
                     validationError = "mapAsync requires internal state 'available'";
@@ -411,7 +443,8 @@ extern "C"
                     validationError = "mapAsync WRITE requires MAP_WRITE usage";
 
                 buffer->mapState = WGPUBufferMapState_Pending;
-                buffer->internalState = BufferInternalState::Unavailable;
+                if (!deviceLost && !validationError)
+                    buffer->internalState = BufferInternalState::Unavailable;
                 mapGen = ++buffer->mapGeneration;
                 buffer->pendingCallback = callbackInfo;
                 buffer->pendingOffset = offset;
@@ -426,6 +459,57 @@ extern "C"
             return trackMapErrorDeferred(earlyRejectMsg);
         }
 
+        if (deviceLost)
+        {
+            if (!inst || !callbackInfo.callback)
+            {
+                std::lock_guard<std::mutex> lock(buffer->stateMutex);
+                if (buffer->mapState == WGPUBufferMapState_Pending &&
+                    buffer->mapGeneration == mapGen)
+                {
+                    buffer->mapState = WGPUBufferMapState_Unmapped;
+                    buffer->pendingCallback = {};
+                    buffer->pendingOffset = 0;
+                    buffer->pendingSize = 0;
+                    buffer->pendingMode = WGPUMapMode_None;
+                }
+                return inst ? inst->futures.NextId() : WGPUFuture{0};
+            }
+
+            auto cb = callbackInfo.callback;
+            auto u1 = callbackInfo.userdata1;
+            auto u2 = callbackInfo.userdata2;
+            WGPUCallbackMode deferredMode = callbackInfo.mode;
+            if (deferredMode == WGPUCallbackMode_AllowSpontaneous)
+                deferredMode = WGPUCallbackMode_AllowProcessEvents;
+            return inst->futures.TrackEvent(
+                deferredMode,
+                [cb, u1, u2, bufferLifeGuard, mapGen]()
+                {
+                    WGPUBufferImpl *buf = bufferLifeGuard.get();
+                    bool fireCallback = false;
+                    {
+                        std::lock_guard<std::mutex> lock(buf->stateMutex);
+                        if (buf->mapState == WGPUBufferMapState_Pending &&
+                            buf->mapGeneration == mapGen)
+                        {
+                            buf->mapState = WGPUBufferMapState_Unmapped;
+                            buf->pendingCallback = {};
+                            buf->pendingOffset = 0;
+                            buf->pendingSize = 0;
+                            buf->pendingMode = WGPUMapMode_None;
+                            fireCallback = true;
+                        }
+                    }
+                    if (!fireCallback)
+                        return;
+                    cb(WGPUMapAsyncStatus_Aborted,
+                       pwgpu::ToStringView("Device was lost"),
+                       u1,
+                       u2);
+                });
+        }
+
         if (validationError)
         {
             // Validation failed on the device timeline. Per the spec map
@@ -436,17 +520,14 @@ extern "C"
             if (!inst || !callbackInfo.callback)
             {
                 std::lock_guard<std::mutex> lock(buffer->stateMutex);
-                if (buffer->mapState == WGPUBufferMapState_Pending)
+                if (buffer->mapState == WGPUBufferMapState_Pending &&
+                    buffer->mapGeneration == mapGen)
                 {
                     buffer->mapState = WGPUBufferMapState_Unmapped;
                     buffer->pendingCallback = {};
                     buffer->pendingOffset = 0;
                     buffer->pendingSize = 0;
                     buffer->pendingMode = WGPUMapMode_None;
-                    if (buffer->internalState != BufferInternalState::Destroyed)
-                        buffer->internalState = buffer->invalid
-                                                    ? BufferInternalState::Unavailable
-                                                    : BufferInternalState::Available;
                 }
                 return inst ? inst->futures.NextId() : WGPUFuture{0};
             }
@@ -462,11 +543,11 @@ extern "C"
                 deferredMode,
                 [cb, u1, u2, captured, bufferLifeGuard, mapGen]()
                 {
-                    WGPUBufferImpl *buffer = bufferLifeGuard.get();
+                    WGPUBufferImpl *buf = bufferLifeGuard.get();
                     bool fireCallback = false;
                     {
-                        std::lock_guard<std::mutex> lock(buffer->stateMutex);
-                        // Only transition Pending → Unmapped and fire the
+                        std::lock_guard<std::mutex> lock(buf->stateMutex);
+                        // Only transition Pending -> Unmapped and fire the
                         // user's callback if this future still owns the
                         // pending map (generation match). unmap()/destroy()
                         // may have already cleared the pending state and
@@ -474,18 +555,14 @@ extern "C"
                         // firing again here would invoke the JS callback
                         // twice on the same mapAsync() promise and corrupt
                         // the binding.
-                        if (buffer->mapState == WGPUBufferMapState_Pending &&
-                            buffer->mapGeneration == mapGen)
+                        if (buf->mapState == WGPUBufferMapState_Pending &&
+                            buf->mapGeneration == mapGen)
                         {
-                            buffer->mapState = WGPUBufferMapState_Unmapped;
-                            buffer->pendingCallback = {};
-                            buffer->pendingOffset = 0;
-                            buffer->pendingSize = 0;
-                            buffer->pendingMode = WGPUMapMode_None;
-                            if (buffer->internalState != BufferInternalState::Destroyed)
-                                buffer->internalState =
-                                    buffer->invalid ? BufferInternalState::Unavailable
-                                                    : BufferInternalState::Available;
+                            buf->mapState = WGPUBufferMapState_Unmapped;
+                            buf->pendingCallback = {};
+                            buf->pendingOffset = 0;
+                            buf->pendingSize = 0;
+                            buf->pendingMode = WGPUMapMode_None;
                             fireCallback = true;
                         }
                     }
@@ -496,8 +573,31 @@ extern "C"
                 });
         }
 
-        if (!inst || !callbackInfo.callback)
-            return inst ? inst->futures.NextId() : WGPUFuture{0};
+        if (!inst)
+        {
+            std::lock_guard<std::mutex> lock(buffer->stateMutex);
+            if (buffer->mapState == WGPUBufferMapState_Pending &&
+                buffer->mapGeneration == mapGen)
+            {
+                if (buffer->internalState == BufferInternalState::Destroyed ||
+                    (buffer->device && buffer->device->destroyed))
+                {
+                    buffer->mapState = WGPUBufferMapState_Unmapped;
+                }
+                else
+                {
+                    buffer->mapState = WGPUBufferMapState_Mapped;
+                    buffer->mappedOffset = buffer->pendingOffset;
+                    buffer->mappedSize = buffer->pendingSize;
+                    buffer->mappedMode = buffer->pendingMode;
+                }
+                buffer->pendingCallback = {};
+                buffer->pendingOffset = 0;
+                buffer->pendingSize = 0;
+                buffer->pendingMode = WGPUMapMode_None;
+            }
+            return WGPUFuture{0};
+        }
 
         auto cb = callbackInfo.callback;
         auto u1 = callbackInfo.userdata1;
@@ -513,44 +613,45 @@ extern "C"
             successMode,
             [cb, u1, u2, bufferLifeGuard, mapGen]()
             {
-                WGPUBufferImpl *buffer = bufferLifeGuard.get();
+                WGPUBufferImpl *buf = bufferLifeGuard.get();
                 WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
                 const char *message = nullptr;
                 {
-                    std::lock_guard<std::mutex> lock(buffer->stateMutex);
-                    if (buffer->mapState != WGPUBufferMapState_Pending)
-                    {
-                        return;
-                    }
-                    if (buffer->mapGeneration != mapGen)
+                    std::lock_guard<std::mutex> lock(buf->stateMutex);
+                    if (buf->mapState != WGPUBufferMapState_Pending ||
+                        buf->mapGeneration != mapGen)
                     {
                         return;
                     }
 
-                    if (buffer->internalState == BufferInternalState::Destroyed)
+                    if (buf->internalState == BufferInternalState::Destroyed ||
+                        (buf->device && buf->device->destroyed))
                     {
-                        buffer->mapState = WGPUBufferMapState_Unmapped;
-                        buffer->pendingCallback = {};
-                        buffer->pendingOffset = 0;
-                        buffer->pendingSize = 0;
-                        buffer->pendingMode = WGPUMapMode_None;
+                        buf->mapState = WGPUBufferMapState_Unmapped;
+                        buf->pendingCallback = {};
+                        buf->pendingOffset = 0;
+                        buf->pendingSize = 0;
+                        buf->pendingMode = WGPUMapMode_None;
                         status = WGPUMapAsyncStatus_Aborted;
-                        message = "Buffer was destroyed before map completed";
+                        message = (buf->device && buf->device->destroyed)
+                                      ? "Device was lost"
+                                      : "Buffer was destroyed before map completed";
                     }
                     else
                     {
-                        buffer->mapState = WGPUBufferMapState_Mapped;
-                        buffer->mappedOffset = buffer->pendingOffset;
-                        buffer->mappedSize = buffer->pendingSize;
-                        buffer->mappedMode = buffer->pendingMode;
-                        buffer->pendingCallback = {};
-                        buffer->pendingOffset = 0;
-                        buffer->pendingSize = 0;
-                        buffer->pendingMode = WGPUMapMode_None;
+                        buf->mapState = WGPUBufferMapState_Mapped;
+                        buf->mappedOffset = buf->pendingOffset;
+                        buf->mappedSize = buf->pendingSize;
+                        buf->mappedMode = buf->pendingMode;
+                        buf->pendingCallback = {};
+                        buf->pendingOffset = 0;
+                        buf->pendingSize = 0;
+                        buf->pendingMode = WGPUMapMode_None;
                         status = WGPUMapAsyncStatus_Success;
                     }
                 }
-                cb(status, pwgpu::ToStringView(message), u1, u2);
+                if (cb)
+                    cb(status, pwgpu::ToStringView(message), u1, u2);
             },
             q, serial);
     }
@@ -575,17 +676,27 @@ extern "C"
                 buffer->pendingOffset = 0;
                 buffer->pendingSize = 0;
                 buffer->pendingMode = WGPUMapMode_None;
+                ++buffer->mapGeneration;
                 buffer->mapState = WGPUBufferMapState_Unmapped;
                 buffer->mappedSubRanges.clear();
             }
             else if (buffer->mapState == WGPUBufferMapState_Mapped)
             {
-                if ((buffer->mappedMode & WGPUMapMode_Write) && buffer->peBuffer)
+                const bool destroyedOrLost =
+                    buffer->internalState == BufferInternalState::Destroyed ||
+                    (buffer->device && buffer->device->destroyed);
+                if (!destroyedOrLost &&
+                    (buffer->mappedMode & WGPUMapMode_Write) &&
+                    buffer->peBuffer)
                 {
                     if (buffer->hostVisible)
                         shouldFlush = true;
                     else if (!buffer->shadowData.empty())
                         mappedAtCreationUpload = std::move(buffer->shadowData);
+                }
+                else
+                {
+                    buffer->shadowData.clear();
                 }
                 buffer->mapState = WGPUBufferMapState_Unmapped;
                 buffer->mappedOffset = 0;

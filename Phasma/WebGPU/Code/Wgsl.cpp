@@ -22,6 +22,7 @@ namespace
         binding.kind = CStringOrEmpty(view.kind);
         binding.format = CStringOrEmpty(view.format);
         binding.access = CStringOrEmpty(view.access);
+        binding.minBindingSize = view.min_binding_size;
         return binding;
     }
 
@@ -222,6 +223,8 @@ namespace pwgpu::Wgsl
 
             entryPoint.immediateSize = view.immediate_size;
             entryPoint.immediateSlots = view.immediate_slots;
+            entryPoint.usesWorkgroupIndex = view.uses_workgroup_index;
+            entryPoint.usesGlobalInvocationIndex = view.uses_global_invocation_index;
 
             WGPUShaderModuleImpl::EntryPoint moduleEntryPoint{};
             moduleEntryPoint.name = entryPoint.name;

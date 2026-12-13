@@ -40,6 +40,11 @@ namespace pwgpu
     bool WriteWebGPUTimestamp(pe::CommandBuffer *cmd,
                               WGPUQuerySetImpl *querySet,
                               uint32_t queryIndex);
+    void MarkWebGPUQueryRangeReset(WGPUQuerySetImpl *querySet,
+                                   uint32_t firstQuery,
+                                   uint32_t queryCount);
+    void MarkWebGPUQueryWritten(WGPUQuerySetImpl *querySet,
+                                uint32_t queryIndex);
     bool ResolveWebGPUQuerySet(pe::CommandBuffer *cmd,
                                WGPUQuerySetImpl *querySet,
                                uint32_t firstQuery,

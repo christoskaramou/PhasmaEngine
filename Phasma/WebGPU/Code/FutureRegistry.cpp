@@ -35,8 +35,19 @@ namespace pwgpu
         if (!callback)
             return future;
 
-        if (static_cast<int>(mode) == 0)
+        // Zero-initialized CallbackInfo structs (e.g. SampleApp) leave mode == 0; treat as AllowSpontaneous.
+        if (static_cast<uint32_t>(mode) == 0)
+        {
             mode = WGPUCallbackMode_AllowSpontaneous;
+        }
+        else if (mode != WGPUCallbackMode_WaitAnyOnly &&
+                 mode != WGPUCallbackMode_AllowProcessEvents &&
+                 mode != WGPUCallbackMode_AllowSpontaneous)
+        {
+            PE_WARN("[WebGPU] FutureRegistry::TrackEvent: invalid WGPUCallbackMode (%u)",
+                    static_cast<uint32_t>(mode));
+            return WGPUFuture{0};
+        }
 
         bool alreadyComplete = true;
         if (timeline == FutureTimeline::Queue && queue)
@@ -142,8 +153,8 @@ namespace pwgpu
 
     WGPUWaitStatus FutureRegistry::WaitAny(size_t count, WGPUFutureWaitInfo *infos, uint64_t timeoutNS)
     {
-        if (count == 0 && infos == nullptr)
-            return timeoutNS == 0 ? WGPUWaitStatus_Success : WGPUWaitStatus_TimedOut;
+        if (count == 0)
+            return WGPUWaitStatus_Success;
 
         if (!infos)
             return WGPUWaitStatus_Error;

@@ -48,17 +48,63 @@ struct RetainedResources
     void ReleaseAll();
 };
 
+struct WGPUQueryOp
+{
+    enum class Kind : uint8_t
+    {
+        Reset,
+        Write,
+    };
+
+    Kind kind = Kind::Write;
+    WGPUQuerySetImpl *querySet = nullptr;
+    uint32_t firstQuery = 0; // queryIndex for Write
+    uint32_t queryCount = 1; // 1 for Write
+};
+
+struct WGPUCommandSegment
+{
+    enum class Kind : uint8_t
+    {
+        CommandBuffer,
+        DeferredResolve,
+    };
+
+    Kind kind = Kind::CommandBuffer;
+    pe::CommandBuffer *cmd = nullptr;
+    std::vector<WGPUQueryOp> queryOps;
+
+    // Populated when kind == DeferredResolve; resources are retained in RetainedResources.
+    WGPUQuerySetImpl *querySet = nullptr;
+    uint32_t firstQuery = 0;
+    uint32_t queryCount = 0;
+    WGPUBufferImpl *dst = nullptr;
+    uint64_t dstOffset = 0;
+};
+
 struct WGPUCommandBufferImpl
 {
     std::atomic<uint32_t> refCount{1};
     std::string label;
     WGPUDeviceImpl *device = nullptr;
-    pe::CommandBuffer *cmd = nullptr;
+    std::vector<WGPUCommandSegment> segments;
     bool submitted = false;
     bool invalid = false;
     bool deferredResourceError = false; // §3.3 destroyed resource — fires at submit
 
     RetainedResources retained;
+
+    void ReturnUnsubmittedCommandBuffers()
+    {
+        for (auto &seg : segments)
+        {
+            if (seg.kind == WGPUCommandSegment::Kind::CommandBuffer && seg.cmd)
+            {
+                seg.cmd->Return();
+                seg.cmd = nullptr;
+            }
+        }
+    }
 };
 
 struct WGPUCommandEncoderImpl
@@ -67,13 +113,43 @@ struct WGPUCommandEncoderImpl
     std::string label;
     WGPUDeviceImpl *device = nullptr;
     pe::CommandBuffer *cmd = nullptr;
+    std::vector<WGPUQueryOp> activeQueryOps;
+    std::vector<WGPUCommandSegment> segments;
     bool finished = false;
     bool hasOpenPass = false;
     bool invalid = false;
     uint32_t debugGroupDepth = 0;
+    std::vector<std::string> debugGroupStack;
     RetainedResources retained;
     std::string deferredErrorMessage;
+    WGPUErrorType deferredErrorType = WGPUErrorType_Validation;
     bool deferredResourceError = false; // §3.3 destroyed resource — fires at submit
+
+    void RecordQueryReset(WGPUQuerySetImpl *querySet, uint32_t firstQuery, uint32_t queryCount)
+    {
+        if (!querySet || queryCount == 0)
+            return;
+
+        WGPUQueryOp op{};
+        op.kind = WGPUQueryOp::Kind::Reset;
+        op.querySet = querySet;
+        op.firstQuery = firstQuery;
+        op.queryCount = queryCount;
+        activeQueryOps.push_back(op);
+    }
+
+    void RecordQueryWrite(WGPUQuerySetImpl *querySet, uint32_t queryIndex)
+    {
+        if (!querySet)
+            return;
+
+        WGPUQueryOp op{};
+        op.kind = WGPUQueryOp::Kind::Write;
+        op.querySet = querySet;
+        op.firstQuery = queryIndex;
+        op.queryCount = 1;
+        activeQueryOps.push_back(op);
+    }
 };
 
 namespace pwgpu
