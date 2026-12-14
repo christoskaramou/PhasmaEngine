@@ -5,6 +5,7 @@
 #include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/Shader.h"
+#include <cmath>
 
 namespace pe
 {
@@ -171,8 +172,17 @@ namespace pe
                 piType["update"] = [](PassInfo &pi) { pi.Update(); };
 
                 // GetDescriptors
-                piType["get_descriptors"] = [](PassInfo &pi, uint32_t frame) -> sol::as_table_t<std::vector<Descriptor *>> {
-                    return sol::as_table(std::vector<Descriptor *>(pi.GetDescriptors(frame).begin(), pi.GetDescriptors(frame).end()));
+                piType["get_descriptors"] = [](PassInfo &pi, sol::stack_object frame)
+                {
+                    if (frame.get_type() != sol::type::number)
+                        throw sol::error("get_descriptors: expected a numeric frame slot");
+
+                    const double slot = frame.as<double>();
+                    if (slot < 0 || slot >= pi.GetDescriptorFrameCount() || slot != std::trunc(slot))
+                        throw sol::error("get_descriptors: expected a valid zero-based integer frame slot");
+
+                    const auto &descriptors = pi.GetDescriptors(static_cast<uint32_t>(slot));
+                    return sol::as_table(std::vector<Descriptor *>(descriptors));
                 };
 
                 // pVertShader

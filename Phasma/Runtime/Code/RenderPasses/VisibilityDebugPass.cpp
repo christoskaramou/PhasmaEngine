@@ -64,7 +64,7 @@ namespace pe
         {
             m_lastGeometryVersion = scene->GetGeometryVersion();
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
             {
                 Descriptor *samplers = m_passInfo->GetDescriptors(i)[1];
                 samplers->SetSampler(0, scene->GetDefaultSampler());

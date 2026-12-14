@@ -44,10 +44,20 @@
 #include "UI/Backends/imgui_impl_webgpu.h"
 #endif
 
+#include <cmath>
+
 namespace pe
 {
     namespace
     {
+        float FramebufferScale(float pixels, float logicalSize)
+        {
+            // ImGui backends truncate viewport or scissor endpoints. A rounded-down
+            // ratio can lose the last pixel when multiplied back by the canvas size.
+            const float scale = pixels / logicalSize;
+            return scale * logicalSize < pixels ? std::nextafter(scale, FLT_MAX) : scale;
+        }
+
         // MaterialX shaders compiling: "Building materials 4 of 16" over a filling bar, in a panel whose bottom-left corner
         // sits `margin` inside `corner`. Draws nothing once every module and hit group is ready.
         void DrawOpenPBRBuildProgress(ImDrawList *drawList,
@@ -667,8 +677,10 @@ namespace pe
                 ImDrawData *drawData = ImGui::GetDrawData();
                 if (!drawData || drawData->DisplaySize.x <= 0.0f || drawData->DisplaySize.y <= 0.0f)
                     return;
-                drawData->FramebufferScale = ImVec2(context.renderTarget->GetWidth_f() / drawData->DisplaySize.x,
-                                                    context.renderTarget->GetHeight_f() / drawData->DisplaySize.y);
+
+                drawData->FramebufferScale = ImVec2(
+                    FramebufferScale(context.renderTarget->GetWidth_f(), drawData->DisplaySize.x),
+                    FramebufferScale(context.renderTarget->GetHeight_f(), drawData->DisplaySize.y));
 
                 Attachment attachment{};
                 attachment.image = context.renderTarget;
@@ -1872,8 +1884,8 @@ namespace pe
                 initInfo.PipelineCache = nullptr;
                 initInfo.DescriptorPool = pe::GetVulkanDescriptorPool(RHII.GetDescriptorPool());
                 initInfo.Subpass = 0;
-                initInfo.MinImageCount = RHII.GetSwapchainImageCount();
-                initInfo.ImageCount = RHII.GetSwapchainImageCount();
+                initInfo.MinImageCount = 2;
+                initInfo.ImageCount = std::max(2u, RHII.GetFrameSlotCount());
                 initInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
                 initInfo.Allocator = nullptr;
                 initInfo.CheckVkResultFn = nullptr;
@@ -1906,7 +1918,7 @@ namespace pe
                 ImGui_ImplDX12_InitInfo initInfo{};
                 initInfo.Device = rhi->GetDevice();
                 initInfo.CommandQueue = rhi->GetGraphicsQueue();
-                initInfo.NumFramesInFlight = static_cast<int>(RHII.GetSwapchainImageCount());
+                initInfo.NumFramesInFlight = static_cast<int>(RHII.GetFrameSlotCount());
                 initInfo.RTVFormat = pe_dx12::Format(renderTarget->GetFormat());
                 initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
                 initInfo.SrvDescriptorHeap = rhi->GetCbvSrvUavHeap()->Get();

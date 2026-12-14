@@ -31,8 +31,17 @@ struct GTAOUniforms
     float4 temporal;        // x = temporalIndex (0 when TAA off), y = bentNormalsEnabled
 };
 
-float ViewZAbs(float2 uv, float depth, float4x4 invProjection)
+float PyramidDepth(float2 uv, float depth, float4x4 invProjection, bool isOrtho)
 {
+    // Ortho only needs Z differences. Measure from the near plane so crossing the eye
+    // preserves ordering, half-float precision, filter thresholds and the self-occlusion bias.
+    if (isOrtho)
+    {
+        float span = invProjection._m22;
+        float nearDepth = span < 0.0f ? 1.0f : 0.0f;
+        return min((depth - nearDepth) * span, kSkyDepth * 0.45f);
+    }
+
     float4 ndc = float4(UvToNdc(uv), depth, 1.0f);
     float4 colZ = float4(invProjection._m02,
                          invProjection._m12,
@@ -48,7 +57,7 @@ float ViewZAbs(float2 uv, float depth, float4x4 invProjection)
     if (abs(w) < FLT_EPSILON)
         w = FLT_EPSILON;
 
-    return abs(z / w);
+    return clamp(abs(z / w), 1e-4f, kSkyDepth * 0.45f);
 }
 
 float Pow8(float x)
@@ -84,8 +93,7 @@ void mainCS(uint3 id : SV_DispatchThreadID)
     }
 
     float2 uv = (float2(fullPixel) + 0.5f) * cb.fullFramebuffer.zw;
-    float viewZ = ViewZAbs(uv, depth, cb.invProjection);
-    CopyDstDepth[id.xy] = clamp(viewZ, 1e-4f, kSkyDepth * 0.45f);
+    CopyDstDepth[id.xy] = PyramidDepth(uv, depth, cb.invProjection, cb.misc.w > 0.5f);
 }
 
 #elif defined(GTAO_DEPTH_REDUCE_PASS)
@@ -404,7 +412,7 @@ void WriteBilateralPixel(uint2 fullPixel, int idx0, int idx1, int idx2, int idx3
     }
 
     float2 fullUv = (float2(fullPixel) + 0.5f) * cb.fullFramebuffer.zw;
-    float centerZ = clamp(ViewZAbs(fullUv, rawDepth, cb.invProjection), 1e-4f, kSkyDepth * 0.45f);
+    float centerZ = PyramidDepth(fullUv, rawDepth, cb.invProjection, cb.misc.w > 0.5f);
 
     float3 centerRawN = UpsampleNormal.Load(int3(int2(fullPixel), 0)).xyz * 2.0f - 1.0f;
     bool hasCenterN = dot(centerRawN, centerRawN) >= 1e-8f;

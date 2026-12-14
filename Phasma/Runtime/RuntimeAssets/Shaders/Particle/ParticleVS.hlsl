@@ -3,6 +3,7 @@
 [[vk::push_constant]] ConstantBuffer<PerFrameData_Particle> pc;
 [[vk::binding(0, 0)]] StructuredBuffer<Particle> particles;
 [[vk::binding(1, 0)]] StructuredBuffer<ParticleEmitter> emitters;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> drawableIndices;
 
 struct ParticleDepthOutput
 {
@@ -13,20 +14,26 @@ struct ParticleDepthOutput
     float2 uv2 : TEXCOORD2;
     float blendFactor : TEXCOORD3;
     nointerpolation float4 depthParameters : TEXCOORD4;
+    nointerpolation float2 depthJitter : TEXCOORD5;
 };
 
 ParticleDepthOutput mainVS(uint vertexID : SV_VertexID)
 {
     ParticleDepthOutput output;
+    output.depthJitter = asfloat(pc.padding);
     output.depthParameters = float4(pc.cameraPosition.w, pc.cameraUp.w, pc.cameraRight.w, 0.0);
     
-    uint particleIndex = vertexID / 6;
+    uint quad = vertexID / 6;
+    uint particleIndex;
+    if (pc.firstParticle == 0xffffffffu)
+        particleIndex = drawableIndices[quad];
+    else
+        particleIndex = pc.firstParticle + quad;
+
     uint cornerIndex = vertexID % 6;
 
     Particle p = particles[particleIndex];
     uint emitterIndex = (uint)p.extra.x;
-    // ParticlePass packs emitterCount into cameraForward.w for this guard.
-    uint emitterCount = (uint)pc.cameraForward.w;
 
     output.pos = float4(0.0, 0.0, 0.0, 1.0);
     output.color = float4(0.0, 0.0, 0.0, 0.0);
@@ -35,12 +42,11 @@ ParticleDepthOutput mainVS(uint vertexID : SV_VertexID)
     output.blendFactor = 0.0;
     output.textureIndex = 0.0;
 
-    if (p.position.w <= 0.0 || p.color.a <= 0.0 || p.velocity.w <= 0.0 || emitterIndex >= emitterCount)
+    if (p.position.w <= 0.0 || p.color.a <= 0.0 || p.velocity.w <= 0.0 || emitterIndex >= pc.emitterCount)
         return output;
 
     float3 right = pc.cameraRight.xyz;
     float3 up = pc.cameraUp.xyz;
-    float3 forward = pc.cameraForward.xyz; // Needed for cross products
 
     float lifeRatio = saturate(p.position.w / max(p.extra.y, 0.0001));
     float age = 1.0 - lifeRatio;

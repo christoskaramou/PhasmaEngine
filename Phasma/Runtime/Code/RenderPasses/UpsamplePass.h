@@ -1,7 +1,12 @@
 #pragma once
 
+#include "Render/RenderPassShaderReload.h"
+
 namespace pe
 {
+    struct PostProcessProfile;
+    std::string UpsampleQualityDetail(const PostProcessProfile &pp);
+
     class CommandBuffer;
     class Image;
     class RGBuilder;
@@ -15,12 +20,33 @@ namespace pe
         void UpdateDescriptorSets() override;
         void Update() override {}
         void DeclareInputs(RGBuilder &builder) override;
+        void DeclareOutputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
-        void Destroy() override {}
+        void Destroy() override;
+        bool MatchesQuality(const PostProcessProfile &profile) const;
+
+        // LDR only: where the upscale lands when Sharpen runs after it (Sharpen then writes display).
+        Image *GetResolvedImage() const { return m_resolved; }
+
+        void UseBlitFallback();
+        bool UsesBlitFallback() const { return m_blitFallback; }
+
+        bool UsesCopy()
+        {
+            Image *output = OutputImage();
+            return m_viewportRT && output && CopiesInput(output);
+        }
 
     private:
+        Image *OutputImage();
+        bool CopiesInput(Image *output) const;
+
         Image *m_viewportRT = nullptr;
-        Image *m_displayRT = nullptr;
+        Image *m_resolved = nullptr;
+        bool m_blitFallback = false;
+        bool m_usesHdr = false;
+        FailedVariant<int> m_failedVariant;
+        int m_compiledFilter = -1; // UPSAMPLE_FILTER the bound shader was compiled with
     };
 } // namespace pe

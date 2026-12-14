@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #ifdef PE_TRACY
 #include <tracy/Tracy.hpp>
 #endif
@@ -32,6 +34,7 @@ namespace pe
             float timeMs;
             float startOffsetMs;
             uint32_t depth;
+            std::shared_ptr<const std::string> nameOwner;
         };
 
         struct Counter
@@ -43,7 +46,7 @@ namespace pe
         static void BeginFrame();
         static void EndFrame();
 
-        static void BeginScope(const char *name);
+        static void BeginScope(const char *name, const std::shared_ptr<const std::string> *owner = nullptr);
         static void EndScope();
         static void AddCounter(const char *name, uint64_t value = 1);
 
@@ -73,6 +76,12 @@ namespace pe
     struct CpuProfileScope
     {
         CpuProfileScope(const char *name) { Profiler::BeginScope(name); }
+
+        explicit CpuProfileScope(const std::shared_ptr<const std::string> &name)
+        {
+            Profiler::BeginScope(name->c_str(), &name);
+        }
+
         ~CpuProfileScope() { Profiler::EndScope(); }
     };
 } // namespace pe

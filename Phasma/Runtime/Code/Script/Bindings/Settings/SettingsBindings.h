@@ -4,6 +4,9 @@
 
 namespace pe
 {
+    struct PostProcessProfile;
+    void SelectCustomForLuaCount(PostProcessProfile &profile, std::string_view name);
+
     // Lua settings.get / settings.set on the bool and number keys, a bool as 0 or 1 (the native script view);
     // false for any other key or a non-finite value. render_scale is clamped like rhi.set_render_scale.
     // ui_reference_width / ui_reference_height reach RuntimeUiSystem::SetReferenceSurface (0 = off).

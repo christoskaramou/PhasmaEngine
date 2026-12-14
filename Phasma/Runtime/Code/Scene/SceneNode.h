@@ -112,8 +112,9 @@ namespace pe
         uint32_t skinBoundsOffset = 0u; // optional world AABB after the joint tail; 0 for static nodes
         // Joints in the tail's current pose; the previous frame's pose follows it (skinned motion vectors).
         uint32_t jointCount = 0u;
-        uint32_t pad2 = 0u;
+        float clusterDisplacementPad = 0.f; // Max world radius over this node's cluster draws, excluding wind.
     };
+    static_assert(offsetof(NodeGpuData, clusterDisplacementPad) == 140);
     static_assert(sizeof(NodeGpuData) == 144, "NodeGpuData layout must match shader storage offsets");
 
     struct NodeRuntime
@@ -127,7 +128,7 @@ namespace pe
         bool dirty = false;
         bool gpuPending = false;
         bool hasUniformData = false; // cached: node has at least one drawable mesh
-        uint8_t dirtyUniforms = 0;   // bitmask per swapchain frame (max 8); replaces vector<bool>
+        uint8_t dirtyUniforms = 0;   // bitmask per frame slot (max 8); replaces vector<bool>
         // gpuData.renderVisible = !hidden && !viewCulled: a script's choice and the off-screen animation cull.
         bool hidden = false;
         bool viewCulled = false;

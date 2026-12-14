@@ -1,5 +1,25 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
+
+#if defined(HIZ_OCCLUSION) || defined(VOXEL_HIZ)
+// Hi-Z occlusion test. Used by the OcclusionCullingPass (HIZ_OCCLUSION, regular opaque phase 2) and
+// the frustum CullingPass voxel emit (VOXEL_HIZ, tests voxel chunks against last frame's voxel-
+// inclusive Hi-Z).
+[[vk::binding(13, 0)]] Texture2D<float> HiZPyramid;
+[[vk::binding(14, 0)]] cbuffer OcclusionUBO
+{
+    float4x4 occViewProj;
+    uint occPyrWidth;
+    uint occPyrHeight;
+    uint occMipCount;
+    float occBias;
+#ifdef VOXEL_HIZ
+    uint4 damageRows[8];
+    float nearestDamage;
+#endif
+};
+#endif
+
 #include "ClusterCommon.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
@@ -31,7 +51,7 @@ struct PushConstants
     float cameraPositionX;
     float cameraPositionY;
     float cameraPositionZ;
-    uint cullFlags; // bit 0: VOXEL_HIZ pyramid (binding 13/14) bound; bit 1: cluster BVH traversal active
+    uint cullFlags; // Bits 0-3: voxel Hi-Z, cluster BVH, instance BVH, merged blend/transmission.
     float4 frustumPlanes[6];
 };
 [[vk::push_constant]] PushConstants pc;
@@ -89,22 +109,21 @@ void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
     }
 }
 
-#if defined(HIZ_OCCLUSION) || defined(VOXEL_HIZ)
-// Hi-Z occlusion test. Used by the OcclusionCullingPass (HIZ_OCCLUSION, regular opaque phase 2) and
-// the frustum CullingPass voxel emit (VOXEL_HIZ, tests voxel chunks against last frame's voxel-
-// inclusive Hi-Z).
-[[vk::binding(13, 0)]] Texture2D<float> HiZPyramid;
-[[vk::binding(14, 0)]] cbuffer OcclusionUBO
-{
-    float4x4 occViewProj;
-    uint occPyrWidth;
-    uint occPyrHeight;
-    uint occMipCount;
-    float occBias;
-};
-#endif
-
 #ifndef PE_WEB_PROFILE
+float TransparentSortKey(float3 aabbMin, float3 aabbMax)
+{
+    float3 center = (aabbMin + aabbMax) * 0.5;
+    float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
+    if (clusterOrthographic != 0u)
+    {
+        // PerFrameData.invView column 2: live left-handed forward, even with frozen culling planes.
+        float3 forward = asfloat(NodeData.Load3(128u + 2u * 16u));
+        return -dot(center - camPos, forward);
+    }
+
+    return -distance(camPos, center);
+}
+
 // Wave-coalesced append into a counter-addressed buffer. The lanes of this wave with `emit==true`
 // reserve a contiguous slot range with a SINGLE InterlockedAdd issued by the first active lane
 // (waveCount==0 skips the atomic entirely); every lane then returns its own slot = base + (number
@@ -240,7 +259,8 @@ void SelectLod(inout DrawIndexedIndirectCommand cmd, Mesh_Constants constants, f
 }
 #else
 
-void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_Constants constants, float4x4 worldMatrix)
+void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_Constants constants,
+                            float4x4 worldMatrix, float boundsPad)
 {
     uint rootCount = emitClusterRoots ? constants.clusterBvhRootCount : 0u;
     uint maxRoots = WaveActiveMax(rootCount);
@@ -263,14 +283,13 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
             ClusterBvhNode node = ClusterBvhNodes[nodeIdx];
             bool isDeformed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
             uint frustumEnable = isDeformed ? 0u : pc.enableFrustumCulling;
-            float wpoPad = ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u) ? abs(constants.wpoAmplitude) : 0.0f;
             float3 nodeMin;
             float3 nodeMax;
             bool pass = PeClusterNodePassesLodAndFrustumPadded(node, worldMatrix, scale, camPos,
                                                                clusterProjectionScale, clusterOrthographic,
                                                                clusterErrorPixels, frustumEnable,
                                                                pc.frustumPlanes, clusterStreamingEnabled == 0u,
-                                                               wpoPad,
+                                                               boundsPad,
                                                                nodeMin, nodeMax);
 #if defined(HIZ_OCCLUSION) || defined(PHASE2)
             if (pass && !isDeformed && PeAABBOccluded(nodeMin, nodeMax, HiZPyramid,
@@ -355,12 +374,12 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
         aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
     }
 
+    float boundsPad = PeClusterDisplacementPad(constants, NodeData);
     if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-    {
-        float wpoPad = abs(constants.wpoAmplitude);
-        aabbMin -= wpoPad;
-        aabbMax += wpoPad;
-    }
+        boundsPad += abs(constants.wpoAmplitude);
+
+    aabbMin -= boundsPad;
+    aabbMax += boundsPad;
 
 #if defined(PHASE1)
     if (isVoxel || isTerrain)
@@ -373,7 +392,7 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     if (!isClustered)
         SelectLod(cmd, constants, aabbMin, aabbMax);
     EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2u) != 0u, skinBoundsOffset != 0u, !isClustered);
-    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix);
+    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix, boundsPad);
 #elif defined(PHASE2)
     if (isVoxel || isTerrain)
         return; // voxels/terrain use their frustum-only buckets, not the standard-pbr Hi-Z buckets.
@@ -394,7 +413,7 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2u) != 0u,
                skinBoundsOffset != 0u, newlyVisible && !isClustered);
     uint packedInstanceIdx = idx | (wasVisible != 0u ? 0x80000000u : 0u);
-    EnqueueClusterBvhRoots(visibleNow && isClustered, packedInstanceIdx, constants, worldMatrix);
+    EnqueueClusterBvhRoots(visibleNow && isClustered, packedInstanceIdx, constants, worldMatrix, boundsPad);
 #else
     if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
         return;
@@ -419,19 +438,21 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
 #ifdef VOXEL_HIZ
     // Temporal Hi-Z: cull voxel chunks occluded in last frame's voxel-inclusive depth pyramid.
     // Only voxels are tested here (regular opaque occlusion is owned by the two-phase passes).
-    if (emitVoxel && (pc.cullFlags & 1u) != 0u &&
-        PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
-                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias))
+    [branch]
+    if (emitVoxel && (pc.cullFlags & 1u) != 0u)
     {
-        emitVoxel = false;
+        emitVoxel = !PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
+                                     occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias);
     }
 #endif
     bool emitOpaqueSS = !isClustered && !isVoxel && !isTerrain && (type == 1) && !doubleSided;
     bool emitOpaqueDS = !isClustered && !isVoxel && !isTerrain && (type == 1) && doubleSided;
     bool emitAlphaCutSS = !isClustered && !isVoxel && !isTerrain && (type == 2) && !doubleSided;
     bool emitAlphaCutDS = !isClustered && !isVoxel && !isTerrain && (type == 2) && doubleSided;
-    bool emitAlphaBlend = !isVoxel && !isTerrain && (type == 3);
-    bool emitTransmission = !isVoxel && !isTerrain && (type == 4);
+    bool mergeTransparent = (pc.cullFlags & 8u) != 0u;
+    bool glass = !isVoxel && !isTerrain && type == 4u;
+    bool emitAlphaBlend = (!isVoxel && !isTerrain && type == 3u) || (mergeTransparent && glass);
+    bool emitTransmission = !mergeTransparent && glass;
     bool emitSelected = !isVoxel && ((constants.editorFlags & 1) != 0);
 
     DrawIndexedIndirectCommand selectedCmd = cmd;
@@ -467,19 +488,15 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     slot = WaveAppend(2, emitAlphaBlend);
     if (emitAlphaBlend)
     {
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
         IndirectAlphaBlendOut[slot] = cmd;
-        SortKeysAlphaBlend[slot] = -distance(camPos, center); // negative: ascending sort gives back-to-front
+        SortKeysAlphaBlend[slot] = TransparentSortKey(aabbMin, aabbMax);
     }
 
     slot = WaveAppend(3, emitTransmission);
     if (emitTransmission)
     {
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 camPos = float3(pc.cameraPositionX, pc.cameraPositionY, pc.cameraPositionZ);
         IndirectTransmissionOut[slot] = cmd;
-        SortKeysTransmission[slot] = -distance(camPos, center); // negative: ascending sort gives back-to-front
+        SortKeysTransmission[slot] = TransparentSortKey(aabbMin, aabbMax);
     }
 
     slot = WaveAppend(4, emitSelected);
@@ -495,7 +512,7 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     if (emitTerrain)
         IndirectTerrainOut[slot] = cmd;
 
-    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix);
+    EnqueueClusterBvhRoots(isClustered, idx, constants, worldMatrix, boundsPad);
 #endif
 }
 #endif

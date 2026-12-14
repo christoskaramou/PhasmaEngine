@@ -7,7 +7,7 @@
 #ifdef PE_CLUSTER_VERTEX_PULL
 #include "../Compute/ClusterCommon.hlsl"
 #endif
-#if defined(PE_MASK_FALLBACK) || (defined(PE_VSM_ALPHA_CUT) && defined(PE_GENERATED_MASK))
+#if defined(PE_VSM_ALPHA_CUT) && defined(PE_GENERATED_MASK)
 #define PE_SHADOW_MASK_ELIGIBILITY 1
 #endif
 
@@ -156,17 +156,6 @@ bool PeShadowMaskEligible(PE_SHADOW_VS_INPUT input, float4 inWeights, uint4 inJo
 }
 #endif
 
-#ifdef PE_MASK_FALLBACK
-void mainLegacyPS(VS_OUTPUT_Position_Uv input)
-{
-    const uint e0 = GetAttributeAtVertex(input.maskEligible, 0);
-    const uint e1 = GetAttributeAtVertex(input.maskEligible, 1);
-    const uint e2 = GetAttributeAtVertex(input.maskEligible, 2);
-    if ((e0 & e1 & e2) != 0u)
-        discard;
-}
-#endif
-
 static const uint MATRIX_SIZE = 64u;
 static const uint MESH_DATA_SIZE = MATRIX_SIZE * 2u + 16u; // +16B: NodeGpuData render-visible/flags tail
 
@@ -267,24 +256,18 @@ VS_OUTPUT_Position_Uv mainVS(PE_SHADOW_VS_INPUT input)
 
     const uint id = input.id;
 
-#ifndef PE_MASK_FALLBACK
     if (PeSkipsShadowCaster(constants[id]))
     {
         output.position = float4(0.0, 0.0, -1.0, 1.0);
         return output;
     }
-#endif
 #ifdef PE_SHADOW_TINT
     output.transmittance = materials[constants[id].materialId].shadowTransmittance.rgb;
 #endif
 
 #ifdef PE_GENERATED_MASK
     const bool generatedMask = PeUsesGeneratedMask(constants[id]);
-#ifdef PE_MASK_FALLBACK
-    if (!generatedMask)
-#else
     if (generatedMask)
-#endif
     {
         output.position = float4(0.0, 0.0, -1.0, 1.0);
         return output;
@@ -306,18 +289,8 @@ VS_OUTPUT_Position_Uv mainVS(PE_SHADOW_VS_INPUT input)
     output.uv = inUv;
 #endif
 
-#if defined(PE_GENERATED_MASK) && defined(PE_MASK_FALLBACK)
-    output.maskEligible = PeShadowMaskEligible(input, inWeights, inJoints) ? 1u : 0u;
-#ifdef PE_CLUSTER_VERTEX_PULL
-    output.uv = inUv;
-#endif
-#endif
-    
     float4x4 jointTransform = identity_mat;
     bool jointSkinning = pc.jointsCount > 0;
-#ifdef PE_MASK_FALLBACK
-    jointSkinning = jointSkinning && inJoints.w != SPRITE_FRAME_BLEND_MARKER;
-#endif
     if (jointSkinning)
     {
         float weightSum = inWeights[0] + inWeights[1] + inWeights[2] + inWeights[3];

@@ -6,9 +6,11 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
+#include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
 #include "TonemapPass.h"
 #include "TAAPass.h"
+#include "UpsamplePass.h"
 #include "Render/SceneRenderTargets.h"
 
 namespace pe
@@ -37,37 +39,26 @@ namespace pe
         UpdateDescriptorSets();
     }
 
+    // The LDR image the frame's resolve wrote for this pass to sharpen into display: tonemapped scene colour in HDR,
+    // else the target of whichever resolve ran, TAA or the spatial upscale (one or the other, never both).
+    Image *SharpenPass::ResolveInput() const
+    {
+        if (SceneUsesHDR())
+            return GetGlobalComponent<TonemapPass>()->GetResolvedImage();
+
+        if (RequireActiveSceneRendererHost().IsPassEnabled(SceneRenderGraphPassId::TAA))
+            return GetGlobalComponent<TAAPass>()->GetResolvedImage();
+
+        return GetGlobalComponent<UpsamplePass>()->GetResolvedImage();
+    }
+
     void SharpenPass::UpdateDescriptorSets()
     {
-        TonemapPass *tonemap = GetGlobalComponent<TonemapPass>();
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
-
-        Image *taaResolved = GetGlobalComponent<TAAPass>()->GetResolvedImage();
-        Image *resolved = (SceneUsesHDR() || !taaResolved) ? tonemap->GetResolvedImage() : taaResolved;
-        Image *displayRT = rs->GetDisplayRT();
-        m_inputImage = resolved;
-        if (!resolved)
-            return;
-
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
-        {
-            auto &descriptors = m_passInfo->GetDescriptors(i);
-            if (!descriptors.empty())
-            {
-                Descriptor *dset = descriptors[0];
-                dset->SetImageView(0, resolved->GetSRV());
-                dset->SetImageView(1, displayRT->GetUAV(0));
-                dset->Update();
-            }
-        }
+        m_boundViews.assign(RHII.GetFrameSlotCount(), {});
     }
 
     void SharpenPass::Update()
     {
-        Image *taaResolved = GetGlobalComponent<TAAPass>()->GetResolvedImage();
-        Image *input = (SceneUsesHDR() || !taaResolved) ? GetGlobalComponent<TonemapPass>()->GetResolvedImage() : taaResolved;
-        if (input != m_inputImage)
-            UpdateDescriptorSets();
     }
 
     void SharpenPass::Destroy()
@@ -81,23 +72,36 @@ namespace pe
 
     void SharpenPass::DeclareInputs(RGBuilder &builder)
     {
-        if (!m_inputImage)
+        Image *input = ResolveInput();
+        if (!input)
             return;
 
         Image *output = RequireActiveSceneRendererHost().GetDisplayRT();
-        builder.ReadCompute(m_inputImage);
+        builder.ReadCompute(input);
         builder.WriteCompute(output);
     }
 
     void SharpenPass::ExecutePass(CommandBuffer *cmd)
     {
-        if (!m_inputImage)
+        Image *input = ResolveInput();
+        if (!input)
             return;
 
-        auto &gSettings = ActivePostProcessProfile();
+        Image *output = RequireActiveSceneRendererHost().GetDisplayRT();
+        const uint32_t frame = RHII.GetFrameIndex();
+        auto *srv = input->GetSRV();
+        auto *uav = output->GetUAV(0);
+        const auto views = std::make_pair(srv->GetUniqueId(), uav->GetUniqueId());
+        if (m_boundViews[frame] != views)
+        {
+            auto *set = m_passInfo->GetDescriptors(frame)[0];
+            set->SetImageView(0, srv);
+            set->SetImageView(1, uav);
+            set->Update();
+            m_boundViews[frame] = views;
+        }
 
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
-        Image *output = rs->GetDisplayRT();
+        auto &gSettings = ActivePostProcessProfile();
 
         struct PushConstants
         {

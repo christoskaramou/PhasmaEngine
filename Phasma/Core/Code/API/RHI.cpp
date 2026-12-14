@@ -67,7 +67,7 @@ namespace pe
     {
         auto &settings = Settings::Get<SceneSettings>();
         settings.ray_tracing_support = caps.rayTracing;
-        settings.render_mode = ClampRenderModeToRayTracingSupport(settings.render_mode, caps.rayTracing);
+        settings.SetRenderMode(settings.requested_render_mode, caps.rayTracing);
     }
 
 #if defined(PE_VULKAN)
@@ -1355,6 +1355,25 @@ namespace pe
         m_textureTables.clear();
     }
 
+    void RHI::DestroyFrameSlots()
+    {
+        for (DeletionQueue *queue : m_deletionQueues)
+        {
+            // Initial allocation can unwind with a null tail after resize.
+            if (!queue)
+                continue;
+
+            queue->Flush();
+            delete queue;
+        }
+
+        m_deletionQueues.clear();
+        // Retired PassInfos still name the shared tables until the flush.
+        DestroyTextureTables();
+        m_frameSlotCount = 0;
+        m_swapchainImageCount = 0;
+    }
+
     void RHI::Destroy()
     {
         WaitDeviceIdle();
@@ -1362,17 +1381,7 @@ namespace pe
         // Backend-neutral teardown; only Vulkan below needs more (its heaps, allocator, device and instance).
         if (m_api == PE_GRAPHICS_API_DX12 || m_api == PE_GRAPHICS_API_WEBGPU)
         {
-            for (auto &queue : m_deletionQueues)
-            {
-                if (queue)
-                {
-                    queue->Flush();
-                    delete queue;
-                }
-            }
-            m_deletionQueues.clear();
-            // After the flush: retired PassInfos still name the shared tables.
-            DestroyTextureTables();
+            DestroyFrameSlots();
 
             Downsampler::Destroy();
             DescriptorLayout::ClearCache();
@@ -1412,13 +1421,7 @@ namespace pe
         }
 #endif
 
-        for (auto &queue : m_deletionQueues)
-        {
-            queue->Flush();
-            delete queue;
-        }
-        m_deletionQueues.clear();
-        DestroyTextureTables();
+        DestroyFrameSlots();
 
         Downsampler::Destroy();
         DescriptorLayout::ClearCache();
@@ -2485,16 +2488,23 @@ namespace pe
         desc.backbufferCount = m_api == PE_GRAPHICS_API_DX12 ? 3 : 2;
         desc.name = "RHI_swapchain";
         m_swapchain = Swapchain::Create(desc);
-        m_swapchainImageCount = m_swapchain->GetImageCount();
-
-        for (DeletionQueue *queue : m_deletionQueues)
+        const uint32_t imageCount = m_swapchain->GetImageCount();
+        if (!GetFrameSlotCount())
         {
-            queue->Flush();
-            delete queue;
+            m_deletionQueues.resize(imageCount);
+            for (DeletionQueue *&queue : m_deletionQueues)
+                queue = new DeletionQueue();
+
+            m_frameSlotCount = imageCount;
         }
-        m_deletionQueues.assign(GetSwapchainImageCount(), nullptr);
-        for (DeletionQueue *&queue : m_deletionQueues)
-            queue = new DeletionQueue();
+        else
+        {
+            // The device is idle, but loader threads can still push into these queues.
+            for (DeletionQueue *queue : m_deletionQueues)
+                queue->Flush();
+        }
+
+        m_swapchainImageCount = imageCount;
     }
 
     void RHI::InitSwapchain()
@@ -2966,12 +2976,14 @@ namespace pe
 
     void RHI::AddToDeletionQueue(std::function<void()> &&deletor)
     {
-        if (m_deletionQueues.empty())
+        const uint32_t slots = GetFrameSlotCount();
+        if (!slots)
         {
             deletor();
             return;
         }
-        m_deletionQueues[m_frameCounter % m_deletionQueues.size()]->Push(std::move(deletor));
+
+        m_deletionQueues[m_frameCounter % slots]->Push(std::move(deletor));
     }
 
     void RHI::FlushDeletionQueue(uint32_t frameIndex)
@@ -2993,6 +3005,6 @@ namespace pe
     // Without queues AddToDeletionQueue runs the deletor at once, which would defer again.
     bool RHI::DefersDestroy() const
     {
-        return t_deferDestroy && !m_deletionQueues.empty();
+        return t_deferDestroy && GetFrameSlotCount() != 0;
     }
 } // namespace pe

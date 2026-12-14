@@ -1,6 +1,7 @@
 #include "../Common/Common.hlsl"
 #include "../Common/MaterialFlags.hlsl"
 #include "../Common/Structures.hlsl"
+#include "../Common/DeformedGeometry.hlsl"
 #include "../Gbuffer/PBR.hlsl"
 #include "../Common/IBL.hlsl"
 
@@ -8,7 +9,7 @@ struct MeshInfoGPU
 {
     uint indexOffset;
     uint vertexOffset;
-    uint positionsOffset;
+    uint deformedOffset;
     uint renderType;   // 1: Opaque, 2: AlphaCut, 3: AlphaBlend, 4: Transmission
     uint constantsIndex;
     int textures[5];
@@ -26,6 +27,7 @@ struct HitPayload
     float  opaqueTMax;
     float  coneWidth;  // ray cone (RT_RayConeLodBase): width at the ray's origin, world units
     float  coneSpread; // and its growth per unit of distance; both 0 sample mip 0
+    float3 previousXYW; // primary camera hit only; 64 bytes total including skipBlended
     uint   skipBlended; // probe passes' rays: alpha-blend and Transmission surfaces are invisible to them, the legacy
                         // any-hit's GI_PROBES rule, which MaterialX hit groups (one any-hit for every pass) read here
 };
@@ -37,8 +39,6 @@ struct Vertex
     float3 normal;
     float4 tangent;
     float4 color;
-    uint4 joints;
-    float4 weights;
 };
 
 // --- ByteAddressBuffer data ---
@@ -48,8 +48,6 @@ struct Vertex
 //      MeshData               -> sizeof(mat4) * 2
 //      MeshConstants          -> sizeof(mat4)
 // --- ByteAddressBuffer data ---
-
-[[vk::push_constant]] PushConstants_RayTracing pc;
 
 // Set 0
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure tlas;
@@ -61,6 +59,7 @@ struct Vertex
 [[vk::binding(2, 0)]] ByteAddressBuffer data;
 [[vk::binding(3, 0)]] StructuredBuffer<Mesh_Constants> constants;
 [[vk::binding(4, 0)]] SamplerState material_sampler;
+[[vk::binding(5, 0)]] ByteAddressBuffer rtDeformed;
 [[vk::binding(6, 0)]] ByteAddressBuffer geometry;
 [[vk::binding(7, 0)]] StructuredBuffer<MeshInfoGPU> meshInfos;
 [[vk::binding(8, 0)]] TextureCube skybox;
@@ -105,6 +104,8 @@ struct Vertex
     float4 cb_cascadeTexel;   // each cascade's world-space texel size (normal bias)
     float4 cb_shadowParams;   // x normal bias, y PCF radius in texels, z 1 / map size, w cascade count
     float4x4 cb_shadowCascades[4];
+    float2 cb_jitterDelta;
+    uint cb_primaryMotion;
 };
 
 // Set 2
@@ -139,7 +140,7 @@ float3 TraceTransmittance(float3 origin, float3 dir, float dist)
     ray.TMin      = 0.001; // Reduced bias to avoid leaks
     ray.TMax      = dist;
 
-    HitPayload shadowPayload;
+    HitPayload shadowPayload = (HitPayload)0;
     shadowPayload.radiance = 1.0.xxx; // Init as visible
     shadowPayload.t        = 0.0; // Init as Hit -> Miss will set to -1.0
     shadowPayload.hitKind  = 0;
@@ -232,7 +233,6 @@ AreaLight LoadAreaLight(uint index)
 }
 
 static const uint MATRIX_SIZE = 64u;
-static const uint MESH_DATA_SIZE = MATRIX_SIZE * 2u + 16u; // +16B: NodeGpuData render-visible/flags tail
 
 // Utilities
 
@@ -328,7 +328,39 @@ float4x4 GetViewProjection()                  { return LoadMatrix(0); }
 float4x4 GetPreviousViewProjection()          { return LoadMatrix(64); }
 float4x4 GetMeshMatrix(uint id)               { return LoadMatrix(constants[id].meshDataOffset); }
 float4x4 GetMeshPreviousMatrix(uint id)       { return LoadMatrix(constants[id].meshDataOffset + MATRIX_SIZE); }
-float4x4 GetJointMatrix(uint id, uint index)  { return LoadMatrix(constants[id].meshDataOffset + MESH_DATA_SIZE + index * MATRIX_SIZE); }
+
+void RT_LoadPose(uint base, uint index, out float3 position, out float3 normal, out float4 tangent)
+{
+    const uint offset = base + index * PE_DEFORMED_VERTEX_SIZE;
+    position = asfloat(rtDeformed.Load3(offset + 32u));
+    normal = asfloat(rtDeformed.Load3(offset + 48u));
+    tangent = asfloat(rtDeformed.Load4(offset + 64u));
+}
+
+void RT_PrimaryMotion(inout HitPayload payload, uint instanceId, uint3 indices, float3 bary)
+{
+#if defined(GI_SHADING) && !defined(REFLECTIONS)
+    if (cb_primaryMotion != 0 && payload.depth == 0 && payload.rayType == 0)
+    {
+        const MeshInfoGPU mesh = meshInfos[instanceId];
+        if (mesh.deformedOffset != 0u)
+        {
+            // Ray barycentrics are already perspective-correct. Divide only after interpolation in raygen.
+            const uint3 offsets = mesh.deformedOffset + indices * PE_DEFORMED_VERTEX_SIZE + 16u;
+            payload.previousXYW = asfloat(rtDeformed.Load4(offsets.x)).xyw * bary.x
+                                + asfloat(rtDeformed.Load4(offsets.y)).xyw * bary.y
+                                + asfloat(rtDeformed.Load4(offsets.z)).xyw * bary.z;
+            return;
+        }
+
+        // Rigid LOD and cluster proxies need the BLAS-space intersection, not the shading triangle.
+        float3 localHit = ObjectRayOrigin() + ObjectRayDirection() * RayTCurrent();
+        float4 previous = mul(float4(localHit, 1.0), GetMeshPreviousMatrix(mesh.constantsIndex));
+        float4 clip = mul(previous, GetPreviousViewProjection());
+        payload.previousXYW = clip.xyw;
+    }
+#endif
+}
 
 // Textures - Passing defaults matching PBR expectations
 float4 GetBaseColor(uint id, float2 uv)          { return SampleArray(uv, constants[id].meshImageIndex[0]); }
@@ -359,36 +391,20 @@ Vertex GetVertex(uint meshId, uint vertexIndex)
     uint offset = vertexOffset + vertexIndex * 96;
 
     Vertex v;
-    v.position = asfloat(geometry.Load3(offset + 0));
     v.uv = asfloat(geometry.Load2(offset + 12));
-    v.normal = asfloat(geometry.Load3(offset + 20));
-    v.tangent = asfloat(geometry.Load4(offset + 32));
     v.color = asfloat(geometry.Load4(offset + 48));
-    v.joints = geometry.Load4(offset + 64);
-    v.weights = asfloat(geometry.Load4(offset + 80));
 
-    return v;
-}
-
-// Apply skeletal skinning to a vertex using joint matrices from the storage buffer.
-// The meshId is used to look up per-node joint matrices via GetJointMatrix.
-Vertex SkinVertex(Vertex v, uint meshId)
-{
-    if (pc.jointsCount == 0)
-        return v; // No skeleton in scene
-
-    float weightSum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
-    // Non-skinned nodes allocate no joint tail; zero weights keep them from loading past NodeGpuData.
-    if (weightSum < 0.001f)
-        return v; // Not skinned
-
-    float4x4 boneTransform = mul(GetJointMatrix(meshId, v.joints.x), v.weights.x)
-                            + mul(GetJointMatrix(meshId, v.joints.y), v.weights.y)
-                            + mul(GetJointMatrix(meshId, v.joints.z), v.weights.z)
-                            + mul(GetJointMatrix(meshId, v.joints.w), v.weights.w);
-
-    v.position = mul(float4(v.position, 1.0f), boneTransform).xyz;
-    v.normal = normalize(mul(v.normal, (float3x3)boneTransform));
+    const uint base = meshInfos[meshId].deformedOffset;
+    if (base != 0u)
+    {
+        RT_LoadPose(base, vertexIndex, v.position, v.normal, v.tangent);
+    }
+    else
+    {
+        v.position = asfloat(geometry.Load3(offset));
+        v.normal = asfloat(geometry.Load3(offset + 20));
+        v.tangent = asfloat(geometry.Load4(offset + 32));
+    }
 
     return v;
 }

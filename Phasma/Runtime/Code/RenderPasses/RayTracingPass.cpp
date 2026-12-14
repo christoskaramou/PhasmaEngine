@@ -35,9 +35,17 @@ namespace pe
                                 bool probeTracing,
                                 bool screenProbes,
                                 bool reflections,
+                                ::PeFormat velocityFormat,
                                 const OpenPBRHitSet &set)
         {
             TraceDesc desc;
+            if (velocityFormat == PE_FORMAT_R16G16_SFLOAT)
+                desc.defines.push_back({"RT_MOTION", "1"});
+            else if (velocityFormat == PE_FORMAT_R16G16B16A16_SFLOAT)
+                desc.defines.push_back({"RT_MOTION", "2"});
+            else if (velocityFormat == PE_FORMAT_R32G32B32A32_SFLOAT)
+                desc.defines.push_back({"RT_MOTION", "3"});
+
             if (hdr)
                 desc.defines.push_back({"HDR_SCENE", "1"});
             if (probeTracing)
@@ -142,10 +150,13 @@ namespace pe
         m_scene = nullptr;
         auto *rs = &RequireActiveSceneRendererHost();
         m_display = rs->GetViewportRT();
+        m_primaryVelocity = rs->GetRenderTarget("velocity");
+        m_velocityFormat = m_primaryVelocity ? m_primaryVelocity->GetFormat() : PE_FORMAT_UNDEFINED;
+
         // Primary-hit depth for RTDepthResolvePass. Registry targets are destroyed wholesale on
         // resize, so create-by-name here is always fresh-sized.
         m_rtDepth = rs->CreateRenderTarget("rtDepth", PE_FORMAT_R32_SFLOAT);
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
+        m_uniforms.resize(RHII.GetFrameSlotCount());
         m_staleDescriptorFrames = ~0u;
     }
 
@@ -158,7 +169,8 @@ namespace pe
     {
         m_hitGeneration++;
         const bool hdr = m_display->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT;
-        const TraceDesc desc = MakeTraceDesc(hdr, m_probeTracing, m_screenProbes, m_reflections, m_hitSet);
+        const TraceDesc desc = MakeTraceDesc(
+            hdr, m_probeTracing, m_screenProbes, m_reflections, m_velocityFormat, m_hitSet);
         std::string error;
         const size_t failed = BuildTracePassInfo(*m_passInfo, desc, error);
         if (failed != SIZE_MAX)
@@ -238,7 +250,7 @@ namespace pe
     std::function<RayTracingPass::HitBuildResult()> RayTracingPass::PrepareHitBuild(const OpenPBRHitSet &set) const
     {
         const bool hdr = m_display->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT;
-        return [desc = MakeTraceDesc(hdr, m_probeTracing, m_screenProbes, m_reflections, set)]
+        return [desc = MakeTraceDesc(hdr, m_probeTracing, m_screenProbes, m_reflections, m_velocityFormat, set)]
         {
             // Not adopted: the main thread handles the failed group (HandleHitGroupFailure), and the next set builds anew.
             HitBuildResult result;
@@ -361,7 +373,7 @@ namespace pe
 
         const SkyBox &sky = rs->GetSkyBox();
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             if (!UpdatesFrame(i) || i >= m_uniforms.size() || !m_uniforms[i])
                 continue;
@@ -383,11 +395,13 @@ namespace pe
             // Validate every required reflected binding before writing descriptors or clearing the stale bit.
             Buffer *sceneUniform = scene.GetUniforms(i);
             Buffer *meshConstants = scene.GetMeshConstants();
+            Buffer *skinning = scene.GetOpenPBRSkinningBinding(i);
             Buffer *geometryBuffer = scene.GetBuffer();
             Buffer *meshInfoBuffer = scene.GetMeshInfoBuffer();
             Buffer *materialTable = scene.GetMaterialTable();
             const bool set0BuffersMissing = (set0->HasBinding(2) && !sceneUniform) ||
                                             (set0->HasBinding(3) && !meshConstants) ||
+                                            (set0->HasBinding(5) && !skinning) ||
                                             (set0->HasBinding(6) && !geometryBuffer) ||
                                             (set0->HasBinding(7) && !meshInfoBuffer) ||
                                             (set0->HasBinding(11) && !materialTable);
@@ -486,6 +500,8 @@ namespace pe
             if (set0->HasBinding(3))
                 set0->SetBuffer(3, meshConstants);
             set0->SetSampler(4, m_display->GetSampler());
+            if (set0->HasBinding(5))
+                set0->SetBuffer(5, skinning);
             if (set0->HasBinding(6))
                 set0->SetBuffer(6, geometryBuffer);
             if (set0->HasBinding(7))
@@ -508,11 +524,11 @@ namespace pe
                 if (set1->HasBinding(2))
                     set1->SetBuffer(2, lightStorage);
 
-                m_boundLightStorage.resize(RHII.GetSwapchainImageCount());
-                m_boundLightStorage[i] = lightStorage;
-
                 if (needsRtDepth)
                     set1->SetImageView(3, m_rtDepth->GetUAV(0));
+
+                if (set1->HasBinding(14))
+                    set1->SetImageView(14, m_primaryVelocity->GetUAV(0));
 
                 // MaterialX hit groups (MaterialHitHead.slang): each binding is in the layout only if a module hit reads it.
                 m_boundMaterialBytes = materialBytes;
@@ -556,6 +572,9 @@ namespace pe
             if (!UpdateDerivedDescriptorSets(i))
                 continue;
 
+            m_frameBindings.resize(RHII.GetFrameSlotCount());
+            m_frameBindings[i] = {lightStorage, skinning ? skinning->GetUniqueId() : 0,
+                                  meshInfoBuffer ? meshInfoBuffer->GetUniqueId() : 0};
             m_staleDescriptorFrames &= ~(1u << i);
         }
     }
@@ -595,7 +614,7 @@ namespace pe
         ubo.invViewProj = camera->GetInvViewProjection();
         ubo.invView = camera->GetInvView();
         ubo.invProj = camera->GetInvProjection();
-        ubo.camPos = vec4(camera->GetPosition(), 1.0f);
+        ubo.camPos = vec4(camera->GetPosition(), m_reflections ? m_reflectionMaxDistance : camera->GetNearPlane());
         ubo.shadows = gSettings.shadows ? 1 : 0;
         ubo.use_Disney_PBR = gSettings.use_Disney_PBR ? 1 : 0;
         // Scale by the per-effect volume blend factor (matches LightPass) so a trigger zone fades IBL
@@ -603,6 +622,12 @@ namespace pe
         ubo.ibl_intensity = pp.IBL_intensity * std::clamp(ActivePostProcessBlend().IBL, 0.0f, 1.0f);
         ubo.IBL = pp.IBL ? 1 : 0;
         ubo.renderMode = m_probeTracing ? 2u : static_cast<uint32_t>(gSettings.render_mode);
+        if (m_primaryVelocity && gSettings.render_mode == RenderMode::RayTracing)
+        {
+            ubo.primaryMotion = 1;
+            ubo.jitterDelta = camera->GetProjJitter() - camera->GetPrevProjJitter();
+        }
+
         if (m_probeTracing && !pp.IBL)
             ubo.ibl_intensity = 0.f;
         ubo.orthographicCamera = camera->IsOrthographic() ? 1u : 0u;
@@ -649,8 +674,20 @@ namespace pe
         bool tlasChanged = tlas && m_tlas != tlas;
         bool geoChanged = geoVersion != m_lastGeometryVersion;
         const uint32_t frame = RHII.GetFrameIndex();
-        if (!tlasChanged && frame < m_boundLightStorage.size() && m_boundLightStorage[frame] != scene.GetLightStorage(frame))
+        Buffer *skinning = scene.GetOpenPBRSkinningBinding(frame);
+        Buffer *meshInfo = scene.GetMeshInfoBuffer();
+        if (frame >= m_frameBindings.size() ||
+            m_frameBindings[frame].skinningId != (skinning ? skinning->GetUniqueId() : 0) ||
+            m_frameBindings[frame].meshInfoId != (meshInfo ? meshInfo->GetUniqueId() : 0))
+        {
+            m_staleDescriptorFrames |= 1u << frame;
+        }
+
+        if (!tlasChanged && frame < m_frameBindings.size() &&
+            m_frameBindings[frame].lightStorage != scene.GetLightStorage(frame))
+        {
             RebindDescriptorSets(); // the enabled lights outgrew this frame's buffer
+        }
         else if (!tlasChanged && m_reflections && shadowViews != m_boundShadowViews)
             RebindDescriptorSets(); // the shadow maps came, went or were rebuilt
 
@@ -700,13 +737,25 @@ namespace pe
         }
     }
 
+    void RayTracingPass::DeclareSkinningInput(RGBuilder &builder)
+    {
+        if (Scene *scene = GetActiveScene())
+            builder.ReadBuffer(scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()));
+    }
+
     // No m_scene guard: RenderGraph::Compile runs while m_scene is null (it is set only for recording),
     // and the pass is enabled only while the scene has a TLAS anyway.
     void RayTracingPass::DeclareInputs(RGBuilder &builder)
     {
         const auto &gSettings = Settings::Get<SceneSettings>();
+        DeclareSkinningInput(builder);
+
         builder.WriteRayTracing(m_display);
         builder.WriteRayTracing(m_rtDepth);
+
+        // Hybrid binds the same pipeline, so its UAV must also be in GENERAL, but only full RT stores to it.
+        if (m_primaryVelocity)
+            builder.WriteRayTracing(m_primaryVelocity);
 
         // Only hybrid clamps rays by raster depth; full RT may run no depth pass at all.
         if (gSettings.render_mode != RenderMode::RayTracing)
@@ -725,6 +774,13 @@ namespace pe
         builder.OutputCustom(m_display, PE_IMAGE_LAYOUT_GENERAL,
                              PE_STAGE_RAY_TRACING_SHADER_KHR,
                              PE_ACCESS_SHADER_WRITE);
+        if (m_primaryVelocity)
+        {
+            builder.OutputCustom(m_primaryVelocity, PE_IMAGE_LAYOUT_GENERAL,
+                                 PE_STAGE_RAY_TRACING_SHADER_KHR,
+                                 PE_ACCESS_SHADER_WRITE);
+        }
+
         builder.OutputCustom(m_rtDepth, PE_IMAGE_LAYOUT_GENERAL,
                              PE_STAGE_RAY_TRACING_SHADER_KHR,
                              PE_ACCESS_SHADER_WRITE);
@@ -754,7 +810,8 @@ namespace pe
         Scene &scene = *GetActiveScene();
 
         std::vector<BufferBarrierInfo> readBarriers;
-        readBarriers.reserve(8);
+        Buffer *skinning = scene.GetOpenPBRSkinningBuffer(frame);
+        readBarriers.reserve(skinning ? 9 : 8);
         auto addReadBarrier = [&](Buffer *buffer, PeAccessFlags accessMask)
         {
             if (!buffer)
@@ -769,6 +826,7 @@ namespace pe
 
         addReadBarrier(scene.GetUniforms(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
         addReadBarrier(scene.GetMeshConstants(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(skinning, PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
         addReadBarrier(scene.GetBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
         addReadBarrier(scene.GetMeshInfoBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
         addReadBarrier(scene.GetMaterialTable(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
@@ -778,11 +836,6 @@ namespace pe
         if (!readBarriers.empty())
             cmd->BufferBarriers(readBarriers);
 
-        cmd->SetConstantAt(0, (uint32_t)scene.GetPointLights().size());
-        cmd->SetConstantAt(1, (uint32_t)scene.GetSpotLights().size());
-        cmd->SetConstantAt(2, (uint32_t)scene.GetAreaLights().size());
-        cmd->SetConstantAt(3, (uint32_t)scene.GetMaxJointCount());
-        cmd->PushConstants();
         cmd->TraceRays(m_display->GetWidth(), m_traceHeight ? m_traceHeight : m_display->GetHeight(), 1);
         cmd->EndDebugRegion();
 
@@ -791,7 +844,15 @@ namespace pe
 
     void RayTracingPass::Resize(uint32_t width, uint32_t height)
     {
+        const ::PeFormat previousFormat = m_velocityFormat;
         Init();
+        if (previousFormat != m_velocityFormat)
+        {
+            RetirePassInfo(m_passInfo);
+            m_passInfo = std::make_shared<PassInfo>();
+            BuildTracePipeline();
+        }
+
         UpdateDescriptorSets();
     }
 
@@ -808,6 +869,7 @@ namespace pe
         if (m_rtDepth && rs)
             rs->DestroyRenderTarget("rtDepth");
 
+        m_primaryVelocity = nullptr;
         m_rtDepth = nullptr;
 
         // A released pass re-initializes legacy-only; SceneRendererCore::SyncRTHitModules builds the groups back.

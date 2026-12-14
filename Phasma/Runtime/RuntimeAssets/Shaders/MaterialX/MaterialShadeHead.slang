@@ -3,7 +3,6 @@
 // Quad-exact: each output pixel's graph inputs are evaluated by a 2x2 quad on its own triangle (see VisibilityDebug.slang).
 #define PE_SHADE_ONCE 1 // the BSDF runs once per pixel, after the quads (MaterialShadeMain.slang)
 #include "../Gbuffer/Lighting.hlsl"
-#include "VisibilityCommon.slang"
 
 [[vk::binding(14, 0)]] Texture2D<uint4> pe_visibility;
 [[vk::binding(15, 0)]] ByteAddressBuffer pe_geometry;
@@ -22,7 +21,7 @@
 #endif
 
 // Set 2 holds only the scene texture table, so it binds the RHI's shared per-frame table (t0 in space 100 on DX12).
-// Textured graphs sample it and the graph samplers; the default module never does, so they are compiled out.
+// Even a textureless graph can use a legacy height map during reconstruction.
 [[vk::binding(0, 2)]] Texture2D pe_textures[] : register(t0, space100);
 
 // The rest goes above ProbeVolume's set-3 bindings 0-5 (Vulkan guarantees only four sets). DX12 maps binding N to register
@@ -31,6 +30,9 @@
 CubeSamplerDecl(6, 3, pe_fogCube)
 [[vk::binding(7, 3)]] SamplerState pe_envSampler;
 [[vk::binding(8, 3)]] SamplerState pe_samplers[18];
+
+#define PE_VISIBILITY_MATERIAL 1
+#include "VisibilityCommon.slang"
 
 // OpenPBR's environment: lat-long radiance pyramid and irradiance (Skybox::BuildOpenPBREnvironment).
 [[vk::binding(9, 3)]] Texture2D<float4> pe_envRadiance;

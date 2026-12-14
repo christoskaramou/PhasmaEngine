@@ -16,9 +16,12 @@ float4x4 LoadMatrix(uint matrixIndex)
     return result;
 }
 
-float GridCoverage(float2 position, float2 footprint, float spacing)
+float GridCoverage(float2 camera, float2 offset, float2 footprint, float spacing)
 {
-    float2 distanceInPixels = abs(frac(position / spacing + 0.5) - 0.5) * spacing / footprint;
+    // Reduce the camera to the nearest grid line before adding subpixel ray offsets.
+    float2 phase = camera - round(camera / spacing) * spacing;
+    float2 position = phase + offset;
+    float2 distanceInPixels = abs(position - round(position / spacing) * spacing) / footprint;
     float2 coverage = 1.0 - smoothstep(0.0, 1.0, distanceInPixels);
     // Remove each family of lines before its cells become smaller than a few pixels.
     coverage *= 1.0 - smoothstep(0.125, 0.25, footprint / spacing);
@@ -34,23 +37,28 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float3 nearView = GetPosFromUV(sceneUV, 1.0, invProjection);
     float3 midView = GetPosFromUV(sceneUV, 0.5, invProjection);
     float3 viewDirection = normalize(midView - nearView);
-    float3 origin = mul(float4(nearView, 1.0), invView).xyz;
+    float3 camera = invView[3].xyz;
+    float3 nearOffset = mul(float4(nearView, 0.0), invView).xyz;
     float3 direction = mul(float4(viewDirection, 0.0), invView).xyz;
 
     // Starting at the near-plane point supports parallel orthographic rays as well as perspective.
     // Both unprojection depths are finite, including with an infinite reverse-Z far plane.
     float denominator = abs(direction.y) < 1e-6 ? (direction.y < 0.0 ? -1e-6 : 1e-6) : direction.y;
-    float t = -origin.y / denominator;
-    float2 position = (origin + direction * t).xz;
-    float2 dx = ddx(position);
-    float2 dy = ddy(position);
+    float t = -(camera.y + nearOffset.y) / denominator;
+    float2 offset = nearOffset.xz + direction.xz * t;
+    float2 dx = ddx(offset);
+    float2 dy = ddy(offset);
     float2 footprint = max(sqrt(dx * dx + dy * dy), 1e-6);
 
     // Derivatives must be evaluated before any depth/plane-dependent discard. A bound test stands in for isfinite,
     // which WGSL lacks: NaN fails the ordered comparison too.
     const bool missesPlane = t < 0.0 || abs(direction.y) < 1e-6;
-    const bool finite = all(abs(position) < 1e30) && all(footprint < 1e30);
+    const bool finite = all(abs(offset) < 1e30) && all(footprint < 1e30);
     if (missesPlane || !finite)
+        discard;
+
+    // Orthographic reverse-Z spans far - near, even when near is negative.
+    if (invProjection[3][3] != 0.0 && t > abs(invProjection[2][2]))
         discard;
 
     uint depthWidth, depthHeight;
@@ -68,14 +76,15 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     // World-aligned decades cross-fade continuously. A third level preserves major-line
     // emphasis when one decade becomes the next, without a pop at integer LOD boundaries.
     float lod = max(0.0, log10(max(footprint.x, footprint.y) * 16.0));
-    float spacing = pow(10.0, floor(lod));
+    // Keep decade periods integral: a small pow error accumulates over millions of cells.
+    float spacing = round(pow(10.0, floor(lod)));
     float blend = frac(lod);
-    float fine = GridCoverage(position, footprint, spacing) * 0.28 * (1.0 - blend);
-    float medium = GridCoverage(position, footprint, spacing * 10.0) * lerp(0.55, 0.28, blend);
-    float coarse = GridCoverage(position, footprint, spacing * 100.0) * 0.55;
+    float fine = GridCoverage(camera.xz, offset, footprint, spacing) * 0.28 * (1.0 - blend);
+    float medium = GridCoverage(camera.xz, offset, footprint, spacing * 10.0) * lerp(0.55, 0.28, blend);
+    float coarse = GridCoverage(camera.xz, offset, footprint, spacing * 100.0) * 0.55;
     float alpha = max(fine, max(medium, coarse));
 
-    float2 axes = 1.0 - smoothstep(0.25, 1.25, abs(position) / footprint);
+    float2 axes = 1.0 - smoothstep(0.25, 1.25, abs(camera.xz + offset) / footprint);
     float3 color = float3(0.42, 0.42, 0.42);
     color = lerp(color, float3(0.85, 0.12, 0.10), axes.y);
     color = lerp(color, float3(0.12, 0.25, 0.90), axes.x);

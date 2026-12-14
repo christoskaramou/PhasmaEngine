@@ -32,7 +32,28 @@ namespace pe
             image->SetSampler(Sampler::Create(sampler, "MotionBlurSource_sampler"));
             return image;
         }
+
+        // Taps along each pixel's velocity; High is the motion_blur_samples default. The shader clamps to 32.
+        constexpr int kMotionBlurPresetSamples[] = {6, 10, 16, 24};
+
+        int EffectiveMotionBlurSamples(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.motion_blur_quality);
+            if (tier == QualityTier::Custom)
+                return std::clamp(pp.motion_blur_samples, 1, 32);
+
+            return kMotionBlurPresetSamples[static_cast<int>(tier)];
+        }
     } // namespace
+
+    std::string MotionBlurQualityDetail(const PostProcessProfile &pp)
+    {
+        const int samples = EffectiveMotionBlurSamples(pp);
+        if (samples <= 1 || pp.motion_blur_strength <= 0.f || ActivePostProcessBlend().motion_blur <= 0.f)
+            return "Scheduled; no blur at current samples, strength or blend";
+
+        return std::to_string(samples) + " samples";
+    }
 
     void MotionBlurPass::Init()
     {
@@ -74,7 +95,7 @@ namespace pe
         if (!m_frameImage || !m_depth || !m_velocityRT)
             return;
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
@@ -94,21 +115,13 @@ namespace pe
     {
         auto &gSettings = ActivePostProcessProfile();
         const float blend = ActivePostProcessBlend().motion_blur;
-        if (gSettings.motion_blur_samples <= 1 || gSettings.motion_blur_strength <= 0.f || blend <= 0.f)
+        const int samples = EffectiveMotionBlurSamples(gSettings);
+        if (samples <= 1 || gSettings.motion_blur_strength <= 0.f || blend <= 0.f)
             return;
 
         Camera *camera = GetActiveScene()->GetActiveCamera();
 
-        // Lighting uses a perspective sky ray even for orthographic cameras. Remove
-        // translation and projection jitter: neither moves an infinitely distant sky.
-        const float tanHalfFovY = tan(camera->Fovy() * 0.5f);
-        mat4 skyProjection(0.f);
-        skyProjection[0][0] = 1.f / (camera->GetAspect() * tanHalfFovY);
-        skyProjection[1][1] = 1.f / tanHalfFovY;
-        skyProjection[2][3] = 1.f;
-        skyProjection[3][2] = 1.f;
-        const mat4 skyReprojection = skyProjection * mat4(mat3(camera->GetPreviousView())) *
-                                     mat4(mat3(camera->GetInvView())) * inverse(skyProjection);
+        const mat4 skyReprojection = camera->GetSkyReprojection();
 
         ImageBarrierInfo frameBarrier{};
         frameBarrier.image = m_frameImage;
@@ -126,7 +139,7 @@ namespace pe
         cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
         cmd->SetConstantAt(0, 1.0f / (static_cast<float>(FrameTimer::Instance().GetDelta()) + FLT_EPSILON));
         cmd->SetConstantAt(1, gSettings.motion_blur_strength);
-        cmd->SetConstantAt(2, gSettings.motion_blur_samples);
+        cmd->SetConstantAt(2, samples);
         cmd->SetConstantAt(3, blend);
         cmd->SetConstantAt(4, skyReprojection);
         cmd->PushConstants();

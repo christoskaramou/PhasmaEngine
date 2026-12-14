@@ -154,12 +154,12 @@ namespace pe
         }
 
         const size_t mapBytes = m_moduleSlots.size() * sizeof(uint32_t);
-        if (m_slotMaps.size() != RHII.GetSwapchainImageCount() || m_slotMaps[0]->Size() < mapBytes)
+        if (m_slotMaps.size() != RHII.GetFrameSlotCount() || m_slotMaps[0]->Size() < mapBytes)
         {
             for (Buffer *&map : m_slotMaps)
                 RetireBuffer(map);
 
-            m_slotMaps.assign(RHII.GetSwapchainImageCount(), nullptr);
+            m_slotMaps.assign(RHII.GetFrameSlotCount(), nullptr);
             for (Buffer *&map : m_slotMaps)
             {
                 map = Buffer::Create({
@@ -265,7 +265,7 @@ namespace pe
             !scene->GetBuffer() ||
             !scene->GetMaterialByteBuffer() ||
             !m_bins ||
-            m_slotMaps.size() != RHII.GetSwapchainImageCount())
+            m_slotMaps.size() != RHII.GetFrameSlotCount())
         {
             return;
         }

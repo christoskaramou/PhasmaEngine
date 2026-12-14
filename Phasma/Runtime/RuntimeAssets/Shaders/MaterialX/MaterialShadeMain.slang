@@ -157,12 +157,7 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
     pe_shade_curvature = gs_curvature[index];
     float3 color = pe_shade_inputs(gs_inputs[index]).rgb;
 
-    if (cb_fogDensity > 0.0f) // LightingPS's distance haze, toward the blurred sky behind the pixel
-    {
-        const float3 V = normalize(cb_camPos.xyz - sp.P);
-        const float fogAmount = 1.0f - exp(-max(length(sp.P - cb_camPos.xyz) - cb_fogStart, 0.0f) * cb_fogDensity);
-        color = lerp(color, pe_fogCube.SampleLevel(sampler_pe_fogCube, -V, 2.0f).xyz, fogAmount);
-    }
+    color = pe_apply_fog(color, 1.0f);
 
     // MaterialX's colour is scene-linear. Under linear_color the frame stays linear until Tonemap encodes it; otherwise the
     // whole frame is display-referred, so encode here to look as MaterialX's own renderer shows it.

@@ -5,7 +5,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 #include "../Common/MaterialFlags.hlsl"
-#include "VisibilityCommon.slang"
 
 struct PushConstants_VisibilityDebug
 {
@@ -30,6 +29,9 @@ struct PushConstants_VisibilityDebug
 
 [[vk::binding(0, 1)]] SamplerState pe_materialSampler;
 [[vk::binding(0, 2)]] Texture2D pe_textures[] : register(t0, space100);
+
+#define PE_VISIBILITY_DEBUG 1
+#include "VisibilityCommon.slang"
 
 // GBufferPS.hlsl's material record (byte path first, then the structured table).
 MaterialGpuData PeMaterial(uint id)

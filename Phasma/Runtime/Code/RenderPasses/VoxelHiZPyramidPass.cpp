@@ -50,6 +50,14 @@ namespace pe
         if (m_lastWrittenScene != scene || m_lastWrittenSceneGeneration != scene->GetGeneration())
             return false;
 
+        if (m_lastWrittenGeometryVersion != scene->GetGeometryVersion())
+            return false;
+
+        // Voxel rejects have no current-frame retest. Even a small move can cross a wall.
+        // Ignore projection jitter here, but sample with the exact VP that wrote the pyramid.
+        if (m_lastWrittenStableViewProj != activeCamera->GetProjectionNoJitter() * activeCamera->GetView())
+            return false;
+
         return m_lastWrittenFrameCounter != ~0ull &&
                m_lastWrittenFrameCounter + 1ull == static_cast<uint64_t>(RHII.GetFrameCounter());
     }
@@ -196,6 +204,13 @@ namespace pe
             return;
         }
 
+        // Continued motion would discard this pyramid. Rebuild on the first stationary frame.
+        if (activeCamera->GetView() != activeCamera->GetPreviousView())
+        {
+            InvalidateHistory();
+            return;
+        }
+
         const uint32_t mips = m_pyramid->GetMipLevels();
         const uint32_t baseW = m_pyramid->GetWidth();
         const uint32_t baseH = m_pyramid->GetHeight();
@@ -234,7 +249,9 @@ namespace pe
         m_lastWrittenFrameCounter = RHII.GetFrameCounter();
         m_lastWrittenScene = m_scene;
         m_lastWrittenSceneGeneration = m_scene->GetGeneration();
+        m_lastWrittenGeometryVersion = m_scene->GetGeometryVersion();
         m_lastWrittenCamera = activeCamera;
+        m_lastWrittenStableViewProj = activeCamera->GetProjectionNoJitter() * activeCamera->GetView();
         m_lastWrittenViewProj = activeCamera->GetViewProjection();
     }
 

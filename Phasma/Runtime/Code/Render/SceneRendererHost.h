@@ -7,6 +7,7 @@ namespace pe
     class CommandBuffer;
     class Image;
     class Scene;
+    enum class SceneRenderGraphPassId : uint32_t;
     class SkyBox;
 
     // MaterialX shaders the scene still waits for (SceneRendererCore::GetOpenPBRBuildProgress).
@@ -24,6 +25,7 @@ namespace pe
     public:
         virtual ~SceneRendererHost() = default;
 
+        virtual bool IsPassEnabled(SceneRenderGraphPassId id) const = 0;
         virtual Scene &GetScene() = 0;
         virtual const SkyBox &GetSkyBox() const = 0;
         virtual Image *GetIBL_LUT() const = 0;

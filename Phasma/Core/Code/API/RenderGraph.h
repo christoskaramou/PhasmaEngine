@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "API/Image.h"
 
 namespace pe
@@ -74,6 +76,7 @@ namespace pe
             IRenderPassComponent *component;
             PassCallback callback;
             std::function<void(RGBuilder &)> declare; // a callback pass's reads/writes; empty = unknown
+            std::shared_ptr<const std::string> profileName = std::make_shared<const std::string>(name);
         };
 
         struct PassIO

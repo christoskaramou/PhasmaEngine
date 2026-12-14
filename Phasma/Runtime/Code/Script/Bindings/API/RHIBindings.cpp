@@ -54,6 +54,8 @@ namespace pe
 
                 // GetFrameIndex
                 rhi.set_function("get_frame_index", []() -> uint32_t { return RHII.GetFrameIndex(); });
+                rhi.set_function("get_frame_slot_count", []() -> uint32_t
+                                 { return RHII.GetFrameSlotCount(); });
 
                 // GetMaxUniformBufferSize
                 rhi.set_function("get_max_uniform_buffer_size", []() -> uint32_t { return RHII.GetMaxUniformBufferSize(); });

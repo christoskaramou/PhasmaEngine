@@ -4,6 +4,7 @@
 #include "Base/ProfilerSnapshot.h"
 #include "GUI/GUI.h"
 #include "GUI/Helpers.h"
+#include "Render/SceneRenderGraph.h"
 #include "Render/SceneRenderTargets.h"
 #include "RenderPasses/VirtualShadowMapPass.h"
 #include "Scene/Scene.h"
@@ -11,6 +12,7 @@
 #include "Systems/RendererSystem.h"
 
 #include <cstring>
+#include <nlohmann/json.hpp>
 
 namespace pe
 {
@@ -299,7 +301,7 @@ namespace pe
 
             std::erase_if(m_retiredDescriptors, [&](std::pair<void *, uint32_t> &retired)
                           {
-                              if (frame - retired.second <= RHII.GetSwapchainImageCount() || !m_gui)
+                              if (frame - retired.second <= RHII.GetFrameSlotCount() || !m_gui)
                                   return false;
 
                               m_gui->ReleaseImageTexture(retired.first);
@@ -756,10 +758,28 @@ namespace pe
         const auto &gpu = m_data.gpu;
 
         fprintf(f, "{\n");
-        auto *renderer = GetGlobalSystem<RendererSystem>();
-        const std::string metadata = ProfilerSnapshot::CaptureMetadata(
+        auto *renderer = HasGlobalSystem<RendererSystem>() ? GetGlobalSystem<RendererSystem>() : nullptr;
+        std::string metadata = ProfilerSnapshot::CaptureMetadata(
             renderer ? renderer->GetScene().GetScenePath() : std::filesystem::path{},
             renderer ? renderer->GetViewportRT() : nullptr);
+
+        auto snapshot = nlohmann::ordered_json::parse(metadata, nullptr, false);
+        if (!snapshot.is_discarded())
+        {
+            auto &quality = snapshot["context"]["render_quality"];
+            quality = nlohmann::ordered_json::object();
+            for (const auto &status : GetRenderQualityReport())
+            {
+                quality[status.feature] = {
+                    {"requested", status.requested},
+                    {"effective", status.effective},
+                    {"reason", status.reason},
+                    {"detail", status.detail}};
+            }
+
+            metadata = snapshot.dump();
+        }
+
         fprintf(f, "%.*s,\n", static_cast<int>(metadata.size() - 2), metadata.data() + 1);
         fprintf(f, "  \"timestamp\": \"%s\",\n", ts);
 
@@ -784,6 +804,11 @@ namespace pe
         fprintf(f, "    }\n");
         fprintf(f, "  },\n");
 
+        const auto encodeName = [](std::string_view name)
+        {
+            return nlohmann::json(name).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        };
+
         // gpu
         fprintf(f, "  \"gpu\": {\n");
         fprintf(f, "    \"total_ms\": %.3f,\n", m_data.gpuTotal);
@@ -791,20 +816,21 @@ namespace pe
         for (size_t i = 0; i < m_data.gpuSamples.size(); ++i)
         {
             const auto &s = m_data.gpuSamples[i];
+            const auto encodedName = encodeName(s.name);
             auto it = m_gpuStats.find(s.name);
             if (it != m_gpuStats.end() && !it->second.samples.empty())
             {
                 const auto &st = it->second;
-                fprintf(f, "      {\"name\": \"%s\", \"depth\": %u, \"min_ms\": %.3f, \"cur_ms\": %.3f, \"max_ms\": %.3f, \"avg_ms\": %.3f, \"start_offset_ms\": %.3f}%s\n",
-                        s.name.c_str(), (unsigned)s.depth,
+                fprintf(f, "      {\"name\": %s, \"depth\": %u, \"min_ms\": %.3f, \"cur_ms\": %.3f, \"max_ms\": %.3f, \"avg_ms\": %.3f, \"start_offset_ms\": %.3f}%s\n",
+                        encodedName.c_str(), (unsigned)s.depth,
                         st.minMs, s.timeMs, st.maxMs, st.avgMs,
                         s.startOffsetMs,
                         (i + 1 < m_data.gpuSamples.size()) ? "," : "");
             }
             else
             {
-                fprintf(f, "      {\"name\": \"%s\", \"depth\": %u, \"cur_ms\": %.3f, \"start_offset_ms\": %.3f}%s\n",
-                        s.name.c_str(), (unsigned)s.depth, s.timeMs, s.startOffsetMs,
+                fprintf(f, "      {\"name\": %s, \"depth\": %u, \"cur_ms\": %.3f, \"start_offset_ms\": %.3f}%s\n",
+                        encodedName.c_str(), (unsigned)s.depth, s.timeMs, s.startOffsetMs,
                         (i + 1 < m_data.gpuSamples.size()) ? "," : "");
             }
         }
@@ -818,19 +844,20 @@ namespace pe
         for (size_t i = 0; i < m_data.cpuEntries.size(); ++i)
         {
             const auto &e = m_data.cpuEntries[i];
+            const auto encodedName = encodeName(e.nameOwner ? std::string_view(*e.nameOwner) : e.name);
             auto it = m_cpuStats.find(e.name);
             if (it != m_cpuStats.end() && !it->second.samples.empty())
             {
                 const auto &st = it->second;
-                fprintf(f, "      {\"name\": \"%s\", \"depth\": %u, \"min_ms\": %.3f, \"cur_ms\": %.3f, \"max_ms\": %.3f, \"avg_ms\": %.3f}%s\n",
-                        e.name, e.depth,
+                fprintf(f, "      {\"name\": %s, \"depth\": %u, \"min_ms\": %.3f, \"cur_ms\": %.3f, \"max_ms\": %.3f, \"avg_ms\": %.3f}%s\n",
+                        encodedName.c_str(), e.depth,
                         st.minMs, e.timeMs, st.maxMs, st.avgMs,
                         (i + 1 < m_data.cpuEntries.size()) ? "," : "");
             }
             else
             {
-                fprintf(f, "      {\"name\": \"%s\", \"depth\": %u, \"cur_ms\": %.3f}%s\n",
-                        e.name, e.depth, e.timeMs,
+                fprintf(f, "      {\"name\": %s, \"depth\": %u, \"cur_ms\": %.3f}%s\n",
+                        encodedName.c_str(), e.depth, e.timeMs,
                         (i + 1 < m_data.cpuEntries.size()) ? "," : "");
             }
         }
@@ -841,8 +868,8 @@ namespace pe
         for (size_t i = 0; i < m_data.counters.size(); ++i)
         {
             const auto &c = m_data.counters[i];
-            fprintf(f, "    {\"name\": \"%s\", \"value\": %llu}%s\n",
-                    c.name,
+            fprintf(f, "    {\"name\": %s, \"value\": %llu}%s\n",
+                    encodeName(c.name).c_str(),
                     (unsigned long long)c.value,
                     (i + 1 < m_data.counters.size()) ? "," : "");
         }

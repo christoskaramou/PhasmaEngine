@@ -1713,9 +1713,10 @@ namespace pe::terrain
             return false;
 
         Image *cur = m_terrainTextures[4].get();
-        // The default splat is a 1x1 zero texel; first paint (or a resize) needs a full-size texture.
-        const bool recreate =
-            !cur || static_cast<int>(cur->GetWidth()) != w || static_cast<int>(cur->GetHeight()) != h;
+        // A cooked splat can be compressed and cannot receive raw RGBA paint or generate mips.
+        const bool sameSize = cur && static_cast<int>(cur->GetWidth()) == w && static_cast<int>(cur->GetHeight()) == h;
+        const bool recreate = !sameSize || cur->GetFormat() != PE_FORMAT_R8G8B8A8_UNORM ||
+                              !(cur->GetUsage() & PE_IMAGE_USAGE_STORAGE);
 
         CommandBuffer *cmd = queue->AcquireCommandBuffer();
         cmd->Begin();
@@ -1731,6 +1732,8 @@ namespace pe::terrain
             // ponytail: full-texture copy, maps are tiny (<=2048^2); switch to a dirty-rect
             // sub-region copy if paint on huge maps ever hitches.
             cmd->CopyDataToImageStaged(target, const_cast<uint8_t *>(rgba), static_cast<size_t>(w) * h * 4);
+            cmd->GenerateMipMaps(target);
+
             ImageBarrierInfo toRead{};
             toRead.image = target;
             toRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

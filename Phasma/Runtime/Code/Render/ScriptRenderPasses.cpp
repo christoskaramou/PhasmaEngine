@@ -22,12 +22,13 @@ namespace pe
     void RegisterScriptRenderPass(const std::string &name, uint32_t order, std::function<void(CommandBuffer *)> execute,
                                   const void *owner, std::vector<std::string> reads, std::vector<std::string> writes)
     {
+        auto callback = std::make_shared<decltype(execute)>(std::move(execute));
         for (auto &pass : s_scriptRenderPasses)
         {
             if (pass.name == name)
             {
                 pass.order = order;
-                pass.execute = std::move(execute);
+                pass.execute = std::move(callback);
                 pass.owner = owner;
                 pass.reads = std::move(reads);
                 pass.writes = std::move(writes);
@@ -35,7 +36,7 @@ namespace pe
                 return;
             }
         }
-        s_scriptRenderPasses.push_back({name, order, std::move(execute), owner, std::move(reads), std::move(writes)});
+        s_scriptRenderPasses.push_back({name, order, std::move(callback), owner, std::move(reads), std::move(writes)});
         s_scriptRenderPassesRevision++;
     }
 

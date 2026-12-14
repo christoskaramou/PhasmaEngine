@@ -21,6 +21,17 @@ float ComputeBentSpecularOcclusion(float3 R, float3 bentNormal, float ao, float 
     return saturate(pow(max(rdotB + ao, 1e-4f), exp2(-16.0f * alpha - 1.0f)) - 1.0f + ao);
 }
 
+float4 SampleAO(Texture2D tex, SamplerState samp, float2 uv)
+{
+#ifdef PE_WEB_PROFILE
+    uint width, height;
+    tex.GetDimensions(width, height);
+    return tex.Load(int3(clamp(int2(uv * float2(width, height)), int2(0, 0), int2(int(width) - 1, int(height) - 1)), 0));
+#else
+    return tex.SampleLevel(samp, uv, 0);
+#endif
+}
+
 // https://blog.selfshadow.com/publications/s2017-shading-course/imageworks/s2017_pbs_imageworks_sheen.pdf
 float3 ComputeIBL_Common(
     float3 diffuseNormal,

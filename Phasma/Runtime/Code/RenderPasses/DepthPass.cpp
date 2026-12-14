@@ -18,23 +18,52 @@ namespace pe
     {
         Cutaway s_cutaway;
 
+        // Clip the centerline and its taper together, never project a hidden end to pixel (0, 0).
+        bool ClipCutawayToNearPlane(const Camera &camera, Cutaway &cut)
+        {
+            const float nearPlane = camera.GetNearPlane();
+            const vec3 forward = camera.GetFront();
+            float za = dot(cut.a - camera.GetPosition(), forward);
+            float zb = dot(cut.b - camera.GetPosition(), forward);
+            if (std::max(za, zb) <= nearPlane)
+                return false;
+
+            if (zb < nearPlane)
+            {
+                std::swap(za, zb);
+                std::swap(cut.a, cut.b);
+                std::swap(cut.radiusA, cut.radiusB);
+            }
+
+            if (za < nearPlane)
+            {
+                const float t = (nearPlane - za) / (zb - za);
+                cut.a += (cut.b - cut.a) * t;
+                cut.radiusA += (cut.radiusB - cut.radiusA) * t;
+            }
+
+            return true;
+        }
+
         // One end of the capsule: its pixel, the depth a little in front of it and its radius in pixels.
         vec4 ProjectCutawayEnd(const Camera &camera, const vec3 &point, float radius, float width, float height)
         {
             const mat4 viewProjection = camera.GetViewProjection();
             const vec4 clip = viewProjection * vec4(point, 1.0f);
             if (clip.w <= 0.0f)
-                return vec4(0.0f);
+                return vec4(0.0f, 0.0f, 0.0f, -1.0f);
 
             // ponytail: the front is a fixed 0.15 units toward the camera, so a mesh level with the capsule stays
             // whole; make it a Cutaway field when a caller needs another margin.
-            const vec3 toCamera = normalize(camera.GetPosition() - point);
+            const vec3 toCamera = camera.IsOrthographic() ? -camera.GetFront() : normalize(camera.GetPosition() - point);
             const vec4 front = viewProjection * vec4(point + toCamera * 0.15f, 1.0f);
             const vec4 side = viewProjection * vec4(point + camera.GetRight() * radius, 1.0f);
             const vec2 size(width, height);
             const vec2 pixel = (vec2(clip) / clip.w * 0.5f + 0.5f) * size;
             const vec2 sidePixel = (vec2(side) / side.w * 0.5f + 0.5f) * size;
-            return vec4(pixel, front.z / front.w, length(sidePixel - pixel));
+            // Infinite reverse-Z: nothing can occlude a front at or before the near plane.
+            const float depth = !camera.IsOrthographic() && front.w <= front.z ? 1.0f : front.z / front.w;
+            return vec4(pixel, depth, length(sidePixel - pixel));
         }
     } // namespace
 
@@ -52,14 +81,35 @@ namespace pe
             return constants;
 
         const Camera &camera = *scene->GetActiveCamera();
-        const vec4 a = ProjectCutawayEnd(camera, s_cutaway.a, s_cutaway.radiusA, width, height);
-        const vec4 b = ProjectCutawayEnd(camera, s_cutaway.b, s_cutaway.radiusB, width, height);
-        if (a.w <= 0.0f && b.w <= 0.0f)
+        Cutaway cut = s_cutaway;
+        if (!camera.IsOrthographic() && !ClipCutawayToNearPlane(camera, cut))
+            return constants;
+
+        vec4 a = ProjectCutawayEnd(camera, cut.a, cut.radiusA, width, height);
+        vec4 b = ProjectCutawayEnd(camera, cut.b, cut.radiusB, width, height);
+        if (a.w < 0.0f || b.w < 0.0f)
+            return constants;
+
+        // Coverage uses A as the enabled flag and samples A for a collapsed axis.
+        const vec2 axis = vec2(b) - vec2(a);
+        if (dot(axis, axis) < 1e-6f)
+        {
+            if (!camera.IsOrthographic() && (a.z >= 1.0f || b.z >= 1.0f))
+                a = a.z < b.z ? a : b;
+            else if (b.w > a.w || (b.w == a.w && b.z < a.z))
+                a = b;
+
+            b = a;
+        }
+        else if (a.w == 0.0f)
+            std::swap(a, b);
+
+        if (a.w <= 0.0f)
             return constants;
 
         // The feather keeps its world width at the capsule's depth; the dither cell grows with the target so the
         // pattern reads the same at 1080p and 4K.
-        const float pixelsPerUnit = std::max(a.w, b.w) / std::max(s_cutaway.radiusA, s_cutaway.radiusB);
+        const float pixelsPerUnit = std::max(a.w, b.w) / std::max(cut.radiusA, cut.radiusB);
         const float cell = std::max(1.0f, std::round(height / 1080.0f));
         constants.a = a;
         constants.b = b;
@@ -457,7 +507,7 @@ namespace pe
         {
             m_lastGeometryVersion = geoVersion;
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get(), m_clusterPullPassInfo.get(), m_clusterPullPassInfoDS.get()})
                 {
@@ -475,7 +525,7 @@ namespace pe
                 }
             }
 
-            UpdateClusterMeshSet1(scene, RHII.GetSwapchainImageCount(), m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
+            UpdateClusterMeshSet1(scene, RHII.GetFrameSlotCount(), m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
         }
 
         if (scene.GetMeshCount() > 0)
@@ -561,10 +611,8 @@ namespace pe
             const bool streamingActive = m_scene->IsClusterStreamingActive();
             const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
             const bool useClusterMeshShaders = drawClusterHw &&
-                                               (m_scene->HasClusterMeshlets() || streamingActive) &&
+                                               m_scene->m_useClusterMeshShaders &&
                                                m_visibility &&
-                                               RHII.GetCaps().meshShaders &&
-                                               Settings::Get<SceneSettings>().cluster_mesh_shaders &&
                                                m_clusterMeshPassInfo &&
                                                m_clusterMeshPassInfo->pMeshShader &&
                                                m_clusterMeshPassInfoDS &&
@@ -641,8 +689,10 @@ namespace pe
                 }
                 m_scene->DrawBucket(cmd, hwClusterDS, counters, 11, clusterCap);
             }
-            m_masks.Draw(cmd, *m_scene, alphaCutSS, counters, 1, meshMaxDraws, false);
-            m_masks.Draw(cmd, *m_scene, alphaCutDS, counters, 6, meshMaxDraws, true);
+
+            m_masks.Draw(cmd, *m_scene, alphaCutSS, counters, 1, meshMaxDraws, false, nullptr, 0, &pushConstants.cutaway);
+            m_masks.Draw(cmd, *m_scene, alphaCutDS, counters, 6, meshMaxDraws, true, nullptr, 0, &pushConstants.cutaway);
+
             if (useClusterMeshShaders)
             {
                 const uint32_t meshClusterCap = clusterCap | (streamingActive ? 0x80000000u : 0u);

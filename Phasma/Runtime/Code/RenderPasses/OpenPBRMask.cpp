@@ -7,8 +7,10 @@
 #include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/DepthPass.h"
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/Scene.h"
+#include <cstring>
 
 namespace pe
 {
@@ -21,10 +23,13 @@ namespace pe
             uint32_t moduleIndex;
             uint32_t shape; // the module's slot in its shape group
             vec4 cameraPosition;
-            mat4 lightViewProjection;
+            // Shadow: lightViewProjection. Camera: three flat cutaway vectors and padding.
+            alignas(16) unsigned char projection[sizeof(mat4)];
         };
 
         static_assert(sizeof(PushConstants_OpenPBRMask) == 96);
+        static_assert(offsetof(PushConstants_OpenPBRMask, projection) == 32);
+        static_assert(sizeof(CutawayConstants) == 48);
     } // namespace
 
     std::function<void(PassInfo &)> OpenPBRMask::Builder(uint32_t module, bool doubleSided) const
@@ -205,7 +210,7 @@ namespace pe
 
     void OpenPBRMask::Draw(CommandBuffer *cmd, Scene &scene, Buffer *indirect, Buffer *counters,
                            uint32_t counter, uint32_t capacity, bool doubleSided, const mat4 *lightVP,
-                           size_t indirectOffset) const
+                           size_t indirectOffset, const CutawayConstants *cutaway) const
     {
         if (m_modules.empty())
             return;
@@ -215,7 +220,16 @@ namespace pe
         pc.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
         pc.verticesOffset = static_cast<uint32_t>(scene.GetVerticesOffset());
         pc.cameraPosition = vec4(scene.GetActiveCamera()->GetPosition(), 1.f);
-        pc.lightViewProjection = lightVP ? *lightVP : mat4(1.f);
+
+        if (m_shadow)
+        {
+            const mat4 projection = lightVP ? *lightVP : mat4(1.f);
+            std::memcpy(pc.projection, &projection, sizeof(projection));
+        }
+        else if (cutaway)
+        {
+            std::memcpy(pc.projection, cutaway, sizeof(*cutaway));
+        }
 
         // ponytail: replay culled lists per module; change routing only after measuring module-count cost.
         for (const auto &[module, variants] : m_modules)

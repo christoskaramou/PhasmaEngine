@@ -5,17 +5,62 @@
 #include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/Shader.h"
+#include "Project/ProjectSelection.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
 
 namespace pe
 {
-    struct FXAABlendPC
+    namespace
     {
-        float blend;
-    };
+        struct FXAABlendPC
+        {
+            float blend;
+            float subpixel;
+        };
+
+        constexpr int kMaxFxaaSteps = 12;
+        // Edge-search taps per preset, compiled in as FXAA_STEPS; 0 is the original fast path.
+        constexpr int kFxaaPresetSteps[] = {0, 4, 8, kMaxFxaaSteps};
+        constexpr float kFxaaPresetSubpixel[] = {0.0f, 0.5f, 0.75f, 1.0f};
+
+        int EffectiveFxaaSteps(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.fxaa_quality);
+            if (tier == QualityTier::Custom)
+                return std::clamp(pp.fxaa_search_steps, 0, kMaxFxaaSteps);
+
+            return kFxaaPresetSteps[static_cast<int>(tier)];
+        }
+
+        float EffectiveFxaaSubpixel(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.fxaa_quality);
+            if (tier == QualityTier::Custom)
+                return std::clamp(pp.fxaa_subpixel, 0.0f, 1.0f);
+
+            return kFxaaPresetSubpixel[static_cast<int>(tier)];
+        }
+    } // namespace
+
+    bool FXAAPass::MatchesQuality(const PostProcessProfile &profile) const
+    {
+        return m_compiledSteps == EffectiveFxaaSteps(profile);
+    }
+
+    std::string FXAAQualityDetail(const PostProcessProfile &pp)
+    {
+        const int steps = EffectiveFxaaSteps(pp);
+        if (!steps)
+            return "Fast filter without edge search";
+
+        return std::to_string(steps) + " steps, subpixel " + std::to_string(EffectiveFxaaSubpixel(pp));
+    }
+
     void FXAAPass::Init()
     {
+        m_failedVariant = {};
+
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
 
         m_viewportRT = SceneUsesHDR() ? rs->GetDisplayRT() : rs->GetViewportRT();
@@ -28,9 +73,38 @@ namespace pe
 
     void FXAAPass::UpdatePassInfo()
     {
+        const auto createShader = [](int steps)
+        {
+            ShaderDesc desc{};
+            desc.sourcePath = Path::RuntimeAssets + "Shaders/FXAA/FXAAPS.hlsl";
+            desc.entryPoint = "mainPS";
+            desc.stage = PE_SHADER_STAGE_FRAGMENT;
+            desc.defines.push_back({"FXAA_STEPS", std::to_string(steps)});
+            return Shader::Create(desc);
+        };
+
+#if !defined(PE_WEB)
+        const auto bakeVariants = [&]()
+        {
+            if (!ReadRuntimeBakeWebShaders())
+                return;
+
+            for (int steps = 0; steps <= kMaxFxaaSteps; ++steps)
+            {
+                Shader *shader = createShader(steps);
+                Shader::Destroy(shader);
+            }
+        };
+        static std::once_flag bake;
+        std::call_once(bake, bakeVariants);
+#endif
+
+        if (!m_passInfo->pFragShader)
+            m_compiledSteps = EffectiveFxaaSteps(ActivePostProcessProfile());
+
         m_passInfo->name = "fxaa_pipeline";
         m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/FXAA/FXAAPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
+        m_passInfo->pFragShader = createShader(m_compiledSteps);
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->colorBlendAttachments = {BlendState::Default};
@@ -48,7 +122,7 @@ namespace pe
 
     void FXAAPass::UpdateDescriptorSets()
     {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
@@ -58,6 +132,12 @@ namespace pe
 
     void FXAAPass::ExecutePass(CommandBuffer *cmd)
     {
+        // The search length is compiled into the shader, so a tier change swaps the pipeline here.
+        SwitchRenderPassVariant(*this,
+                                m_compiledSteps,
+                                EffectiveFxaaSteps(ActivePostProcessProfile()),
+                                m_failedVariant);
+
         ImageBarrierInfo barrier{};
         barrier.image = m_frameImage;
         barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -70,6 +150,7 @@ namespace pe
 
         FXAABlendPC pc{};
         pc.blend = ActivePostProcessBlend().fxaa;
+        pc.subpixel = EffectiveFxaaSubpixel(ActivePostProcessProfile());
 
         cmd->BeginPass(1, m_attachments.data(), "FXAA");
         cmd->BindPipeline(*m_passInfo);

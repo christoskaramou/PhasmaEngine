@@ -624,7 +624,7 @@ namespace pe
             else if (*type == EventType::SetRenderMode && queued.payload.type() == typeid(RenderMode))
             {
                 m_renderer.WaitAllFramesCommands();
-                Settings::Get<SceneSettings>().render_mode = ClampRenderModeToRayTracingSupport(
+                Settings::Get<SceneSettings>().SetRenderMode(
                     std::any_cast<RenderMode>(queued.payload), RHII.GetCaps().rayTracing);
                 m_renderer.ResetTAAHistory();
             }
@@ -1516,7 +1516,7 @@ namespace pe
                 }
                 if (gs.dynamic_rendering != dynamicRendering)
                     EventSystem::PushEvent(EventType::DynamicRendering, dynamicRendering);
-                if (static_cast<int>(gs.render_mode) != renderMode)
+                if (args.contains("render_mode") && static_cast<int>(gs.requested_render_mode) != renderMode)
                     EventSystem::PushEvent(EventType::SetRenderMode, static_cast<RenderMode>(renderMode));
                 if (gs.shadow_map_size != static_cast<uint32_t>(shadowSize) || gs.num_cascades != static_cast<uint32_t>(cascades))
                     m_pendingShadowQuality = {static_cast<uint32_t>(shadowSize), static_cast<uint32_t>(cascades)};
@@ -1529,6 +1529,11 @@ namespace pe
                 gs.motion_blur = blur;
                 gs.motion_blur_strength = blurStrength;
                 gs.motion_blur_samples = blurSamples;
+
+                // The sample count is the Custom value; a preset tier would ignore it.
+                if (args.contains("motion_blur_samples"))
+                    gs.motion_blur_quality = static_cast<int>(QualityTier::Custom);
+
                 return ok({{"show", m_showSettings},
                            {"present_mode", RHII.PresentModeToString(RHII.GetSurface()->GetPresentMode())},
                            {"render_scale", gs.render_scale},

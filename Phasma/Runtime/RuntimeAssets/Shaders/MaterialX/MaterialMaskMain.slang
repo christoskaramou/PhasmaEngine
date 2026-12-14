@@ -63,6 +63,14 @@ uint4 mainPS(VS_OUTPUT_OpenPBRMask input) : SV_TARGET0
         discard;
 
 #ifndef PE_MASK_SHADOW
+    if ((constants[input.id].editorFlags & PE_EDITOR_FLAG_CUTAWAY) != 0u)
+    {
+        const PeCutaway capsule = {pc.cutawayA, pc.cutawayB, pc.cutawayParams};
+        const float coverage = PeCutawayCoverage(capsule, input.position.xy, input.position.z);
+        if (PeCutawayHole(capsule, input.position.xy, coverage))
+            discard;
+    }
+
     return uint4(input.id + 1u, vertices);
 #endif
 }

@@ -1,4 +1,5 @@
 #include "Script/ScriptSystem.h"
+#include "Script/Bindings/Settings/SettingsBindings.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Scene/SceneNode.h"
@@ -155,6 +156,45 @@ namespace pe
                 //  stream:   "stream_enabled"(bool), "stream_target"(node name string)
                 //  camera:   "camera_enabled"(bool), "camera_target"(camera node name), "camera_fov"(deg float, 0=no override)
                 //  any PostProcessProfile field name writes into the zone's post-process profile (settings.* keys).
+                ut.set_function("get_zone", [](SceneNodeHandle &h, const std::string &key, sol::this_state ts) -> sol::object {
+                    Scene *s = GetScene();
+                    const auto *zone = s && h.IsValid(*s) ? s->GetTriggerZoneForNode(h.nodeId) : nullptr;
+                    if (!zone)
+                        return sol::make_object(ts, sol::nil);
+
+                    const auto &p = zone->postProcess;
+                    if (key == "ssr")
+                        return sol::make_object(ts, p.ssr);
+                    if (key == "ssr_quality")
+                        return sol::make_object(ts, p.ssr_quality);
+                    if (key == "ssr_max_steps")
+                        return sol::make_object(ts, p.ssr_max_steps);
+                    if (key == "ssr_thickness")
+                        return sol::make_object(ts, p.ssr_thickness);
+                    if (key == "exposure_ev")
+                        return sol::make_object(ts, p.exposure_ev);
+                    if (key == "auto_exposure")
+                        return sol::make_object(ts, p.auto_exposure);
+                    if (key == "auto_exposure_quality")
+                        return sol::make_object(ts, p.auto_exposure_quality);
+                    if (key == "auto_exposure_stride")
+                        return sol::make_object(ts, p.auto_exposure_stride);
+                    if (key == "auto_exposure_low_percent")
+                        return sol::make_object(ts, p.auto_exposure_low_percent);
+                    if (key == "auto_exposure_high_percent")
+                        return sol::make_object(ts, p.auto_exposure_high_percent);
+                    if (key == "auto_exposure_min_ev")
+                        return sol::make_object(ts, p.auto_exposure_min_ev);
+                    if (key == "auto_exposure_max_ev")
+                        return sol::make_object(ts, p.auto_exposure_max_ev);
+                    if (key == "auto_exposure_brighten")
+                        return sol::make_object(ts, p.auto_exposure_brighten);
+                    if (key == "auto_exposure_darken")
+                        return sol::make_object(ts, p.auto_exposure_darken);
+
+                    return sol::make_object(ts, sol::nil);
+                });
+
                 ut.set_function("set_zone", [](SceneNodeHandle &h, const std::string &key, sol::object value) {
                     Scene *s = GetScene();
                     if (!s || !h.IsValid(*s)) return;
@@ -218,6 +258,29 @@ namespace pe
                     if (key == "on_enter") { z->onEnter = value.as<std::string>(); s->MarkDirty(); return; }
                     if (key == "on_exit") { z->onExit = value.as<std::string>(); s->MarkDirty(); return; }
                     PostProcessProfile &p = z->postProcess;
+
+                    if (key == "auto_exposure" && !value.is<bool>())
+                        return;
+
+                    const bool exposureNumber = key == "exposure_ev" || key.starts_with("auto_exposure_");
+                    const bool ssrNumber = key == "ssr_quality" || key == "ssr_max_steps" || key == "ssr_thickness";
+                    if (exposureNumber || ssrNumber)
+                    {
+                        if (!value.is<double>() || !std::isfinite(value.as<double>()))
+                            return;
+
+                        const double number = value.as<double>();
+                        const bool exposureInt = key == "auto_exposure_quality" || key == "auto_exposure_stride";
+                        if (key == "ssr_thickness" || (exposureNumber && !exposureInt))
+                        {
+                            if (std::abs(number) > std::numeric_limits<float>::max())
+                                return;
+                        }
+                        else if (number < std::numeric_limits<int>::min() || number > std::numeric_limits<int>::max())
+                        {
+                            return;
+                        }
+                    }
                     if (key == "color_grading_mask") { p.color_grading_mask = value.is<std::string>() ? value.as<std::string>() : std::string{}; s->MarkDirty(); return; }
                     static const std::unordered_map<std::string_view, bool PostProcessProfile::*> B = {
                         {"ssao", &PostProcessProfile::ssao}, {"gtao", &PostProcessProfile::gtao},
@@ -225,7 +288,12 @@ namespace pe
                         {"gtao_bent_normals", &PostProcessProfile::gtao_bent_normals},
                         {"fxaa", &PostProcessProfile::fxaa},
                         {"taa", &PostProcessProfile::taa}, {"cas_sharpening", &PostProcessProfile::cas_sharpening},
+                        {"taa_full_neighborhood", &PostProcessProfile::taa_full_neighborhood},
+                        {"taa_bicubic_history", &PostProcessProfile::taa_bicubic_history},
+                        {"taa_variance_clip", &PostProcessProfile::taa_variance_clip},
+                        {"taa_filtered_current", &PostProcessProfile::taa_filtered_current},
                         {"ssr", &PostProcessProfile::ssr}, {"tonemapping", &PostProcessProfile::tonemapping},
+                        {"auto_exposure", &PostProcessProfile::auto_exposure},
                         {"color_grading", &PostProcessProfile::color_grading}, {"dof", &PostProcessProfile::dof},
                         {"bloom", &PostProcessProfile::bloom}, {"motion_blur", &PostProcessProfile::motion_blur},
                         {"IBL", &PostProcessProfile::IBL}};
@@ -235,6 +303,15 @@ namespace pe
                         {"gtao_radius", &PostProcessProfile::gtao_radius}, {"gtao_falloff", &PostProcessProfile::gtao_falloff},
                         {"gtao_intensity", &PostProcessProfile::gtao_intensity}, {"gtao_power", &PostProcessProfile::gtao_power},
                         {"cas_sharpness", &PostProcessProfile::cas_sharpness},
+                        {"fxaa_subpixel", &PostProcessProfile::fxaa_subpixel},
+                        {"ssr_thickness", &PostProcessProfile::ssr_thickness},
+                        {"exposure_ev", &PostProcessProfile::exposure_ev},
+                        {"auto_exposure_low_percent", &PostProcessProfile::auto_exposure_low_percent},
+                        {"auto_exposure_high_percent", &PostProcessProfile::auto_exposure_high_percent},
+                        {"auto_exposure_min_ev", &PostProcessProfile::auto_exposure_min_ev},
+                        {"auto_exposure_max_ev", &PostProcessProfile::auto_exposure_max_ev},
+                        {"auto_exposure_brighten", &PostProcessProfile::auto_exposure_brighten},
+                        {"auto_exposure_darken", &PostProcessProfile::auto_exposure_darken},
                         {"color_grading_lift_r", &PostProcessProfile::color_grading_lift_r},
                         {"color_grading_lift_g", &PostProcessProfile::color_grading_lift_g},
                         {"color_grading_lift_b", &PostProcessProfile::color_grading_lift_b},
@@ -256,13 +333,33 @@ namespace pe
                         {"ssao_samples", &PostProcessProfile::ssao_samples},
                         {"gtao_slices", &PostProcessProfile::gtao_slices},
                         {"gtao_steps", &PostProcessProfile::gtao_steps},
-                        {"motion_blur_samples", &PostProcessProfile::motion_blur_samples}};
+                        {"motion_blur_samples", &PostProcessProfile::motion_blur_samples},
+                        {"taa_quality", &PostProcessProfile::taa_quality},
+                        {"fxaa_quality", &PostProcessProfile::fxaa_quality},
+                        {"ssr_quality", &PostProcessProfile::ssr_quality},
+                        {"auto_exposure_quality", &PostProcessProfile::auto_exposure_quality},
+                        {"auto_exposure_stride", &PostProcessProfile::auto_exposure_stride},
+                        {"fxaa_search_steps", &PostProcessProfile::fxaa_search_steps},
+                        {"ssr_max_steps", &PostProcessProfile::ssr_max_steps},
+                        {"upsample_quality", &PostProcessProfile::upsample_quality},
+                        {"upsample_filter", &PostProcessProfile::upsample_filter},
+                        {"ssao_quality", &PostProcessProfile::ssao_quality},
+                        {"gtao_quality", &PostProcessProfile::gtao_quality},
+                        {"dof_quality", &PostProcessProfile::dof_quality},
+                        {"dof_samples", &PostProcessProfile::dof_samples},
+                        {"bloom_quality", &PostProcessProfile::bloom_quality},
+                        {"bloom_levels", &PostProcessProfile::bloom_levels},
+                        {"motion_blur_quality", &PostProcessProfile::motion_blur_quality}};
                     if (auto it = B.find(key); it != B.end())
                         p.*(it->second) = value.as<bool>();
                     else if (auto it = F.find(key); it != F.end())
                         p.*(it->second) = static_cast<float>(value.as<double>());
                     else if (auto it = I.find(key); it != I.end())
+                    {
                         p.*(it->second) = static_cast<int>(value.as<double>());
+                        SelectCustomForLuaCount(p, key);
+                    }
+
                     s->MarkDirty();
                 });
 

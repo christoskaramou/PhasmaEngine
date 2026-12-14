@@ -16,6 +16,7 @@ struct DOFParams
     float sensorHeight;  // metres
     float imageHeight;   // pixels
     uint flags;          // DOF_PERSPECTIVE, DOF_TRANSPARENT_DEPTH
+    uint outerSamples;   // outer gather taps (DOFPass.cpp EffectiveDofSamples)
 };
 
 static const uint DOF_PERSPECTIVE = 1u;

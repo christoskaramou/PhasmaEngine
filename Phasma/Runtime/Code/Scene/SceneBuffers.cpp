@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <span>
 
 namespace pe
@@ -55,6 +56,8 @@ namespace pe
     static_assert(kMaxClusterSwQueueCapacity <= 0x00FFFFFFu,
                   "SW queue cap must fit 24-bit phase-tagged drawId");
 
+    constexpr uint32_t kBaseColorHasZeroAlpha = 1024u; // PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA
+
     static bool BaseColorHasZeroAlpha(const Mesh &mesh)
     {
         const int baseSlot = static_cast<int>(TextureType::BaseColor);
@@ -68,11 +71,55 @@ namespace pe
         return baseColorImage && baseColorImage->HasZeroAlpha();
     }
 
+    bool Scene::RefreshClusterMeshShaderMode()
+    {
+        const bool requested = HasClusterGeometry() &&
+                               RHII.GetCaps().meshShaders &&
+                               Settings::Get<SceneSettings>().cluster_mesh_shaders;
+        const bool enabled = requested &&
+                             SceneUsesClusterVisBuffer() &&
+                             (HasClusterMeshlets() || IsClusterStreamingActive());
+        if (enabled == m_useClusterMeshShaders)
+            return false;
+
+        m_useClusterMeshShaders = enabled;
+        return true;
+    }
+
+    static float MeshDisplacementScale(const Mesh &mesh)
+    {
+        return mesh.materialInstance
+                   ? mesh.materialInstance->GetDisplacementScale()
+                   : (mesh.material ? mesh.material->displacementScale : 0.0f);
+    }
+
+    float Scene::ClusterDisplacementPad(const Mesh &mesh, const NodeGpuData &node)
+    {
+        const bool opaque = mesh.renderType == RenderType::Opaque || mesh.renderType == RenderType::AlphaCut;
+        const float radius = std::abs(MeshDisplacementScale(mesh));
+        if (!opaque || !mesh.indexCount || !(radius > 1e-6f))
+            return 0.f;
+
+        if (IsOpenPBRSkinningMesh(mesh, node))
+            return radius;
+
+        // PeMatrixMaxScale: bound the largest singular value even under parent-induced shear.
+        const vec3 a(node.worldMatrix[0]);
+        const vec3 b(node.worldMatrix[1]);
+        const vec3 c(node.worldMatrix[2]);
+        const float ab = std::abs(glm::dot(a, b));
+        const float ac = std::abs(glm::dot(a, c));
+        const float bc = std::abs(glm::dot(b, c));
+        const float stretch2 = std::max({glm::dot(a, a) + ab + ac, glm::dot(b, b) + ab + bc, glm::dot(c, c) + ac + bc});
+        return radius * std::sqrt(stretch2);
+    }
+
     static uint32_t ComputeMeshEditorFlags(const Mesh &mesh,
                                            const NodeGpuData &node,
                                            bool selected,
                                            bool isSprite,
-                                           bool streamedClusterVertices)
+                                           bool streamedClusterVertices,
+                                           bool useClusterMeshShaders)
     {
         uint32_t flags = 0u;
 
@@ -93,16 +140,15 @@ namespace pe
         if (IsOpenPBRSkinningMesh(mesh, node))
             flags |= 64u; // draw-local pre-deformation when the visibility renderer is active
         if (BaseColorHasZeroAlpha(mesh))
-            flags |= 1024u; // PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA
-        if ((mesh.clusterVertexOffset != 0xFFFFFFFFu || streamedClusterVertices) && !isSprite)
+            flags |= kBaseColorHasZeroAlpha;
+        // Indexed depth uses full vertices except for streamed pages. SW raster and reconstruction share its source.
+        const bool packedResident = useClusterMeshShaders && mesh.clusterVertexOffset != 0xFFFFFFFFu;
+        if ((packedResident || streamedClusterVertices) && !isSprite)
             flags |= 2048u; // PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES
         if (streamedClusterVertices && !isSprite)
             flags |= 8192u; // PE_EDITOR_FLAG_CLUSTER_STREAMED_VERTICES
 
-        const float displacementScale = mesh.materialInstance
-                                            ? mesh.materialInstance->GetDisplacementScale()
-                                            : (mesh.material ? mesh.material->displacementScale : 0.0f);
-        if (std::abs(displacementScale) > 1e-6f)
+        if (std::abs(MeshDisplacementScale(mesh)) > 1e-6f)
             flags |= 4096u; // PE_EDITOR_FLAG_DISPLACED
 
         const uint32_t wpoMode = mesh.materialInstance
@@ -132,6 +178,43 @@ namespace pe
                               ? mesh.materialInstance->GetWpoAmplitude()
                               : (mesh.material ? mesh.material->wpoAmplitude : 0.0f);
         return (std::abs(amp) > 1e-6f) ? std::abs(amp) : 0.0f;
+    }
+
+    // Material edits can change the radius without changing a single Mesh_Constants bit.
+    void Scene::RefreshClusterBounds(uint32_t nodeIndex)
+    {
+        NodeRuntime &rt = m_nodeRuntime[nodeIndex];
+        const float previous = rt.gpuData.clusterDisplacementPad;
+        const auto &refs = m_nodeComponentCache[nodeIndex].meshRefs->meshRefs;
+        float maximum = 0.f;
+        for (size_t i = 0; i < refs.size() && i < rt.meshRefIndirect.size(); ++i)
+        {
+            const uint32_t slot = rt.meshRefIndirect[i];
+            if (slot == UINT32_MAX || !IsValidMeshIndex(refs[i]))
+                continue;
+
+            const Mesh &mesh = m_meshes[refs[i]];
+            const float pad = mesh.clusterBvhRootCount ? ClusterDisplacementPad(mesh, rt.gpuData) : 0.f;
+            maximum = std::max(maximum, pad);
+            if (m_instanceBvh.IsEmpty() || (previous == 0.f && pad == 0.f))
+                continue;
+
+            const bool posed = mesh.skinned && rt.gpuData.skinBoundsOffset && rt.worldAABB.min.x <= rt.worldAABB.max.x;
+            if (!posed && mesh.boundingBox.min.x > mesh.boundingBox.max.x)
+                continue;
+
+            const AABB box = posed ? rt.worldAABB : TransformAabb(mesh.boundingBox, rt.gpuData.worldMatrix);
+            const bool sprite = m_nodeComponentCache[nodeIndex].sprite != nullptr;
+            const vec3 margin(pad + MeshWpoWorldPad(mesh, rt.gpuData, sprite));
+            m_instanceBvh.RefitInstance(slot, box.min - margin, box.max + margin);
+        }
+
+        if (maximum != previous)
+        {
+            rt.gpuData.clusterDisplacementPad = maximum;
+            rt.dirtyUniforms = 0xFF;
+            ++m_transformVersion;
+        }
     }
 
     static bool OpenPBRRecordsChanged(const Scene &scene)
@@ -185,7 +268,7 @@ namespace pe
         return Buffer::Create(desc);
     }
 
-    // One buffer per swapchain image: rebuilt on an image-count change, else each element is kept
+    // One buffer per frame slot: rebuilt on a slot-count change, else each element is kept
     // while it fits.
     static void EnsureBufferRing(std::vector<Buffer *> &ring, uint32_t count, const std::string &name, size_t size,
                                  PeBufferUsageFlags usage, PeMemoryUsage memoryUsage = PE_MEMORY_USAGE_GPU_ONLY_DEDICATED)
@@ -280,7 +363,11 @@ namespace pe
                                                         node.gpuData,
                                                         selected,
                                                         isSprite,
-                                                        IsMeshClusterVertexStreamed(meshIdx));
+                                                        IsMeshClusterVertexStreamed(meshIdx),
+                                                        m_useClusterMeshShaders);
+                if (flags & kBaseColorHasZeroAlpha)
+                    m_mayHaveAlphaCutCasters = true;
+
                 if (selected)
                 {
                     anySelected = true;
@@ -438,7 +525,7 @@ namespace pe
     void Scene::CopyIndices(CommandBuffer *cmd)
     {
         const bool streamingActive = m_clusterStreaming && m_clusterStreaming->IsActive();
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
 
         m_clusterBuffer = EnsureBuffer(m_clusterBuffer, {
                                                             .size = std::max(sizeof(GeometryClusterGPU), m_clusterStore.size() * sizeof(GeometryClusterGPU)),
@@ -1032,6 +1119,8 @@ namespace pe
         {
             const auto &refs = m_nodeComponentCache[i].meshRefs->meshRefs;
             m_nodeRuntime[i].meshRefIndirect.assign(refs.size(), UINT32_MAX);
+            auto &maximum = m_nodeRuntime[i].gpuData.clusterDisplacementPad;
+            maximum = 0.f;
 
             if (m_nodeRuntime[i].gpuPending || !IsNodeHierarchyEnabled(m_nodeIds[i]))
                 continue;
@@ -1059,6 +1148,13 @@ namespace pe
                 indirectCommands.push_back(indirectCommand);
 
                 AddOpenPBRSkinningDraw(indirectCount, i, mesh);
+
+                float displacement = 0.f;
+                if (m_clustersEnabled && mesh.clusterBvhRootCount != 0u)
+                {
+                    displacement = ClusterDisplacementPad(mesh, m_nodeRuntime[i].gpuData);
+                    maximum = std::max(maximum, displacement);
+                }
 
                 if (buildInstanceBvh)
                 {
@@ -1100,11 +1196,12 @@ namespace pe
                     if (!isValidAabb(worldAabb))
                         worldAabb = {vec3(0.0f), vec3(0.0f)};
 
-                    const float wpoPad = MeshWpoWorldPad(mesh, nodeRt.gpuData, m_nodeComponentCache[i].sprite != nullptr);
-                    if (wpoPad > 0.0f)
+                    const bool sprite = m_nodeComponentCache[i].sprite != nullptr;
+                    const float worldPad = displacement + MeshWpoWorldPad(mesh, nodeRt.gpuData, sprite);
+                    if (worldPad > 0.0f)
                     {
-                        worldAabb.min -= vec3(wpoPad);
-                        worldAabb.max += vec3(wpoPad);
+                        worldAabb.min -= vec3(worldPad);
+                        worldAabb.max += vec3(worldPad);
                     }
 
                     instanceBvhInputs.push_back({indirectCount, worldAabb.min, worldAabb.max});
@@ -1131,7 +1228,7 @@ namespace pe
         // allocates nothing in the steady state. GPU content (indirect commands, visibility seed) is
         // recorded by RecordPendingInstanceUploads: with the caller's drained cmd on the geometry path,
         // else at the front of the next frame's command buffer.
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
         const size_t meshIndirectBytes = static_cast<size_t>(m_meshIndirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
         const size_t indirectBytes = static_cast<size_t>(m_indirectCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
         const PeBufferUsageFlags indirectUsage =
@@ -1367,7 +1464,13 @@ namespace pe
 
     void Scene::AddOpenPBRSkinningDraw(uint32_t draw, uint32_t node, const Mesh &mesh)
     {
-        if (!IsOpenPBRSkinningMesh(mesh, m_nodeRuntime[node].gpuData))
+        const auto &gpu = m_nodeRuntime[node].gpuData;
+        if (!mesh.skinned || !mesh.vertexCount || !gpu.jointCount)
+            return;
+
+        const bool raster = IsOpenPBRSkinningMesh(mesh, gpu);
+        const bool transparent = mesh.renderType == RenderType::AlphaBlend || mesh.renderType == RenderType::Transmission;
+        if (!raster && !(transparent && RHII.GetCaps().rayTracing))
             return;
 
         PE_ERROR_IF(mesh.vertexOffset > m_vertexStore.size() ||
@@ -1395,11 +1498,23 @@ namespace pe
         const size_t header = (static_cast<size_t>(draw) + 1u) * 4u;
         m_openpbrSkinningMetadata[header] = mesh.vertexOffset;
         m_openpbrSkinningMetadata[header + 1u] = mesh.vertexCount;
-        m_openpbrSkinningMetadata[header + 2u] = m_openpbrSkinningVertexBytes;
+
+        // Keep raster jobs first so mode switches need neither a draw rebuild nor transparent raster work.
+        auto &metadata = m_openpbrSkinningMetadata;
         for (uint32_t first = 0; first < mesh.vertexCount; first += std::min(mesh.vertexCount - first, 64u))
         {
-            m_openpbrSkinningMetadata.push_back(draw);
-            m_openpbrSkinningMetadata.push_back(first);
+            size_t job = metadata.size();
+            metadata.resize(job + 2u);
+            if (raster)
+            {
+                const size_t slot = headerWords + metadata[1]++ * 2u;
+                metadata[job] = metadata[slot];
+                metadata[job + 1u] = metadata[slot + 1u];
+                job = slot;
+            }
+
+            metadata[job] = draw;
+            metadata[job + 1u] = first;
             m_openpbrSkinningJobCount++;
         }
         m_openpbrSkinningVertexBytes += static_cast<uint32_t>(vertexBytes);
@@ -1417,6 +1532,10 @@ namespace pe
         const uint64_t metadataBytes = m_openpbrSkinningMetadata.size() * sizeof(uint32_t);
         PE_ERROR_IF(metadataBytes > UINT32_MAX - m_openpbrSkinningVertexBytes,
                     "OpenPBR skinning metadata exceeds uint32 addressing");
+        // Reserved global header words: raster job count, total job count, raster byte extent.
+        auto &metadata = m_openpbrSkinningMetadata;
+        metadata[2] = m_openpbrSkinningJobCount;
+        uint32_t offset = static_cast<uint32_t>(metadataBytes);
         const size_t jobs = GetOpenPBRSkinningJobsOffset() / sizeof(uint32_t);
         for (uint32_t job = 0; job < m_openpbrSkinningJobCount; ++job)
         {
@@ -1424,7 +1543,11 @@ namespace pe
                 continue;
 
             const size_t draw = m_openpbrSkinningMetadata[jobs + job * 2u];
-            m_openpbrSkinningMetadata[(draw + 1u) * 4u + 2u] += static_cast<uint32_t>(metadataBytes);
+            const size_t header = (draw + 1u) * 4u;
+            metadata[header + 2u] = offset;
+            offset += metadata[header + 1u] * 80u;
+            if (job < metadata[1])
+                metadata[3] = offset;
         }
         m_openpbrSkinningMetadata[0] = m_meshCount;
         m_openpbrSkinningBufferBytes = static_cast<uint32_t>(metadataBytes) + m_openpbrSkinningVertexBytes;
@@ -1448,23 +1571,35 @@ namespace pe
 
     void Scene::SyncOpenPBRSkinningBuffers()
     {
-        if ((!SceneUsesOpenPBR() && !SceneUsesClusterVisBuffer()) || m_openpbrSkinningJobCount == 0)
+        const bool trace = !m_openpbrSkinningMetadata.empty() && RtBuildsWanted();
+        if (!m_openpbrSkinningMetadata.empty())
+            m_openpbrSkinningJobCount = m_openpbrSkinningMetadata[trace ? 2 : 1];
+
+        const bool raster = SceneUsesOpenPBR() || SceneUsesClusterVisBuffer();
+        if ((!raster && !trace) || !m_openpbrSkinningJobCount)
         {
             DestroyOpenPBRSkinningBuffers();
             return;
         }
 
-        const uint32_t count = RHII.GetSwapchainImageCount();
+        const uint32_t count = RHII.GetFrameSlotCount();
+        const uint32_t required = trace ? m_openpbrSkinningBufferBytes : m_openpbrSkinningMetadata[3];
         if (m_openpbrSkinningBuffers.size() == count && !m_openpbrSkinningBuffers.empty() &&
-            m_openpbrSkinningBuffers.front()->Size() >= m_openpbrSkinningBufferBytes)
+            m_openpbrSkinningBuffers.front()->Size() >= required)
         {
             return;
         }
 
         // Pow2 headroom: spawning skins regrows the ring in steps, not on every structural upload.
-        const size_t bytes = std::min<size_t>(RoundUpPow2(m_openpbrSkinningBufferBytes), UINT32_MAX);
-        EnsureBufferRing(m_openpbrSkinningBuffers, count, "OpenPBR_skinning_", bytes,
-                         PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST);
+        const size_t bytes = std::min<size_t>(RoundUpPow2(required), UINT32_MAX);
+        PeBufferUsageFlags usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST;
+        if (RHII.GetCaps().rayTracing)
+        {
+            usage |= PE_BUFFER_USAGE_SHADER_DEVICE_ADDRESS |
+                     PE_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
+
+        EnsureBufferRing(m_openpbrSkinningBuffers, count, "OpenPBR_skinning_", bytes, usage);
         m_openpbrSkinningUploaded.assign(count, false);
     }
 
@@ -1484,7 +1619,7 @@ namespace pe
     {
         // Identity IDs serve unbatched draws; frustum, Hi-Z A/B and shadows each own one segment.
         PE_ERROR_IF(m_meshIndirectCapacity > UINT32_MAX / 5u, "Scene instance-ID capacity overflow");
-        EnsureBufferRing(m_drawInstanceIds, RHII.GetSwapchainImageCount(), "draw_instance_ids_",
+        EnsureBufferRing(m_drawInstanceIds, RHII.GetFrameSlotCount(), "draw_instance_ids_",
                          static_cast<size_t>(m_meshIndirectCapacity) * 5u * sizeof(uint32_t),
                          PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_VERTEX_BUFFER | PE_BUFFER_USAGE_TRANSFER_DST);
         m_pendingDrawInstanceUpload = true;
@@ -1508,7 +1643,7 @@ namespace pe
         m_lastClusterStreamFrame = frameCounter;
 
         const uint32_t frame = RHII.GetFrameIndex();
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
 
         std::span<const uint32_t> gpuRequests{};
         const uint32_t pageCount = m_clusterStreaming->GetPageCount();
@@ -1958,8 +2093,10 @@ namespace pe
 
     void Scene::CreateOpenPBRSamplers()
     {
-        if (!m_openpbrSamplers.empty())
+        if (!m_ownedOpenpbrSamplers.empty())
             return;
+
+        m_openpbrSamplers.clear();
 
         const PeSamplerAddressMode modes[] = {
             PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -2005,7 +2142,8 @@ namespace pe
                     continue;
 
                 const Mesh &mesh = GetMesh(meshIndex);
-                if (!MeshUsesOpenPBR(mesh) && !MeshUsesOpenPBRForward(mesh))
+                const bool visibility = MeshUsesOpenPBR(mesh);
+                if (!visibility && !MeshUsesOpenPBRForward(mesh))
                     continue;
 
                 MaterialInstance &instance = *mesh.materialInstance;
@@ -2035,6 +2173,11 @@ namespace pe
 
                 if (!source.textures.empty())
                     CreateOpenPBRSamplers();
+                else if (visibility && m_openpbrSamplers.empty())
+                {
+                    // Legacy height uses repeat/linear slot 9 even without graph textures. Bind every array element.
+                    m_openpbrSamplers.assign(18, GetDefaultSampler());
+                }
             }
         }
     }
@@ -2064,7 +2207,7 @@ namespace pe
             BuildImageViewTable(capacity);
         }
 
-        for (uint32_t frame = 0; frame < RHII.GetSwapchainImageCount(); ++frame)
+        for (uint32_t frame = 0; frame < RHII.GetFrameSlotCount(); ++frame)
         {
             Descriptor *table = RHII.GetTextureTable(frame);
             table->SetImageViews(0, m_imageViews);
@@ -2711,6 +2854,7 @@ namespace pe
             }
 
             const auto &meshRefs = m_nodeComponentCache[ni].meshRefs->meshRefs;
+            bool refreshClusterBounds = false;
             for (uint32_t refSlot = 0; refSlot < meshRefs.size(); ++refSlot)
             {
                 const int meshIdx = meshRefs[refSlot];
@@ -2724,6 +2868,12 @@ namespace pe
                 const bool parentDirty = parent && parent->dirty;
                 if (!instanceDirty && !parentDirty)
                     continue;
+
+                if (m_clustersEnabled && mesh.clusterBvhRootCount != 0u)
+                {
+                    const bool hadPad = m_nodeRuntime[ni].gpuData.clusterDisplacementPad > 0.f;
+                    refreshClusterBounds |= hadPad || std::abs(MeshDisplacementScale(mesh)) > 1e-6f;
+                }
 
                 if (mesh.indexCount > 0 && IsRasterIndirectMesh(mesh))
                     uploadMeshAlpha(ni, meshIdx, GetMeshRefIndirectSlot(m_nodeIds[ni], refSlot));
@@ -2740,6 +2890,9 @@ namespace pe
 
                 uploadMaterialGpuData(materialGpuIndex, inst->BuildGpuData());
             }
+
+            if (refreshClusterBounds)
+                RefreshClusterBounds(ni);
         }
 
         if (meshConstantsMapped)
@@ -2900,9 +3053,11 @@ namespace pe
         return pendingDirty;
     }
 
-    void Scene::CreateMeshConstants(CommandBuffer *cmd)
+    void Scene::CreateMeshConstants(CommandBuffer *cmd, bool refreshBounds)
     {
         PE_PROFILE_SCOPE("Scene Mesh Constants");
+        RefreshClusterMeshShaderMode();
+
         // Defer the old buffers' destruction: UploadBuffers can be driven OUTSIDE the render loop's
         // WaitAllFramesCommands guard (e.g. VoxelWorld::Create -> FlushPendingGpuWork), so an immediate
         // Buffer::Destroy here would free meshConstants while a prior frame's command buffer (GBuffer /
@@ -2940,6 +3095,7 @@ namespace pe
 
         size_t offset = 0;
         m_hasTransparentMeshes = false;
+        m_mayHaveAlphaCutCasters = false;
         m_hasAlphaBlendMeshes = false;
         m_hasTransmissionMeshes = false;
         m_hasLinesMeshes = false;
@@ -2954,6 +3110,9 @@ namespace pe
         {
             if (m_nodeRuntime[i].gpuPending || !IsNodeHierarchyEnabled(m_nodeIds[i]))
                 continue;
+
+            if (refreshBounds && m_clustersEnabled)
+                RefreshClusterBounds(i);
 
             for (int meshIdx : m_nodeComponentCache[i].meshRefs->meshRefs)
             {
@@ -4226,11 +4385,15 @@ namespace pe
         }
     }
 
-    std::vector<Scene::OpenPBRForwardDraw> Scene::GetOpenPBRForwardDraws(const vec3 &cameraPosition) const
+    std::vector<Scene::OpenPBRForwardDraw> Scene::GetOpenPBRForwardDraws(const Camera &camera) const
     {
         std::vector<OpenPBRForwardDraw> draws;
         if (m_openpbrForwardModules.empty())
             return draws;
+
+        const vec3 position = camera.GetPosition();
+        const bool orthographic = camera.IsOrthographic();
+        const vec3 forward = orthographic ? camera.GetFront() : vec3(0.f);
 
         for (uint32_t i = 0; i < GetNodeCount(); i++)
         {
@@ -4261,12 +4424,14 @@ namespace pe
 
                 const vec3 localCentre = (mesh.boundingBox.min + mesh.boundingBox.max) * 0.5f;
                 const vec3 centre = vec3(rt.gpuData.worldMatrix * vec4(localCentre, 1.0f));
+                const vec3 offset = centre - position;
+                const float distance = orthographic ? glm::dot(offset, forward) : glm::length(offset);
                 draws.push_back({module,
                                  rt.meshRefIndirect[slot],
                                  mesh.indexCount,
                                  mesh.indexOffset,
                                  static_cast<int32_t>(mesh.vertexOffset),
-                                 length(centre - cameraPosition),
+                                 distance,
                                  dofOnly});
             }
         }
@@ -4280,17 +4445,84 @@ namespace pe
         return draws;
     }
 
+    static vec4 VoxelClipErrorScale(const mat4 &vp, const mat4 &world)
+    {
+        // Bound roundoff before cancellation in both VS multiplies and the clip-plane sum.
+        vec4 weights;
+        for (int j = 0; j < 4; ++j)
+            weights[j] = glm::dot(glm::abs(vp[j]), vec4(1.f));
+
+        constexpr float tolerance = 32.f * std::numeric_limits<float>::epsilon();
+        vec4 scale;
+        for (int j = 0; j < 4; ++j)
+            scale[j] = tolerance * glm::dot(weights, glm::abs(world[j]));
+
+        return scale;
+    }
+
+    static bool OutsideVoxelClip(const AABB &box, const std::array<vec4, 6> &planes, const vec4 &errorScale)
+    {
+        const vec3 magnitude = glm::max(glm::abs(box.min), glm::abs(box.max));
+        const float margin = glm::dot(errorScale, vec4(magnitude, 1.f));
+
+        for (const vec4 &plane : planes)
+        {
+            const vec3 corner(plane.x >= 0.f ? box.max.x : box.min.x,
+                              plane.y >= 0.f ? box.max.y : box.min.y,
+                              plane.z >= 0.f ? box.max.z : box.min.z);
+            if (glm::dot(vec3(plane), corner) + plane.w < -margin)
+                return true;
+        }
+
+        return false;
+    }
+
     std::vector<Scene::VoxelTransparentDraw> Scene::GetVoxelTransparentDraws() const
     {
         // Transparent (water) arena slots are tombstoned to indexCount=0 on release and never relocate
         // while live, so the CPU shadow is the authoritative draw list — no GPU readback. slot index =
         // m_arenaSlotBase + i is the firstInstance the voxel VS reads for its origin/transform.
         std::vector<VoxelTransparentDraw> draws;
+        const auto &settings = Settings::Get<SceneSettings>();
+        const bool hasCamera = !m_cameras.empty() && m_cameras[0];
+        const bool cull = settings.frustum_culling && !settings.freeze_frustum_culling && hasCamera;
+        uint32_t owner = UINT32_MAX;
+        bool visible = true;
+        std::array<vec4, 6> planes{};
+        vec4 errorScale{};
+
         for (size_t i = 0; i < m_arenaSlots.size(); ++i)
         {
             const ArenaSlot &s = m_arenaSlots[i];
             if (!s.transparent || s.indexCount == 0)
                 continue;
+
+            if (s.dataOffset != owner && s.dataOffset != UINT32_MAX)
+            {
+                const auto it = m_arenaOwnerNodeByDataOffset.find(s.dataOffset);
+                if (it != m_arenaOwnerNodeByDataOffset.end() && it->second < m_nodeRuntime.size() &&
+                    m_nodeRuntime[it->second].dataOffset == s.dataOffset)
+                {
+                    owner = s.dataOffset;
+                    const NodeRuntime &rt = m_nodeRuntime[it->second];
+                    visible = rt.gpuData.renderVisible != 0u && IsNodeHierarchyEnabled(m_nodeIds[it->second]);
+                    if (visible && cull)
+                    {
+                        const mat4 &world = rt.gpuData.worldMatrix;
+                        const mat4 &vp = m_frameData.viewProjection;
+                        // Keep the jittered infinite far plane unnormalized.
+                        planes = HingeField::PlanesFromMatrix(vp * world);
+                        errorScale = VoxelClipErrorScale(vp, world);
+                    }
+                }
+            }
+
+            if (owner != UINT32_MAX && s.dataOffset == owner)
+            {
+                if (!visible || (cull && OutsideVoxelClip(s.localBounds, planes, errorScale)))
+                    continue;
+            }
+
             draws.push_back({s.indexCount, s.firstIndex, s.vertexOffset,
                              m_arenaSlotBase + static_cast<uint32_t>(i)});
         }
@@ -4339,7 +4571,7 @@ namespace pe
         }
     }
 
-    Mesh_Constants Scene::ComputeMeshConstants(uint32_t nodeIndex, int meshIndex) const
+    Mesh_Constants Scene::ComputeMeshConstants(uint32_t nodeIndex, int meshIndex)
     {
         const Mesh &mesh = m_meshes[meshIndex];
         const MeshRuntime &meshRt = m_meshRuntimes[meshIndex];
@@ -4381,9 +4613,16 @@ namespace pe
                                                       m_nodeRuntime[nodeIndex].gpuData,
                                                       IsSelectedInHierarchy(m_nodeIds[nodeIndex]),
                                                       m_nodeComponentCache[nodeIndex].sprite != nullptr,
-                                                      streamedClusterVerts);
+                                                      streamedClusterVerts,
+                                                      m_useClusterMeshShaders);
         constants.editorFlags = flags;
         constants.renderType = static_cast<uint32_t>(mesh.renderType);
+
+        // ShadowCullCS and ClusterEmitCS counter 3. Partial updates can add candidates;
+        // only a full constants rebuild can prove that the last one disappeared.
+        const bool cutout = mesh.renderType == RenderType::AlphaCut || alphaCut > 0.0f;
+        if (cutout || baseColorAlpha <= 0.0f || (flags & kBaseColorHasZeroAlpha))
+            m_mayHaveAlphaCutCasters = true;
 
         constants.aabbMinX = mesh.boundingBox.min.x;
         constants.aabbMinY = mesh.boundingBox.min.y;
@@ -4958,6 +5197,9 @@ namespace pe
                             m_instanceBvh.RefitInstance(otherSlot, otherNewWorld.min, otherNewWorld.max);
                     }
                 }
+                if (nodeTouched && ni != node->index && m_nodeRuntime[ni].gpuData.clusterDisplacementPad > 0.f)
+                    RefreshClusterBounds(ni);
+
                 if (nodeTouched && !nodeHasAffectedSkinned && ni != node->index)
                     extraUpdatedNodes.push_back(ni);
             }
@@ -4979,6 +5221,9 @@ namespace pe
                     m_instanceBvh.RefitInstance(slot, newWorldAabb.min, newWorldAabb.max);
             }
         }
+
+        if (m_nodeRuntime[node->index].gpuData.clusterDisplacementPad > 0.f)
+            RefreshClusterBounds(node->index);
 
         // Batched terrain tile uploads tighten the shared host AABB once after the batch via
         // RefreshNodeWorldAabb; non-terrain edits tighten immediately.

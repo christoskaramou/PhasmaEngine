@@ -1,6 +1,7 @@
 #include "Particles/ParticleManager.h"
 #include "API/Buffer.h"
 #include "API/Command.h"
+#include "API/Debug.h"
 #include "API/Image.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
@@ -60,7 +61,7 @@ namespace pe
             .memoryUsage = ParticleBufferBackend::ParticleBufferMemoryUsage(),
             .name = "particle_buffer",
         });
-        QueueParticleByteClear(0, m_particleBuffer->Size());
+        QueueParticleByteClear(0, bufferSize);
 
         m_emitterDataVersion++;
         m_bufferVersion++; // a new buffer: the passes write their descriptor sets (textures included) once
@@ -68,10 +69,18 @@ namespace pe
 
     void ParticleManager::UpdateEmitterBuffer()
     {
+        ResetSimulationRanges();
+
         // 1. Calculate offsets and total count
         uint32_t totalParticles = 0;
         for (auto &e : m_emitters)
         {
+            if (e.count > UINT32_MAX / 6u - totalParticles)
+            {
+                m_particleCount = 0;
+                return;
+            }
+
             e.offset = totalParticles;
             totalParticles += e.count;
         }
@@ -111,7 +120,7 @@ namespace pe
                     .memoryUsage = ParticleBufferBackend::ParticleBufferMemoryUsage(),
                     .name = "particle_buffer",
                 });
-                QueueParticleByteClear(0, m_particleBuffer->Size());
+                QueueParticleByteClear(0, bufferSize);
             }
             // Only a new buffer needs the passes' all-frames descriptor rewrite; both rebind per frame.
             m_bufferVersion++;
@@ -123,6 +132,161 @@ namespace pe
         m_emitterDataVersion++;
     }
 
+    bool ParticleManager::HasCompactedDraw() const
+    {
+        return m_compacted && m_compactFrame == RHII.GetFrameCounter();
+    }
+
+    void ParticleManager::TrimDrawBuffers(size_t count)
+    {
+        while (m_drawBuffers.size() > count)
+        {
+            auto &buffers = m_drawBuffers.back();
+            Buffer::Destroy(buffers.indices);
+            Buffer::Destroy(buffers.args);
+#if !defined(PE_WEB)
+            Buffer::Destroy(buffers.readback);
+#endif
+            m_drawBuffers.pop_back();
+        }
+    }
+
+    Buffer *ParticleManager::GetDrawableIndices(uint32_t frame) const
+    {
+        return frame < m_drawBuffers.size() ? m_drawBuffers[frame].indices : nullptr;
+    }
+
+    Buffer *ParticleManager::GetParticleDrawArgs(uint32_t frame) const
+    {
+        return frame < m_drawBuffers.size() ? m_drawBuffers[frame].args : nullptr;
+    }
+
+    bool ParticleManager::PrepareDrawBuffers(uint32_t frame)
+    {
+        if (frame >= RHII.GetFrameSlotCount() || m_gpuCapacity > UINT32_MAX / 6u)
+            return false;
+
+        if (frame >= m_drawBuffers.size())
+            m_drawBuffers.resize(frame + 1);
+
+        auto &buffers = m_drawBuffers[frame];
+        // Simulation stores its count before the absolute slots; draw scatter reuses word zero.
+        const size_t bytes = sizeof(uint32_t) * (m_gpuCapacity + 1u);
+        if (RHII.AlignStorage(bytes) > RHII.GetMaxStorageBufferSize())
+            return false;
+
+        // Each range adds at most one partial group. Size for emitter capacity, not changing live spans.
+        const size_t emitters = GetEmitterBuffer(frame)->Size() / sizeof(ParticleEmitter);
+        const size_t blocks = m_gpuCapacity / 256u + emitters;
+        const size_t argsBytes = (5 + blocks) * sizeof(uint32_t);
+        const uint64_t limit = uint64_t(RHII.GetMaxDrawIndirectCount()) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
+        if (RHII.AlignStorage(argsBytes) > limit || RHII.AlignStorage(argsBytes) > RHII.GetMaxStorageBufferSize())
+            return false;
+
+        // Only replace the completed frame slot, never another frame's descriptors.
+        if (!buffers.indices || buffers.indices->Size() < bytes)
+        {
+            Buffer::Destroy(buffers.indices);
+            buffers.indices = Buffer::Create({
+                .size = bytes,
+                .usage = PE_BUFFER_USAGE_STORAGE_BUFFER,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "ParticleDrawableIndices",
+            });
+        }
+
+        if (!buffers.args || buffers.args->Size() < argsBytes)
+        {
+            Buffer::Destroy(buffers.args);
+            buffers.args = Buffer::Create({
+                .size = argsBytes,
+                .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_INDIRECT_BUFFER | PE_BUFFER_USAGE_TRANSFER_SRC,
+                .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
+                .name = "ParticleDrawArgs",
+            });
+        }
+
+        return buffers.indices && buffers.args;
+    }
+
+#if !defined(PE_WEB)
+    void ParticleManager::CollectDrawableCount(uint32_t frame)
+    {
+        if (frame >= m_drawBuffers.size())
+            return;
+
+        // WaitPreviousSceneFrameCommand already completed this slot; never wait on the current draw.
+        auto &buffers = m_drawBuffers[frame];
+        if (!Debug::IsGpuTimingEnabled())
+            Buffer::Destroy(buffers.readback);
+        else if (buffers.pending)
+        {
+            // Profiler::GetCounters omits zeros. Distinguish an empty draw from a missing sample.
+            PE_PROFILE_COUNTER("Particles.DrawableSamples", 1);
+            const auto *args = static_cast<const uint32_t *>(buffers.readback->Data());
+            PE_PROFILE_COUNTER("Particles.Drawable", args[0] / 6u);
+            if (buffers.simSample)
+            {
+                PE_PROFILE_COUNTER("Particles.SimSamples", 1);
+                PE_PROFILE_COUNTER("Particles.SimSlots", args[4]);
+            }
+        }
+
+        buffers.pending = false;
+    }
+
+    void ParticleManager::RecordDrawableCount(CommandBuffer *cmd, uint32_t frame)
+    {
+        if (!Debug::IsGpuTimingEnabled() || m_readbackDisabled)
+            return;
+
+        auto &buffers = m_drawBuffers[frame];
+        if (!buffers.readback)
+        {
+            try
+            {
+                buffers.readback = Buffer::Create({
+                    .size = 5 * sizeof(uint32_t),
+                    .usage = PE_BUFFER_USAGE_TRANSFER_DST,
+                    .memoryUsage = PE_MEMORY_USAGE_GPU_TO_CPU_PERSISTENT,
+                    .name = "ParticleVertexCount",
+                });
+                if (!buffers.readback)
+                    return;
+
+                buffers.readback->Map();
+            }
+            catch (const std::exception &error)
+            {
+                PE_WARN("Particle draw count unavailable: %s", error.what());
+                m_readbackDisabled = true;
+                return;
+            }
+        }
+
+        if (!buffers.readback->Data())
+            return;
+
+        BufferBarrierInfo barrier{};
+        barrier.buffer = buffers.args;
+        barrier.stageMask = PE_STAGE_TRANSFER | PE_STAGE_DRAW_INDIRECT;
+        barrier.accessMask = PE_ACCESS_TRANSFER_READ | PE_ACCESS_INDIRECT_COMMAND_READ;
+        cmd->BufferBarrier(barrier);
+        cmd->CopyBuffer(buffers.args, buffers.readback, (buffers.simSample ? 5 : 1) * sizeof(uint32_t), 0, 0);
+
+        if (RHII.GetApi() == PE_GRAPHICS_API_VULKAN)
+        {
+            barrier.buffer = buffers.readback;
+            barrier.stageMask = PE_STAGE_HOST;
+            barrier.accessMask = PE_ACCESS_MEMORY_READ;
+            barrier.queueFamilyIndex = buffers.readback->GetTrackInfo().queueFamilyIndex;
+            cmd->BufferBarrier(barrier);
+        }
+
+        buffers.pending = true;
+    }
+#endif
+
     Buffer *ParticleManager::GetEmitterBuffer(uint32_t frame) const
     {
         if (frame >= m_emitterBuffers.size())
@@ -132,7 +296,7 @@ namespace pe
 
     Buffer *ParticleManager::PrepareEmitterBufferForFrame(uint32_t frame)
     {
-        const uint32_t frameCount = RHII.GetSwapchainImageCount();
+        const uint32_t frameCount = RHII.GetFrameSlotCount();
         if (frameCount == 0)
             return nullptr;
         if (frame >= frameCount)
@@ -148,6 +312,7 @@ namespace pe
                     Buffer::Destroy(buffer);
                 }
             }
+            TrimDrawBuffers(frameCount);
             m_emitterBuffers.resize(frameCount);
             m_emitterBufferUploadVersions.resize(frameCount);
         }
@@ -175,6 +340,9 @@ namespace pe
             });
             m_emitterBufferUploadVersions[frame] = 0;
         }
+
+        if (!buffer)
+            return nullptr;
 
         if (m_emitterBufferUploadVersions[frame] != m_emitterDataVersion)
         {
@@ -306,6 +474,80 @@ namespace pe
         return index;
     }
 
+    bool ParticleManager::NeedsSimulation(const ParticleEmitter &e, SimulationState &state, float dt)
+    {
+        // Mirror the shader subtraction only on recorded steps. Include the last step so GPU deaths persist.
+        const bool wasAlive = state.remaining > 0.f;
+        state.remaining = std::max(0.f, state.remaining - dt);
+
+        const bool burst = e.physics.x < 0.f;
+        const bool newToken = !state.knownToken || state.token != e.position.w;
+        const bool spawn = burst ? newToken : e.physics.x * dt > 0.f;
+        if (spawn)
+        {
+            // Allow rounding in the GPU lerp, including reversed lifetime endpoints.
+            const float magnitude = std::max(std::abs(e.sizeLife.z), std::abs(e.sizeLife.w));
+            const float life = std::max(e.sizeLife.z, e.sizeLife.w) + magnitude * (8.f * FLT_EPSILON);
+            state.remaining = std::max(state.remaining, life);
+            state.knownToken = burst;
+            state.token = e.position.w;
+        }
+
+        m_maxStoredLife = std::max(m_maxStoredLife, state.remaining);
+        return wasAlive || spawn || dt < 0.f;
+    }
+
+    void ParticleManager::PrepareSimulation(CommandBuffer *cmd, float dt)
+    {
+        m_simulation.resize(m_emitters.size());
+        for (size_t i = 0; i < m_emitters.size(); ++i)
+        {
+            const auto &e = m_emitters[i];
+            auto &state = m_simulation[i];
+            if (state.first == e.offset && state.count == e.count)
+                continue;
+
+            // Count edits can expose old GPU slots that have not aged while outside the active prefix.
+            state = {e.offset, e.count};
+            if (e.offset < m_usedEnd)
+            {
+                state.remaining = m_maxStoredLife;
+                state.knownToken = false;
+            }
+        }
+
+        FlushPendingParticleClears(cmd);
+        m_usedEnd = std::max(m_usedEnd, m_particleCount);
+
+        uint32_t potential = 0;
+        uint32_t sparse = 0;
+
+        for (size_t i = 0; i < m_emitters.size(); ++i)
+        {
+            const auto &e = m_emitters[i];
+            if (!e.count || !NeedsSimulation(e, m_simulation[i], dt))
+                continue;
+
+            potential += e.count;
+            // Cost heuristic only. The GPU tests every potentially spawning slot.
+            if (e.count >= 16384 && e.physics.x >= 0.f)
+            {
+                const float horizon = std::max(dt, std::max(e.sizeLife.z, e.sizeLife.w));
+                if (e.physics.x * horizon <= 1.f / 256.f)
+                    sparse += e.count;
+            }
+
+            if (!m_ranges.empty() && m_ranges.back().first + m_ranges.back().count == e.offset)
+                m_ranges.back().count += e.count;
+            else
+                m_ranges.push_back({e.offset, e.count});
+        }
+
+        // The extra dispatches cost more than they save on smaller pools.
+        const bool largeSparsePool = sparse >= 524288u && sparse > potential / 2;
+        m_sparseSimulation = dt >= 0.f && potential <= 65535u * 256u && largeSparsePool;
+    }
+
     void ParticleManager::FlushPendingParticleClears(CommandBuffer *cmd)
     {
         if (m_pendingParticleClears.empty())
@@ -323,6 +565,7 @@ namespace pe
 
         const size_t bufferSize = m_particleBuffer->Size();
         PendingParticleClear merged = m_pendingParticleClears.front();
+        size_t cursor = 0;
         auto flushMerged = [&]()
         {
             if (merged.byteOffset >= bufferSize || merged.byteSize == 0)
@@ -330,6 +573,33 @@ namespace pe
 
             const size_t byteSize = std::min(merged.byteSize, bufferSize - merged.byteOffset);
             cmd->FillBuffer(m_particleBuffer, merged.byteOffset, byteSize, 0);
+
+            const size_t first = merged.byteOffset / sizeof(Particle);
+            const size_t end = first + byteSize / sizeof(Particle);
+            if (first == 0 && end >= m_usedEnd)
+            {
+                m_maxStoredLife = 0.f;
+                m_usedEnd = 0;
+            }
+
+            // Sorted clears and emitter spans: a partial clear can rearm only some burst slots.
+            while (cursor < m_simulation.size())
+            {
+                auto &state = m_simulation[cursor];
+                if (state.first >= end)
+                    break;
+
+                const size_t last = state.first + state.count;
+                if (state.first >= first && last <= end)
+                    state = {state.first, state.count};
+                else if (last > first)
+                    state.knownToken = false;
+
+                if (last > end)
+                    break;
+
+                ++cursor;
+            }
         };
 
         for (size_t i = 1; i < m_pendingParticleClears.size(); ++i)
@@ -570,8 +840,14 @@ namespace pe
                 Buffer::Destroy(buffer);
             buffer = nullptr;
         }
+        TrimDrawBuffers(0);
         m_emitterBuffers.clear();
         m_emitterBufferUploadVersions.clear();
+        m_simulation.clear();
+        ResetSimulationRanges();
+        m_usedEnd = 0;
+        m_maxStoredLife = 0.f;
+        m_particleCount = 0;
         for (auto *img : m_textures)
             Image::Destroy(img);
         m_textures.clear();

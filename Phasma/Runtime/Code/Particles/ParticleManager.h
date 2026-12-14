@@ -73,7 +73,26 @@ namespace pe
         std::vector<std::string> &GetEmitterNames() { return m_emitterNames; }
         const std::vector<std::string> &GetEmitterNames() const { return m_emitterNames; }
         void UpdateEmitterBuffer(); // Call this when emitters change
-        void FlushPendingParticleClears(CommandBuffer *cmd);
+
+        struct ParticleRange
+        {
+            uint32_t first;
+            uint32_t count;
+        };
+
+        void ResetSimulationRanges()
+        {
+            m_ranges.clear();
+            m_compacted = false;
+        }
+
+        Buffer *GetDrawableIndices(uint32_t frame) const;
+        Buffer *GetParticleDrawArgs(uint32_t frame) const;
+        bool HasCompactedDraw() const;
+
+        void PrepareSimulation(CommandBuffer *cmd, float dt);
+        const std::vector<ParticleRange> &GetSimulationRanges() const { return m_ranges; }
+
         int EmitBurst(const ParticleBurstDesc &desc);
         // The shared Lua / native burst presets: hero_take, hero_give, enemy_take, enemy_give. False (desc
         // untouched) for any other name.
@@ -95,6 +114,29 @@ namespace pe
         uint32_t GetBufferVersion() const { return m_bufferVersion; }
 
     private:
+        friend class ParticleComputePass;
+        struct DrawBuffers
+        {
+            Buffer *indices = nullptr;
+            Buffer *args = nullptr;
+#if !defined(PE_WEB)
+            Buffer *readback = nullptr;
+            bool pending = false;
+            bool simSample = false;
+#endif
+        };
+
+#if !defined(PE_WEB)
+        bool m_readbackDisabled = false;
+        void CollectDrawableCount(uint32_t frame);
+        void RecordDrawableCount(CommandBuffer *cmd, uint32_t frame);
+#endif
+        bool PrepareDrawBuffers(uint32_t frame);
+        std::vector<DrawBuffers> m_drawBuffers;
+        bool m_compacted = false;
+        uint32_t m_compactFrame = 0;
+        void TrimDrawBuffers(size_t count);
+
         Buffer *m_particleBuffer = nullptr;
         std::vector<Buffer *> m_emitterBuffers;
         std::vector<uint32_t> m_emitterBufferUploadVersions;
@@ -115,6 +157,24 @@ namespace pe
             int index = -1;
             float timeRemaining = 0.0f;
         };
+
+        struct SimulationState
+        {
+            uint32_t first = 0;
+            uint32_t count = 0;
+            float remaining = 0.f;
+            float token = 0.f;
+            bool knownToken = true;
+        };
+
+        std::vector<SimulationState> m_simulation;
+        std::vector<ParticleRange> m_ranges;
+        bool m_sparseSimulation = false;
+        float m_maxStoredLife = 0.f;
+        uint32_t m_usedEnd = 0;
+
+        void FlushPendingParticleClears(CommandBuffer *cmd);
+        bool NeedsSimulation(const ParticleEmitter &emitter, SimulationState &state, float dt);
 
         struct PendingParticleClear
         {

@@ -1,5 +1,8 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
+#ifndef PE_MASK_SHADOW
+#include "../Common/Cutaway.hlsl"
+#endif
 #include "VisibilityCommon.slang"
 
 [[vk::push_constant]] PushConstants_OpenPBRMask pc;

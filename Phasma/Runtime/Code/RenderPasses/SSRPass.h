@@ -20,6 +20,15 @@ namespace pe
         void Destroy() override;
 
     private:
+        struct BoundEnvironment
+        {
+            Image *cube = nullptr;
+            Image *lut = nullptr;
+            Image *ao = nullptr;
+        };
+
+        bool BindEnvironment(uint32_t frame);
+
         mat4 m_reflectionInput[4];
         std::vector<Buffer *> m_reflectionUBs;
         Image *m_viewportRT = nullptr;
@@ -27,6 +36,10 @@ namespace pe
         Image *m_depth = nullptr;
         Image *m_srmRT = nullptr;
         Image *m_albedoRT = nullptr;
+        Image *m_transparencyRT = nullptr;
         Image *m_frameImage = nullptr;
+        Image *m_aoRT = nullptr;
+        std::vector<BoundEnvironment> m_boundEnvironment; // per frame slot
+        bool m_environmentBound = false;
     };
 } // namespace pe

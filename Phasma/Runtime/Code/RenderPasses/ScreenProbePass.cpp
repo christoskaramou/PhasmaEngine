@@ -34,23 +34,59 @@ namespace pe
         m_velocity = rs.GetRenderTarget("velocity");
         m_rtDepth = nullptr;
         CreateImages();
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
-        m_spUniforms.resize(RHII.GetSwapchainImageCount());
-        m_boundGIUniforms.assign(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount());
+        m_spUniforms.resize(RHII.GetFrameSlotCount());
+        m_boundGIUniforms.assign(RHII.GetFrameSlotCount(), nullptr);
+    }
+
+    void ScreenProbePass::SyncGrid()
+    {
+        if (m_irradiance)
+            CreateImages();
     }
 
     void ScreenProbePass::CreateImages()
     {
         const uint32_t width = m_normal->GetWidth();
         const uint32_t height = m_normal->GetHeight();
-        if (m_irradiance && m_data.width == width && m_data.height == height)
-            return;
-        DestroyImages();
+        const bool keepSurface = m_irradiance && m_data.width == width && m_data.height == height;
+        uint32_t spacing = EffectiveScreenProbeSpacing(Settings::Get<SceneSettings>());
+        const uint32_t limit = RHII.GetGpuLimits().maxTextureDimension2D;
+        uint32_t columns;
+        uint32_t rows;
+        uint32_t adaptiveRows;
+        for (;;)
+        {
+            if (keepSurface && m_data.prevCamPos.w == static_cast<float>(spacing))
+                return;
+
+            columns = (width + spacing - 1) / spacing;
+            rows = (height + spacing - 1) / spacing;
+            adaptiveRows = (rows + 1) / 2;
+            const uint32_t totalRows = rows + adaptiveRows;
+            // Nine SH texels across, eight rays per axis, and at most 2^30 rays per dispatch.
+            const bool fitsAtlas = columns * 9 <= limit && totalRows * 8 <= limit;
+            if (fitsAtlas && uint64_t(columns) * totalRows * 64 <= (1ull << 30))
+                break;
+
+            PE_ERROR_IF(spacing >= 32, "Screen probe grid exceeds device limits");
+            spacing += 8;
+        }
+
+        DestroyImages(keepSurface);
+        RebindDescriptorSets();
         m_data.width = width;
         m_data.height = height;
-        m_data.tilesX = (width + 15) / 16;
-        m_data.tilesY = (height + 15) / 16;
-        m_data.adaptiveRows = (m_data.tilesY + 1) / 2; // Lumen's default: up to half as many adaptive probes as uniform
+        m_data.prevCamPos.w = static_cast<float>(spacing);
+        m_data.tilesX = columns;
+        m_data.tilesY = rows;
+        m_data.adaptiveRows = adaptiveRows;
+        m_lastUpdate = 0;
+        AllocateImages(keepSurface);
+    }
+
+    void ScreenProbePass::AllocateImages(bool keepSurface)
+    {
         auto create = [](const char *name, uint32_t w, uint32_t h, ::PeFormat format)
         {
             ImageDesc desc{};
@@ -78,22 +114,37 @@ namespace pe
         m_binRadianceHistory = create("SP_BinRadianceHistory", tx * 8, ty * 8, PE_FORMAT_R16G16B16A16_SFLOAT);
         m_binPrior = create("SP_BinPrior", tx * 8, ty * 8, PE_FORMAT_R16G16B16A16_SFLOAT);
         m_shFiltered = create("SP_SHFiltered", tx * 9, ty, PE_FORMAT_R32G32B32A32_SFLOAT); // ScreenProbeCommon.hlsl SCREEN_PROBE_SH_TEXELS
+        m_adaptiveMap = create("SP_AdaptiveMap", m_data.tilesX * 2, m_data.tilesY * 2, PE_FORMAT_R32_UINT);
+        if (keepSurface)
+            return;
+
+        const uint32_t width = m_data.width;
+        const uint32_t height = m_data.height;
         m_irradiance = create("SP_Irradiance", width, height, PE_FORMAT_R16G16B16A16_SFLOAT);
         m_irradianceHistory = create("SP_IrradianceHistory", width, height, PE_FORMAT_R16G16B16A16_SFLOAT);
         m_geometry = create("SP_Geometry", width, height, PE_FORMAT_R32_UINT);
         m_geometryHistory = create("SP_GeometryHistory", width, height, PE_FORMAT_R32_UINT);
-        m_adaptiveMap = create("SP_AdaptiveMap", m_data.tilesX * 2, m_data.tilesY * 2, PE_FORMAT_R32_UINT);
-        m_lastUpdate = 0; // new images hold no history
     }
 
-    void ScreenProbePass::DestroyImages()
+    void ScreenProbePass::DestroyImages(bool keepSurface)
     {
-        for (Image **image : {&m_positions, &m_positionsHistory, &m_normals, &m_normalsHistory, &m_directions, &m_display,
-                              &m_binRadiance, &m_binRadianceHistory, &m_binPrior, &m_shFiltered, &m_irradiance,
-                              &m_irradianceHistory, &m_geometry, &m_geometryHistory, &m_adaptiveMap})
+        for (Image **image : {&m_positions, &m_positionsHistory, &m_normals, &m_normalsHistory, &m_directions,
+                              &m_display, &m_binRadiance, &m_binRadianceHistory, &m_binPrior, &m_shFiltered, &m_adaptiveMap})
         {
-            Image::Destroy(*image);
+            // Previous frames can still sample this grid. Rebind only the current frame as each fence clears.
+            if (keepSurface)
+                RHII.AddToDeletionQueue([retired = *image]() mutable
+                                        { Image::Destroy(retired); });
+            else
+                Image::Destroy(*image);
+
             *image = nullptr;
+        }
+
+        if (!keepSurface)
+        {
+            for (Image **image : {&m_irradiance, &m_irradianceHistory, &m_geometry, &m_geometryHistory})
+                Image::Destroy(*image);
         }
     }
 
@@ -316,7 +367,7 @@ namespace pe
         m_data.invViewProj = camera->GetInvViewProjection();
         m_data.prevViewProj = m_viewProj;
         m_data.camPos = vec4(camera->GetPosition(), 1.f);
-        m_data.prevCamPos = m_camPos;
+        m_data.prevCamPos = vec4(vec3(m_camPos), m_data.prevCamPos.w);
         m_data.frame = static_cast<uint32_t>(RHII.GetFrameCounter());
         m_data.reset = reset ? 1u : 0u;
         m_data.viewProj = camera->GetProjectionNoJitter() * camera->GetView();
@@ -330,6 +381,7 @@ namespace pe
 
     void ScreenProbePass::DeclareInputs(RGBuilder &builder)
     {
+        DeclareSkinningInput(builder);
         builder.ReadCompute(m_depth);
         builder.ReadCompute(m_normal);
         if (m_velocity)
@@ -353,34 +405,47 @@ namespace pe
         builder.WriteCompute(m_binRadiance);
         builder.WriteCompute(m_shFiltered);
         builder.ReadCompute(m_irradianceHistory);
-        builder.ReadCompute(m_geometryHistory);
         builder.WriteCompute(m_irradiance);
-        builder.WriteCompute(m_geometry);
+        builder.Barrier(m_geometry, PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ);
+        builder.Barrier(m_geometryHistory, PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE);
     }
 
     void ScreenProbePass::DeclareOutputs(RGBuilder &builder)
     {
-        for (Image *image : {m_directions, m_binPrior, m_display, m_shFiltered, m_adaptiveMap})
+        builder.OutputCustom(m_geometry, PE_IMAGE_LAYOUT_GENERAL, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_STORAGE_WRITE);
+        for (Image *image : {m_directions, m_binPrior, m_display, m_shFiltered, m_adaptiveMap, m_geometryHistory})
             builder.OutputCustom(image, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_READ);
-        for (Image *image : {m_positions, m_normals, m_binRadiance, m_irradiance, m_geometry})
+        for (Image *image : {m_positions, m_normals, m_binRadiance, m_irradiance})
             builder.OutputCustom(image, PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ);
-        for (Image *image : {m_positionsHistory, m_normalsHistory, m_binRadianceHistory, m_irradianceHistory, m_geometryHistory})
+        for (Image *image : {m_positionsHistory, m_normalsHistory, m_binRadianceHistory, m_irradianceHistory})
             builder.OutputCustom(image, PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_WRITE);
     }
 
     void ScreenProbePass::ExecutePass(CommandBuffer *cmd)
     {
-        if (!m_scene || !m_scene->GetTLAS())
-        {
-            m_scene = nullptr;
-            return;
-        }
-
-        RebindStaleFrame();
+        const bool ready = m_scene && m_scene->GetTLAS();
+        if (ready)
+            RebindStaleFrame();
 
         const uint32_t frame = RHII.GetFrameIndex();
-        if ((m_staleDescriptorFrames & (1u << frame)) != 0u)
+        const bool canResolve = ready && (m_staleDescriptorFrames & (1u << frame)) == 0u;
+
+        // Both resolves need the same previous surface. Restore the declared outputs even on a skipped dispatch.
+        if (canResolve && !m_data.reset)
+            cmd->CopyImage(m_geometry, m_geometryHistory);
+
+        cmd->ImageBarrier({.image = m_geometryHistory,
+                           .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           .stageFlags = PE_STAGE_COMPUTE_SHADER,
+                           .accessMask = PE_ACCESS_SHADER_READ});
+        cmd->ImageBarrier({.image = m_geometry,
+                           .layout = PE_IMAGE_LAYOUT_GENERAL,
+                           .stageFlags = PE_STAGE_COMPUTE_SHADER,
+                           .accessMask = PE_ACCESS_SHADER_STORAGE_WRITE});
+
+        if (!canResolve)
         {
+            m_data.reset = 1u;
             m_scene = nullptr;
             return;
         }
@@ -411,7 +476,6 @@ namespace pe
         cmd->BindPipeline(*m_resolvePass);
         cmd->Dispatch((m_data.width + 7) / 8, (m_data.height + 7) / 8, 1);
         cmd->CopyImage(m_irradiance, m_irradianceHistory);
-        cmd->CopyImage(m_geometry, m_geometryHistory);
         cmd->CopyImage(m_positions, m_positionsHistory);
         cmd->CopyImage(m_normals, m_normalsHistory);
         cmd->CopyImage(m_binRadiance, m_binRadianceHistory);

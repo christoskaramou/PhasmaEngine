@@ -13,6 +13,7 @@ namespace pe
     class CommandBuffer;
     class PassInfo;
     class Scene;
+    struct CutawayConstants;
 
     // Each raster pass owns its pipelines/descriptors; pass Update() runs concurrently.
     class OpenPBRMask : public ModulePipelines
@@ -30,7 +31,7 @@ namespace pe
         void Prepare(CommandBuffer *cmd, Scene &scene) const;
         void Draw(CommandBuffer *cmd, Scene &scene, Buffer *indirect, Buffer *counters,
                   uint32_t counter, uint32_t capacity, bool doubleSided, const mat4 *lightVP = nullptr,
-                  size_t indirectOffset = 0) const;
+                  size_t indirectOffset = 0, const CutawayConstants *cutaway = nullptr) const;
         void Clear();
 
     private:

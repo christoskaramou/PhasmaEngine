@@ -186,7 +186,7 @@ namespace pe
     bool ClusterVisResolvePass::IsGiReflectionsActive() const
     {
         const auto &gs = Settings::Get<SceneSettings>();
-        if (!gs.global_illumination || !RHII.GetCaps().rayTracing)
+        if (!gs.global_illumination || !gs.rt_reflections || !RHII.GetCaps().rayTracing)
             return false;
 
         Scene *scene = GetActiveScene();
@@ -365,7 +365,7 @@ namespace pe
         {
             lastGeometryVersion = scene->GetGeometryVersion();
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
             {
                 const auto &sets = activeInfo->GetDescriptors(i);
                 if (sets.size() > 1 && sets[1] && sets[1]->HasBinding(0))

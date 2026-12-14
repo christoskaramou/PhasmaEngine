@@ -12,6 +12,8 @@
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/LightPass.h"
+#include "Skybox/Skybox.h"
 
 namespace pe
 {
@@ -24,7 +26,9 @@ namespace pe
         m_depth = rs->GetDepthStencilTarget("depthStencil");
         m_srmRT = rs->GetRenderTarget("srm");
         m_albedoRT = rs->GetRenderTarget("albedo");
+        m_transparencyRT = rs->GetRenderTarget("transparency");
         m_frameImage = rs->CreateFSSampledImage(m_viewportRT);
+        m_aoRT = ActiveAmbientOcclusionTarget(*rs, ActivePostProcessProfile());
 
         m_attachments.resize(1);
         m_attachments[0] = {};
@@ -32,7 +36,7 @@ namespace pe
         m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
         m_attachments[0].storeOp = PE_STORE_OP_STORE;
 
-        m_reflectionUBs.resize(RHII.GetSwapchainImageCount());
+        m_reflectionUBs.resize(RHII.GetFrameSlotCount());
     }
 
     void SSRPass::UpdatePassInfo()
@@ -42,6 +46,8 @@ namespace pe
         m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/SSR/SSRPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
+        m_passInfo->depthTestEnable = false;
+        m_passInfo->depthWriteEnable = false;
         m_passInfo->colorBlendAttachments = {BlendState::Default};
         m_passInfo->colorFormats = {m_viewportRT->GetFormat()};
         m_passInfo->Update();
@@ -68,7 +74,16 @@ namespace pe
 
     void SSRPass::UpdateDescriptorSets()
     {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        m_environmentBound = false;
+        if (!m_transparencyRT)
+        {
+            m_boundEnvironment.clear();
+            return;
+        }
+
+        m_boundEnvironment.assign(RHII.GetFrameSlotCount(), {});
+
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
@@ -77,8 +92,35 @@ namespace pe
             DSet->SetImageView(3, m_srmRT->GetSRV(), m_srmRT->GetSampler());
             DSet->SetImageView(4, m_albedoRT->GetSRV(), m_albedoRT->GetSampler());
             DSet->SetBuffer(5, m_reflectionUBs[i]);
-            DSet->Update();
+            DSet->SetImageView(9, m_transparencyRT->GetSRV(), m_transparencyRT->GetSampler());
+
+            // Commit the whole set together: after resize the old AO sampler in binding 8 is no longer valid.
+            BindEnvironment(i);
         }
+    }
+
+    // LightPass's cubemap, BRDF LUT and AO target (SSRPS.hlsl bindings 6-8), so a hit can remove its cubemap specular.
+    bool SSRPass::BindEnvironment(uint32_t frame)
+    {
+        SceneRendererHost &renderer = RequireActiveSceneRendererHost();
+        Image *cube = renderer.GetSkyBox().GetCubeMap();
+        Image *lut = renderer.GetIBL_LUT();
+        if (!cube || !lut || frame >= m_boundEnvironment.size())
+            return false;
+
+        Image *ao = m_aoRT ? m_aoRT : m_albedoRT; // AO flags 0 leave the stand-in unread
+        BoundEnvironment &bound = m_boundEnvironment[frame];
+        if (bound.cube == cube && bound.lut == lut && bound.ao == ao)
+            return true;
+
+        auto *DSet = m_passInfo->GetDescriptors(frame)[0];
+        DSet->SetImageView(6, cube->GetSRV(), cube->GetSampler());
+        DSet->SetImageView(7, lut->GetSRV(), lut->GetSampler());
+        DSet->SetImageView(8, ao->GetSRV(), ao->GetSampler());
+        DSet->Update();
+
+        bound = {cube, lut, ao};
+        return true;
     }
 
     void SSRPass::Update()
@@ -86,11 +128,23 @@ namespace pe
         auto &gSettings = ActivePostProcessProfile();
         if (gSettings.ssr)
         {
+            m_aoRT = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), gSettings);
+            m_environmentBound = BindEnvironment(RHII.GetFrameIndex());
+
+            // LightPass's PassUBO IBL, IBL_intensity, fog and ssao values (SSRPS.hlsl cb_env)
+            const auto &sceneSettings = Settings::Get<SceneSettings>();
+            const float iblIntensity = gSettings.IBL_intensity * std::clamp(ActivePostProcessBlend().IBL, 0.0f, 1.0f);
+            const float aoFlags = static_cast<float>(EncodeAmbientOcclusionFlags(gSettings, m_aoRT));
+
             Camera *camera = GetActiveScene()->GetActiveCamera();
             m_reflectionInput[0][0] = vec4(camera->GetPosition(), 1.0f);
             m_reflectionInput[0][1] = vec4(camera->GetFront(), 1.0f);
-            m_reflectionInput[0][2] = vec4();
-            m_reflectionInput[0][3] = vec4();
+            m_reflectionInput[0][2] = vec4(gSettings.IBL ? iblIntensity : 0.0f,
+                                           sceneSettings.fog ? sceneSettings.fog_density : 0.0f,
+                                           sceneSettings.fog_start,
+                                           aoFlags);
+            m_reflectionInput[0][3] = vec4(static_cast<float>(EffectiveSSRMaxSteps(gSettings)),
+                                           EffectiveSSRThickness(gSettings), 0.0f, 0.0f);
             m_reflectionInput[1] = camera->GetProjection();
             m_reflectionInput[2] = camera->GetView();
             m_reflectionInput[3] = camera->GetInvProjection();
@@ -109,10 +163,19 @@ namespace pe
         builder.Read(m_depth);
         builder.Read(m_srmRT);
         builder.Read(m_albedoRT);
+
+        if (m_transparencyRT)
+            builder.Read(m_transparencyRT);
+
+        if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+            builder.Read(ao);
     }
 
     void SSRPass::ExecutePass(CommandBuffer *cmd)
     {
+        if (!m_environmentBound)
+            return;
+
         ImageBarrierInfo frameBarrier{};
         frameBarrier.image = m_frameImage;
         frameBarrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

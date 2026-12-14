@@ -548,8 +548,13 @@ namespace pe
         {
             ++m_transformVersion;
             RecordDirtyShadowBounds(rt.worldAABB);
+            const bool hidMesh = !nextVisible && rt.hasUniformData && rt.worldMatrixInitialized;
+            if (hidMesh && HasArenaVoxels())
+                m_pendingVoxelDamage.Add(rt.worldAABB);
+
             if (NodeOwnsArenaSlots(rt.dataOffset))
             {
+                m_pendingVoxelDamage.full |= !nextVisible;
                 ++m_shadowFullInvalidationVersion;
                 m_dirtyShadowBounds.clear();
             }
@@ -781,8 +786,107 @@ namespace pe
         return m_nodeComponentCache[node->index].terrain;
     }
 
-    // Blend src into dst by weight t (0..1): floats lerp, ints round, bools snap at t>=0.5. Field
-    // lists mirror PostProcessProfile (keep in sync with the struct / serializer / set_pp binding).
+    static void BlendAutoExposure(PostProcessProfile &dst, const PostProcessProfile &src, float t)
+    {
+        if (!src.auto_exposure)
+            return;
+
+        if (!dst.auto_exposure)
+        {
+            dst.auto_exposure_quality = src.auto_exposure_quality;
+            dst.auto_exposure_stride = src.auto_exposure_stride;
+            dst.auto_exposure_low_percent = src.auto_exposure_low_percent;
+            dst.auto_exposure_high_percent = src.auto_exposure_high_percent;
+            dst.auto_exposure_min_ev = src.auto_exposure_min_ev;
+            dst.auto_exposure_max_ev = src.auto_exposure_max_ev;
+            dst.auto_exposure_brighten = src.auto_exposure_brighten;
+            dst.auto_exposure_darken = src.auto_exposure_darken;
+            return;
+        }
+
+        const auto a = EffectiveAutoExposure(dst);
+        const auto b = EffectiveAutoExposure(src);
+        const int custom = static_cast<int>(QualityTier::Custom);
+        if (dst.auto_exposure_quality == custom && src.auto_exposure_quality == custom)
+        {
+            const float stride = std::lerp(float(a.stride), float(b.stride), t);
+            dst.auto_exposure_stride = static_cast<int>(std::lround(stride));
+        }
+        else if (t >= 0.5f)
+        {
+            dst.auto_exposure_quality = src.auto_exposure_quality;
+            dst.auto_exposure_stride = src.auto_exposure_stride;
+        }
+
+        dst.auto_exposure_low_percent = std::lerp(a.lowPercent, b.lowPercent, t);
+        dst.auto_exposure_high_percent = std::lerp(a.highPercent, b.highPercent, t);
+        dst.auto_exposure_min_ev = std::lerp(a.minEV, b.minEV, t);
+        dst.auto_exposure_max_ev = std::lerp(a.maxEV, b.maxEV, t);
+        dst.auto_exposure_brighten = std::lerp(a.brighten, b.brighten, t);
+        dst.auto_exposure_darken = std::lerp(a.darken, b.darken, t);
+    }
+
+    static bool UseVolumeOptions(bool from, bool to, float t)
+    {
+        return from == to ? t >= 0.5f : to;
+    }
+
+    // Follow the enabled side through a fade. Never interpolate a tier or mix in a preset's hidden Custom values.
+    static void BlendPostProcessQuality(PostProcessProfile &dst, const PostProcessProfile &src, float t)
+    {
+        const auto quality = [t](bool from, bool to, int &tier, int targetTier)
+        {
+            if (from && to && tier == targetTier && tier == static_cast<int>(QualityTier::Custom))
+                return t;
+            if (!UseVolumeOptions(from, to, t))
+                return 0.f;
+
+            tier = targetTier;
+            return 1.f;
+        };
+        const auto count = [](int from, int to, float weight)
+        {
+            return static_cast<int>(std::lround(std::lerp(double(from), double(to), double(weight))));
+        };
+
+        const float ssao = quality(dst.ssao, src.ssao, dst.ssao_quality, src.ssao_quality);
+        const float gtao = quality(dst.gtao, src.gtao, dst.gtao_quality, src.gtao_quality);
+        const float dof = quality(dst.dof, src.dof, dst.dof_quality, src.dof_quality);
+        const float bloom = quality(dst.bloom, src.bloom, dst.bloom_quality, src.bloom_quality);
+        const float blur = quality(dst.motion_blur, src.motion_blur, dst.motion_blur_quality, src.motion_blur_quality);
+        const float fxaa = quality(dst.fxaa, src.fxaa, dst.fxaa_quality, src.fxaa_quality);
+
+        dst.ssao_samples = count(dst.ssao_samples, src.ssao_samples, ssao);
+        dst.gtao_slices = count(dst.gtao_slices, src.gtao_slices, gtao);
+        dst.gtao_steps = count(dst.gtao_steps, src.gtao_steps, gtao);
+        dst.dof_samples = count(dst.dof_samples, src.dof_samples, dof);
+        dst.bloom_levels = count(dst.bloom_levels, src.bloom_levels, bloom);
+        dst.motion_blur_samples = count(dst.motion_blur_samples, src.motion_blur_samples, blur);
+        dst.fxaa_search_steps = count(dst.fxaa_search_steps, src.fxaa_search_steps, fxaa);
+        dst.fxaa_subpixel = std::lerp(dst.fxaa_subpixel, src.fxaa_subpixel, fxaa);
+
+        const float ssr = quality(dst.ssr, src.ssr, dst.ssr_quality, src.ssr_quality);
+        dst.ssr_max_steps = count(dst.ssr_max_steps, src.ssr_max_steps, ssr);
+        const float thicknessWeight = dst.ssr && src.ssr ? t : ssr;
+        dst.ssr_thickness = std::lerp(EffectiveSSRThickness(dst), EffectiveSSRThickness(src), thicknessWeight);
+
+        if (UseVolumeOptions(dst.taa, src.taa, t))
+        {
+            dst.taa_quality = src.taa_quality;
+            dst.taa_full_neighborhood = src.taa_full_neighborhood;
+            dst.taa_bicubic_history = src.taa_bicubic_history;
+            dst.taa_variance_clip = src.taa_variance_clip;
+            dst.taa_filtered_current = src.taa_filtered_current;
+        }
+
+        if (UseVolumeOptions(!dst.taa, !src.taa, t))
+        {
+            dst.upsample_quality = src.upsample_quality;
+            dst.upsample_filter = src.upsample_filter;
+        }
+    }
+
+    // Blend src into dst by weight t (0..1). Keep field lists in sync with PostProcessProfile.
     static void BlendPostProcessInto(PostProcessProfile &dst, const PostProcessProfile &src, float t)
     {
         if (t <= 0.0f)
@@ -797,7 +901,7 @@ namespace pe
             &PostProcessProfile::ssao_intensity, &PostProcessProfile::ssao_power,
             &PostProcessProfile::gtao_radius, &PostProcessProfile::gtao_falloff,
             &PostProcessProfile::gtao_intensity, &PostProcessProfile::gtao_power,
-            &PostProcessProfile::cas_sharpness, &PostProcessProfile::color_grading_lift_r,
+            &PostProcessProfile::cas_sharpness, &PostProcessProfile::exposure_ev, &PostProcessProfile::color_grading_lift_r,
             &PostProcessProfile::color_grading_lift_g, &PostProcessProfile::color_grading_lift_b,
             &PostProcessProfile::color_grading_gamma_r, &PostProcessProfile::color_grading_gamma_g,
             &PostProcessProfile::color_grading_gamma_b, &PostProcessProfile::color_grading_gain_r,
@@ -809,12 +913,10 @@ namespace pe
             &PostProcessProfile::IBL_intensity};
         for (auto m : kF)
             dst.*m = dst.*m + (src.*m - dst.*m) * t;
-        static constexpr int PostProcessProfile::*kI[] = {&PostProcessProfile::ssao_samples,
-                                                          &PostProcessProfile::gtao_slices,
-                                                          &PostProcessProfile::gtao_steps,
-                                                          &PostProcessProfile::motion_blur_samples};
-        for (auto m : kI)
-            dst.*m = static_cast<int>(std::lround(dst.*m + (src.*m - dst.*m) * t));
+
+        BlendPostProcessQuality(dst, src, t);
+        BlendAutoExposure(dst, src, t);
+
         // Bools mid-blend: ON if EITHER side wants it (the t>=1 early-return already snapped to the
         // target). So an effect off->on turns on at the START of the blend (and its params ramp in),
         // while on->off stays on through the blend and only cuts off once fully blended (at the end).
@@ -837,26 +939,18 @@ namespace pe
             dst.ssao = dst.ssao || src.ssao;
             dst.gtao = dstHadGtao || srcHasGtao;
         }
-        // GTAO sub-options follow the GTAO-enabled side so a default GTAO-off volume cannot turn them on mid-fade;
-        // when both profiles enable GTAO, switch sub-options at the midpoint (t >= 0.5) like the AO algorithm handoff.
-        if (dstHadGtao && !srcHasGtao)
-        {
-            // Keep dst's GTAO sub-options while GTAO fades out.
-        }
-        else if (srcHasGtao && !dstHadGtao)
+
+        if (UseVolumeOptions(dstHadGtao, srcHasGtao, t))
         {
             dst.gtao_multi_bounce = src.gtao_multi_bounce;
             dst.gtao_bent_normals = src.gtao_bent_normals;
         }
-        else if (t >= 0.5f)
-        {
-            dst.gtao_multi_bounce = src.gtao_multi_bounce;
-            dst.gtao_bent_normals = src.gtao_bent_normals;
-        }
+
         static constexpr bool PostProcessProfile::*kB[] = {
             &PostProcessProfile::fxaa,
             &PostProcessProfile::taa, &PostProcessProfile::cas_sharpening,
             &PostProcessProfile::ssr, &PostProcessProfile::tonemapping,
+            &PostProcessProfile::auto_exposure,
             &PostProcessProfile::color_grading, &PostProcessProfile::dof,
             &PostProcessProfile::bloom, &PostProcessProfile::motion_blur,
             &PostProcessProfile::IBL};
@@ -1716,6 +1810,9 @@ namespace pe
                                  prevAabb.min.y <= prevAabb.max.y &&
                                  prevAabb.min.z <= prevAabb.max.z;
         const auto &refs = m_nodeComponentCache[idx].meshRefs->meshRefs;
+        // With a BVH, accumulate the radius during the post-pose refit instead.
+        const bool computePad = m_clustersEnabled && m_instanceBvh.IsEmpty();
+        rt.gpuData.clusterDisplacementPad = 0.f;
         const Skeleton *skeleton = rt.jointMatrices.empty() ? nullptr : &GetSkeletonForNode(node);
         const bool posed = skeleton && skeleton->bones.size() == rt.jointMatrices.size();
         const mat4 skinBasis = posed ? rt.gpuData.worldMatrix * skeleton->InverseRootTransform() : rt.gpuData.worldMatrix;
@@ -1724,6 +1821,13 @@ namespace pe
         {
             if (meshIdx < 0)
                 continue;
+
+            if (computePad && m_meshes[meshIdx].clusterBvhRootCount != 0u)
+            {
+                const float pad = ClusterDisplacementPad(m_meshes[meshIdx], rt.gpuData);
+                rt.gpuData.clusterDisplacementPad = std::max(rt.gpuData.clusterDisplacementPad, pad);
+            }
+
             if (posed && m_meshes[meshIdx].skinned)
             {
                 const Mesh &mesh = m_meshes[meshIdx];
@@ -1752,6 +1856,13 @@ namespace pe
             }
         }
 
+        const bool wasDrawable = hadPrevAabb && rt.hasUniformData && rt.gpuData.renderVisible;
+        if (wasDrawable && HasArenaVoxels())
+        {
+            if (posed || rt.gpuData.previousWorldMatrix != rt.gpuData.worldMatrix)
+                m_pendingVoxelDamage.Add(prevAabb);
+        }
+
         if (aabbInit)
         {
             rt.skinBoundsGpu[0] = vec4(rt.worldAABB.min, 0.f);
@@ -1772,7 +1883,12 @@ namespace pe
         {
             ++m_shadowFullInvalidationVersion;
             m_dirtyShadowBounds.clear();
+
+            // Arena sections are not in the host mesh AABB.
+            if (wasWorldInitialized && rt.gpuData.previousWorldMatrix != rt.gpuData.worldMatrix)
+                m_pendingVoxelDamage.full = true;
         }
+
         rt.dirty = false;
 
         // Mark uniforms dirty for all frames
@@ -1841,7 +1957,7 @@ namespace pe
                     continue;
 
                 const uint32_t nodeIdx = node->index;
-                const NodeRuntime &rt = m_nodeRuntime[nodeIdx];
+                NodeRuntime &rt = m_nodeRuntime[nodeIdx];
                 const auto &refs = m_nodeComponentCache[nodeIdx].meshRefs->meshRefs;
                 for (size_t refSlot = 0; refSlot < refs.size() && refSlot < rt.meshRefIndirect.size(); ++refSlot)
                 {
@@ -1878,6 +1994,15 @@ namespace pe
                             worldAabb.max = max(worldAabb.max, wp);
                         }
                     }
+
+                    if (m_clustersEnabled && mesh.clusterBvhRootCount != 0u)
+                    {
+                        const float pad = ClusterDisplacementPad(mesh, rt.gpuData);
+                        rt.gpuData.clusterDisplacementPad = std::max(rt.gpuData.clusterDisplacementPad, pad);
+                        worldAabb.min -= vec3(pad);
+                        worldAabb.max += vec3(pad);
+                    }
+
                     if (m_nodeComponentCache[nodeIdx].sprite == nullptr)
                     {
                         const uint32_t wpoMode = mesh.materialInstance

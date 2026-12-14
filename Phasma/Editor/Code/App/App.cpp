@@ -487,7 +487,7 @@ namespace pe
         if (!usesDx12StartupOrchestration)
         {
             // Render frames so everything is initialized before destroying the splash screen.
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
                 Frame();
         }
 
@@ -636,7 +636,7 @@ namespace pe
         // main.cpp calls RHII::Destroy() after FreeLibrary — lambdas and cached
         // handles must not outlive this module's code.
         RHII.WaitDeviceIdle();
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             RHII.FlushDeletionQueue(i);
         CommandBuffer::ClearCache();
 

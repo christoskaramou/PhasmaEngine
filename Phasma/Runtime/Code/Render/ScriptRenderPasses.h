@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,7 +21,7 @@ namespace pe
     {
         std::string name;
         uint32_t order = 0;
-        std::function<void(CommandBuffer *)> execute;
+        std::shared_ptr<std::function<void(CommandBuffer *)>> execute;
         const void *owner = nullptr; // nullptr: Lua's; the C++ script system passes itself
         // Render targets the pass samples (fragment stage) and renders into, by name. The graph issues the read
         // barriers and checks the pass's place against them.

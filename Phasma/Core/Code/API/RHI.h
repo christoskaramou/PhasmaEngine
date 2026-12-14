@@ -228,7 +228,8 @@ namespace pe
         void SavePipelineCache();
         void NextFrame() { m_frameCounter++; }
         uint32_t GetFrameCounter() { return m_frameCounter; }
-        uint32_t GetFrameIndex() { return m_frameCounter % GetSwapchainImageCount(); }
+        uint32_t GetFrameSlotCount() const { return m_frameSlotCount; }
+        uint32_t GetFrameIndex() { return m_frameCounter % GetFrameSlotCount(); }
         uint32_t GetMaxUniformBufferSize() { return m_maxUniformBufferSize; }
         uint32_t GetMaxStorageBufferSize() { return m_maxStorageBufferSize; }
         uint32_t GetMaxDrawIndirectCount() { return m_maxDrawIndirectCount; }
@@ -282,6 +283,7 @@ namespace pe
     private:
         RHI() = default;
 
+        void DestroyFrameSlots();
         void DestroyTextureTables();
 
         std::string m_gpuName;
@@ -292,7 +294,8 @@ namespace pe
         SDL_Window *m_window;
         Surface *m_surface;
         Swapchain *m_swapchain;
-        // Read by workers that build PassInfos while ChangePresentMode recreates the swapchain: it never reads 0 mid-way.
+        // Workers build PassInfos across swapchain changes. Only the physical image count can change.
+        std::atomic<uint32_t> m_frameSlotCount{0};
         std::atomic<uint32_t> m_swapchainImageCount{0};
         std::atomic<uint32_t> m_frameCounter{0}; // read by AddToDeletionQueue from loader threads
         StagingManager *m_stagingManager;

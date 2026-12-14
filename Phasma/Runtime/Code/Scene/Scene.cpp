@@ -203,9 +203,9 @@ namespace pe
         AttachDefaultCameraScript(camNode);
         EnsureSkyboxNodeFromSettings(false);
 
-        uint32_t swapchainImageCount = RHII.GetSwapchainImageCount();
-        m_storages.resize(swapchainImageCount, nullptr);
-        m_storagesDevice.resize(swapchainImageCount, nullptr);
+        uint32_t frameSlotCount = RHII.GetFrameSlotCount();
+        m_storages.resize(frameSlotCount, nullptr);
+        m_storagesDevice.resize(frameSlotCount, nullptr);
 
         m_particleManager = new ParticleManager();
         m_particleManager->Init(); // disable until it is done
@@ -277,6 +277,7 @@ namespace pe
                                     { Sampler* sampler = s; Sampler::Destroy(sampler); });
         }
 
+        RetireSkinBlases();
         for (auto *blas : m_blases)
             RHII.AddToDeletionQueue([blas]()
                                     { AccelerationStructure* b = blas; AccelerationStructure::Destroy(b); });
@@ -682,8 +683,12 @@ namespace pe
             m_meshSelectionClean = false;
             m_meshSelectionMirrorSignature = ~0ull;
         }
-        if (Settings::Get<SceneSettings>().selection_outline || alphaChanged)
-            UpdateMeshSelectionFlags(alphaChanged);
+
+        const bool modeChanged = RefreshClusterMeshShaderMode();
+        const bool refreshFlags = alphaChanged || modeChanged;
+        if (Settings::Get<SceneSettings>().selection_outline || refreshFlags)
+            UpdateMeshSelectionFlags(refreshFlags);
+
         UpdateLights();
         if (m_particleManager && advanceTime)
             m_particleManager->Update();
@@ -732,7 +737,7 @@ namespace pe
         ModelAsset::GetDefaultResources(cmd);
         UpdateImageViews();
         CreateMaterialTable();
-        CreateMeshConstants(cmd);
+        CreateMeshConstants(cmd, true);
         cmd->End();
         queue->Submit(1, &cmd, nullptr, nullptr);
         cmd->Wait();
@@ -1227,6 +1232,23 @@ namespace pe
         m_windDir = (len2 > 1e-6f) ? (dir * glm::inversesqrt(len2)) : vec2(0.8f, 0.6f);
     }
 
+    void Scene::VoxelDamage::Add(const AABB &box)
+    {
+        if (box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z)
+            return;
+
+        if (count < std::size(bounds))
+        {
+            bounds[count++] = box;
+            return;
+        }
+
+        // Overflow widens coverage, never drops an occluder.
+        AABB &tail = bounds[count - 1];
+        tail.min = glm::min(tail.min, box.min);
+        tail.max = glm::max(tail.max, box.max);
+    }
+
     void Scene::UpdateUniformData()
     {
         uint32_t frame = RHII.GetFrameIndex();
@@ -1237,6 +1259,25 @@ namespace pe
             m_frameData.previousViewProjection = m_cameras[0]->GetPreviousViewProjection();
             m_frameData.invView = m_cameras[0]->GetInvView();
             m_frameData.invProjection = m_cameras[0]->GetInvProjection();
+        }
+
+        if (HasArenaVoxels())
+        {
+            // Late catch-up can upload twice before the same draw. Keep both sets of old bounds.
+            const uint32_t counter = RHII.GetFrameCounter();
+            if (m_voxelDamageFrame != counter)
+            {
+                m_voxelDamageFrame = counter;
+                m_uploadedVoxelDamage.count = 0;
+                m_uploadedVoxelDamage.full = false;
+            }
+
+            m_uploadedVoxelDamage.full |= m_pendingVoxelDamage.full;
+            for (uint32_t i = 0; i < m_pendingVoxelDamage.count; ++i)
+                m_uploadedVoxelDamage.Add(m_pendingVoxelDamage.bounds[i]);
+
+            m_pendingVoxelDamage.count = 0;
+            m_pendingVoxelDamage.full = false;
         }
 
         m_frameData.wpoTime = vec4(m_wpoTime, m_wpoPrevTime, m_windDir.x, m_windDir.y);
@@ -1317,6 +1358,9 @@ namespace pe
         if (!skins.empty())
         {
             PE_PROFILE_SCOPE("Joint Palette Preparation");
+            if (!m_skinBlases.empty())
+                ++m_giInputVersion;
+
             // Strip the skeleton's baked root transform before the shader applies worldMatrix.
             // The frame's GPU fence was waited before reuse. Each job owns one node (its pose
             // vectors and mapped range), so workers neither share data nor need a palette copy.
@@ -1436,8 +1480,8 @@ namespace pe
                 }
             }
             return {
-                std::max(1u, static_cast<uint32_t>(RHII.GetWidthf() * s.render_scale)),
-                std::max(1u, static_cast<uint32_t>(RHII.GetHeightf() * s.render_scale)),
+                ScaledRenderDimension(RHII.GetWidthf(), s.render_scale),
+                ScaledRenderDimension(RHII.GetHeightf(), s.render_scale),
             };
         };
         const auto [clusterW, clusterH] = getClusterTargetExtent();
@@ -1489,8 +1533,8 @@ namespace pe
             return false;
         }
 
-        uint32_t targetW = std::max(1u, static_cast<uint32_t>(RHII.GetWidthf() * s.render_scale));
-        uint32_t targetH = std::max(1u, static_cast<uint32_t>(RHII.GetHeightf() * s.render_scale));
+        uint32_t targetW = ScaledRenderDimension(RHII.GetWidthf(), s.render_scale);
+        uint32_t targetH = ScaledRenderDimension(RHII.GetHeightf(), s.render_scale);
         if (SceneRendererHost *host = GetActiveSceneRendererHost())
         {
             if (Image *depth = host->GetDepthStencilTarget("depthStencil"))
@@ -2163,7 +2207,8 @@ namespace pe
     {
         uint32_t frame = RHII.GetFrameIndex();
         const bool hasAlphaBlendMeshes = m_hasAlphaBlendMeshes;
-        const bool hasTransmissionMeshes = m_hasTransmissionMeshes;
+        const bool mergeTransparent = hasAlphaBlendMeshes && m_hasTransmissionMeshes;
+        const bool hasTransmissionMeshes = m_hasTransmissionMeshes && !mergeTransparent;
         const bool hasTransparentMeshes = hasAlphaBlendMeshes || hasTransmissionMeshes;
         const bool needsIndirectCountFallback = !RHII.GetCaps().indirectCount;
         const bool clusterActive = !Settings::Get<SceneSettings>().occlusion_culling &&
@@ -2184,8 +2229,9 @@ namespace pe
         Buffer *hwSS = clusterVisBuffer ? m_indirectClusterHwSS[frame] : m_indirectOpaqueSS[frame];
         Buffer *hwDS = clusterVisBuffer ? m_indirectClusterHwDS[frame] : m_indirectOpaqueDS[frame];
         Buffer *swQueue = (frame < m_clusterSwQueue.size()) ? m_clusterSwQueue[frame] : nullptr;
-        uint32_t alphaBlendSortCapacity = nextPow2(m_alphaBlendMeshCount ? m_alphaBlendMeshCount : 1u);
-        uint32_t transmissionSortCapacity = nextPow2(m_transmissionMeshCount ? m_transmissionMeshCount : 1u);
+        const uint32_t bucket2Count = m_alphaBlendMeshCount + (mergeTransparent ? m_transmissionMeshCount : 0u);
+        const uint32_t alphaBlendSortCapacity = nextPow2(bucket2Count);
+        const uint32_t transmissionSortCapacity = hasTransmissionMeshes ? nextPow2(m_transmissionMeshCount) : 0u;
         uint64_t indirectAllSize = m_indirectAll ? static_cast<uint64_t>(m_indirectAll->Size()) : 0ull;
         uint64_t alphaBlendIndirectSize = static_cast<uint64_t>(alphaBlendSortCapacity) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
         uint64_t alphaBlendSortKeySize = static_cast<uint64_t>(alphaBlendSortCapacity) * sizeof(float);
@@ -2416,7 +2462,7 @@ namespace pe
             float cameraPositionX;
             float cameraPositionY;
             float cameraPositionZ;
-            uint32_t cullFlags; // bit 0: VOXEL_HIZ pyramid bound (13/14); bit 1: cluster BVH traversal active; bit 2: instance BVH visible list
+            uint32_t cullFlags; // Bits 0-3: voxel Hi-Z, cluster BVH, instance BVH, merged blend/transmission.
             alignas(16) vec4 frustumPlanes[6];
         } constants{};
         static_assert(offsetof(PushConstants, frustumPlanes) == 32, "PushConstants frustum planes must match std430 layout");
@@ -2431,7 +2477,8 @@ namespace pe
             // bit 2: read compacted frustum-visible slots from VisibleInstances.
             constants.cullFlags = ((hiZPyramid && occlusionData) ? 1u : 0u) |
                                   (clusterActive ? 2u : 0u) |
-                                  (useInstanceBvh ? 4u : 0u);
+                                  (useInstanceBvh ? 4u : 0u) |
+                                  (mergeTransparent ? 8u : 0u);
             if (camera)
             {
                 vec3 camPos = camera->GetPosition();
@@ -2710,7 +2757,11 @@ namespace pe
             PE_WARN("[Scene] the web profile does not draw terrain yet");
         warned = warned || HasTerrain();
 
-        const vec3 camera = m_cameras.empty() ? vec3(0.f) : m_cameras[0]->GetPosition();
+        const Camera *camera = m_cameras.empty() ? nullptr : GetActiveCamera();
+        const vec3 position = camera ? camera->GetPosition() : vec3(0.f);
+        const bool orthographic = camera && camera->IsOrthographic();
+        const vec3 forward = orthographic ? camera->GetFront() : vec3(0.f);
+
         for (uint32_t i = 0; i < GetNodeCount(); i++)
         {
             const NodeRuntime &node = m_nodeRuntime[i];
@@ -2731,7 +2782,8 @@ namespace pe
                     continue;
 
                 const AABB box = TransformAabb(mesh.boundingBox, node.gpuData.worldMatrix);
-                const float distance = glm::distance(camera, (box.min + box.max) * 0.5f);
+                const vec3 offset = (box.min + box.max) * 0.5f - position;
+                const float distance = orthographic ? glm::dot(offset, forward) : glm::length(offset);
                 m_webDraws[bucket].push_back({slot, m_meshRuntimes[refs[ref]].materialSet, distance});
             }
         }
@@ -2758,7 +2810,7 @@ namespace pe
         // CullingCS wrote each mesh's draw at its slot; a culled mesh's draw has zero instances.
         BuildWebDraws();
         Buffer *draws = m_indirectOpaqueSS[RHII.GetFrameIndex()];
-        for (const WebDraw &draw : m_webDraws[bucket])
+        auto submit = [&](const WebDraw &draw)
         {
             if (bucket != 4) // The selection mask has no material descriptor set.
             {
@@ -2766,7 +2818,30 @@ namespace pe
                 cmd->BindDescriptors(3, sets);
             }
             cmd->DrawIndexedIndirect(draws, static_cast<size_t>(draw.slot) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE, 1);
+        };
+
+        // Keep transmission separate for tinted shadows; merge only at GBuffer submission.
+        const auto &primary = m_webDraws[bucket];
+        if (bucket == 2 && m_hasTransmissionMeshes)
+        {
+            const auto &glass = m_webDraws[3];
+            auto next = glass.begin();
+            for (const WebDraw &draw : primary)
+            {
+                while (next != glass.end() && next->distance > draw.distance)
+                    submit(*next++);
+
+                submit(draw);
+            }
+
+            while (next != glass.end())
+                submit(*next++);
+
+            return;
         }
+
+        for (const WebDraw &draw : primary)
+            submit(draw);
     }
 
     void Scene::DrawWebShadowCasters(CommandBuffer *cmd, bool tints)
@@ -3811,7 +3886,7 @@ namespace pe
             m_pendingPinnedPageUploads =
                 m_clusterStreaming->FinalizeAndPinRoots(m_clusterPagePoolMb,
                                                         maxClusterIndexBytes,
-                                                        RHII.GetSwapchainImageCount(),
+                                                        RHII.GetFrameSlotCount(),
                                                         m_clusterBvhStore,
                                                         m_clusterPageRefStore,
                                                         m_residentClusterVertexCount,
@@ -3822,7 +3897,7 @@ namespace pe
             }
             else
             {
-                m_clusterPageRequestsRecorded.assign(RHII.GetSwapchainImageCount(), false);
+                m_clusterPageRequestsRecorded.assign(RHII.GetFrameSlotCount(), false);
             }
         }
         else if (!streaming && !m_clusterIndexStore.empty())

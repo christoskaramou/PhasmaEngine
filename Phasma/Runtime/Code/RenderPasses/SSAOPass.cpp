@@ -30,11 +30,28 @@ namespace pe
 
         constexpr uint32_t kGroupSize = 8;
 
+        // Hemisphere samples per pixel; High is the ssao_samples default.
+        constexpr int kSsaoPresetSamples[] = {8, 12, 16, 32};
+
+        int EffectiveSsaoSamples(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.ssao_quality);
+            if (tier == QualityTier::Custom)
+                return std::clamp(pp.ssao_samples, 1, 64);
+
+            return kSsaoPresetSamples[static_cast<int>(tier)];
+        }
+
         uint32_t DivideRoundUp(uint32_t value, uint32_t divisor)
         {
             return (value + divisor - 1u) / divisor;
         }
     } // namespace
+
+    std::string SSAOQualityDetail(const PostProcessProfile &pp)
+    {
+        return std::to_string(EffectiveSsaoSamples(pp)) + " samples";
+    }
 
     void SSAOPass::Init()
     {
@@ -44,7 +61,7 @@ namespace pe
             m_upsamplePassInfo = std::make_shared<PassInfo>();
 
         AcquireTargets();
-        m_uniforms.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount(), nullptr);
     }
 
     void SSAOPass::AcquireTargets()
@@ -128,7 +145,7 @@ namespace pe
     {
         (void)cmd;
 
-        m_uniforms.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount(), nullptr);
         for (auto &uniform : m_uniforms)
         {
             if (uniform)
@@ -152,10 +169,10 @@ namespace pe
     void SSAOPass::UpdateDescriptorSets()
     {
         if (!m_depth || !m_normalRT || !m_ssaoRawRT || !m_ssaoBlurRT || !m_ssaoRT ||
-            m_uniforms.size() != RHII.GetSwapchainImageCount())
+            m_uniforms.size() != RHII.GetFrameSlotCount())
             return;
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             if (!m_uniforms[i])
                 continue;
@@ -235,7 +252,7 @@ namespace pe
         const float ssaoBlend = std::clamp(ActivePostProcessBlend().ssao, 0.0f, 1.0f);
         data.params =
             vec4(gSettings.ssao_radius, gSettings.ssao_bias, gSettings.ssao_intensity * ssaoBlend, gSettings.ssao_power);
-        const float sampleCount = static_cast<float>(std::clamp(gSettings.ssao_samples, 1, 64));
+        const float sampleCount = static_cast<float>(EffectiveSsaoSamples(gSettings));
         data.misc = vec4(sampleCount, 0.0f, 0.0f, 0.0f);
 
         BufferRange range{};

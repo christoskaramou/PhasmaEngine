@@ -16,7 +16,7 @@ namespace pe
 {
     namespace
     {
-        // Must match cbuffer OcclusionUBO at binding 14 in CullingCS.hlsl (VOXEL_HIZ / HIZ_OCCLUSION).
+        // Binding 14 in CullingCS.hlsl. Only VOXEL_HIZ has the damage tail.
         struct OcclusionUBO
         {
             mat4 viewProj;
@@ -24,7 +24,87 @@ namespace pe
             uint32_t pyrHeight;
             uint32_t mipCount;
             float bias;
+            uint32_t rows[32];
+            float nearestDamage;
+            uint32_t padding[3];
         };
+
+        static_assert(offsetof(OcclusionUBO, rows) == 80 && sizeof(OcclusionUBO) == 224);
+
+        void MarkVoxelTiles(OcclusionUBO &ubo, vec2 lo, vec2 hi, float nearest)
+        {
+            const vec2 pad = 2.f / vec2(ubo.pyrWidth, ubo.pyrHeight);
+            lo -= pad;
+            hi += pad;
+            const bool outsideX = lo.x > 1.f || hi.x < -1.f;
+            const bool outsideY = lo.y > 1.f || hi.y < -1.f;
+            if (outsideX || outsideY)
+                return;
+
+            auto tile = [](float x)
+            { return static_cast<uint32_t>(std::clamp(x * 16.f + 16.f, 0.f, 31.f)); };
+            const uint32_t columns = (UINT32_MAX << tile(lo.x)) & (UINT32_MAX >> (31 - tile(hi.x)));
+            for (uint32_t y = tile(lo.y); y <= tile(hi.y); ++y)
+                ubo.rows[y] |= columns;
+
+            // Round outward for CPU vs raster projection and Vulkan's D24 fallback.
+            const float depthPad = std::max(1.f / 16777215.f, nearest * 1e-5f);
+            ubo.nearestDamage = std::max(ubo.nearestDamage, nearest + depthPad);
+        }
+
+        void MarkVoxelDamage(OcclusionUBO &ubo, const AABB &box)
+        {
+            vec2 lo(std::numeric_limits<float>::max());
+            vec2 hi = -lo;
+            vec2 clipMin = lo;
+            vec2 clipMax = hi;
+            float nearest = 0.f;
+            float maxW = 0.f;
+            bool behind = false;
+
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                const vec4 clip = ubo.viewProj * vec4(i & 1 ? box.max.x : box.min.x,
+                                                      i & 2 ? box.max.y : box.min.y,
+                                                      i & 4 ? box.max.z : box.min.z, 1.f);
+                if (!std::isfinite(clip.w) || !std::isfinite(clip.x + clip.y + clip.z))
+                {
+                    ubo.mipCount = 0;
+                    return;
+                }
+
+                clipMin = glm::min(clipMin, vec2(clip));
+                clipMax = glm::max(clipMax, vec2(clip));
+                if (clip.w <= 0.f)
+                {
+                    behind = true;
+                    continue;
+                }
+
+                maxW = std::max(maxW, clip.w);
+                const vec2 xy = vec2(clip) / clip.w;
+                lo = glm::min(lo, xy);
+                hi = glm::max(hi, xy);
+                nearest = std::max(nearest, clip.z / clip.w);
+            }
+
+            if (maxW == 0.f)
+                return;
+
+            // Across the eye plane, x/w can diverge only towards the sign of x (likewise y).
+            // A box wholly to one side can still spare the other side, or miss the screen.
+            if (behind)
+            {
+                for (int axis = 0; axis < 2; ++axis)
+                {
+                    lo[axis] = clipMin[axis] > 0.f ? clipMin[axis] / maxW : -1.f;
+                    hi[axis] = clipMax[axis] < 0.f ? clipMax[axis] / maxW : 1.f;
+                }
+                nearest = 1.f;
+            }
+
+            MarkVoxelTiles(ubo, lo, hi, nearest);
+        }
     } // namespace
 
     void CullingPass::Init()
@@ -168,7 +248,7 @@ namespace pe
     void CullingPass::CreateUniforms(CommandBuffer *cmd)
     {
         (void)cmd;
-        m_occlusionUniforms.resize(RHII.GetSwapchainImageCount());
+        m_occlusionUniforms.resize(RHII.GetFrameSlotCount());
         for (auto &uniform : m_occlusionUniforms)
         {
             uniform = Buffer::Create({
@@ -203,12 +283,19 @@ namespace pe
             ubo.pyrHeight = m_voxelHiZ->GetHeight();
             ubo.mipCount = m_voxelHiZ->GetMipLevels();
             ubo.bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
+
+            const auto &damage = m_scene->m_uploadedVoxelDamage;
+            if (damage.full)
+                ubo.mipCount = 0;
+
+            for (uint32_t i = 0; i < damage.count && ubo.mipCount; ++i)
+                MarkVoxelDamage(ubo, damage.bounds[i]);
         }
 
         const uint32_t frame = RHII.GetFrameIndex();
         BufferRange range{};
         range.data = &ubo;
-        range.size = sizeof(ubo);
+        range.size = ubo.mipCount ? sizeof(ubo) : offsetof(OcclusionUBO, rows);
         range.offset = 0;
         m_occlusionUniforms[frame]->Copy(1, &range, false);
     }

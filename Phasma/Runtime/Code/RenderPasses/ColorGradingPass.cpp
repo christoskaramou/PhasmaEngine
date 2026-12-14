@@ -69,7 +69,7 @@ namespace pe
         // Binding 1 must always be valid; before a mask loads, the frame image stands in
         // (never sampled into the result while use_mask is 0).
         Image *mask = m_maskImage ? m_maskImage : m_frameImage;
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
@@ -105,6 +105,14 @@ namespace pe
         {
             queue->Submit(1, &cmd, nullptr, nullptr);
             cmd->Wait();
+
+            // Screen masks must not interpolate with the opposite edge when magnified.
+            Sampler *original = mask->GetSampler();
+            SamplerDesc desc = original->GetDesc();
+            desc.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            desc.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            mask->SetSampler(Sampler::Create(desc));
+            Sampler::Destroy(original);
         }
         else
         {

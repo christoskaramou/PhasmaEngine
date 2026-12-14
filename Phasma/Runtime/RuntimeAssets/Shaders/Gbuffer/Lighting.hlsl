@@ -7,6 +7,7 @@
 #include "PBR.hlsl"
 #define GI_LIGHTING 1
 #include "../GlobalIllumination/ProbeVolume.hlsl"
+#include "../GlobalIllumination/ReflectionFade.hlsl"
 #include "Material.hlsl"
 #ifndef PE_WEB_PROFILE
 #include "../Shadows/VsmCommon.hlsl"
@@ -130,6 +131,7 @@ static const uint VSM_POINT_PAGE_TABLE_OFFSET =
 };
 [[vk::binding(12, 1)]] StructuredBuffer<uint> VsmPageTable;
 [[vk::binding(13, 1)]] Texture2D VsmPhysicalAtlas;
+[[vk::binding(14, 1)]] Texture2D<float4> LocalShadowTint;
 #endif
 
  // Set 2
@@ -175,6 +177,21 @@ AreaLight LoadAreaLight(uint index)
     light.rotation = asfloat(LightsBuffer.Load4(offset + 32));
     light.size = asfloat(LightsBuffer.Load4(offset + 48));
     return light;
+}
+
+// The orthographic scene uses a perspective sky. Read the unprojection axes directly:
+// subtracting two world positions loses the sky basis far from the origin.
+float3 OrthoSkyDirection(float2 uv)
+{
+    const float2 ndc = UvToNdc(uv);
+    const float3 right = cb_invViewProj[0].xyz;
+    const float3 up = cb_invViewProj[1].xyz;
+    const float aspect = length(right) / max(length(up), FLT_EPSILON);
+    const float tanHalfFovY = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
+
+    return normalize(cb_camForward.xyz +
+                     normalize(right) * ndc.x * aspect * tanHalfFovY +
+                     normalize(up) * ndc.y * tanHalfFovY);
 }
 
 uint2 ForwardPlusFramebufferSize()
@@ -246,11 +263,55 @@ float FilterPoisson(float4 sc, Texture2D shadowTex, SamplerComparisonState sampl
     return shadowFactor / POISSON_SAMPLES;
 }
 
+#ifndef PE_WEB_PROFILE
+bool ShadowGatherFootprint(float4 sc, float offsetScaled, out float2 middle)
+{
+    // Bound the outermost ShadowProjLinear samples in texels, including its snap and second offset.
+    // SHADOWMAP_TEXEL_SIZE is rounded by the host, so don't assume it is exactly 1 / SHADOWMAP_SIZE.
+    const float2 first = floor((sc.xy - offsetScaled) * SHADOWMAP_SIZE + 0.5f);
+    const float2 last = floor((sc.xy + offsetScaled) * SHADOWMAP_SIZE + 0.5f);
+    const float2 lo = (first * SHADOWMAP_TEXEL_SIZE - offsetScaled) * SHADOWMAP_SIZE;
+    const float2 hi = (last * SHADOWMAP_TEXEL_SIZE + offsetScaled) * SHADOWMAP_SIZE;
+    middle = round(0.5f * (lo + hi));
+
+    // Stay inside the outer texel centres (2.5) with room for coordinate rounding.
+    return sc.w == 1.0f && all(max(middle - lo, hi - middle) <= 2.375f);
+}
+#endif
+
 float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_shadow)
 {
     float offsetScaled  = max(pc.shadow_filter_radius, 0.0f) * SHADOWMAP_TEXEL_SIZE;
     float dx            = offsetScaled;
     float dy            = offsetScaled;
+
+    // Radius 0: the nine taps would all land on one point, so take it once.
+    if (offsetScaled <= 0.0f)
+        return ShadowProjLinear(shadowTex, sampler_shadow, sc, 0.0f);
+
+#ifndef PE_WEB_PROFILE
+    // Nine gathers cover all 6x6 texels. Only skip the weighted filter when every comparison agrees.
+    float2 middle;
+    if (ShadowGatherFootprint(sc, offsetScaled, middle))
+    {
+        float4 matches = 0.0f;
+        [unroll]
+        for (int j = -2; j <= 2; j += 2)
+        {
+            [unroll]
+            for (int k = -2; k <= 2; k += 2)
+            {
+                const float2 uv = (middle + float2(k, j)) / SHADOWMAP_SIZE;
+                matches += shadowTex.GatherCmp(sampler_shadow, uv, sc.z);
+            }
+        }
+
+        const float total = dot(matches, float4(1, 1, 1, 1));
+        [branch]
+        if (total == 0.0f || total == 36.0f)
+            return total / 36.0f;
+    }
+#endif
 
     float shadowFactor  = 0.0;
     int count           = 0;
@@ -491,9 +552,157 @@ float VsmSampleSpotTexelCmp(uint spotSlot, float2 vTexel, float cmpDepth)
     return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
 }
 
-float SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
+uint VsmSelectPointFace(float3 d)
 {
-    if (cb_shadows == 0u || vsmEnabled == 0u || vsmSpotCount == 0u)
+    float3 ad = abs(d);
+    if (ad.x >= ad.y && ad.x >= ad.z)
+        return d.x >= 0.0f ? 0u : 1u;
+    if (ad.y >= ad.z)
+        return d.y >= 0.0f ? 2u : 3u;
+    return d.z >= 0.0f ? 4u : 5u;
+}
+
+bool ReprojectPointTap(uint faceBase,
+                       float4x4 centerVP,
+                       float3 lightPos,
+                       float3 biasedDir,
+                       float2 tapUV,
+                       out uint neighborFaceLevel,
+                       out float2 neighborUV,
+                       out float neighborCmpDepth)
+{
+    neighborUV = 0.0f;
+    neighborCmpDepth = 0.0f;
+
+    float2 tapNdcXY = tapUV * 2.0f - 1.0f;
+    float3 axisX = float3(centerVP[0][0], centerVP[1][0], centerVP[2][0]);
+    float3 axisY = float3(centerVP[0][1], centerVP[1][1], centerVP[2][1]);
+    float3 axisZ = float3(centerVP[0][3], centerVP[1][3], centerVP[2][3]);
+    float3 tapDir = tapNdcXY.x * axisX + tapNdcXY.y * axisY + axisZ;
+
+    uint neighborFace = VsmSelectPointFace(tapDir);
+    neighborFaceLevel = faceBase + neighborFace;
+
+    // Extend the same constant center-face receiver depth used by the in-face taps.
+    float3 tapWorldPos = lightPos + tapDir * dot(biasedDir, axisZ);
+    float4 neighborClip = mul(float4(tapWorldPos, 1.0f), vsmPointFaceViewProj[neighborFaceLevel]);
+    if (neighborClip.w <= 1e-5f)
+        return false;
+
+    float3 neighborNdc = neighborClip.xyz / neighborClip.w;
+    float3 neighborProj = float3(neighborNdc.xy * 0.5f + 0.5f, neighborNdc.z);
+    if (neighborProj.z < 0.0f || neighborProj.z > 1.0f)
+        return false;
+
+    float neighborZBias = max(neighborProj.z * 0.005f, 1e-6f);
+    neighborCmpDepth = saturate(neighborProj.z + neighborZBias);
+    neighborUV = neighborProj.xy;
+    return true;
+}
+
+static const float LOCAL_TILE_SIZE = 512.0f;
+
+float SampleLocalDepth(uint tile, float2 uv, float cmpDepth)
+{
+    const uint2 cell = uint2(tile % 7u, tile / 7u);
+    const float2 pixel = clamp(uv * LOCAL_TILE_SIZE, 0.5f, LOCAL_TILE_SIZE - 0.5f);
+    const float2 atlasUV = (float2(cell) + pixel / LOCAL_TILE_SIZE) / float2(7.0f, 4.0f);
+    return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
+}
+
+float3 SampleLocalTile(uint tile, float2 uv, float cmpDepth)
+{
+    const float visibility = SampleLocalDepth(tile, uv, cmpDepth);
+    if (pc.shadow_tint == 0u)
+        return visibility;
+
+    // As for cascades, depth-test the half-resolution tint before interpolation.
+    const uint2 cell = uint2(tile % 7u, tile / 7u);
+    const int size = int(LOCAL_TILE_SIZE * 0.5f);
+    const float2 tintPixel = saturate(uv) * float(size) - 0.5f;
+    const int2 base = int2(floor(tintPixel));
+    const float2 f = frac(tintPixel);
+    float3 taps[4];
+    [unroll]
+    for (int t = 0; t < 4; ++t)
+    {
+        const int2 texel = clamp(base + int2(t & 1, t >> 1), 0, size - 1);
+        const float4 tint = LocalShadowTint.Load(int3(int2(cell) * size + texel, 0));
+        taps[t] = cmpDepth < tint.a ? tint.rgb : 1.0f;
+    }
+
+    return visibility * lerp(lerp(taps[0], taps[1], f.x), lerp(taps[2], taps[3], f.x), f.y);
+}
+
+// At radius <= 1, three linear comparisons per axis touch at most four texels.
+// Group adjacent texels into pairs. Each pair takes one linear comparison at its weighted center.
+float FilterLocalDepth(uint tile, float2 uv, float cmpDepth, float radius)
+{
+    const float2 pixel = uv * LOCAL_TILE_SIZE - 0.5f;
+    const float2 f = frac(pixel);
+    const float2 left = max(radius - f, 0.0f);
+    const float2 right = max(radius + f - 1.0f, 0.0f);
+    const float2 high = f + saturate(f - radius) + saturate(f + radius);
+    const float2 low = 3.0f - high;
+    const float2 center = floor(pixel) + 0.5f;
+    const float2 lo = (center - left / max(low, 1e-6f)) / LOCAL_TILE_SIZE;
+    const float2 hi = (center + 1.0f + right / max(high, 1e-6f)) / LOCAL_TILE_SIZE;
+
+    const float a = SampleLocalDepth(tile, lo, cmpDepth);
+    const float b = SampleLocalDepth(tile, float2(hi.x, lo.y), cmpDepth);
+    const float c = SampleLocalDepth(tile, float2(lo.x, hi.y), cmpDepth);
+    const float d = SampleLocalDepth(tile, hi, cmpDepth);
+    const float2 weight = high / 3.0f;
+    return lerp(lerp(a, b, weight.x), lerp(c, d, weight.x), weight.y);
+}
+
+float3 FilterLocalShadow(uint tile, float3 proj, float3 biasedDir)
+{
+    const float cmpDepth = saturate(proj.z + max(proj.z * 0.005f, 1e-6f));
+    const float radius = clamp(vsmPointFilterRadius, 0.0f, LOCAL_TILE_SIZE);
+    if (radius == 0.0f)
+        return SampleLocalTile(tile, proj.xy, cmpDepth);
+
+    // Tint multiplies each tap separately; edge taps can also belong to another cube face.
+    const bool interior = all(abs(proj.xy - 0.5f) <= 0.5f - (radius + 0.5f) / LOCAL_TILE_SIZE);
+    if (pc.shadow_tint == 0u && radius <= 1.0f && interior)
+        return FilterLocalDepth(tile, proj.xy, cmpDepth, radius);
+
+    float3 sum = 0.0f;
+    [loop]
+    for (int i = 0; i < 9; ++i)
+    {
+        float2 uv = proj.xy + float2(i % 3 - 1, i / 3 - 1) * (radius / LOCAL_TILE_SIZE);
+        float depth = cmpDepth;
+        uint tapTile = tile;
+        if (tile >= VSM_MAX_SPOT_LIGHTS && any(abs(uv - 0.5f) > 0.5f))
+        {
+            const uint level = tile - VSM_MAX_SPOT_LIGHTS;
+            const uint slot = level / VSM_POINT_FACES_PER_LIGHT;
+            const uint faceBase = slot * VSM_POINT_FACES_PER_LIGHT;
+            uint neighbor;
+            float2 neighborUV;
+            if (!ReprojectPointTap(faceBase, vsmPointFaceViewProj[level], vsmPointPosRange[slot].xyz,
+                                   biasedDir, uv, neighbor, neighborUV, depth))
+            {
+                sum += 1.0f;
+                continue;
+            }
+
+            uv = neighborUV;
+            tapTile = VSM_MAX_SPOT_LIGHTS + neighbor;
+        }
+
+        sum += SampleLocalTile(tapTile, uv, depth);
+    }
+
+    return sum / 9.0f;
+}
+
+float3 SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
+{
+    const bool disabled = vsmEnabled == 0u || (vsmEnabled == 1u && cb_shadows == 0u);
+    if (disabled || vsmSpotCount == 0u)
         return 1.0f;
 
     uint count = min(vsmSpotCount, VSM_MAX_SPOT_LIGHTS);
@@ -511,7 +720,8 @@ float SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
         return 1.0f;
 
     uint slot = uint(matchedSlot);
-    float3 biasedPos = worldPos + worldNormal * pc.shadow_normal_bias * vsmSpotParams[slot].z;
+    const float normalBias = vsmEnabled == 2u ? vsmPointNormalBias : pc.shadow_normal_bias;
+    float3 biasedPos = worldPos + worldNormal * normalBias * vsmSpotParams[slot].z;
     float4 clip = mul(float4(biasedPos, 1.0f), vsmSpotViewProj[slot]);
     if (clip.w <= 1e-5f)
         return 1.0f;
@@ -520,6 +730,9 @@ float SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
     float3 proj = float3(ndc.xy * 0.5f + 0.5f, ndc.z);
     if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
         return 1.0f;
+
+    if (vsmEnabled == 2u)
+        return FilterLocalShadow(slot, proj, 0.0f);
 
     float2 centerTexelF = proj.xy * float(VSM_SPOT_VIRTUAL_SIZE);
     uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
@@ -563,16 +776,6 @@ float SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
     return sum / max(validCount, 1.0f);
 }
 
-uint VsmSelectPointFace(float3 d)
-{
-    float3 ad = abs(d);
-    if (ad.x >= ad.y && ad.x >= ad.z)
-        return d.x >= 0.0f ? 0u : 1u;
-    if (ad.y >= ad.z)
-        return d.y >= 0.0f ? 2u : 3u;
-    return d.z >= 0.0f ? 4u : 5u;
-}
-
 float VsmSamplePointTexelCmp(uint faceLevel, float2 vTexel, float cmpDepth)
 {
     float2 clamped = clamp(vTexel,
@@ -608,35 +811,23 @@ float VsmSamplePointTapCmp(uint faceBase,
     if (all(tapUV >= 0.0f) && all(tapUV <= 1.0f))
         return VsmSamplePointTexelCmp(faceBase + centerFace, tapTexelF, centerCmpDepth);
 
-    float2 tapNdcXY = tapUV * 2.0f - 1.0f;
-    float3 axisX = float3(centerVP[0][0], centerVP[1][0], centerVP[2][0]);
-    float3 axisY = float3(centerVP[0][1], centerVP[1][1], centerVP[2][1]);
-    float3 axisZ = float3(centerVP[0][3], centerVP[1][3], centerVP[2][3]);
-    float3 tapDir = tapNdcXY.x * axisX + tapNdcXY.y * axisY + axisZ;
-
-    uint neighborFace = VsmSelectPointFace(tapDir);
-    uint neighborFaceLevel = faceBase + neighborFace;
-
-    // Extend the same constant center-face receiver depth used by the in-face taps.
-    float3 tapWorldPos = lightPos + tapDir * dot(biasedDir, axisZ);
-    float4 neighborClip = mul(float4(tapWorldPos, 1.0f), vsmPointFaceViewProj[neighborFaceLevel]);
-    if (neighborClip.w <= 1e-5f)
+    uint neighborFaceLevel;
+    float2 neighborUV;
+    float neighborCmpDepth;
+    if (!ReprojectPointTap(faceBase, centerVP, lightPos, biasedDir, tapUV,
+                           neighborFaceLevel, neighborUV, neighborCmpDepth))
+    {
         return 1.0f;
+    }
 
-    float3 neighborNdc = neighborClip.xyz / neighborClip.w;
-    float3 neighborProj = float3(neighborNdc.xy * 0.5f + 0.5f, neighborNdc.z);
-    if (neighborProj.z < 0.0f || neighborProj.z > 1.0f)
-        return 1.0f;
-
-    float neighborZBias = max(neighborProj.z * 0.005f, 1e-6f);
-    float neighborCmpDepth = saturate(neighborProj.z + neighborZBias);
-    float2 neighborTexelF = neighborProj.xy * float(VSM_POINT_VIRTUAL_SIZE);
+    float2 neighborTexelF = neighborUV * float(VSM_POINT_VIRTUAL_SIZE);
     return VsmSamplePointTexelCmp(neighborFaceLevel, neighborTexelF, neighborCmpDepth);
 }
 
-float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNormal)
+float3 SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNormal)
 {
-    if (cb_shadows == 0u || vsmEnabled == 0u || vsmPointLightCount == 0u || pointLightIdx < 0)
+    const bool disabled = vsmEnabled == 0u || (vsmEnabled == 1u && cb_shadows == 0u);
+    if (disabled || vsmPointLightCount == 0u || pointLightIdx < 0)
         return 1.0f;
 
     uint count = min(vsmPointLightCount, VSM_MAX_POINT_LIGHTS);
@@ -661,7 +852,8 @@ float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorma
     if (dist <= 1e-4f || dist > range)
         return 1.0f;
 
-    float3 biasedPos = worldPos + worldNormal * pc.shadow_normal_bias * vsmPointParams[slot].y;
+    const float normalBias = vsmEnabled == 2u ? vsmPointNormalBias : pc.shadow_normal_bias;
+    float3 biasedPos = worldPos + worldNormal * normalBias * vsmPointParams[slot].y;
     float3 biasedDir = biasedPos - lightPos;
     float biasedDist = length(biasedDir);
     if (biasedDist <= 1e-4f)
@@ -679,6 +871,9 @@ float SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorma
     float3 proj = float3(ndc.xy * 0.5f + 0.5f, ndc.z);
     if (proj.z < 0.0f || proj.z > 1.0f)
         return 1.0f;
+
+    if (vsmEnabled == 2u)
+        return FilterLocalShadow(VSM_MAX_SPOT_LIGHTS + faceLevel, proj, biasedDir);
 
     float2 centerTexelF = proj.xy * float(VSM_POINT_VIRTUAL_SIZE);
     uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
@@ -813,7 +1008,7 @@ float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, o
     if (cb_shadows)
     {
 #ifndef PE_WEB_PROFILE
-        if (vsmEnabled != 0u)
+        if (vsmEnabled == 1u)
         {
             shadow = CalculateVirtualShadows(worldPos, depth, NdL, normal);
         }
@@ -857,17 +1052,6 @@ float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, o
     }
 
     return shadow;
-}
-
-float4 SampleAO(Texture2D tex, SamplerState samp, float2 uv)
-{
-#ifdef PE_WEB_PROFILE
-    uint width, height;
-    tex.GetDimensions(width, height);
-    return tex.Load(int3(clamp(int2(uv * float2(width, height)), int2(0, 0), int2(int(width) - 1, int(height) - 1)), 0));
-#else
-    return tex.SampleLevel(samp, uv, 0);
-#endif
 }
 
 float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float shadow, float3 energyCompensation)
@@ -984,7 +1168,7 @@ float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, flo
     float3 reflectedLight   = specRef;
     float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
 
-    float pointShadow = 1.0f;
+    float3 pointShadow = 1.0f;
 #ifndef PE_WEB_PROFILE
     pointShadow = SampleVsmPointShadow(lightIndex, worldPos, materialNormal);
 #endif
@@ -1064,7 +1248,7 @@ float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, floa
     float3 reflectedLight   = specRef;
     float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
 
-    float spotShadow        = 1.0f;
+    float3 spotShadow        = 1.0f;
 #ifndef PE_WEB_PROFILE
     spotShadow              = SampleVsmSpotShadow(uint(lightIndex), worldPos, materialNormal);
 #endif

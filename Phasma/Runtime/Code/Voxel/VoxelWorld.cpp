@@ -530,7 +530,9 @@ namespace pe::voxel
         const uint32_t idxCapBytes = (fullSections * kIndicesPerSection + coarseSections * (kIndicesPerSection / 4)) *
                                      static_cast<uint32_t>(sizeof(uint16_t));
 
-        m_arena.Init(m_scene, vtxCapVertices, idxCapBytes, gridSections);
+        // Indirect slots cannot grow with geometry. Allow two streams per section plus one
+        // replacement pair so a completely mixed grid can still remesh before retiring old draws.
+        m_arena.Init(m_scene, vtxCapVertices, idxCapBytes, gridSections * 2u + 2u);
         SetAnchor(m_anchor);
     }
 
@@ -699,6 +701,9 @@ namespace pe::voxel
         // Remesh applies get their own equal per-frame allowance (separate from streaming uploads so
         // edits never starve while new terrain streams in). Bounds the previously-unbounded remesh burst.
         RemeshDirtySections(cmd, m_cfg.uploadBudgetPerFrame);
+
+        // Retire replaced and rolled-back draws before culling without advancing the frame tick again.
+        m_arena.FlushReleases(cmd);
         m_scene->FlushArenaBarriers(cmd);
         cmd->End();
         queue->Submit(1, &cmd, nullptr, nullptr);
@@ -1209,6 +1214,9 @@ namespace pe::voxel
 
         if (!mesh.vertices.empty())
         {
+            if (!mesh.transparentVertices.empty() && !m_arena.HasRoomForPair())
+                return false;
+
             opaqueOut = m_arena.Upload(cmd, mesh, sectionOrigin, m_hostDataOffset, runtime);
             if (!opaqueOut.valid)
                 return false; // opaque OOM — caller stops the frame so GrowIfNeeded can grow before retry
@@ -1226,7 +1234,22 @@ namespace pe::voxel
                 water.localMax[k] = mesh.transparentLocalMax[k];
             }
             transparentOut = m_arena.Upload(cmd, water, sectionOrigin, m_hostDataOffset, runtime, true);
-            // transparent OOM is non-fatal: keep the opaque upload, water for this section retries on remesh.
+            if (!transparentOut.valid)
+            {
+                if (opaqueOut.valid)
+                {
+                    // The tombstone overwrites this command buffer's fresh indirect/index/visibility writes.
+                    MemoryBarrierInfo order{};
+                    order.srcStageMask = PE_STAGE_TRANSFER;
+                    order.srcAccessMask = PE_ACCESS_TRANSFER_WRITE;
+                    order.dstStageMask = PE_STAGE_TRANSFER;
+                    order.dstAccessMask = PE_ACCESS_TRANSFER_WRITE;
+                    cmd->MemoryBarrier(order);
+                    m_arena.Release(opaqueOut);
+                    opaqueOut = ArenaHandle{};
+                }
+                return false;
+            }
         }
         return true;
     }
@@ -1326,12 +1349,11 @@ namespace pe::voxel
 
                 if (!meshEmpty)
                 {
-                    // Upload the replacement BEFORE releasing the old mesh. On opaque arena OOM keep the old
-                    // handles (stay visible) and retry next frame after GrowIfNeeded — releasing first would
-                    // drop the section to invisible until its next edit (remeshPending is cleared below).
+                    // Keep both old draws until the whole replacement succeeds.
                     ArenaHandle opaqueH, transH;
                     if (!UploadSectionMesh(cmd, state.coord, si, mesh, opaqueH, transH))
-                        continue;
+                        return; // bound failed staging work; keep this and later results pending
+
                     if (state.handles[si].valid)
                         m_arena.Release(state.handles[si]);
                     if (state.transparentHandles[si].valid)

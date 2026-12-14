@@ -9,6 +9,7 @@
 #include "API/DX12/Dx12Translate.h"
 #include "API/RHI.h"
 
+#include <span>
 
 namespace pe
 {
@@ -70,6 +71,29 @@ namespace pe
             return list4;
         }
 
+        D3D12_RAYTRACING_GEOMETRY_DESC ToGeometryDesc(const Dx12RtTriangleGeometry &geometry)
+        {
+            PE_ERROR_IF(geometry.vertexAddress == 0, "DX12 BLAS geometry has no vertex address");
+            PE_ERROR_IF(geometry.vertexCount == 0, "DX12 BLAS geometry has no vertices");
+            PE_ERROR_IF(geometry.vertexStride == 0, "DX12 BLAS geometry has no vertex stride");
+            PE_ERROR_IF(geometry.indexCount == 0, "DX12 BLAS geometry has no indices");
+            PE_ERROR_IF((geometry.indexCount % 3) != 0, "DX12 BLAS geometry index count must be triangle-aligned");
+
+            D3D12_RAYTRACING_GEOMETRY_DESC desc{};
+            desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+            desc.Flags = geometry.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
+            desc.Triangles.Transform3x4 = geometry.transformAddress;
+            desc.Triangles.IndexFormat = pe_dx12::IndexFormat(geometry.indexType);
+            desc.Triangles.VertexFormat = pe_dx12::Format(geometry.vertexFormat);
+            desc.Triangles.IndexCount = geometry.indexCount;
+            desc.Triangles.VertexCount = geometry.vertexCount;
+            desc.Triangles.IndexBuffer = geometry.indexAddress;
+            desc.Triangles.VertexBuffer.StartAddress = geometry.vertexAddress;
+            desc.Triangles.VertexBuffer.StrideInBytes = geometry.vertexStride;
+            PE_ERROR_IF(desc.Triangles.VertexFormat == DXGI_FORMAT_UNKNOWN, "DX12 BLAS geometry has unsupported vertex format");
+            return desc;
+        }
+
         std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> ToGeometryDescs(const std::vector<Dx12RtTriangleGeometry> &geometries)
         {
             PE_ERROR_IF(geometries.empty(), "DX12 BLAS build requested without geometry");
@@ -79,32 +103,14 @@ namespace pe
 
             for (const Dx12RtTriangleGeometry &geometry : geometries)
             {
-                PE_ERROR_IF(geometry.vertexAddress == 0, "DX12 BLAS geometry has no vertex address");
-                PE_ERROR_IF(geometry.vertexCount == 0, "DX12 BLAS geometry has no vertices");
-                PE_ERROR_IF(geometry.vertexStride == 0, "DX12 BLAS geometry has no vertex stride");
-                PE_ERROR_IF(geometry.indexCount == 0, "DX12 BLAS geometry has no indices");
-                PE_ERROR_IF((geometry.indexCount % 3) != 0, "DX12 BLAS geometry index count must be triangle-aligned");
-
-                D3D12_RAYTRACING_GEOMETRY_DESC desc{};
-                desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-                desc.Flags = geometry.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
-                desc.Triangles.Transform3x4 = geometry.transformAddress;
-                desc.Triangles.IndexFormat = pe_dx12::IndexFormat(geometry.indexType);
-                desc.Triangles.VertexFormat = pe_dx12::Format(geometry.vertexFormat);
-                desc.Triangles.IndexCount = geometry.indexCount;
-                desc.Triangles.VertexCount = geometry.vertexCount;
-                desc.Triangles.IndexBuffer = geometry.indexAddress;
-                desc.Triangles.VertexBuffer.StartAddress = geometry.vertexAddress;
-                desc.Triangles.VertexBuffer.StrideInBytes = geometry.vertexStride;
-                PE_ERROR_IF(desc.Triangles.VertexFormat == DXGI_FORMAT_UNKNOWN, "DX12 BLAS geometry has unsupported vertex format");
-                descs.push_back(desc);
+                descs.push_back(ToGeometryDesc(geometry));
             }
 
             return descs;
         }
 
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS BlasInputs(
-            const std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> &geometries,
+            std::span<const D3D12_RAYTRACING_GEOMETRY_DESC> geometries,
             PeAccelerationStructureBuildFlags flags)
         {
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
@@ -264,6 +270,25 @@ namespace pe
 
         GetDx12CommandList4(cmd)->BuildRaytracingAccelerationStructure(&buildDesc, 0, nullptr);
         QueueBuildCompleteBarrier(cmd, false);
+    }
+
+    void UpdateDx12BLAS(AccelerationStructure *as,
+                        CommandBuffer *cmd,
+                        const Dx12RtTriangleGeometry &geometry,
+                        PeAccelerationStructureBuildFlags flags,
+                        uint64_t scratchAddress)
+    {
+        const auto desc = ToGeometryDesc(geometry);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+        build.Inputs = BlasInputs({&desc, 1}, flags);
+        build.Inputs.Flags = static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS>(
+            build.Inputs.Flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+        build.SourceAccelerationStructureData = as->GetDeviceAddress();
+        build.DestAccelerationStructureData = as->GetDeviceAddress();
+        build.ScratchAccelerationStructureData = scratchAddress;
+
+        PrepareBuildBarriers(cmd, as, nullptr);
+        GetDx12CommandList4(cmd)->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
     }
 
     void BuildDx12TLAS(AccelerationStructure *as,

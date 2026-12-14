@@ -21,7 +21,7 @@ namespace pe
         {
             vec4 color;
             vec4 params0; // x/y = mask texel size, z = solid thickness px, w = inner fade px
-            vec4 params1; // x = outer fade px
+            vec4 params1; // x = outer fade px, yz = display pixels per mask texel
         };
     } // namespace
 
@@ -69,7 +69,7 @@ namespace pe
         m_passInfoMask->stencilTestEnable = false;
         m_passInfoMask->Update();
 
-        // Composite pipeline: fullscreen, sample mask, alpha-blend outline over display.
+        // Composite pipeline: fullscreen, sample mask, alpha-blend outline over the viewport.
         m_passInfo->name = "SelectionOutlineComposite_pipeline";
         m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
                                                   .entryPoint = "mainVS",
@@ -81,11 +81,8 @@ namespace pe
                                                   .defines = std::vector<Define>{}});
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
+        m_passInfo->blendEnable = true;
         m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorBlendAttachments[0].blendEnable = true;
-        m_passInfo->colorBlendAttachments[0].srcColorBlendFactor = PE_BLEND_FACTOR_SRC_ALPHA;
-        m_passInfo->colorBlendAttachments[0].dstColorBlendFactor = PE_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        m_passInfo->colorBlendAttachments[0].colorBlendOp = PE_BLEND_OP_ADD;
         m_passInfo->colorFormats = {m_colorRT->GetFormat()};
         m_passInfo->depthTestEnable = false;
         m_passInfo->depthWriteEnable = false;
@@ -95,7 +92,7 @@ namespace pe
 
     void SelectionOutlinePass::UpdateDescriptorSets()
     {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             const auto &sets = m_passInfo->GetDescriptors(i);
             if (sets.empty() || !sets[0])
@@ -176,13 +173,17 @@ namespace pe
         barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
         cmd->ImageBarrier(barrier);
 
-        // 3) Composite outline over the display image.
+        // 3) Composite before resolve, using the actual rounded extents on each axis.
+        Image *display = RequireActiveSceneRendererHost().GetRenderTarget("display");
         PushConstants_SelectionOutline pc{};
         pc.color = vec4(SceneColor(vec3(gs.selection_outline_color_r, gs.selection_outline_color_g, gs.selection_outline_color_b)),
                         gs.selection_outline_color_a);
         pc.params0 = vec4(1.f / m_maskRT->GetWidth_f(), 1.f / m_maskRT->GetHeight_f(), gs.selection_outline_thickness,
                           gs.selection_outline_inner_fade);
-        pc.params1 = vec4(gs.selection_outline_outer_fade, 0.f, 0.f, 0.f);
+        pc.params1 = vec4(gs.selection_outline_outer_fade,
+                          display->GetWidth_f() / m_maskRT->GetWidth_f(),
+                          display->GetHeight_f() / m_maskRT->GetHeight_f(),
+                          0.f);
 
         cmd->BeginPass(1, m_attachments.data(), "SelectionOutlineComposite");
         cmd->SetViewport(0.f, 0.f, m_colorRT->GetWidth_f(), m_colorRT->GetHeight_f());

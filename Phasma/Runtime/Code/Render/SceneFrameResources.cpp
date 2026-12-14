@@ -110,17 +110,21 @@ namespace pe
                                     PeBarrierSync acquireStageFlags,
                                     PeBarrierSync submitStageFlags)
     {
-        acquireSemaphores.reserve(imageCount);
+        const uint32_t frameCount = RHII.GetFrameSlotCount();
+        acquireSemaphores.reserve(frameCount);
         submitSemaphores.reserve(imageCount);
 
-        for (uint32_t i = 0; i < imageCount; i++)
+        for (uint32_t i = 0; i < frameCount; i++)
         {
             Semaphore *acquireSemaphore =
                 Semaphore::Create(false, std::string(acquireNamePrefix) + std::to_string(i));
             if (acquireStageFlags != PE_STAGE_NONE)
                 acquireSemaphore->SetStageFlags(acquireStageFlags);
             acquireSemaphores.push_back(acquireSemaphore);
+        }
 
+        for (uint32_t i = 0; i < imageCount; i++)
+        {
             Semaphore *submitSemaphore = Semaphore::Create(false, std::string(submitNamePrefix) + std::to_string(i));
             if (submitStageFlags != PE_STAGE_NONE)
                 submitSemaphore->SetStageFlags(submitStageFlags);

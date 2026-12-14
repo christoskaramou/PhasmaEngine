@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OpenPBRMask.h"
+#include "VirtualShadowMapPass.h"
 #include <optional>
 
 namespace pe
@@ -73,6 +74,10 @@ namespace pe
         void SetScene(Scene *scene) { m_scene = scene; }
         OpenPBRMask &GetMasks() { return m_masks; }
         void SyncMaskModules(Scene &scene, bool enabled);
+        void SyncLocalTargets(bool enabled);
+        Image *GetLocalAtlas() const { return m_localAtlas; }
+        Image *GetLocalTint() const { return m_localTint; }
+        Buffer *GetLocalUniform(uint32_t frame) const;
         void ClearDepths(CommandBuffer *cmd);
         // m_voxelPassInfo is the packed-voxel shadow caster (own VS); the framework must see it for
         // shader-reload / pipeline lifecycle alongside the base m_passInfo.
@@ -91,8 +96,10 @@ namespace pe
                 passInfos.push_back(m_clusterTraversePassInfo.get());
             if (m_clusterEmitPassInfo)
                 passInfos.push_back(m_clusterEmitPassInfo.get());
-            if (m_fallbackPassInfo)
-                passInfos.push_back(m_fallbackPassInfo.get());
+            if (m_alphaCutPassInfo)
+                passInfos.push_back(m_alphaCutPassInfo.get());
+            if (m_alphaCutPullPassInfo)
+                passInfos.push_back(m_alphaCutPullPassInfo.get());
             if (m_tintPassInfo)
                 passInfos.push_back(m_tintPassInfo.get());
             m_masks.AppendPassInfos(passInfos);
@@ -100,6 +107,19 @@ namespace pe
         }
 
     private:
+        uint32_t LocalTile(uint32_t index) const;
+        const mat4 &LocalMatrix(uint32_t tile) const;
+        float LocalTexelSize(uint32_t tile) const;
+        void CreateLocalTargets(uint32_t frames, bool tint);
+        void DestroyLocalTargets();
+
+        VsmUniforms m_localViews{};
+        bool m_localAllocationFailed = false;
+        bool m_failedTintRequest = false;
+        Image *m_localAtlas = nullptr;
+        Image *m_localTint = nullptr;
+        std::vector<Buffer *> m_localUniforms;
+
         OpenPBRMask m_masks;
         bool m_maskEnabled = false;
         friend class LightOpaquePass;
@@ -125,13 +145,13 @@ namespace pe
         static void DiscardStagedResources(StagedResources &staged);
         bool RebuildResources(uint32_t desiredCascades, uint32_t desiredMapSize);
         void SyncShadowSettings();
-        void UpdateFallbackPassInfo();
         void UpdateTintPassInfo();
-        void DrawTints(CommandBuffer *cmd, uint32_t cascade, const PushConstants_Shadows &pc, bool shadowCull,
+        void DrawTints(CommandBuffer *cmd, Image *target, uint32_t tile, bool clear,
+                       const PushConstants_Shadows &pc, bool shadowCull,
                        uint32_t regularCount);
         void BindScene(PassInfo &info, Scene &scene);
-        void DrawFallback(CommandBuffer *cmd, const PushConstants_Shadows &pc,
-                          Buffer *indirect, Buffer *counters, uint32_t counter, uint32_t capacity);
+        void DrawAlphaCut(CommandBuffer *cmd, const PushConstants_Shadows &pc,
+                          Buffer *indirect, Buffer *counters, bool pull);
 
         static std::array<vec4, 6> ExtractFrustumPlanes(const mat4 &vp);
         static bool AABBInFrustum(const AABB &aabb, const std::array<vec4, 6> &planes);
@@ -154,7 +174,8 @@ namespace pe
         std::shared_ptr<PassInfo> m_cullPassInfo;  // per-cascade light-frustum compact
         std::shared_ptr<PassInfo> m_clusterTraversePassInfo;
         std::shared_ptr<PassInfo> m_clusterEmitPassInfo;
-        std::shared_ptr<PassInfo> m_fallbackPassInfo;
+        std::shared_ptr<PassInfo> m_alphaCutPassInfo;
+        std::shared_ptr<PassInfo> m_alphaCutPullPassInfo;
         std::shared_ptr<PassInfo> m_tintPassInfo; // Transmission casters into m_tints
 
         std::vector<std::array<vec4, 6>> m_cascadePlanes; // [cascade]

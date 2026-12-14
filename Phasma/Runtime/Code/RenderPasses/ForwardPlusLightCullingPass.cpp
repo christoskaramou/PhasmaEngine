@@ -26,12 +26,12 @@ namespace pe
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
         m_viewportRT = rs->GetRenderTarget("viewport");
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
-        m_tileLightData.resize(RHII.GetSwapchainImageCount());
-        m_pointLightIndices.resize(RHII.GetSwapchainImageCount());
-        m_spotLightIndices.resize(RHII.GetSwapchainImageCount());
-        m_boundLightUniforms.assign(RHII.GetSwapchainImageCount(), nullptr);
-        m_boundLightStorage.assign(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount());
+        m_tileLightData.resize(RHII.GetFrameSlotCount());
+        m_pointLightIndices.resize(RHII.GetFrameSlotCount());
+        m_spotLightIndices.resize(RHII.GetFrameSlotCount());
+        m_boundLightUniforms.assign(RHII.GetFrameSlotCount(), nullptr);
+        m_boundLightStorage.assign(RHII.GetFrameSlotCount(), nullptr);
         EnsureBuffers();
     }
 
@@ -72,7 +72,7 @@ namespace pe
 
     void ForwardPlusLightCullingPass::UpdateDescriptorSets()
     {
-        if (m_uniforms.size() != RHII.GetSwapchainImageCount())
+        if (m_uniforms.size() != RHII.GetFrameSlotCount())
             return;
 
         Scene &scene = *GetActiveScene();
@@ -80,7 +80,7 @@ namespace pe
         if (!HasLiveResources())
             return;
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             auto &descriptors = m_passInfo->GetDescriptors(i);
             if (descriptors.empty())
@@ -143,6 +143,9 @@ namespace pe
             return;
 
         Scene &scene = *GetActiveScene();
+        if (!scene.HasForwardPlusLights())
+            return;
+
         const uint32_t frame = RHII.GetFrameIndex();
 
         std::vector<BufferBarrierInfo> barriers;
@@ -218,7 +221,7 @@ namespace pe
 
     bool ForwardPlusLightCullingPass::HasLiveResources() const
     {
-        const uint32_t frameCount = RHII.GetSwapchainImageCount();
+        const uint32_t frameCount = RHII.GetFrameSlotCount();
         if (m_uniforms.size() != frameCount ||
             m_tileLightData.size() != frameCount ||
             m_pointLightIndices.size() != frameCount ||
@@ -266,7 +269,7 @@ namespace pe
 
         auto createBufferVec = [&](const std::string &name, size_t size)
         {
-            std::vector<Buffer *> buffers(RHII.GetSwapchainImageCount());
+            std::vector<Buffer *> buffers(RHII.GetFrameSlotCount());
             for (uint32_t i = 0; i < buffers.size(); ++i)
             {
                 buffers[i] = Buffer::Create({

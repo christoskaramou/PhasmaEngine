@@ -405,17 +405,7 @@ namespace pe
         if (!buffer || m_rtInstances.empty())
             return false;
 
-        AccelerationStructure *fallbackBlas = nullptr;
-        for (const auto &entry : m_blasByMesh)
-        {
-            if (entry.second)
-            {
-                fallbackBlas = entry.second;
-                break;
-            }
-        }
-        if (!fallbackBlas)
-            return false;
+        auto *fallbackBlas = m_rtInstances.front().blas;
 
         buffer->Map();
         std::memset(buffer->Data(), 0, std::min(buffer->Size(), m_rtInstances.size() * RTInstanceDescSize()));
@@ -445,23 +435,10 @@ namespace pe
                 continue;
             }
 
-            auto blasIt = m_blasByMesh.find(record.meshIndex);
-            if (blasIt == m_blasByMesh.end() || !blasIt->second)
-            {
-                if (vkInstances)
-                    WriteDisabledVulkanInstance(vkInstances[i], static_cast<uint32_t>(i),
-                                                fallbackBlas->GetDeviceAddress());
-#if defined(PE_WIN32)
-                if (dxInstances)
-                    WriteDisabledDx12Instance(dxInstances[i], static_cast<UINT>(i),
-                                              fallbackBlas->GetDeviceAddress());
-#endif
-                continue;
-            }
-
             const Mesh &mesh = m_meshes[record.meshIndex];
             const bool isTransparent = RtTransparent(mesh.renderType);
-            const mat4 &t = m_nodeRuntime[record.nodeIndex].gpuData.worldMatrix;
+            const mat4 identity(1.0f);
+            const mat4 &t = record.deformedOffset ? identity : m_nodeRuntime[record.nodeIndex].gpuData.worldMatrix;
             // set_visible(false) keeps the instance (no rebuild); mask 0 makes every ray skip it.
             const bool hidden = m_nodeRuntime[record.nodeIndex].gpuData.renderVisible == 0u;
             const bool tracedGlass = m_openpbrTraceTransmission && mesh.renderType == RenderType::Transmission;
@@ -480,7 +457,7 @@ namespace pe
                 vkInstances[i].instanceShaderBindingTableRecordOffset = hitGroup;
                 vkInstances[i].flags = static_cast<VkGeometryInstanceFlagBitsKHR>(
                     vk::GeometryInstanceFlagBitsKHR::eTriangleFacingCullDisable);
-                vkInstances[i].accelerationStructureReference = blasIt->second->GetDeviceAddress();
+                vkInstances[i].accelerationStructureReference = record.blas->GetDeviceAddress();
             }
 #if defined(PE_WIN32)
             if (dxInstances)
@@ -490,7 +467,7 @@ namespace pe
                 dxInstances[i].InstanceMask = mask;
                 dxInstances[i].InstanceContributionToHitGroupIndex = hitGroup;
                 dxInstances[i].Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
-                dxInstances[i].AccelerationStructure = blasIt->second->GetDeviceAddress();
+                dxInstances[i].AccelerationStructure = record.blas->GetDeviceAddress();
             }
 #endif
         }
@@ -506,6 +483,7 @@ namespace pe
             return;
 
         // Cleanup old BLAS resources
+        RetireSkinBlases();
         for (auto *blas : m_blases)
             RHII.AddToDeletionQueue([blas]()
                                     { AccelerationStructure *b = blas; AccelerationStructure::Destroy(b); });
@@ -795,6 +773,248 @@ namespace pe
             m_blasDirty = true;
     }
 
+    namespace
+    {
+        constexpr PeAccelerationStructureBuildFlags kSkinFlags =
+            PE_ACCELERATION_STRUCTURE_BUILD_ALLOW_UPDATE | PE_ACCELERATION_STRUCTURE_BUILD_PREFER_FAST_TRACE;
+
+        struct SkinTriangles
+        {
+            uint64_t vertices;
+            uint32_t stride;
+            uint64_t indices;
+            const Mesh &mesh;
+
+#if defined(PE_VULKAN)
+            vk::AccelerationStructureGeometryKHR Vulkan() const
+            {
+                vk::AccelerationStructureGeometryKHR geometry{};
+                geometry.geometryType = vk::GeometryTypeKHR::eTriangles;
+                geometry.flags = RtTransparent(mesh.renderType)
+                                     ? vk::GeometryFlagBitsKHR::eNoDuplicateAnyHitInvocation
+                                     : vk::GeometryFlagBitsKHR::eOpaque;
+                auto &triangles = geometry.geometry.triangles;
+                triangles.vertexFormat = vk::Format::eR32G32B32Sfloat;
+                triangles.vertexData.deviceAddress = vertices;
+                triangles.vertexStride = stride;
+                triangles.maxVertex = mesh.vertexCount - 1;
+                triangles.indexType = vk::IndexType::eUint32;
+                triangles.indexData.deviceAddress = indices;
+                return geometry;
+            }
+#endif
+#if defined(PE_WIN32)
+            Dx12RtTriangleGeometry Dx12() const
+            {
+                Dx12RtTriangleGeometry geometry{};
+                geometry.vertexAddress = vertices;
+                geometry.vertexCount = mesh.vertexCount;
+                geometry.vertexStride = stride;
+                geometry.vertexFormat = PE_FORMAT_R32G32B32_SFLOAT;
+                geometry.indexAddress = indices;
+                geometry.indexCount = mesh.indexCount;
+                geometry.indexType = PE_INDEX_TYPE_UINT32;
+                geometry.opaque = !RtTransparent(mesh.renderType);
+                return geometry;
+            }
+#endif
+
+            uint64_t Size(uint64_t &scratch) const
+            {
+#if defined(PE_VULKAN)
+                if (IsVulkanSceneRayTracing())
+                {
+                    const auto sizes = GetVulkanAccelerationStructureBuildSizes(
+                        {Vulkan()}, {mesh.indexCount / 3u}, vk::AccelerationStructureTypeKHR::eBottomLevel,
+                        kSkinFlags, vk::AccelerationStructureBuildTypeKHR::eDevice);
+                    scratch = std::max<uint64_t>({scratch, sizes.buildScratchSize, sizes.updateScratchSize});
+                    return sizes.accelerationStructureSize;
+                }
+#endif
+#if defined(PE_WIN32)
+                if (IsDx12SceneRayTracing())
+                {
+                    const auto sizes = GetDx12BlasPrebuildInfo({Dx12()}, kSkinFlags);
+                    scratch = std::max<uint64_t>({scratch, sizes.buildScratchSize, sizes.updateScratchSize});
+                    return sizes.resultDataMaxSize;
+                }
+#endif
+                return 0;
+            }
+
+            void Record(AccelerationStructure *blas, CommandBuffer *cmd, bool update, uint64_t scratch) const
+            {
+#if defined(PE_VULKAN)
+                if (IsVulkanSceneRayTracing())
+                {
+                    vk::AccelerationStructureBuildRangeInfoKHR range{};
+                    range.primitiveCount = mesh.indexCount / 3u;
+                    if (update)
+                        UpdateVulkanBLAS(blas, cmd, Vulkan(), range.primitiveCount, kSkinFlags, scratch);
+                    else
+                        BuildVulkanBLAS(blas, cmd, {Vulkan()}, {range}, {range.primitiveCount}, kSkinFlags, scratch);
+                }
+#endif
+#if defined(PE_WIN32)
+                if (IsDx12SceneRayTracing())
+                {
+                    if (update)
+                        UpdateDx12BLAS(blas, cmd, Dx12(), kSkinFlags, scratch);
+                    else
+                        BuildDx12BLAS(blas, cmd, {Dx12()}, kSkinFlags, scratch);
+                }
+#endif
+            }
+        };
+    } // namespace
+
+    void Scene::RetireSkinBlases()
+    {
+        for (auto &skin : m_skinBlases)
+        {
+            RHII.AddToDeletionQueue([blas = skin.blas]() mutable
+                                    { AccelerationStructure::Destroy(blas); });
+        }
+        m_skinBlases.clear();
+
+        if (m_skinBlasBuffer)
+        {
+            RHII.AddToDeletionQueue([buffer = m_skinBlasBuffer]() mutable
+                                    { Buffer::Destroy(buffer); });
+            m_skinBlasBuffer = nullptr;
+        }
+        m_skinScratchSize = 0;
+    }
+
+    bool Scene::PrepareSkinBlases()
+    {
+        if (m_skinBlases.empty() && !m_openpbrSkinningJobCount)
+            return false;
+
+        std::vector<SkinBlas> skins;
+        bool reuse = true;
+        for (uint32_t i = 0; i < m_rtInstanceCount; ++i)
+        {
+            const auto &record = m_rtInstances[i];
+            if (!record.deformedOffset)
+                continue;
+
+            const bool transparent = RtTransparent(m_meshes[record.meshIndex].renderType);
+            const size_t slot = skins.size();
+            if (slot >= m_skinBlases.size() || m_skinBlases[slot].mesh != record.meshIndex ||
+                m_skinBlases[slot].transparent != transparent)
+            {
+                reuse = false;
+            }
+            skins.push_back({i, record.meshIndex, transparent, 0, nullptr});
+        }
+
+        if (reuse && skins.size() == m_skinBlases.size())
+        {
+            for (size_t i = 0; i < skins.size(); ++i)
+            {
+                m_skinBlases[i].instance = skins[i].instance;
+                m_rtInstances[skins[i].instance].blas = m_skinBlases[i].blas;
+            }
+            return false;
+        }
+
+        RetireSkinBlases();
+        if (skins.empty())
+            return false;
+
+        m_skinBlases = std::move(skins);
+        AllocateSkinBlases();
+        return true;
+    }
+
+    void Scene::AllocateSkinBlases()
+    {
+        uint64_t bytes = 0;
+        for (auto &skin : m_skinBlases)
+        {
+            const auto &mesh = m_meshes[skin.mesh];
+            PE_ERROR_IF(mesh.indexCount % 3 || uint64_t(mesh.indexOffset) + mesh.indexCount > m_indicesCount,
+                        "Invalid RT skin triangle range");
+            const uint64_t base = GetBuffer()->GetDeviceAddress();
+            const uint64_t vertices = base + m_verticesOffset + mesh.vertexOffset * sizeof(Vertex);
+            const SkinTriangles triangles{vertices, sizeof(Vertex), base + mesh.indexOffset * sizeof(uint32_t), mesh};
+            const uint64_t size = triangles.Size(m_skinScratchSize);
+            PE_ERROR_IF(!size, "Invalid RT skin BLAS size");
+            skin.offset = RHII.Align(bytes, 256);
+            bytes = skin.offset + size;
+        }
+
+        m_skinBlasBuffer = Buffer::Create({
+            .size = RHII.Align(bytes, 256),
+            .usage = PE_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_KHR | PE_BUFFER_USAGE_SHADER_DEVICE_ADDRESS,
+            .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY_DEDICATED,
+            .name = "Skin_BLAS_Buffer",
+        });
+
+        for (auto &skin : m_skinBlases)
+        {
+            skin.blas = new AccelerationStructure("Skin_BLAS", m_skinBlasBuffer, skin.offset);
+            m_rtInstances[skin.instance].blas = skin.blas;
+        }
+    }
+
+    void Scene::RecordSkinBlases(CommandBuffer *cmd, Buffer *pose)
+    {
+        const auto build = PE_STAGE_ACCELERATION_STRUCTURE_BUILD_KHR;
+        MemoryBarrierInfo barrier{};
+        barrier.srcStageMask = build | PE_STAGE_RAY_TRACING_SHADER_KHR | PE_STAGE_COMPUTE_SHADER | PE_STAGE_TRANSFER;
+        barrier.srcAccessMask = PE_ACCESS_ACCELERATION_STRUCTURE_READ_KHR | PE_ACCESS_ACCELERATION_STRUCTURE_WRITE_KHR |
+                                PE_ACCESS_SHADER_WRITE | PE_ACCESS_TRANSFER_WRITE;
+        barrier.dstStageMask = build | PE_STAGE_RAY_TRACING_SHADER_KHR;
+        barrier.dstAccessMask = PE_ACCESS_ACCELERATION_STRUCTURE_READ_KHR | PE_ACCESS_ACCELERATION_STRUCTURE_WRITE_KHR |
+                                PE_ACCESS_SHADER_READ;
+        cmd->MemoryBarrier(barrier);
+
+        BufferBarrierInfo input{};
+        input.stageMask = build | PE_STAGE_RAY_TRACING_SHADER_KHR;
+        input.accessMask = PE_ACCESS_SHADER_READ;
+        input.buffer = GetBuffer();
+        cmd->BufferBarrier(input);
+        if (pose)
+        {
+            input.buffer = pose;
+            cmd->BufferBarrier(input);
+        }
+
+#if defined(PE_WIN32)
+        if (IsDx12SceneRayTracing())
+        {
+            BufferBarrierInfo scratch{};
+            scratch.buffer = m_scratchBuffer;
+            scratch.stageMask = build;
+            scratch.accessMask = PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE;
+            cmd->BufferBarrier(scratch);
+        }
+#endif
+
+        // Structural builds need valid BLAS addresses before skinning runs. The first trace
+        // (including probes) always refits these bounds from this frame's world positions.
+        const uint64_t base = GetBuffer()->GetDeviceAddress();
+        for (const auto &skin : m_skinBlases)
+        {
+            const auto &record = m_rtInstances[skin.instance];
+            const Mesh &mesh = m_meshes[skin.mesh];
+            const uint64_t vertices = pose ? pose->GetDeviceAddress() + record.deformedOffset + 32u
+                                           : base + m_verticesOffset + mesh.vertexOffset * sizeof(Vertex);
+            const uint32_t stride = pose ? 80u : sizeof(Vertex);
+            SkinTriangles triangles{vertices, stride, base + mesh.indexOffset * sizeof(uint32_t), mesh};
+            triangles.Record(skin.blas, cmd, pose != nullptr, m_refitScratchAddress);
+
+            if (pose)
+            {
+                barrier.srcStageMask = build;
+                barrier.srcAccessMask = PE_ACCESS_ACCELERATION_STRUCTURE_WRITE_KHR;
+                cmd->MemoryBarrier(barrier);
+            }
+        }
+    }
+
     void Scene::BuildTLASFromInstances(CommandBuffer *cmd)
     {
         if (!SupportsSceneRayTracing())
@@ -815,14 +1035,10 @@ namespace pe
         RetireTLASUpdateInstanceBuffers();
         m_rtInstances.clear();
 
-        if (m_blasByMesh.empty())
-            return;
-
         // --- Collect instances ---
         m_rtInstances.reserve(m_meshCount);
 
-        bool hasSkeleton = GetMaxJointCount() > 0;
-        uint32_t constantsIndex = 0;
+        m_tlasRefitFrame = UINT32_MAX;
 
         for (uint32_t i = 0; i < GetNodeCount(); i++)
         {
@@ -835,34 +1051,38 @@ namespace pe
                 int meshIdx = refs[slot];
                 if (!IsValidMeshIndex(meshIdx))
                     continue;
-                if (m_meshes[meshIdx].indexCount == 0 ||
-                    m_meshes[meshIdx].renderType == RenderType::Lines ||
-                    m_meshes[meshIdx].renderType == RenderType::SpriteOutline ||
-                    m_meshes[meshIdx].renderType == RenderType::Additive ||
-                    m_meshes[meshIdx].renderType == RenderType::UnlitAlpha)
+
+                const auto &draws = m_nodeRuntime[i].meshRefIndirect;
+                if (slot >= draws.size() || draws[slot] == UINT32_MAX)
+                    continue;
+
+                const auto *sprite = m_nodeComponentCache[i].sprite;
+                if (sprite && sprite->meshSlot == static_cast<int>(slot))
+                    continue;
+
+                const uint32_t draw = draws[slot];
+                const Mesh &mesh = m_meshes[meshIdx];
+                if (mesh.skinned && m_nodeRuntime[i].gpuData.jointCount && mesh.vertexCount)
                 {
-                    continue;
+                    const size_t header = (static_cast<size_t>(draw) + 1) * 4;
+                    const auto &metadata = m_openpbrSkinningMetadata;
+                    PE_ERROR_IF(metadata.empty() || draw >= metadata[0] || header + 2 >= metadata.size(),
+                                "Missing RT skin draw %u", draw);
+                    const uint32_t offset = metadata[header + 2];
+                    const uint64_t end = offset + 80ull * mesh.vertexCount;
+                    const bool wrongRange = metadata[header] != mesh.vertexOffset || metadata[header + 1] != mesh.vertexCount;
+                    PE_ERROR_IF(wrongRange || offset < metadata.size() * sizeof(uint32_t) || end > m_openpbrSkinningBufferBytes,
+                                "Invalid RT skin vertex range for draw %u", draw);
+                    m_rtInstances.push_back({meshIdx, draw, i, slot, offset});
                 }
-
-                const uint32_t currentConstantsIndex = constantsIndex++;
-                if (hasSkeleton && m_meshes[meshIdx].skinned)
-                    continue;
-                if (m_nodeComponentCache[i].sprite &&
-                    m_nodeComponentCache[i].sprite->meshSlot == static_cast<int>(slot))
-                    continue;
-
-                auto it = m_blasByMesh.find(meshIdx);
-                if (it == m_blasByMesh.end())
-                    continue; // mesh has no BLAS (e.g., removed mesh, dead entry)
-
-                m_rtInstances.push_back({meshIdx, currentConstantsIndex, i, slot});
+                else if (auto it = m_blasByMesh.find(meshIdx); it != m_blasByMesh.end())
+                {
+                    m_rtInstances.push_back({meshIdx, draw, i, slot, 0, it->second});
+                }
             }
         }
 
         m_rtInstanceCount = static_cast<uint32_t>(m_rtInstances.size());
-
-        if (m_rtInstanceCount == 0)
-            return;
 
         // Reset per-node RT instance index tracking
         for (uint32_t i = 0; i < GetNodeCount(); i++)
@@ -871,6 +1091,10 @@ namespace pe
             const auto &refs = m_nodeComponentCache[i].meshRefs->meshRefs;
             rt.rtInstanceIndices.assign(refs.size(), -1);
         }
+
+        const bool buildSkins = PrepareSkinBlases();
+        if (!m_rtInstanceCount)
+            return;
 
         // --- Build TLAS size info ---
         static constexpr PeAccelerationStructureBuildFlags kTlasFlags =
@@ -913,11 +1137,15 @@ namespace pe
         RHII.AddToDeletionQueue([b = m_scratchBuffer]()
                                 { Buffer *buf = b; Buffer::Destroy(buf); });
         m_scratchBuffer = Buffer::Create({
-            .size = RHII.Align(tlasScratch, scratchAlign),
+            .size = RHII.Align(std::max(tlasScratch, m_skinScratchSize), scratchAlign) + scratchAlign - 1,
             .usage = PE_BUFFER_USAGE_STORAGE_BUFFER | PE_BUFFER_USAGE_SHADER_DEVICE_ADDRESS,
             .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY_DEDICATED,
             .name = "AS_Scratch_Buffer",
         });
+
+        m_refitScratchAddress = RHII.Align(m_scratchBuffer->GetDeviceAddress(), scratchAlign);
+        if (buildSkins)
+            RecordSkinBlases(cmd, nullptr);
 
         // --- Build instance buffer ---
         m_instanceBuffer = CreateRTInstanceBuffer("TLAS_Instance_Buffer");
@@ -932,14 +1160,14 @@ namespace pe
         // --- Build TLAS ---
         m_tlas = AccelerationStructure::Create("TLAS", nullptr, 0);
         m_tlas->BuildTLAS(cmd, m_rtInstanceCount, m_instanceBuffer, kTlasFlags,
-                          m_scratchBuffer->GetDeviceAddress());
+                          m_refitScratchAddress);
 
         // --- Build MeshInfoGPU Buffer ---
         struct MeshInfoGPU
         {
             uint32_t indexOffset;
             uint32_t vertexOffset;
-            uint32_t positionsOffset;
+            uint32_t deformedOffset;
             uint32_t renderType;
             uint32_t constantsIndex;
             int32_t textures[5];
@@ -953,6 +1181,7 @@ namespace pe
         });
 
         m_meshInfoBuffer->Map();
+        static_assert(sizeof(MeshInfoGPU) == 40);
         auto *meshInfosGPU = (MeshInfoGPU *)m_meshInfoBuffer->Data();
 
         const BlasProxyContext proxyCtx{
@@ -978,8 +1207,7 @@ namespace pe
             meshInfoGPU.indexOffset = static_cast<uint32_t>(slice.indexByteOffset);
             meshInfoGPU.vertexOffset =
                 static_cast<uint32_t>(m_verticesOffset) + mesh.vertexOffset * sizeof(Vertex);
-            meshInfoGPU.positionsOffset =
-                static_cast<uint32_t>(m_positionsOffset) + mesh.positionsOffset * sizeof(PositionUvVertex);
+            meshInfoGPU.deformedOffset = record.deformedOffset;
             meshInfoGPU.renderType = static_cast<uint32_t>(mesh.renderType);
             meshInfoGPU.constantsIndex = record.constantsIndex;
 
@@ -1002,9 +1230,6 @@ namespace pe
     void Scene::RebuildTLASOnly()
     {
         if (!SupportsSceneRayTracing())
-            return;
-
-        if (m_blasByMesh.empty())
             return;
 
         CommandBuffer *cmd = RHII.GetMainQueue()->AcquireCommandBuffer();
@@ -1033,7 +1258,7 @@ namespace pe
         if (!m_tlas || !m_scratchBuffer || m_rtInstances.empty())
             return;
 
-        if (m_nodesMoved.empty() && !m_tlasMasksDirty)
+        if (m_skinBlases.empty() && m_nodesMoved.empty() && !m_tlasMasksDirty)
             return;
 
         // The GI probe pass and the hybrid ray-tracing pass both call this each frame: refit once.
@@ -1059,13 +1284,15 @@ namespace pe
             if (anyRtNodeMoved)
                 break;
         }
-        if (!anyRtNodeMoved && !m_tlasMasksDirty)
+        if (m_skinBlases.empty() && !anyRtNodeMoved && !m_tlasMasksDirty)
             return;
         m_tlasRefitFrame = RHII.GetFrameCounter();
+        // Dirty palettes invalidate probe history at upload, not on every stationary refit.
+        if (anyRtNodeMoved || m_tlasMasksDirty)
+            ++m_giInputVersion;
         m_tlasMasksDirty = false;
-        m_giInputVersion++;
 
-        const uint32_t frameCount = RHII.GetSwapchainImageCount();
+        const uint32_t frameCount = RHII.GetFrameSlotCount();
         if (frameCount == 0)
             return;
 
@@ -1088,6 +1315,13 @@ namespace pe
 
         if (!WriteRTInstances(instanceBuffer))
             return;
-        m_tlas->UpdateTLAS(cmd, m_rtInstanceCount, instanceBuffer, m_scratchBuffer->GetDeviceAddress());
+        if (!m_skinBlases.empty())
+        {
+            Buffer *pose = GetOpenPBRSkinningBuffer(frame);
+            PE_ERROR_IF(!pose || pose->Size() < m_openpbrSkinningBufferBytes, "Missing current RT skin buffer");
+            RecordSkinBlases(cmd, pose);
+        }
+
+        m_tlas->UpdateTLAS(cmd, m_rtInstanceCount, instanceBuffer, m_refitScratchAddress);
     }
 } // namespace pe

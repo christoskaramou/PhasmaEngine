@@ -1,11 +1,13 @@
 #include "AabbsPass.h"
 #include "Render/SceneRenderTargets.h"
+#include "API/Buffer.h"
 #include "API/Command.h"
 #include "API/Descriptor.h"
 #include "API/Image.h"
 #include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/Shader.h"
+#include "API/Vertex.h"
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
 #include "RenderPasses/ShadowPass.h"
@@ -50,18 +52,21 @@ namespace pe
 
     void AabbsPass::Update()
     {
-        if (Settings::Get<SceneSettings>().draw_aabbs)
-        {
-            Scene &scene = *GetActiveScene();
-            if (scene.GetMeshCount() > 0)
-            {
-                uint32_t frame = RHII.GetFrameIndex();
-                const auto &sets = m_passInfo->GetDescriptors(frame);
-                Descriptor *setUniforms = sets[0];
-                setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                setUniforms->Update();
-            }
-        }
+        if (!Settings::Get<SceneSettings>().draw_aabbs)
+            return;
+
+        Scene &scene = *GetActiveScene();
+        if (scene.GetMeshCount() == 0)
+            return;
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        Buffer *storage = scene.GetUniforms(frame);
+        if (!storage)
+            return;
+
+        Descriptor *setUniforms = m_passInfo->GetDescriptors(frame)[0];
+        setUniforms->SetBuffer(0, storage);
+        setUniforms->Update();
     }
 
     void AabbsPass::ExecutePass(CommandBuffer *cmd)
@@ -70,6 +75,18 @@ namespace pe
         if (m_scene->GetMeshCount() == 0)
             return;
 
+        Buffer *geometry = m_scene->GetBuffer();
+        Buffer *storage = m_scene->GetUniforms(RHII.GetFrameIndex());
+        const size_t verticesOffset = m_scene->GetAabbVerticesOffset();
+        if (!geometry || !storage || geometry->Size() <= verticesOffset)
+            return;
+
+        const size_t capacity = (geometry->Size() - verticesOffset) / sizeof(AabbVertex);
+        const size_t vertexCount = std::min(capacity, m_scene->GetAabbVertexStore().size());
+        if (vertexCount < 8 || storage->Size() < sizeof(mat4))
+            return;
+
+        const size_t lastMatrix = storage->Size() - sizeof(mat4);
         auto &gSettings = Settings::Get<SceneSettings>();
         Camera &camera = *GetActiveScene()->GetActiveCamera();
 
@@ -90,28 +107,32 @@ namespace pe
         cmd->SetDepthTestEnable(gSettings.aabbs_depth_aware);
         cmd->SetDepthWriteEnable(false);
         cmd->BindPipeline(*m_passInfo);
-        cmd->BindIndexBuffer(m_scene->GetBuffer(), m_scene->GetAabbIndicesOffset());
-        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetAabbVerticesOffset());
+        cmd->BindIndexBuffer(geometry, m_scene->GetAabbIndicesOffset());
+        cmd->BindVertexBuffer(geometry, verticesOffset);
 
         for (uint32_t i = 0; i < m_scene->GetNodeCount(); i++)
         {
             NodeId *node = m_scene->GetNodeId(i);
             const NodeRuntime &rt = m_scene->GetNodeRuntime(node);
-            if (rt.gpuPending)
+            if (rt.gpuPending || !rt.hasUniformData || !rt.gpuData.renderVisible)
                 continue;
 
-            const auto &refs = m_scene->GetMeshRefs(node);
-            if (refs.empty())
+            if (rt.dataOffset > lastMatrix || rt.dataOffset > UINT32_MAX - (sizeof(mat4) - 1))
                 continue;
 
-            for (int meshIdx : refs)
+            if (!m_scene->IsNodeHierarchyEnabled(node))
+                continue;
+
+            constants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
+            for (int meshIdx : m_scene->GetMeshRefs(node))
             {
-                if (meshIdx < 0)
+                if (!m_scene->IsValidMeshIndex(meshIdx))
                     continue;
 
                 const Mesh &mesh = m_scene->GetMesh(meshIdx);
+                if (!mesh.indexCount || mesh.aabbVertexOffset > vertexCount - 8 || mesh.aabbVertexOffset > INT32_MAX)
+                    continue;
 
-                constants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
                 constants.color = SceneColorPacked(mesh.aabbColor);
 
                 cmd->SetConstants(constants);

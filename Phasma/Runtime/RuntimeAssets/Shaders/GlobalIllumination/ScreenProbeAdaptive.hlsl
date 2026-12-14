@@ -6,18 +6,18 @@
 [[vk::image_format("rgba16f")]][[vk::binding(11, 0)]] RWTexture2D<float4> sp_adaptiveNormals;
 [[vk::image_format("rgba16f")]][[vk::binding(12, 0)]] RWTexture2D<float4> sp_adaptiveDirections;
 [[vk::image_format("rgba16f")]][[vk::binding(13, 0)]] RWTexture2D<float4> sp_adaptiveBinPrior;
-[[vk::image_format("r32ui")]][[vk::binding(16, 0)]] RWTexture2D<uint> sp_adaptiveMap;   // per 8x8 sub-tile: slot + 1, 0 = none
+[[vk::image_format("r32ui")]][[vk::binding(16, 0)]] RWTexture2D<uint> sp_adaptiveMap;   // per half-spacing sub-tile: slot + 1, 0 = none
 [[vk::binding(17, 0)]] RWStructuredBuffer<uint> sp_adaptiveCount; // [0]: slots taken
 
 groupshared uint s_slot;
 groupshared float3 s_normal;
 
-// Lumen's adaptive placement: one workgroup per 8x8 sub-tile, after ScreenProbePlace (which clears the map, the
+// Lumen's adaptive placement: one workgroup per half-spacing sub-tile, after ScreenProbePlace (which clears the map, the
 // counter and the adaptive slots). Where the uniform probes cannot stand for the sub-tile's pixel (jittered every
 // frame, as the uniform probes are) - their bilinear x ScreenProbeWeight sums under 0.25, where the resolve's
 // coverage starts handing the pixel to the world probes - the sub-tile takes a probe of its own in the next free
 // slot. No history guides its 64 rays: they are cosine-distributed, one per 8x8 stratum.
-// shortcut: one placement level (8 px); Lumen also refines at 4 px, add it if 8 px sub-tiles still leave gaps.
+// ponytail: one adaptive level; refine again at quarter spacing if half-spacing leaves gaps.
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
@@ -27,14 +27,20 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     {
         s_slot = 0xFFFFFFFFu;
         const uint jitter = ProbeHash(subTile.x * 73856093u ^ subTile.y * 19349663u ^ sp_frame * 50331653u);
-        const uint2 pixel = subTile * 8 + uint2(jitter & 7u, (jitter >> 3) & 7u);
-        const float depth = all(pixel < uint2(sp_width, sp_height)) ? sp_adaptiveDepth.Load(int3(pixel, 0)) : 0.0;
+        const uint size = uint(sp_prevCamPos.w) / 2;
+        const uint2 offsetInTile = size == 8 ? uint2(jitter & 7u, (jitter >> 3) & 7u)
+                                             : uint2(jitter % size, (jitter / size) % size);
+        const uint2 pixel = subTile * size + offsetInTile;
+        float depth = 0.0;
+        if (all(pixel < uint2(sp_width, sp_height)))
+            depth = sp_adaptiveDepth.Load(int3(pixel, 0));
+
         if (depth > 0.0)
         {
             const float3 position = GetPosFromUV((float2(pixel) + 0.5) / float2(sp_width, sp_height), depth, sp_invViewProj);
             const float3 normal = normalize(sp_adaptiveNormal.Load(int3(pixel, 0)).xyz * 2.0 - 1.0);
-            const float viewDistance = length(position - sp_camPos.xyz);
-            const float2 grid = (float2(pixel) + 0.5) / 16.0 - 0.5;
+            const float viewDistance = ScreenProbeScale(position);
+            const float2 grid = (float2(pixel) + 0.5) / sp_prevCamPos.w - 0.5;
             const int2 base = int2(floor(grid));
             const float2 fraction = grid - float2(base);
             float total = 0.0;

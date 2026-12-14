@@ -21,8 +21,8 @@ void mainPS(PS_INPUT_Position_Uv_ID input)
 {
     const uint id = input.id;
 #ifdef PE_GENERATED_MASK
-    // A MaterialX opacity mask casts through its module (VirtualShadowMapPass m_masks); triangles the module cannot
-    // draw cast solid, as ShadowPass's mask fallback does.
+    // Both conventional and virtual shadows replay eligible triangles through their MaterialX module.
+    // Triangles the module cannot draw still cast solid.
     if (PeUsesGeneratedMask(constants[id]))
     {
         const uint e0 = GetAttributeAtVertex(input.visEligible, 0);

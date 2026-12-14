@@ -37,7 +37,7 @@ void InclusiveScan(uint t, inout float value, uint which)
     }
 }
 
-// One workgroup per 16x16 tile. Thread t is a placement candidate, then direction bin t (8x8 world-space octahedral
+// One workgroup per tile. Thread t is a placement candidate, then direction bin t (8x8 world-space octahedral
 // bins), then ray t.
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
@@ -55,18 +55,31 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     if (t == 5 && all(tile == 0))
         sp_adaptiveCountOut[0] = 0;
 
-    // Placement: 64 candidates on a 2-pixel lattice; the lattice phase and the preferred candidate change every frame,
+    // Placement: 64 candidates on an 8x8 lattice; the lattice phase and the preferred candidate change every frame,
     // so over time every pixel of the tile hosts the probe. A sky candidate gives way to the nearest one with geometry.
     const uint jitter = ProbeHash(tile.x * 73856093u ^ tile.y * 19349663u ^ sp_frame * 83492791u);
-    const uint2 phase = uint2(jitter & 1u, (jitter >> 1) & 1u);
+    const uint spacing = uint(sp_prevCamPos.w);
+    const uint stride = spacing / 8;
+    // Keep High's original phase bits. Other grids leave bits 2..7 independent for the preferred bin.
+    uint2 phase = 0;
+    if (spacing == 16)
+        phase = uint2(jitter & 1u, (jitter >> 1) & 1u);
+    else if (spacing == 24)
+        phase = uint2((jitter >> 8) % 3u, ((jitter >> 8) / 3u) % 3u);
+    else if (spacing == 32)
+        phase = uint2((jitter >> 8) & 3u, (jitter >> 10) & 3u);
+
     const int2 preferred = int2((jitter >> 2) & 7u, (jitter >> 5) & 7u);
-    const uint2 pixel = tile * 16 + bin * 2 + phase;
-    const bool valid = all(pixel < uint2(sp_width, sp_height)) && sp_placeDepth.Load(int3(pixel, 0)) > 0.0;
+    const uint2 pixel = tile * spacing + bin * stride + phase;
+    bool candidateValid = false;
+    if (all(pixel < uint2(sp_width, sp_height)))
+        candidateValid = sp_placeDepth.Load(int3(pixel, 0)) > 0.0;
+
     const int2 offset = int2(bin) - preferred;
     if (t == 0)
         s_choice = 0xFFFFFFFFu;
     GroupMemoryBarrierWithGroupSync();
-    if (valid)
+    if (candidateValid)
         InterlockedMin(s_choice, (uint(dot(offset, offset)) << 6) | t);
     GroupMemoryBarrierWithGroupSync();
     const uint choice = s_choice;
@@ -82,11 +95,11 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         return;
     }
     const uint chosen = choice & 63u;
-    const uint2 probePixel = tile * 16 + uint2(chosen % 8, chosen / 8) * 2 + phase;
+    const uint2 probePixel = tile * spacing + uint2(chosen % 8, chosen / 8) * stride + phase;
     const float depth = sp_placeDepth.Load(int3(probePixel, 0));
     const float3 position = GetPosFromUV((float2(probePixel) + 0.5) / float2(sp_width, sp_height), depth, sp_invViewProj);
     const float3 normal = normalize(sp_placeNormal.Load(int3(probePixel, 0)).xyz * 2.0 - 1.0);
-    const float viewDistance = length(position - sp_camPos.xyz);
+    const float viewDistance = ScreenProbeScale(position);
     if (t == 0)
     {
         sp_positionsOut[tile] = float4(position, viewDistance);
@@ -97,14 +110,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     // supplies the radiance the rays are aimed by.
     bool history = false;
     uint2 oldTile = 0;
-    if (sp_reset == 0)
+    if (sp_reset == 0 && ScreenProbeProjectionMatches())
     {
         bool valid;
         float objectMotion;
         const float2 coord = ScreenProbePreviousCoord(position, probePixel, sp_placeVelocity.Load(int3(probePixel, 0)), valid, objectMotion) + 0.5;
         if (valid && all(coord >= 0.0) && all(coord < float2(sp_width, sp_height)))
         {
-            oldTile = min(uint2(coord) / 16, uint2(sp_tilesX - 1, sp_tilesY - 1));
+            oldTile = min(uint2(coord) / spacing, uint2(sp_tilesX - 1, sp_tilesY - 1));
             float4 oldPosition = sp_positionHistory.Load(int3(oldTile, 0));
             float3 oldNormal = sp_normalHistory.Load(int3(oldTile, 0)).xyz;
             history = oldPosition.w > 0.0 && dot(oldNormal, normal) > 0.9 &&

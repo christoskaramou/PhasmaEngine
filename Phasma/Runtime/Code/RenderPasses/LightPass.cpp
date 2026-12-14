@@ -8,6 +8,7 @@
 #include "API/Command.h"
 #include "API/Descriptor.h"
 #include "API/Image.h"
+#include "API/ImageView.h"
 #include "API/Pipeline.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
@@ -63,14 +64,15 @@ namespace pe
             return (irradiance && irradiance->GetSRV()) ? irradiance : nullptr;
         }
 
-        // The reflections the opaque lighting pass reads this frame (ReflectionPass runs with the screen probes), or null.
+        // The reflections the opaque lighting pass reads this frame (ReflectionPass runs with the screen probes unless
+        // rt_reflections is off), or null: then every lighting path binds the fallback and keeps its cubemap specular.
         Image *ActiveReflections(uint32_t frame)
         {
-            if (!ActiveScreenIrradiance(frame))
+            if (!Settings::Get<SceneSettings>().rt_reflections || !ActiveScreenIrradiance(frame))
                 return nullptr;
 
             auto *reflections = GetGlobalComponent<ReflectionPass>();
-            Image *specular = reflections ? reflections->GetSpecular() : nullptr;
+            Image *specular = reflections ? reflections->GetSpecular(frame) : nullptr;
             return (specular && specular->GetSRV()) ? specular : nullptr;
         }
 
@@ -80,24 +82,44 @@ namespace pe
                              std::vector<uint16_t> &texels)
         {
             using Baked = GlobalIlluminationPass;
-            texels.resize(size_t(Baked::kBakedWidth) * Baked::kBakedHeight * 4);
+            constexpr size_t channels = size_t(Baked::kBakedWidth) * Baked::kBakedHeight * 4;
 
             // FileSystem serves the game pack in an exported game and loose files otherwise.
             FileSystem file(PathUtf8(path), std::ios_base::in);
-            const size_t texelBytes = texels.size() * sizeof(uint16_t);
-            if (!file.IsOpen() || file.Size() < sizeof(header) + texelBytes)
+            constexpr size_t texelBytes = channels * sizeof(uint16_t);
+            if (!file.IsOpen() || file.Size() != sizeof(header) + texelBytes)
                 return false;
 
             const std::vector<uint8_t> bytes = file.ReadAllBytes();
+            if (file.GetReadCursor() != sizeof(header) + texelBytes)
+                return false;
+
+            texels.resize(channels);
             std::memcpy(&header, bytes.data(), sizeof(header));
             std::memcpy(texels.data(), bytes.data() + sizeof(header), texelBytes);
 
+            const auto &volume = header.uniforms;
+            const auto &origin = volume.originSpacing[0];
+            const auto &spacing = volume.spacing[0];
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                if (!std::isfinite(origin[axis]) || !std::isfinite(spacing[axis]) || spacing[axis] <= 0.f)
+                    return false;
+            }
+
+            const bool finiteAtlas = std::none_of(texels.begin(), texels.end(), [](uint16_t channel)
+                                                  { return (channel & 0x7c00u) == 0x7c00u; });
             const bool valid = std::memcmp(header.magic, "PEGI", 4) == 0 &&
                                header.version == Baked::kBakedVersion &&
                                header.width == Baked::kBakedWidth &&
                                header.height == Baked::kBakedHeight &&
                                header.uniforms.gridSize == 8 &&
-                               header.uniforms.cascadeCount == 1;
+                               volume.cascadeCount == 1 &&
+                               spacing.w == 0.f &&
+                               origin.w == std::min({spacing.x, spacing.y, spacing.z}) &&
+                               volume.intensity >= 0.f && volume.intensity <= 16.f &&
+                               volume.reset == 0 && volume.tracedVisibility == 0 &&
+                               finiteAtlas;
             if (!valid)
                 PE_WARN("[GI] ignoring %s: not a bake this build reads", path.string().c_str());
 
@@ -122,7 +144,7 @@ namespace pe
             cmd->ImageBarrier({
                 .image = image,
                 .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                .stageFlags = PE_STAGE_FRAGMENT_SHADER | PE_STAGE_COMPUTE_SHADER,
                 .accessMask = PE_ACCESS_SHADER_SAMPLED_READ,
             });
             cmd->End();
@@ -142,7 +164,7 @@ namespace pe
                 return;
 
             auto *opaque = GetGlobalComponent<LightOpaquePass>();
-            Image *baked = opaque->LoadBakedProbes();
+            Image *baked = opaque->GetBakedProbes();
             auto *fallback = RequireActiveSceneRendererHost().GetIBL_LUT();
             ImageView *view = baked ? baked->GetSRV() : fallback->GetSRV();
             const auto holdsView = [view](const auto &info)
@@ -155,14 +177,10 @@ namespace pe
             if (current && !force)
                 return;
 
-            const size_t offset = RHII.AlignUniform(sizeof(LightPassUBO));
-            BufferRange range{};
-            range.data = const_cast<GlobalIlluminationPass::ProbeUniforms *>(&opaque->GetBakedUniforms());
-            range.size = sizeof(GlobalIlluminationPass::ProbeUniforms);
-            range.offset = offset;
-            uniform->Copy(1, &range, false);
-
-            set->SetBuffer(kBakedVolumeBinding, uniform, offset, GlobalIlluminationPass::kUniformBytes);
+            set->SetBuffer(kBakedVolumeBinding,
+                           baked ? opaque->GetBakedUniform() : uniform,
+                           baked ? 0 : RHII.AlignUniform(sizeof(LightPassUBO)),
+                           GlobalIlluminationPass::kUniformBytes);
             set->SetImageView(kBakedVolumeBinding + 1, view);
             set->SetSampler(kBakedVolumeBinding + 2, fallback->GetSampler());
             set->Update();
@@ -175,7 +193,7 @@ namespace pe
             if (sets.size() < 4)
             {
                 // No set 3 is the web profile's layout. Desktop MaterialShade uses set-0 bindings 14-16 for its own data.
-                if (!sets.empty() && sets[0])
+                if (!sets.empty() && sets[0] && (SceneUsesWebProfile() || RHII.GetApi() == PE_GRAPHICS_API_WEBGPU))
                     BindBakedProbes(sets[0], fallbackUniform, force);
 
                 return;
@@ -185,9 +203,16 @@ namespace pe
             const bool active = ProbeLightingActive(frame);
             auto *fallback = RequireActiveSceneRendererHost().GetIBL_LUT();
             auto *set = sets[3];
+            const bool useFallback = !active && Settings::Get<SceneSettings>().global_illumination;
+            auto *opaque = useFallback ? GetGlobalComponent<LightOpaquePass>() : nullptr;
+            auto *baked = opaque ? opaque->GetBakedProbes() : nullptr;
             auto *uniform = active ? gi->GetProbeUniform(frame) : fallbackUniform;
-            ImageView *irradianceView = active ? gi->GetIrradianceHistory()->GetSRV() : fallback->GetSRV();
-            ImageView *distanceView = active ? gi->GetDistanceHistory()->GetSRV() : fallback->GetSRV();
+            if (baked)
+                uniform = opaque->GetBakedUniform();
+
+            ImageView *atlas = baked ? baked->GetSRV() : fallback->GetSRV();
+            ImageView *irradianceView = active ? gi->GetIrradianceHistory()->GetSRV() : atlas;
+            ImageView *distanceView = active ? gi->GetDistanceHistory()->GetSRV() : atlas;
             ImageView *screenView = screen ? screen->GetSRV() : fallback->GetSRV();
             ImageView *reflectionView = reflections ? reflections->GetSRV() : fallback->GetSRV();
             const auto &bound = set->GetBoundResources();
@@ -207,7 +232,8 @@ namespace pe
                                                 { return !info.views.empty() && info.views[0] == reflectionView; })))
                 return;
             set->SetBuffer(0, uniform,
-                           active ? 0 : RHII.AlignUniform(sizeof(LightPassUBO)), active ? 0 : GlobalIlluminationPass::kUniformBytes);
+                           uniform == fallbackUniform ? RHII.AlignUniform(sizeof(LightPassUBO)) : 0,
+                           active ? 0 : GlobalIlluminationPass::kUniformBytes);
             set->SetImageView(1, irradianceView);
             set->SetImageView(2, distanceView);
             set->SetSampler(3, fallback->GetSampler());
@@ -218,17 +244,15 @@ namespace pe
             set->Update();
         }
 
-        void ReadProbeLighting(RGBuilder &builder, bool probeLightingActive)
+        void ReadProbeLighting(RGBuilder &builder)
         {
-            if (!probeLightingActive)
+            // Graph compilation can precede Update. Resolve probe availability from live resources.
+            if (!ProbeLightingActive(RHII.GetFrameIndex()))
                 return;
 
             auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-            if (gi && gi->GetIrradianceHistory() && gi->GetDistanceHistory())
-            {
-                builder.Read(gi->GetIrradianceHistory());
-                builder.Read(gi->GetDistanceHistory());
-            }
+            builder.Read(gi->GetIrradianceHistory());
+            builder.Read(gi->GetDistanceHistory());
         }
 
         void DestroyLightShadowFallbackResources(std::vector<Buffer *> &uniforms,
@@ -253,7 +277,7 @@ namespace pe
                                                 const std::string &namePrefix)
         {
             cascadeCount = std::clamp(cascadeCount, 1u, kWebMaxShadowCascades);
-            const uint32_t frameCount = RHII.GetSwapchainImageCount();
+            const uint32_t frameCount = RHII.GetFrameSlotCount();
 
             if (!texture)
             {
@@ -348,7 +372,7 @@ namespace pe
                                                 std::vector<Buffer *> &lightIndices,
                                                 const std::string &namePrefix)
         {
-            const uint32_t frameCount = RHII.GetSwapchainImageCount();
+            const uint32_t frameCount = RHII.GetFrameSlotCount();
             if (tileData.size() == frameCount && lightIndices.size() == frameCount &&
                 std::all_of(tileData.begin(), tileData.end(), [](Buffer *buffer)
                             { return buffer != nullptr; }) &&
@@ -407,6 +431,68 @@ namespace pe
                    vsm->HasLiveResources();
         }
 
+        Image *LocalShadowAtlas(uint32_t frame)
+        {
+            const ShadowPass *shadows = GetGlobalComponent<ShadowPass>();
+            if (!shadows || !shadows->GetLocalAtlas() || !shadows->GetLocalUniform(frame))
+                return nullptr;
+
+            const auto &gs = Settings::Get<SceneSettings>();
+            if (!gs.shadows || !gs.reverse_depth || !SceneSettingsActive())
+                return nullptr;
+
+            if (SceneUsesWebProfile() || RHII.GetApi() == PE_GRAPHICS_API_WEBGPU || SceneUsesVirtualShadowMaps())
+                return nullptr;
+
+            return shadows->GetLocalAtlas();
+        }
+
+        // Local tint and per-frame uniforms can change independently, even at a recycled atlas address.
+        ShadowAtlasBinding AtlasBinding(uint32_t frame, Image *atlas, const VirtualShadowMapPass *vsm)
+        {
+            if (!atlas)
+                return {};
+
+            const uint64_t view = atlas->GetSRV()->GetUniqueId();
+            if (vsm)
+                return {view, vsm->GetUniform(frame)->GetUniqueId(), 0, vsm->GetPageTableBuffer()->GetUniqueId()};
+
+            const auto *shadows = GetGlobalComponent<ShadowPass>();
+            Image *tint = shadows->GetLocalTint();
+            return {view, shadows->GetLocalUniform(frame)->GetUniqueId(), tint ? tint->GetSRV()->GetUniqueId() : 0};
+        }
+
+        // Graph compilation can declare inputs before Update refreshes this frame's descriptors.
+        void ReadLightingShadows(RGBuilder &builder, bool compute = false)
+        {
+            auto read = [&](Image *image)
+            {
+                if (compute)
+                    builder.ReadCompute(image);
+                else
+                    builder.Read(image);
+            };
+
+            ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+            if (ShadowsActive(shadows))
+            {
+                for (auto *tex : shadows.GetTextures())
+                    read(tex);
+            }
+
+            if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
+            {
+                read(vsm->GetPhysicalAtlas());
+                builder.ReadBuffer(vsm->GetPageTableBuffer());
+            }
+            else if (Image *atlas = LocalShadowAtlas(RHII.GetFrameIndex()))
+            {
+                read(atlas);
+                if (Image *tint = shadows.GetLocalTint())
+                    read(tint);
+            }
+        }
+
         void DestroyVsmFallbackResources(std::vector<Buffer *> &uniforms, Buffer *&pageTable)
         {
             for (Buffer *&uniform : uniforms)
@@ -420,7 +506,7 @@ namespace pe
                                         Buffer *&pageTable,
                                         const std::string &namePrefix)
         {
-            const uint32_t frameCount = RHII.GetSwapchainImageCount();
+            const uint32_t frameCount = RHII.GetFrameSlotCount();
             if (uniforms.size() != frameCount)
             {
                 for (Buffer *&uniform : uniforms)
@@ -461,17 +547,34 @@ namespace pe
             Buffer *vsmPageTable = (useVsm && vsm) ? vsm->GetPageTableBuffer() : fallbackPageTable;
             Image *vsmAtlas = (useVsm && vsm) ? vsm->GetPhysicalAtlas() : fallbackAtlas;
 
+            Image *tint = nullptr;
+            if (!useVsm)
+            {
+                if (Image *atlas = LocalShadowAtlas(frame))
+                {
+                    const auto *shadows = GetGlobalComponent<ShadowPass>();
+                    vsmUniform = shadows->GetLocalUniform(frame);
+                    vsmAtlas = atlas;
+                    tint = shadows->GetLocalTint();
+                }
+            }
+
             set->SetBuffer(11, vsmUniform);
             if (set->HasBinding(12))
                 set->SetBuffer(12, vsmPageTable);
             if (set->HasBinding(13) && vsmAtlas)
                 set->SetImageView(13, vsmAtlas->GetSRV());
+            if (set->HasBinding(14))
+                set->SetImageView(14, (tint ? tint : fallbackAtlas)->GetSRV());
         }
 
         // PushConstants_Lighting::shadow_tint: ShadowPass draws the tint maps when the scene has Transmission meshes.
         uint32_t ShadowTintActive(const ShadowPass &shadows)
         {
-            return ShadowsActive(shadows) && GetActiveScene()->HasTransmissionMeshes() ? 1u : 0u;
+            if (ShadowsActive(shadows) && GetActiveScene()->HasTransmissionMeshes())
+                return 1u;
+
+            return shadows.GetLocalTint() && LocalShadowAtlas(RHII.GetFrameIndex()) ? 1u : 0u;
         }
 
         std::vector<ImageView *> GetLiveShadowViews(const ShadowPass::ShadowResourceView &shadows)
@@ -854,7 +957,7 @@ namespace pe
             std::vector<Buffer *> &boundLightStorage;
             std::vector<bool> &boundShadowsAvailable;
             std::vector<bool> &boundVsmAvailable;
-            std::vector<Image *> &boundVsmAtlas;
+            std::vector<ShadowAtlasBinding> &boundVsmAtlas;
             std::vector<uint8_t> &shadowSetValid;
             bool &boundForwardPlusEnabled;
             std::vector<Buffer *> *boundTileLists = nullptr;
@@ -881,7 +984,7 @@ namespace pe
                                                res.forwardPlusFallbackLightIndices,
                                                res.namePrefix);
 
-            const uint32_t swapCount = RHII.GetSwapchainImageCount();
+            const uint32_t swapCount = RHII.GetFrameSlotCount();
             if (res.uniforms.size() < swapCount ||
                 std::any_of(res.uniforms.begin(), res.uniforms.end(), [](const Buffer *uniform)
                             { return !uniform; }))
@@ -919,11 +1022,12 @@ namespace pe
                 track.boundTileLists->assign(swapCount, nullptr);
             track.boundShadowsAvailable.assign(swapCount, useShadowResources);
             track.boundVsmAvailable.assign(swapCount, useVsmResources);
-            track.boundVsmAtlas.assign(swapCount, useVsmResources ? vsm->GetPhysicalAtlas() : nullptr);
+            track.boundVsmAtlas.resize(swapCount);
 
             auto bindClusterVisBindings = [&](Descriptor *DSet, uint32_t frame) -> bool
             {
-                if (!DSet->HasBinding(14))
+                // Set 0 binding 14 is the baked probe uniform on Web, not cluster visibility.
+                if (SceneUsesWebProfile() || !DSet->HasBinding(14))
                     return true;
 
                 const bool hasClusterBuffers = scene->GetBuffer() &&
@@ -1011,6 +1115,9 @@ namespace pe
                     BindProbeLighting(passInfo, res.uniforms[i], i, true, screenIrradiance, reflections);
                     DSet->Update();
                 }
+
+                Image *atlas = useVsmResources ? vsm->GetPhysicalAtlas() : LocalShadowAtlas(i);
+                track.boundVsmAtlas[i] = AtlasBinding(i, atlas, useVsmResources ? vsm : nullptr);
 
                 // Set 1 is null when the shader declares no shadow bindings.
                 if (sets.size() > 1 && sets[1])
@@ -1153,7 +1260,7 @@ namespace pe
                                          std::vector<Buffer *> &boundLightStorage,
                                          std::vector<bool> &boundShadowsAvailable,
                                          std::vector<bool> &boundVsmAvailable,
-                                         std::vector<Image *> &boundVsmAtlas,
+                                         std::vector<ShadowAtlasBinding> &boundVsmAtlas,
                                          std::vector<uint8_t> &shadowSetValid,
                                          bool &boundForwardPlusEnabled,
                                          uint32_t &builtShadowCascades,
@@ -1259,41 +1366,70 @@ namespace pe
             return key;
         }
 
-        Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
+        void WarnUnshadowedLocalLights(Scene &scene, Image *atlas)
         {
-            if (pp.gtao)
-                return renderer.GetRenderTarget("gtao");
+            static const char *s_warnedReason = nullptr;
 
-            if (pp.ssao)
-                return renderer.GetRenderTarget("ssao");
+            const bool hasLocalLights = !scene.GetPointLights().empty() || !scene.GetSpotLights().empty();
+            if (!Settings::Get<SceneSettings>().shadows || !hasLocalLights)
+                return;
 
-            return nullptr;
-        }
-
-        uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT)
-        {
-#if defined(PE_ANDROID)
-            (void)pp;
-            (void)aoRT;
-            return 0u;
-#else
-            if (!aoRT)
-                return 0u;
-
-            if (pp.gtao)
+            if (atlas)
             {
-                uint32_t flags = 1u | 2u;
-                if (pp.gtao_multi_bounce)
-                    flags |= 4u;
-                if (pp.gtao_bent_normals)
-                    flags |= 8u;
-                return flags;
+                s_warnedReason = nullptr;
+                return;
             }
 
-            return pp.ssao ? 1u : 0u;
-#endif
+            const char *reason = "local shadow atlas unavailable";
+            if (SceneUsesWebProfile() || RHII.GetApi() == PE_GRAPHICS_API_WEBGPU)
+                reason = "local shadow atlas unsupported on web";
+            else if (!Settings::Get<SceneSettings>().reverse_depth)
+                reason = "local shadow atlas requires reverse depth";
+            else if (SceneUsesVirtualShadowMaps())
+                reason = "virtual shadow map resources unavailable";
+
+            if (reason == s_warnedReason)
+                return;
+
+            s_warnedReason = reason;
+            PE_WARN("[Shadows] point and spot lights cast no shadows (%s)", reason);
         }
     } // namespace
+
+    Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
+    {
+        if (pp.gtao)
+            return renderer.GetRenderTarget("gtao");
+
+        if (pp.ssao)
+            return renderer.GetRenderTarget("ssao");
+
+        return nullptr;
+    }
+
+    uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT)
+    {
+#if defined(PE_ANDROID)
+        (void)pp;
+        (void)aoRT;
+        return 0u;
+#else
+        if (!aoRT)
+            return 0u;
+
+        if (pp.gtao)
+        {
+            uint32_t flags = 1u | 2u;
+            if (pp.gtao_multi_bounce)
+                flags |= 4u;
+            if (pp.gtao_bent_normals)
+                flags |= 8u;
+            return flags;
+        }
+
+        return pp.ssao ? 1u : 0u;
+#endif
+    }
 
     void ClusterVisShadeTarget::Reset() noexcept
     {
@@ -1440,7 +1576,7 @@ namespace pe
         m_attachments[0].image = m_viewportRT;
         m_attachments[0].loadOp = PE_LOAD_OP_CLEAR;
 
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
+        m_uniforms.resize(RHII.GetFrameSlotCount());
         m_shadowSetValid.clear();
         m_clusterVisShadeShadowSetValid.clear();
         for (ClusterVisShadeTarget &bucket : m_clusterVisShadeBuckets)
@@ -1448,11 +1584,6 @@ namespace pe
         m_clusterClassifyDescriptorsBound = false;
         m_clusterTileBucketsReady = false;
         m_preparedClusterVisShade = false;
-        m_preparedProbeLighting = false;
-        m_preparedShadowsAvailable = false;
-        m_preparedVsmAvailable = false;
-        m_preparedScreenIrradiance = nullptr;
-        m_preparedReflections = nullptr;
         EnsureClusterTileBuffers();
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
@@ -1755,7 +1886,7 @@ namespace pe
             return;
         }
 
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
         m_clusterClassifyBoundVisibility.assign(swapCount, m_visibilityRT);
         m_clusterClassifyBoundMeshConstants.assign(swapCount, scene->GetMeshConstants());
         m_clusterClassifyBoundTileList.assign(swapCount, m_clusterTileListBuffer);
@@ -1916,7 +2047,7 @@ namespace pe
         target.shadowSetValid.resize(swapCount, 0u);
         target.boundShadowsAvailable.resize(swapCount, false);
         target.boundVsmAvailable.resize(swapCount, false);
-        target.boundVsmAtlas.resize(swapCount, nullptr);
+        target.boundVsmAtlas.resize(swapCount);
 
         auto &sets = target.passInfo->GetDescriptors(frame);
         if (sets.size() > 1 && sets[1])
@@ -1938,7 +2069,7 @@ namespace pe
 
         target.boundShadowsAvailable[frame] = shadowsAvailable;
         target.boundVsmAvailable[frame] = vsmAvailable;
-        target.boundVsmAtlas[frame] = vsmAtlas;
+        target.boundVsmAtlas[frame] = AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
     }
 
     void LightOpaquePass::UpdateClusterVisShadeTargetSceneSet(ClusterVisShadeTarget &target,
@@ -2036,7 +2167,8 @@ namespace pe
                                            frame >= target.boundVsmAtlas.size() ||
                                            shadowsAvailable != target.boundShadowsAvailable[frame] ||
                                            vsmAvailable != target.boundVsmAvailable[frame] ||
-                                           vsmAtlas != target.boundVsmAtlas[frame];
+                                           target.boundVsmAtlas[frame] !=
+                                               AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
         if (!target.descriptorsBound ||
             forwardPlusEnabled != target.boundForwardPlusEnabled ||
             lightStorageMoved ||
@@ -2143,7 +2275,7 @@ namespace pe
         m_clusterVisShadeShadowSetValid.resize(swapCount, 0u);
         m_clusterVisShadeBoundShadowsAvailable.resize(swapCount, false);
         m_clusterVisShadeBoundVsmAvailable.resize(swapCount, false);
-        m_clusterVisShadeBoundVsmAtlas.resize(swapCount, nullptr);
+        m_clusterVisShadeBoundVsmAtlas.resize(swapCount);
 
         auto &sets = m_clusterVisShadePassInfo->GetDescriptors(frame);
         if (sets.size() > 1 && sets[1])
@@ -2165,7 +2297,7 @@ namespace pe
 
         m_clusterVisShadeBoundShadowsAvailable[frame] = shadowsAvailable;
         m_clusterVisShadeBoundVsmAvailable[frame] = vsmAvailable;
-        m_clusterVisShadeBoundVsmAtlas[frame] = vsmAtlas;
+        m_clusterVisShadeBoundVsmAtlas[frame] = AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
     }
 
     void LightOpaquePass::UpdateClusterVisShadeSceneSet(uint32_t frame, uint32_t swapCount, Image *aoRT, Scene *scene)
@@ -2254,7 +2386,8 @@ namespace pe
                                            frame >= m_clusterVisShadeBoundVsmAtlas.size() ||
                                            shadowsAvailable != m_clusterVisShadeBoundShadowsAvailable[frame] ||
                                            vsmAvailable != m_clusterVisShadeBoundVsmAvailable[frame] ||
-                                           vsmAtlas != m_clusterVisShadeBoundVsmAtlas[frame];
+                                           m_clusterVisShadeBoundVsmAtlas[frame] !=
+                                               AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
         if (!m_clusterVisShadeDescriptorsBound ||
             forwardPlusEnabled != m_clusterVisShadeBoundForwardPlusEnabled ||
             lightStorageMoved ||
@@ -2331,14 +2464,16 @@ namespace pe
         const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool shadowsAvailable = ShadowsActive(shadows);
         const bool vsmAvailable = VirtualShadowsActive(vsm);
-        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : nullptr;
+        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : LocalShadowAtlas(RHII.GetFrameIndex());
         const bool forwardPlusEnabled = gSettings.forward_plus;
         const uint32_t frame = RHII.GetFrameIndex();
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
         Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
         m_ssaoRT = aoRT;
+
+        WarnUnshadowedLocalLights(*GetActiveScene(), vsmAtlas);
 
         const uint32_t cascadeCount = EffectiveLightingCascades(m_builtShadowCascades);
         const bool cascadeCountChanged = m_shadowFallbackViews.size() != cascadeCount * 2;
@@ -2355,7 +2490,8 @@ namespace pe
                                            frame >= m_boundVsmAtlas.size() ||
                                            shadowsAvailable != m_boundShadowsAvailable[frame] ||
                                            vsmAvailable != m_boundVsmAvailable[frame] ||
-                                           vsmAtlas != m_boundVsmAtlas[frame];
+                                           m_boundVsmAtlas[frame] !=
+                                               AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
         if (!m_descriptorsBound || forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
             UpdateDescriptorSets();
@@ -2374,7 +2510,7 @@ namespace pe
                 m_shadowSetValid.resize(swapCount, 0u);
                 m_boundShadowsAvailable.resize(swapCount, false);
                 m_boundVsmAvailable.resize(swapCount, false);
-                m_boundVsmAtlas.resize(swapCount, nullptr);
+                m_boundVsmAtlas.resize(swapCount);
 
                 auto &sets = m_passInfo->GetDescriptors(frame);
                 if (sets.size() > 1 && sets[1])
@@ -2396,7 +2532,7 @@ namespace pe
 
                 m_boundShadowsAvailable[frame] = shadowsAvailable;
                 m_boundVsmAvailable[frame] = vsmAvailable;
-                m_boundVsmAtlas[frame] = vsmAtlas;
+                m_boundVsmAtlas[frame] = AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
             }
 
             Image *boundAO = aoRT ? aoRT : m_albedoRT;
@@ -2444,11 +2580,6 @@ namespace pe
         m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
         BindProbeLighting(*m_passInfo, m_uniforms[RHII.GetFrameIndex()], RHII.GetFrameIndex(), false, screenIrradiance, reflections);
 
-        m_preparedProbeLighting = ProbeLightingActive(frame);
-        m_preparedShadowsAvailable = shadowsAvailable;
-        m_preparedVsmAvailable = vsmAvailable;
-        m_preparedScreenIrradiance = screenIrradiance;
-        m_preparedReflections = reflections;
         m_preparedClusterVisShade = false;
         m_clusterTileBucketsReady = false;
 
@@ -2474,8 +2605,6 @@ namespace pe
 
     void LightOpaquePass::DeclareInputs(RGBuilder &builder)
     {
-        ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-
         builder.Read(m_depthStencilRT);
         builder.Read(m_normalRT);
         builder.Read(m_albedoRT);
@@ -2503,24 +2632,14 @@ namespace pe
         if (m_ssaoRT)
             builder.Read(m_ssaoRT);
         builder.Read(m_transparencyRT);
-        ReadProbeLighting(builder, m_preparedProbeLighting);
-        if (m_preparedScreenIrradiance)
-            builder.Read(m_preparedScreenIrradiance);
-        if (m_preparedReflections)
-            builder.Read(m_preparedReflections);
+        ReadProbeLighting(builder);
+        if (Image *screen = ActiveScreenIrradiance(RHII.GetFrameIndex()))
+            builder.Read(screen);
+        if (Image *reflections = ActiveReflections(RHII.GetFrameIndex()))
+            builder.Read(reflections);
         ReadForwardPlusTiles(builder);
 
-        if (m_preparedShadowsAvailable)
-        {
-            for (auto *tex : shadows.GetTextures())
-                builder.Read(tex);
-        }
-
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); m_preparedVsmAvailable && vsm && vsm->HasLiveResources())
-        {
-            builder.Read(vsm->GetPhysicalAtlas());
-            builder.ReadBuffer(vsm->GetPageTableBuffer());
-        }
+        ReadLightingShadows(builder);
     }
 
     bool LightOpaquePass::HasNonClusteredOpaqueMeshes(Scene *scene)
@@ -3038,43 +3157,62 @@ namespace pe
         UpdateDescriptorSets();
     }
 
-    Image *LightOpaquePass::LoadBakedProbes()
+    void LightOpaquePass::SyncBakedProbes()
     {
-        Scene *scene = GetActiveScene();
-        const bool giEnabled = scene && Settings::Get<SceneSettings>().global_illumination;
-        std::filesystem::path path = giEnabled ? scene->GetScenePath() : std::filesystem::path{};
-        path.replace_extension(".pegi");
-        if (path == m_bakedPath)
-            return m_bakedProbes;
+        Scene *scene = Settings::Get<SceneSettings>().global_illumination ? GetActiveScene() : nullptr;
+        if (scene && !SceneUsesWebProfile() && ProbeLightingActive(RHII.GetFrameIndex()))
+            scene = nullptr;
 
-        m_bakedPath = path;
-        if (m_bakedProbes)
+        if (scene == m_bakedScene && (!scene || (scene->GetGeneration() == m_bakedGeneration &&
+                                                 scene->GetScenePath() == m_bakedPath)))
         {
-            // In-flight lighting descriptors may still reference the previous scene's atlas.
-            RHII.AddToDeletionQueue([old = std::exchange(m_bakedProbes, nullptr)]() mutable
-                                    { Image::Destroy(old); });
+            return;
         }
 
-        m_bakedUniforms = {};
-        m_bakedUniforms.gridSize = 0;
-        m_bakedUniforms.cascadeCount = 0;
-        m_bakedUniforms.intensity = 0.f;
+        m_bakedScene = scene;
+        m_bakedGeneration = scene ? scene->GetGeneration() : 0;
+        m_bakedPath = scene ? scene->GetScenePath() : std::filesystem::path{};
+        if (m_bakedProbes)
+        {
+            RHII.AddToDeletionQueue([image = std::exchange(m_bakedProbes, nullptr),
+                                     uniform = std::exchange(m_bakedUniform, nullptr)]() mutable
+                                    {
+                Image::Destroy(image);
+                Buffer::Destroy(uniform); });
+        }
 
+        if (m_bakedPath.empty())
+            return;
+
+        auto path = m_bakedPath;
+        path.replace_extension(".pegi");
         GlobalIlluminationPass::BakedProbesHeader header{};
         std::vector<uint16_t> texels;
         if (!ReadBakedProbes(path, header, texels))
-            return nullptr;
+            return;
 
         m_bakedProbes = UploadBakedProbes(texels);
-        m_bakedUniforms = header.uniforms;
+        m_bakedUniform = Buffer::Create({
+            .size = RHII.AlignUniform(GlobalIlluminationPass::kUniformBytes),
+            .usage = PE_BUFFER_USAGE_UNIFORM_BUFFER,
+            .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
+            .name = "GI_BakedVolume",
+        });
+        header.uniforms.rayCount = 0; // ProbeVolume.hlsl: packed distance band, no live rays.
+        BufferRange range{};
+        range.data = &header.uniforms;
+        range.size = sizeof(header.uniforms);
+        m_bakedUniform->Copy(1, &range, false);
         PE_INFO("[GI] loaded baked probes %s", path.string().c_str());
-        return m_bakedProbes;
     }
 
     void LightOpaquePass::Destroy()
     {
         Image::Destroy(m_bakedProbes);
         m_bakedProbes = nullptr;
+        Buffer::Destroy(m_bakedUniform);
+        m_bakedUniform = nullptr;
+        m_bakedScene = nullptr;
         m_bakedPath.clear();
 
         for (auto &uniform : m_uniforms)
@@ -3139,11 +3277,6 @@ namespace pe
         m_clusterVisShadeBoundLightStorage.clear();
         m_clusterVisShadeDescriptorsBound = false;
         m_preparedClusterVisShade = false;
-        m_preparedProbeLighting = false;
-        m_preparedShadowsAvailable = false;
-        m_preparedVsmAvailable = false;
-        m_preparedScreenIrradiance = nullptr;
-        m_preparedReflections = nullptr;
         m_visibilityRT = nullptr;
         m_cachedClusterScene = nullptr;
         m_cachedClusterGeomVersion = ~0ull;
@@ -3171,7 +3304,7 @@ namespace pe
         m_attachments[0].image = m_viewportRT;
         m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
 
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
+        m_uniforms.resize(RHII.GetFrameSlotCount());
         m_shadowSetValid.clear();
         EnsureLightShadowFallbackResources(m_shadowFallbackUniforms,
                                            m_shadowFallbackTexture,
@@ -3285,10 +3418,10 @@ namespace pe
         const VirtualShadowMapPass *vsm = GetGlobalComponent<VirtualShadowMapPass>();
         const bool shadowsAvailable = ShadowsActive(shadows);
         const bool vsmAvailable = VirtualShadowsActive(vsm);
-        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : nullptr;
+        Image *vsmAtlas = vsmAvailable ? vsm->GetPhysicalAtlas() : LocalShadowAtlas(RHII.GetFrameIndex());
         const bool forwardPlusEnabled = gSettings.forward_plus;
         const uint32_t frame = RHII.GetFrameIndex();
-        const uint32_t swapCount = RHII.GetSwapchainImageCount();
+        const uint32_t swapCount = RHII.GetFrameSlotCount();
         const bool lightStorageMoved =
             frame >= m_boundLightStorage.size() || m_boundLightStorage[frame] != GetActiveScene()->GetLightStorage(frame);
         Image *aoRT = ActiveAmbientOcclusionTarget(renderer, pp);
@@ -3309,7 +3442,8 @@ namespace pe
                                            frame >= m_boundVsmAtlas.size() ||
                                            shadowsAvailable != m_boundShadowsAvailable[frame] ||
                                            vsmAvailable != m_boundVsmAvailable[frame] ||
-                                           vsmAtlas != m_boundVsmAtlas[frame];
+                                           m_boundVsmAtlas[frame] !=
+                                               AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
         if (!m_descriptorsBound || forwardPlusEnabled != m_boundForwardPlusEnabled || lightStorageMoved)
         {
             UpdateDescriptorSets();
@@ -3328,7 +3462,7 @@ namespace pe
                 m_shadowSetValid.resize(swapCount, 0u);
                 m_boundShadowsAvailable.resize(swapCount, false);
                 m_boundVsmAvailable.resize(swapCount, false);
-                m_boundVsmAtlas.resize(swapCount, nullptr);
+                m_boundVsmAtlas.resize(swapCount);
 
                 auto &sets = m_passInfo->GetDescriptors(frame);
                 if (sets.size() > 1 && sets[1])
@@ -3350,7 +3484,7 @@ namespace pe
 
                 m_boundShadowsAvailable[frame] = shadowsAvailable;
                 m_boundVsmAvailable[frame] = vsmAvailable;
-                m_boundVsmAtlas[frame] = vsmAtlas;
+                m_boundVsmAtlas[frame] = AtlasBinding(frame, vsmAtlas, vsmAvailable ? vsm : nullptr);
             }
 
             Image *boundAO = aoRT ? aoRT : m_albedoRT;
@@ -3393,15 +3527,10 @@ namespace pe
         range.offset = 0;
         m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
         BindProbeLighting(*m_passInfo, m_uniforms[RHII.GetFrameIndex()], RHII.GetFrameIndex());
-        m_preparedProbeLighting = ProbeLightingActive(frame);
-        m_preparedShadowsAvailable = shadowsAvailable;
-        m_preparedVsmAvailable = vsmAvailable;
     }
 
     void LightTransparentPass::DeclareInputs(RGBuilder &builder)
     {
-        ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-
         builder.Read(m_depthStencilRT);
         builder.Read(m_normalRT);
         builder.Read(m_albedoRT);
@@ -3410,25 +3539,20 @@ namespace pe
         if (m_ssaoRT)
             builder.Read(m_ssaoRT);
         builder.Read(m_transparencyRT);
-        ReadProbeLighting(builder, m_preparedProbeLighting);
+        ReadProbeLighting(builder);
         ReadForwardPlusTiles(builder);
 
-        if (m_preparedShadowsAvailable)
-        {
-            for (auto *tex : shadows.GetTextures())
-                builder.Read(tex);
-        }
-
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); m_preparedVsmAvailable && vsm && vsm->HasLiveResources())
-        {
-            builder.Read(vsm->GetPhysicalAtlas());
-            builder.ReadBuffer(vsm->GetPageTableBuffer());
-        }
+        ReadLightingShadows(builder);
     }
 
     void LightTransparentPass::ExecutePass(CommandBuffer *cmd)
     {
         if (!m_descriptorsBound)
+            return;
+
+        // Only the transparent G-buffer can populate the mask before this composite.
+        Scene &scene = *GetActiveScene();
+        if (!scene.HasTransparentMeshes() && !scene.HasTransparentArenaVoxels())
             return;
 
         const auto &gSettings = Settings::Get<SceneSettings>();
@@ -3438,7 +3562,6 @@ namespace pe
         const uint32_t shadowmapCascades =
             shadowsAvailable ? std::min(shadows.GetCascadeCount(), shaderCascades) : shaderCascades;
 
-        Scene &scene = *GetActiveScene();
         const uint32_t frame = RHII.GetFrameIndex();
         AddForwardPlusReadBarriers(cmd, frame);
 
@@ -3589,9 +3712,6 @@ namespace pe
         m_boundAO.clear();
         m_boundLightStorage.clear();
         m_descriptorsBound = false;
-        m_preparedProbeLighting = false;
-        m_preparedShadowsAvailable = false;
-        m_preparedVsmAvailable = false;
         m_builtShadowCascades = 0;
         m_builtShadowMapSize = 0;
     }
@@ -3617,7 +3737,7 @@ namespace pe
         m_viewportRT = rs->GetRenderTarget("viewport");
         m_visibility = rs->GetRenderTarget("visibility");
         m_albedoRT = rs->GetRenderTarget("albedo");
-        m_boundFrames.assign(RHII.GetSwapchainImageCount(), false);
+        m_boundFrames.assign(RHII.GetFrameSlotCount(), false);
     }
 
     std::vector<Define> MaterialShadePass::Defines(uint32_t cascades, uint32_t shadowMapSize) const
@@ -3896,7 +4016,7 @@ namespace pe
             return;
         }
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
             BindFrameForCascades(i, cascades);
     }
 
@@ -3927,18 +4047,7 @@ namespace pe
         if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), pp))
             builder.ReadCompute(ao);
 
-        ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-        if (ShadowsActive(shadows))
-        {
-            for (auto *tex : shadows.GetTextures())
-                builder.ReadCompute(tex);
-        }
-
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
-        {
-            builder.ReadCompute(vsm->GetPhysicalAtlas());
-            builder.ReadBuffer(vsm->GetPageTableBuffer());
-        }
+        ReadLightingShadows(builder, true);
 
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
         Scene *scene = GetActiveScene();
@@ -4103,7 +4212,7 @@ namespace pe
             EnsureVsmFallbackResources(m_vsmFallbackUniforms, m_vsmFallbackPageTable, "MaterialShade");
 
             const ShadowPass::ShadowResourceView targetShadow = ResolveShadowView(stagedShadow);
-            const uint32_t swapCount = RHII.GetSwapchainImageCount();
+            const uint32_t swapCount = RHII.GetFrameSlotCount();
             out.boundFrames.assign(swapCount, false);
             if (!out.modulePassInfos.empty())
             {
@@ -4243,13 +4352,14 @@ namespace pe
         m_albedoRT = rs->GetRenderTarget("albedo");
         m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
         m_velocityRT = rs->GetRenderTarget("velocity");
+        m_coverageRT = m_velocityRT ? rs->GetRenderTarget("transparency") : nullptr;
         m_transparentDepthRT = rs->GetRenderTarget("transparentDepth");
         m_opaqueDepthRT = rs->GetRenderTarget("opaqueDepth");
-        m_boundFrames.assign(RHII.GetSwapchainImageCount(), false);
+        m_boundFrames.assign(RHII.GetFrameSlotCount(), false);
 
-        // Colours first (viewport, velocity for TAA, transparent depth for DOF, when the targets exist), depth last.
+        // Colours first (viewport, optional velocity, DoF depth and TAA coverage), depth last.
         m_attachments.clear();
-        for (Image *image : {m_viewportRT, m_velocityRT, m_transparentDepthRT, m_depthStencilRT})
+        for (Image *image : {m_viewportRT, m_velocityRT, m_transparentDepthRT, m_coverageRT, m_depthStencilRT})
         {
             if (!image)
                 continue;
@@ -4299,6 +4409,16 @@ namespace pe
                                              PE_BLEND_FACTOR_ONE, PE_BLEND_OP_MAX, PE_COLOR_COMPONENT_R));
         }
 
+        // Accumulate opacity over the loaded G-buffer mask: a + (1 - a) * previous.
+        if (m_coverageRT)
+        {
+            colorFormats.push_back(m_coverageRT->GetFormat());
+            blendStates.emplace_back(true,
+                                     PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, PE_BLEND_OP_ADD,
+                                     PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ZERO, PE_BLEND_OP_ADD,
+                                     PE_COLOR_COMPONENT_R);
+        }
+
         return [module,
                 defines = Defines(cascades, shadowMapSize),
                 source = GetOpenPBRPassSources(GetOpenPBRModule(module)).forward,
@@ -4335,25 +4455,19 @@ namespace pe
 
     bool OpenPBRForwardPass::TargetsReady() const
     {
-        return m_viewportRT && m_depthStencilRT;
+        return m_viewportRT && m_depthStencilRT && (!m_velocityRT || m_coverageRT);
     }
 
     void OpenPBRForwardPass::DeclareInputs(RGBuilder &builder)
     {
-        ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-        if (ShadowsActive(shadows))
-        {
-            for (auto *tex : shadows.GetTextures())
-                builder.Read(tex);
-        }
+        ReadLightingShadows(builder);
 
-        if (const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>(); VirtualShadowsActive(vsm))
-        {
-            builder.Read(vsm->GetPhysicalAtlas());
-            builder.ReadBuffer(vsm->GetPageTableBuffer());
-        }
+        ReadProbeLighting(builder);
+    }
 
-        ReadProbeLighting(builder, true);
+    void OpenPBRForwardPass::DeclareOutputs(RGBuilder &builder)
+    {
+        builder.OutputColor(m_coverageRT, true);
     }
 
     void OpenPBRForwardPass::ExecutePass(CommandBuffer *cmd)
@@ -4363,7 +4477,7 @@ namespace pe
         const uint32_t frame = RHII.GetFrameIndex();
         const bool canDraw = !m_definesMismatch && camera && frame < m_boundFrames.size() && m_boundFrames[frame];
         const std::vector<Scene::OpenPBRForwardDraw> draws =
-            canDraw ? scene->GetOpenPBRForwardDraws(camera->GetPosition())
+            canDraw ? scene->GetOpenPBRForwardDraws(*camera)
                     : std::vector<Scene::OpenPBRForwardDraw>{};
         if (draws.empty())
         {
@@ -4443,6 +4557,6 @@ namespace pe
     {
         MaterialShadePass::Destroy();
         m_attachments.clear();
-        m_depthStencilRT = m_transparentDepthRT = m_opaqueDepthRT = nullptr;
+        m_depthStencilRT = m_coverageRT = m_transparentDepthRT = m_opaqueDepthRT = nullptr;
     }
 } // namespace pe

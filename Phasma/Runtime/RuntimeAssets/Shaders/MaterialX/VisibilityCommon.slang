@@ -1,9 +1,13 @@
 // Triangle reconstruction for the visibility-buffer resolve (debug view, material pass 1 and 2).
-// Binding-free: each pass declares its resources and passes them in, so one file serves every set layout.
+// Visibility passes declare their scene texture table and samplers before including this file.
 // Requires ../Common/Structures.hlsl (Mesh_Constants) before it.
 #ifndef PE_VISIBILITY_COMMON
 #define PE_VISIBILITY_COMMON
 #include "../Common/DeformedGeometry.hlsl"
+#include "../Common/Wpo.hlsl"
+#if defined(PE_VISIBILITY_DEBUG) || defined(PE_VISIBILITY_MATERIAL)
+#include "../Common/MaterialFlags.hlsl"
+#endif
 #include "../Compute/ClusterCommon.hlsl"
 
 static const uint PE_EDITOR_FLAG_MATERIALX = 32u; // Mesh_Constants.editorFlags: the mesh has a MaterialX material
@@ -75,6 +79,7 @@ struct PeVertex
     float2 uv;
     float2 nextUv;
     float spriteBlend;
+    bool sprite;
     float3 normal;
     float4 tangent;
     float4 color;
@@ -101,6 +106,7 @@ PeVertex PeLoadVertex(ByteAddressBuffer geometry, uint verticesOffset, uint inde
     v.uv = asfloat(geometry.Load2(o + 12u));
     const uint4 joints = geometry.Load4(o + 64u);
     const bool sprite = joints.w == SPRITE_FRAME_BLEND_MARKER;
+    v.sprite = sprite;
     v.nextUv = sprite ? asfloat(joints.xy) : v.uv;
     v.spriteBlend = sprite ? saturate(asfloat(joints.z)) : 0.0;
     v.normal = asfloat(geometry.Load3(o + 20u));
@@ -125,13 +131,14 @@ PeVertex PeLoadClusterVertex(ByteAddressBuffer positions, ByteAddressBuffer attr
     v.normal = PeDecodeOctSnorm16(attr.x);
     v.tangent = float4(PeDecodeOctSnorm16(attr.y), tangentSign);
     v.uv = asfloat(attr.zw);
+    v.sprite = false;
     v.nextUv = v.uv;
     v.spriteBlend = 0.0;
     v.color = PeUnpackRgba8(attributes.Load(cv * 20u + 16u));
     return v;
 }
 
-bool PeDeformTriangle(inout PeTriangle t, ByteAddressBuffer deformation, uint4 vis)
+void PeDeformTriangle(inout PeTriangle t, ByteAddressBuffer deformation, uint4 vis)
 {
     PeDeformedVertex d0;
     PeDeformedVertex d1;
@@ -140,7 +147,7 @@ bool PeDeformTriangle(inout PeTriangle t, ByteAddressBuffer deformation, uint4 v
         !PeLoadDeformedVertex(deformation, vis.x - 1u, vis.z, d1) ||
         !PeLoadDeformedVertex(deformation, vis.x - 1u, vis.w, d2))
     {
-        return false;
+        return;
     }
 
     t.deformed = true;
@@ -157,7 +164,64 @@ bool PeDeformTriangle(inout PeTriangle t, ByteAddressBuffer deformation, uint4 v
     t.c0 = d0.clip;
     t.c1 = d1.clip;
     t.c2 = d2.clip;
-    return true;
+}
+
+#if defined(PE_VISIBILITY_DEBUG) || defined(PE_VISIBILITY_MATERIAL)
+#ifndef PE_WEB_PROFILE
+void PeDisplaceVertex(inout PeVertex v, uint index, bool useLuminance, float scale)
+{
+#ifdef PE_VISIBILITY_DEBUG
+    const float4 h = pe_textures[NonUniformResourceIndex(index)].SampleLevel(pe_materialSampler, v.uv, 0.0f);
+#else
+    // Repeat/repeat, default filtering, matching DepthVS's material_sampler.
+    const float4 h = pe_textures[NonUniformResourceIndex(index)].SampleLevel(pe_samplers[9], v.uv, 0.0f);
+#endif
+    v.position += PeSafeNormalize(v.normal) * PeComputeHeightOffset(h, useLuminance, scale);
+}
+
+void PeDisplaceTriangle(inout PeTriangle t, Mesh_Constants mc, float4x4 vp)
+{
+    if (mc.clusterBvhRootCount == 0u || (mc.editorFlags & PE_EDITOR_FLAG_DISPLACED) == 0u || t.v0.sprite)
+        return;
+
+#ifdef PE_VISIBILITY_DEBUG
+    const float scale = PeLoadDisplacementScale(mc, pe_materialTable, pe_materialBytes);
+#else
+    // PeMatchesModule already established a legacy byte record.
+    const float scale = asfloat(pe_materialBytes.Load(mc.materialByteOffset + 92u));
+#endif
+    if (!(abs(scale) > 1e-6f))
+        return;
+
+    bool useLuminance;
+    const uint index = PeSelectHeightTextureIndex(mc, useLuminance);
+    if (index == 0xFFFFFFFFu)
+        return;
+
+    PeDisplaceVertex(t.v0, index, useLuminance, scale);
+    PeDisplaceVertex(t.v1, index, useLuminance, scale);
+    PeDisplaceVertex(t.v2, index, useLuminance, scale);
+
+    // Keep the skinning pass's exact clips unless DepthVS also recomputes them.
+    if (t.deformed)
+    {
+        t.c0 = mul(float4(t.v0.position, 1.0f), vp);
+        t.c1 = mul(float4(t.v1.position, 1.0f), vp);
+        t.c2 = mul(float4(t.v2.position, 1.0f), vp);
+    }
+}
+#endif
+
+// Match DepthVS before barycentric reconstruction. Wind is nonlinear, so moving the interpolated point is not equivalent.
+float4 PeWindVertex(inout PeVertex v, Mesh_Constants mc, float4 time, float4x4 world, float3x3 rotation, float4x4 vp)
+{
+    float3 wp = mul(float4(v.position, 1.0), world).xyz;
+    wp += PeEvaluateWpoOffset(wp, v.position, mc, time.x, time.zw);
+    v.position = wp;
+    v.normal = normalize(mul(v.normal, rotation));
+    v.tangent.xyz = PeSafeNormalize(mul(v.tangent.xyz, rotation));
+    precise float4 clip = mul(float4(wp, 1.0), vp);
+    return clip;
 }
 
 // vis = uint4(drawId + 1, v0, v1, v2); frame data: viewProjection at byte 0 (DepthVS's GetViewProjection).
@@ -191,8 +255,25 @@ PeTriangle PeLoadTriangle(ByteAddressBuffer geometry,
         t.v2 = PeLoadVertex(geometry, verticesOffset, vis.w);
     }
 
-    if ((mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u && PeDeformTriangle(t, deformation, vis))
+    if ((mc.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u)
+        PeDeformTriangle(t, deformation, vis);
+
+#ifndef PE_WEB_PROFILE
+    PeDisplaceTriangle(t, mc, vp);
+#endif
+
+    if (t.deformed)
+        return t;
+
+    if ((mc.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
     {
+        const float4 time = PeLoadWpoTime(frameData);
+        const float3x3 rotation = remove_scale3x3((float3x3)t.world);
+        t.c0 = PeWindVertex(t.v0, mc, time, t.world, rotation, vp);
+        t.c1 = PeWindVertex(t.v1, mc, time, t.world, rotation, vp);
+        t.c2 = PeWindVertex(t.v2, mc, time, t.world, rotation, vp);
+        t.deformed = true;
+        t.world = identity_mat;
         return t;
     }
 
@@ -206,6 +287,8 @@ PeTriangle PeLoadTriangle(ByteAddressBuffer geometry,
 
     return t;
 }
+
+#endif
 
 // Framebuffer pixel centre -> unflipped NDC. Vulkan rasterises NDC y = -1 at the top row; DX12 flips clip y in
 // ApplyViewportYConvention and rasterises +1 at the top, so both map row y to (y / height) * 2 - 1 here.

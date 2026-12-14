@@ -35,6 +35,7 @@ namespace pe
         // The player forces the editor overlays (grid, AABBs) off every frame; a tool host keeps its own settings.
         void SetRuntimeSettingsForced(bool forced) { m_forceRuntimeSettings = forced; }
 
+        bool IsPassEnabled(SceneRenderGraphPassId id) const override { return m_sceneRenderer.IsPassEnabled(id); }
         Scene &GetScene() override { return m_scene; }
         const RenderGraph &GetRenderGraph() const { return m_sceneRenderer.GetRenderGraph(); }
         const SkyBox &GetSkyBox() const override { return m_sceneRenderer.GetSkyBox(); }
@@ -80,6 +81,7 @@ namespace pe
         Overlay m_overlay;
         bool m_forceRuntimeSettings = true;
         bool m_screenshotRequested = false;
+        bool m_scriptsNeedOffscreenDisplay = false;
         bool m_initialized = false;
         uint64_t m_scriptRenderPassesRevision = 0;
     };

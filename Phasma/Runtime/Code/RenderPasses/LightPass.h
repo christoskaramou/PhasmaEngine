@@ -10,6 +10,16 @@ namespace pe
 {
     class VirtualShadowMapPass;
 
+    struct ShadowAtlasBinding
+    {
+        uint64_t atlas = 0;
+        uint64_t uniform = 0;
+        uint64_t tint = 0;
+        uint64_t pageTable = 0;
+
+        bool operator==(const ShadowAtlasBinding &) const = default;
+    };
+
     struct LightPassUBO
     {
         mat4 invViewProj = mat4(1.0f);
@@ -37,7 +47,13 @@ namespace pe
     class Buffer;
     class CommandBuffer;
     class Sampler;
+    class SceneRendererHost;
     struct Define;
+    struct PostProcessProfile;
+
+    // The AO target LightPass samples (nullptr when AO is off) and its cb_ssao flags; SSRPass mirrors both.
+    Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp);
+    uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT);
 
     struct ClusterVisShadeTarget
     {
@@ -50,7 +66,7 @@ namespace pe
         std::vector<Buffer *> boundTileLists;
         std::vector<bool> boundShadowsAvailable;
         std::vector<bool> boundVsmAvailable;
-        std::vector<Image *> boundVsmAtlas;
+        std::vector<ShadowAtlasBinding> boundVsmAtlas;
         std::vector<uint8_t> shadowSetValid;
         bool boundForwardPlusEnabled = true;
         bool descriptorsBound = false;
@@ -73,7 +89,7 @@ namespace pe
         std::vector<Buffer *> boundLightStorage;
         std::vector<bool> boundShadowsAvailable;
         std::vector<bool> boundVsmAvailable;
-        std::vector<Image *> boundVsmAtlas;
+        std::vector<ShadowAtlasBinding> boundVsmAtlas;
         std::vector<uint8_t> shadowSetValid;
         bool boundForwardPlusEnabled = true;
         bool descriptorsBound = false;
@@ -86,7 +102,7 @@ namespace pe
         std::vector<Buffer *> clusterVisShadeBoundLightStorage;
         std::vector<bool> clusterVisShadeBoundShadowsAvailable;
         std::vector<bool> clusterVisShadeBoundVsmAvailable;
-        std::vector<Image *> clusterVisShadeBoundVsmAtlas;
+        std::vector<ShadowAtlasBinding> clusterVisShadeBoundVsmAtlas;
         std::vector<uint8_t> clusterVisShadeShadowSetValid;
         bool clusterVisShadeBoundForwardPlusEnabled = true;
         bool clusterVisShadeDescriptorsBound = false;
@@ -107,9 +123,10 @@ namespace pe
         void Destroy() override;
         std::vector<PassInfo *> GetPassInfos() noexcept override;
 
-        // Web profile: the active scene's <scene>.pegi (null without one), loaded when the scene changes.
-        Image *LoadBakedProbes();
-        const GlobalIlluminationPass::ProbeUniforms &GetBakedUniforms() const { return m_bakedUniforms; }
+        void SyncBakedProbes();
+        Image *GetBakedProbes() const { return m_bakedProbes; }
+        Buffer *GetBakedUniform() const { return m_bakedUniform; }
+
         [[nodiscard]] bool IsInitialized() const { return !m_uniforms.empty() && m_uniforms.front() != nullptr; }
         [[nodiscard]] bool AreDescriptorsBound() const { return m_descriptorsBound; }
         void SetDescriptorsBound(bool bound) { m_descriptorsBound = bound; }
@@ -197,7 +214,9 @@ namespace pe
                                         Image *reflections);
 
         Image *m_bakedProbes = nullptr;
-        GlobalIlluminationPass::ProbeUniforms m_bakedUniforms{};
+        Buffer *m_bakedUniform = nullptr;
+        Scene *m_bakedScene = nullptr;
+        uint32_t m_bakedGeneration = 0;
         std::filesystem::path m_bakedPath;
         std::vector<Buffer *> m_uniforms;
         Image *m_ibl_brdf_lut;
@@ -215,7 +234,7 @@ namespace pe
         std::vector<bool> m_clusterVisShadeBoundShadowsAvailable;
         std::vector<uint8_t> m_clusterVisShadeShadowSetValid;
         std::vector<bool> m_clusterVisShadeBoundVsmAvailable;
-        std::vector<Image *> m_clusterVisShadeBoundVsmAtlas;
+        std::vector<ShadowAtlasBinding> m_clusterVisShadeBoundVsmAtlas;
         std::vector<Image *> m_clusterVisShadeBoundAO;
         std::vector<Buffer *> m_clusterVisShadeBoundLightStorage;
         bool m_clusterVisShadeBoundForwardPlusEnabled = true;
@@ -232,11 +251,6 @@ namespace pe
         bool m_clusterClassifyDescriptorsBound = false;
         bool m_clusterTileBucketsReady = false;
         bool m_preparedClusterVisShade = false;
-        bool m_preparedProbeLighting = false;
-        bool m_preparedShadowsAvailable = false;
-        bool m_preparedVsmAvailable = false;
-        Image *m_preparedScreenIrradiance = nullptr;
-        Image *m_preparedReflections = nullptr;
         std::vector<Buffer *> m_shadowFallbackUniforms;
         std::vector<Buffer *> m_forwardPlusFallbackTileData;
         std::vector<Buffer *> m_forwardPlusFallbackLightIndices;
@@ -246,7 +260,7 @@ namespace pe
         std::vector<bool> m_boundShadowsAvailable;
         std::vector<uint8_t> m_shadowSetValid;
         std::vector<bool> m_boundVsmAvailable;
-        std::vector<Image *> m_boundVsmAtlas;
+        std::vector<ShadowAtlasBinding> m_boundVsmAtlas;
         bool m_boundForwardPlusEnabled = true;
         bool m_descriptorsBound = false;
         std::vector<Buffer *> m_vsmFallbackUniforms;
@@ -311,12 +325,9 @@ namespace pe
         std::vector<bool> m_boundShadowsAvailable;
         std::vector<uint8_t> m_shadowSetValid;
         std::vector<bool> m_boundVsmAvailable;
-        std::vector<Image *> m_boundVsmAtlas;
+        std::vector<ShadowAtlasBinding> m_boundVsmAtlas;
         bool m_boundForwardPlusEnabled = true;
         bool m_descriptorsBound = false;
-        bool m_preparedProbeLighting = false;
-        bool m_preparedShadowsAvailable = false;
-        bool m_preparedVsmAvailable = false;
         std::vector<Buffer *> m_vsmFallbackUniforms;
         Buffer *m_vsmFallbackPageTable = nullptr;
         std::vector<Image *> m_boundAO;            // per frame: rebind slot 5 without rewriting in-flight frames
@@ -426,7 +437,7 @@ namespace pe
     public:
         void Init() override;
         void DeclareInputs(RGBuilder &builder) override;
-        void DeclareOutputs(RGBuilder &builder) override {}
+        void DeclareOutputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Destroy() override;
 
@@ -446,6 +457,7 @@ namespace pe
         std::vector<Attachment> m_attachments;
         Image *m_depthStencilRT = nullptr;
         Image *m_velocityRT = nullptr;
+        Image *m_coverageRT = nullptr;
         Image *m_transparentDepthRT = nullptr;
         Image *m_opaqueDepthRT = nullptr;              // the scene depth before the forward draws, for depth of field
         uint64_t m_transparentDepthFrame = UINT64_MAX; // SceneRendererHost::GetRenderedFrames() when last written

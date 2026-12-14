@@ -154,8 +154,8 @@ namespace pe
         m_distance = create("GI_Distance", 65, 512 * kCascades, PE_FORMAT_R32G32B32A32_SFLOAT);
         m_irradianceHistory = create("GI_IrradianceHistory", 65, 512 * kCascades, PE_FORMAT_R32G32B32A32_SFLOAT);
         m_distanceHistory = create("GI_DistanceHistory", 65, 512 * kCascades, PE_FORMAT_R32G32B32A32_SFLOAT);
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
-        m_probeUniforms.resize(RHII.GetSwapchainImageCount());
+        m_uniforms.resize(RHII.GetFrameSlotCount());
+        m_probeUniforms.resize(RHII.GetFrameSlotCount());
         m_probeData.reset = 1;
         m_lastUpdate = 0;
     }
@@ -395,6 +395,7 @@ namespace pe
 
     void GlobalIlluminationPass::DeclareInputs(RGBuilder &builder)
     {
+        DeclareSkinningInput(builder);
         builder.WriteCompute(m_rayDirections);
         builder.ReadCompute(m_radianceHistory);
         builder.WriteCompute(m_radiance);

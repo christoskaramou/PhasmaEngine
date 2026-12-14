@@ -126,7 +126,7 @@ namespace pe
           stencilReference{0},
           acceleration{nullptr}
     {
-        m_descriptorsPF.resize(RHII.GetSwapchainImageCount(), std::vector<Descriptor *>{});
+        m_descriptorsPF.resize(RHII.GetFrameSlotCount(), std::vector<Descriptor *>{});
     }
 
     PassInfo::~PassInfo()

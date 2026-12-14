@@ -10,7 +10,7 @@
 // Scene PerFrameData: viewProjection, previousViewProjection, invView, invProjection.
 [[vk::binding(0)]] ByteAddressBuffer data;
 TexSamplerDecl(3, 0, Depth)
-[[vk::binding(4, 0)]] Texture2D<float4> gizmo_probePositions; // xyz world position, w view distance (0 = no probe)
+[[vk::binding(4, 0)]] Texture2D<float4> gizmo_probePositions; // xyz world position, w footprint scale (0 = no probe)
 [[vk::binding(5, 0)]] Texture2D<float4> gizmo_probeSH;        // SCREEN_PROBE_SH_TEXELS texels per probe
 [[vk::push_constant]] PushConstants_ProbeGizmos pc;
 
@@ -103,10 +103,12 @@ PS_OUTPUT_Color mainPS(VS_OUTPUT_ProbeGizmo input)
     const float4x4 invView = SceneMatrix(2);
     const float3 camera = invView[3].xyz;
     const float3 center = input.centerRadius.xyz;
-    const float3 toCamera = normalize(camera - center);
+    const float4x4 invProjection = SceneMatrix(3);
+    const bool orthographic = invProjection[3][3] != 0.0;
+    const float3 toCamera = orthographic ? -invView[2].xyz : normalize(camera - center);
     const float3 normal = normalize(input.corner.x * invView[0].xyz + input.corner.y * invView[1].xyz +
                                     sqrt(1.0 - r2) * toCamera);
-    const float3 surface = center + normal * input.centerRadius.w;
+    const float3 offset = normal * input.centerRadius.w;
 
     // The scene depth is jittered and may be lower resolution; zero is sky.
     const float2 sceneUV = NdcToUv(UvToNdc(input.position.xy * pc.invDisplaySize) + pc.projJitter);
@@ -115,9 +117,20 @@ PS_OUTPUT_Color mainPS(VS_OUTPUT_ProbeGizmo input)
     const int2 depthSize = int2(depthWidth, depthHeight);
     const int2 depthPixel = clamp(int2(sceneUV * float2(depthSize)), int2(0, 0), depthSize - 1);
     const float sceneDepth = Depth.Load(int3(depthPixel, 0)).x;
-    if (sceneDepth > 0.0)
+    if (orthographic)
     {
-        const float3 sceneWorld = mul(float4(GetPosFromUV(sceneUV, sceneDepth, SceneMatrix(3)), 1.0), invView).xyz;
+        // The quad clips the center, but its front hemisphere can cross the signed near plane.
+        const float surfaceZ = dot((center - camera) + offset, invView[2].xyz);
+        if (surfaceZ < GetPosFromUV(sceneUV, 1.0, invProjection).z)
+            discard;
+
+        if (sceneDepth > 0.0 && surfaceZ > GetPosFromUV(sceneUV, sceneDepth, invProjection).z + 0.002)
+            discard;
+    }
+    else if (sceneDepth > 0.0)
+    {
+        const float3 surface = center + offset;
+        const float3 sceneWorld = mul(float4(GetPosFromUV(sceneUV, sceneDepth, invProjection), 1.0), invView).xyz;
         if (distance(surface, camera) > distance(sceneWorld, camera) + 0.002)
             discard;
     }

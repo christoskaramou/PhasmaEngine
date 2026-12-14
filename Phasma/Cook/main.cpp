@@ -71,10 +71,10 @@ namespace
             desc.maximizeAfterCreate = false;
             desc.pumpEventsAfterCreate = false;
             m_window = std::make_unique<pe::RuntimeWindow>(desc);
-            // initializeSwapchain stays true: the engine sizes deletion queues (and more) from the
-            // swapchain image count, so device bring-up is monolithic — dropping the swapchain
-            // crashes the texture-upload path. A truly headless cook needs an engine-side change.
-            m_rhi = std::make_unique<pe::RuntimeRhiSession>(m_window->Get(), PE_GRAPHICS_API_VULKAN, true);
+
+            // Own the session first so failure to allocate the deletion queues for texture uploads unwinds the RHI.
+            m_rhi = std::make_unique<pe::RuntimeRhiSession>(m_window->Get(), PE_GRAPHICS_API_VULKAN, false);
+            pe::RHII.InitSwapchain();
         }
 
         ~CookSession()

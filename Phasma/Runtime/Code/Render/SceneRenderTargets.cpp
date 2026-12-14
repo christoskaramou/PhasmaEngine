@@ -23,12 +23,12 @@ namespace pe
 
         uint32_t GetScaledRenderWidth(bool useRenderTargetScale)
         {
-            return static_cast<uint32_t>(RHII.GetWidthf() * GetRenderTargetScale(useRenderTargetScale));
+            return ScaledRenderDimension(RHII.GetWidthf(), GetRenderTargetScale(useRenderTargetScale));
         }
 
         uint32_t GetScaledRenderHeight(bool useRenderTargetScale)
         {
-            return static_cast<uint32_t>(RHII.GetHeightf() * GetRenderTargetScale(useRenderTargetScale));
+            return ScaledRenderDimension(RHII.GetHeightf(), GetRenderTargetScale(useRenderTargetScale));
         }
 
         void WarnUnsupportedSceneRTFormat(std::string_view name, const char *settingKey, std::string &lastWarned)
@@ -118,16 +118,26 @@ namespace pe
 
     bool SceneUsesVirtualShadowMaps()
     {
+        return VirtualShadowMapsOffReason() == nullptr;
+    }
+
+    const char *VirtualShadowMapsOffReason()
+    {
         const auto &gs = Settings::Get<SceneSettings>();
-        const bool fixedShadows = gs.shadow_fixed_bounds && gs.shadow_bounds_radius > 0.0f;
-        if (!gs.shadows ||
-            !gs.virtual_shadow_maps ||
-            !gs.reverse_depth ||
-            fixedShadows ||
-            SceneUsesWebProfile())
-        {
-            return false;
-        }
+        if (!gs.shadows)
+            return "shadows are off";
+
+        if (!gs.virtual_shadow_maps)
+            return "the virtual_shadow_maps setting is off";
+
+        if (!gs.reverse_depth)
+            return "reverse depth is off";
+
+        if (gs.shadow_fixed_bounds && gs.shadow_bounds_radius > 0.0f)
+            return "fixed shadow bounds are set";
+
+        if (SceneUsesWebProfile())
+            return "the web profile has none";
 
         // ponytail: VSM marks pages from opaque+AlphaCut reverse-Z depth and draws regular + cluster + voxel
         // depth casters, MaterialX generated-mask casters through their mask modules (VirtualShadowMapPass
@@ -136,9 +146,13 @@ namespace pe
         // pages for the ShadowTint maps (upgrade: a tint atlas beside the depth atlas), nor hinge casters.
         Scene *activeScene = GetActiveScene();
         const HingeField *hinges = activeScene ? activeScene->GetHingeField() : nullptr;
-        const bool hasHingeShadows = hinges && hinges->Ready() && hinges->CastsShadows();
-        const bool hasTintCasters = activeScene && activeScene->HasTransmissionMeshes();
-        return !hasHingeShadows && !hasTintCasters;
+        if (hinges && hinges->Ready() && hinges->CastsShadows())
+            return "a hinge field casts shadows";
+
+        if (activeScene && activeScene->HasTransmissionMeshes())
+            return "the scene has transmission meshes";
+
+        return nullptr;
     }
 
     bool SceneUsesVisibilityBuffer()
@@ -252,7 +266,7 @@ namespace pe
         const bool renderRaster = gs.render_mode != RenderMode::RayTracing || !hasRayTracingGeometry;
         // GI's screen probes and reflections reproject their histories with it, as Lumen does.
         const bool giHistories = gs.global_illumination && hasRayTracingGeometry && renderRaster;
-        return pp.taa || giHistories || (pp.motion_blur && (RHII.GetApi() != PE_GRAPHICS_API_DX12 || renderRaster));
+        return pp.taa || giHistories || pp.motion_blur;
     }
 
     static ::PeFormat SceneNormalRTFormat()
@@ -283,8 +297,8 @@ namespace pe
         return PE_FORMAT_R16G16_SFLOAT;
     }
 
-    // Velocity is only rendered and sampled, never a storage image. WebGPU allows rg16float as storage only with the
-    // optional "texture-formats-tier1" feature, so asking for it there fails texture creation.
+    // Full RT writes directly into the consumer target. Keep the same allocation across mode and TLAS changes;
+    // non-RT devices (notably WebGPU without texture-formats-tier1) still need only attachment and sampled usage.
     static void CreateVelocityRT(SceneRenderTargetMap &renderTargets, ::PeFormat format)
     {
         CreateSceneRenderTarget(renderTargets,
@@ -294,7 +308,7 @@ namespace pe
                                 true,
                                 false,
                                 Color::Transparent,
-                                false);
+                                RHII.GetCaps().rayTracing && !SceneUsesWebProfile());
     }
 
     void DestroySceneRenderTargets(SceneRenderTargetMap &renderTargets, SceneRenderTargetMap &depthStencilTargets)
@@ -490,15 +504,14 @@ namespace pe
 
     SceneRenderTargets CreateDefaultSceneRenderTargets(SceneRenderTargetMap &renderTargets,
                                                        SceneRenderTargetMap &depthStencilTargets,
-                                                       bool hasRayTracingGeometry,
-                                                       bool scaleOutput)
+                                                       bool hasRayTracingGeometry)
     {
         CommandBuffer::ClearFramebufferCache();
 
         // GUI may already reference the display this frame when a scene setting changes HDR.
         Image *display = GetSceneRenderTarget(renderTargets, "display");
-        if (display && display->GetWidth() == GetScaledRenderWidth(scaleOutput) &&
-            display->GetHeight() == GetScaledRenderHeight(scaleOutput) && display->GetFormat() == kDisplayColorFormat)
+        if (display && display->GetWidth() == RHII.GetWidth() &&
+            display->GetHeight() == RHII.GetHeight() && display->GetFormat() == kDisplayColorFormat)
             renderTargets.erase(StringHash("display"));
         else
             display = nullptr;
@@ -521,17 +534,17 @@ namespace pe
             CreateSceneRenderTarget(renderTargets, "viewport", sceneColorFormat, PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST);
         if (SceneUsesHDR())
             CreateSceneRenderTarget(renderTargets, "hdrDisplay", sceneColorFormat,
-                                    PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST, scaleOutput);
+                                    PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST, false);
         targets.display = CreateSceneRenderTarget(renderTargets,
                                                   "display",
                                                   kDisplayColorFormat,
                                                   PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
-                                                  scaleOutput);
+                                                  false);
         targets.screenshot = CreateSceneRenderTarget(renderTargets,
                                                      "screenshot",
                                                      kDisplayColorFormat,
                                                      PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
-                                                     scaleOutput);
+                                                     false);
         CreateSceneRenderTarget(renderTargets, "normal", SceneNormalRTFormat());
         CreateSceneRenderTarget(renderTargets, "albedo", kDisplayColorFormat);
         CreateSceneRenderTarget(renderTargets, "srm", kDisplayColorFormat);

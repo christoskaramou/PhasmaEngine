@@ -3,6 +3,7 @@
 namespace pe
 {
     class Scene;
+    class RenderGraph;
 
     class Buffer;
     class Image;
@@ -18,13 +19,20 @@ namespace pe
         void UpdateDescriptorSets() override;
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
+        void DeclareOutputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
 
         void SetScene(Scene *scene) { m_scene = scene; }
 
+        void SetOrderGraph(const RenderGraph *graph) { m_orderGraph = graph; }
+
     private:
+        bool UsesEmissionTarget() const;
+
+        const RenderGraph *m_orderGraph = nullptr;
+        bool m_emission = false;
         Scene *m_scene = nullptr;
         uint32_t m_lastBufferVersion = 0;
     };

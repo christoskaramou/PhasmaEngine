@@ -2,6 +2,9 @@
 
 namespace pe
 {
+    struct PostProcessProfile;
+    std::string GTAOQualityDetail(const PostProcessProfile &pp);
+
     class Buffer;
     class CommandBuffer;
     class Descriptor;

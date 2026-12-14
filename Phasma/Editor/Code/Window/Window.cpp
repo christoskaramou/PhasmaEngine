@@ -390,8 +390,7 @@ namespace pe
                 {
                     rendererSystem->WaitAllFramesCommands();
                     auto mode = std::any_cast<RenderMode>(event.payload);
-                    Settings::Get<SceneSettings>().render_mode =
-                        ClampRenderModeToRayTracingSupport(mode, RHII.GetCaps().rayTracing);
+                    Settings::Get<SceneSettings>().SetRenderMode(mode, RHII.GetCaps().rayTracing);
                     rendererSystem->ResetTAAHistory();
                     break;
                 }

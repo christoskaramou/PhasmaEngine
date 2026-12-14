@@ -69,7 +69,7 @@ float3 PeTraceContinuation(float3 dir, bool refractive)
     ray.TMin = 0.01;
     ray.TMax = 10000.0;
 
-    HitPayload next;
+    HitPayload next = (HitPayload)0;
     next.radiance = float3(0.0, 0.0, 0.0);
     next.t = -1.0;
     next.hitKind = 0u;

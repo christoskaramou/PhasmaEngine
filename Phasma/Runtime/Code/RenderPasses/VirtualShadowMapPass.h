@@ -76,6 +76,9 @@ namespace pe
     static_assert(sizeof(VsmUniforms) == 2592, "VsmUniforms must match VsmMarkPagesCS.hlsl and Lighting.hlsl");
     static_assert(sizeof(VsmUniforms) <= 16384, "VsmUniforms must fit within 16 KB UBO limit");
 
+    void BuildLocalShadowViews(Scene &scene, Camera *camera, VsmUniforms &out);
+    void ConfigureAlphaCutShadow(std::shared_ptr<PassInfo> &info, const char *name, bool generated, bool pull);
+
     struct VsmStats
     {
         bool enabled = false;
@@ -261,6 +264,11 @@ namespace pe
         void DestroyDynamicMeshConstants();
         void RefreshAlphaCutCasterPresence();
         void CalculateClipmaps(Camera *camera);
+        friend void BuildLocalShadowViews(Scene &scene, Camera *camera, VsmUniforms &out);
+        static uint32_t SelectSpotViews(Scene *scene,
+                                        std::array<SpotLightCacheState, kVsmMaxSpotLights> &nextStates,
+                                        float resolution);
+
         void CalculateSpotLights(Scene *scene);
         void CalculatePointLights(Scene *scene, Camera *camera);
         void InvalidateSpotSlot(uint32_t spotSlot);

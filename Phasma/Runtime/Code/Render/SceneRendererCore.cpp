@@ -85,7 +85,7 @@ namespace pe
         return CreateSceneFSSampledImage(name, source);
     }
 
-    void SceneRendererCore::CreateRenderTargets(bool hasRayTracingGeometry, bool scaleOutput)
+    void SceneRendererCore::CreateRenderTargets(bool hasRayTracingGeometry)
     {
         m_colorFormatChanged = m_colorFormatChanged ||
                                (m_viewportRT && (m_hdr != SceneUsesHDR() ||
@@ -100,7 +100,7 @@ namespace pe
         m_visibilityBuffer = SceneUsesVisibilityBuffer();
 
         const SceneRenderTargets targets =
-            CreateDefaultSceneRenderTargets(m_renderTargets, m_depthStencilTargets, hasRayTracingGeometry, scaleOutput);
+            CreateDefaultSceneRenderTargets(m_renderTargets, m_depthStencilTargets, hasRayTracingGeometry);
         m_depthStencil = targets.depthStencil;
         m_viewportRT = targets.viewport;
         m_displayRT = targets.display;
@@ -242,6 +242,10 @@ namespace pe
         ReleaseDisabledSceneRenderGraphPassComponents(m_scenePasses,
                                                       m_renderGraphPassInitialized,
                                                       m_renderGraphPassLastEnabledFrame);
+
+        constexpr auto shadow = SceneRenderGraphPassId::Shadow;
+        if (m_renderGraphPassInitialized[static_cast<size_t>(shadow)])
+            static_cast<ShadowPass *>(m_scenePasses.shadow)->SyncLocalTargets(IsPassEnabled(shadow));
 
         // Pipelines follow the modules the scene's material bytes hold (rebuilt by the byte packing, not per frame).
         static const std::vector<uint32_t> noModules;
@@ -707,8 +711,15 @@ namespace pe
 
     bool SceneRendererCore::IsPassEnabled(SceneRenderGraphPassId passId) const
     {
-        // A pass the browser could not build stays off, from the frame it failed (RunPassShaderStep).
-        return m_renderGraphPassEnabled[static_cast<size_t>(passId)] && !IsSceneRenderGraphPassUnavailable(passId);
+        if (IsSceneRenderGraphPassUnavailable(passId))
+            return false;
+
+        // TAA initializes before Upsample. A missing Web module changes the route in that same loop.
+        if (passId == SceneRenderGraphPassId::Upsample && IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId::TAA))
+            return m_renderGraphPassEnabled[static_cast<size_t>(SceneRenderGraphPassId::TAA)] ||
+                   m_renderGraphPassEnabled[static_cast<size_t>(passId)];
+
+        return m_renderGraphPassEnabled[static_cast<size_t>(passId)];
     }
 
     void SceneRendererCore::SetPassDeferred(SceneRenderGraphPassId passId, bool deferred)
@@ -740,11 +751,7 @@ namespace pe
         // Its images come from the main graph, so its reads and loads have no writer here: nothing to report.
         m_deferredRenderGraph.Compile(false);
 
-        // Script-registered passes (render_graph.add_pass): inserted by order among
-        // the built-in passes; RenderGraph::Compile sorts them into place. The graph
-        // holds only the pass name - the callback (and its Lua refs) stays in the
-        // registry, so script reloads can release Lua state safely; a stale graph
-        // entry resolves to nothing and no-ops until the next rebuild.
+        // RenderGraph::Compile sorts script registrations among the built-in passes.
         const std::vector<ScriptRenderPass> &scriptPasses = GetScriptRenderPasses();
         auto scriptDefaultOrder = [&](size_t i)
         {
@@ -779,12 +786,22 @@ namespace pe
                     }
                 };
             }
-            m_renderGraph.AddPass(passId, GetSceneRenderGraphPassOrder(passId, passName, scriptDefaultOrder(i)), passName, []()
-                                  { return true; }, [passName](CommandBuffer *cmd)
-                                  {
-                                      const ScriptRenderPass *pass = FindScriptRenderPass(passName);
-                                      if (pass && pass->execute)
-                                          pass->execute(cmd); }, std::move(declare));
+
+            // Bind this declaration to its registration without retaining Lua across reload.
+            // Pin only during execution: a callback can remove or replace itself.
+            const auto callback = std::weak_ptr{scriptPasses[i].execute};
+            auto active = [callback]()
+            {
+                return !callback.expired();
+            };
+            auto record = [callback](CommandBuffer *cmd)
+            {
+                if (auto execute = callback.lock(); execute && *execute)
+                    (*execute)(cmd);
+            };
+
+            const auto order = GetSceneRenderGraphPassOrder(passId, passName, scriptDefaultOrder(i));
+            m_renderGraph.AddPass(passId, order, passName, std::move(active), std::move(record), std::move(declare));
         }
 
         // Saved sort numbers that break the frame (a read before its writer, a column clash) render with the default
@@ -865,7 +882,7 @@ namespace pe
                                                  PeBarrierSync acquireStageFlags,
                                                  PeBarrierSync submitStageFlags)
     {
-        m_cmds.assign(imageCount, nullptr);
+        m_cmds.assign(RHII.GetFrameSlotCount(), nullptr);
         CreateSceneFrameSemaphores(m_acquireSemaphores,
                                    m_submitSemaphores,
                                    imageCount,

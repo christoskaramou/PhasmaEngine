@@ -20,7 +20,14 @@ namespace pe
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
         std::vector<PassInfo *> GetPassInfos() noexcept override;
-        Image *GetSpecular() const { return m_specular; }
+
+        Image *GetSpecular(uint32_t frame) const
+        {
+            if (m_boundProbeImages.empty() || (m_staleDescriptorFrames & (1u << frame)) != 0u)
+                return nullptr;
+
+            return m_specular;
+        }
 
     private:
         bool PrepareDerivedDescriptorUpdate() override;
@@ -43,6 +50,8 @@ namespace pe
         vec4 m_camPos{};
         mat4 m_pendingViewProj{};
         vec4 m_pendingCamPos{};
+        float m_historySpacing = 0.f;
+        float m_historyMaxDistance = 0.f;
         Scene *m_historyScene = nullptr;
         uint32_t m_historyGeneration = 0;
         uint64_t m_lastUpdate = 0;

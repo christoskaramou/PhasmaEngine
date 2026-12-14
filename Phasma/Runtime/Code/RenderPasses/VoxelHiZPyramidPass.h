@@ -51,7 +51,9 @@ namespace pe
         uint64_t m_lastWrittenFrameCounter = ~0ull;
         const Scene *m_lastWrittenScene = nullptr;
         uint32_t m_lastWrittenSceneGeneration = 0;
+        uint64_t m_lastWrittenGeometryVersion = 0;
         const Camera *m_lastWrittenCamera = nullptr;
+        mat4 m_lastWrittenStableViewProj = mat4(1.0f);
         mat4 m_lastWrittenViewProj = mat4(1.0f);
     };
 } // namespace pe

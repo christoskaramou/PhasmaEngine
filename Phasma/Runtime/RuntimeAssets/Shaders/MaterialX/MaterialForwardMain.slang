@@ -9,6 +9,11 @@ struct PeForwardOutput
 #elif defined(PE_FORWARD_DOF_DEPTH)
     float dofDepth : SV_TARGET1;
 #endif
+#if defined(PE_FORWARD_VELOCITY) && defined(PE_FORWARD_DOF_DEPTH)
+    float coverage : SV_TARGET3;
+#elif defined(PE_FORWARD_VELOCITY)
+    float coverage : SV_TARGET2;
+#endif
 };
 
 // MaterialX's own transparent output: the surface colour already carries the opacity factor, and with
@@ -53,6 +58,7 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
     PeForwardOutput output;
     output.color = float4(0.0, 0.0, 0.0, 0.0);
 #ifdef PE_FORWARD_VELOCITY
+    output.coverage = 0.0;
     output.velocity = float4(0.0, 0.0, 0.0, 0.0);
 #endif
 #ifdef PE_FORWARD_DOF_DEPTH
@@ -73,13 +79,7 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
 
     float3 color = pe_shade_inputs(inputs).rgb;
 
-    if (cb_fogDensity > 0.0f) // pass 2's distance haze on the opacity-weighted colour
-    {
-        const float3 V = normalize(cb_camPos.xyz - sp.P);
-        const float fogAmount = 1.0f - exp(-max(length(sp.P - cb_camPos.xyz) - cb_fogStart, 0.0f) * cb_fogDensity);
-        const float3 fogColor = pe_fogCube.SampleLevel(sampler_pe_fogCube, -V, 2.0f).xyz;
-        color = lerp(color, fogColor * alpha, fogAmount);
-    }
+    color = pe_apply_fog(color, alpha);
 
     // MaterialX's hwSrgbEncodeOutput order: encode the colour as generated, then blend SRC_ALPHA (Decision 2 = A).
     if (cb_linearColor == 0)
@@ -91,6 +91,8 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
     output.color = float4(color, alpha);
 
 #ifdef PE_FORWARD_VELOCITY
+    output.coverage = alpha;
+
     // TAA reprojects with one velocity per pixel: the surface's own where it is at least half opaque, else what is
     // behind stays (forward-gaps plan Decision 1 = A).
     const float2 currentNDC = input.positionCS.xy / input.positionCS.w - pc.projJitter;

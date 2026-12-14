@@ -67,6 +67,7 @@ namespace pe
         void UpdateGui();
         void LateCatchUpForScriptMutations();
 
+        bool IsPassEnabled(SceneRenderGraphPassId id) const override { return m_sceneRenderer.IsPassEnabled(id); }
         Scene &GetScene() override { return m_scene; }
         const SkyBox &GetSkyBox() const override { return m_sceneRenderer.GetSkyBox(); }
         const SkyBox &GetSkyBoxWhite() const { return m_skyBoxWhite; }

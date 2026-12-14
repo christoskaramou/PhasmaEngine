@@ -22,13 +22,14 @@ namespace pe
     };
     static_assert(sizeof(ScreenProbeUniforms) == 256);
 
-    // Lumen-style screen probes: a probe per 16x16 tile traces short guided rays, falls back to the world radiance
+    // Lumen-style screen probes: a probe per uniform tile traces short guided rays, falls back to the world radiance
     // cache, and the result is filtered and resolved per pixel for the opaque lighting pass
     // (docs/superpowers/specs/2026-10-10-screen-probes-design.md).
     class ScreenProbePass : public RayTracingPass
     {
     public:
         ScreenProbePass();
+        void SyncGrid();
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
@@ -43,7 +44,7 @@ namespace pe
         Image *GetFilteredSH() const { return m_shFiltered; }
         Image *GetProbePositions() const { return m_positions; }
         Image *GetProbeNormals() const { return m_normals; }
-        Image *GetGeometry() const { return m_geometry; }
+        Image *GetGeometryHistory() const { return m_geometryHistory; }
         Image *GetAdaptiveMap() const { return m_adaptiveMap; }
         const ScreenProbeUniforms &GetData() const { return m_data; } // frame: the last frame Update ran
 
@@ -51,7 +52,8 @@ namespace pe
         bool PrepareDerivedDescriptorUpdate() override;
         bool UpdateDerivedDescriptorSets(uint32_t frame) override;
         void CreateImages();
-        void DestroyImages();
+        void AllocateImages(bool keepSurface);
+        void DestroyImages(bool keepSurface = false);
 
         ScreenProbeUniforms m_data{};
         std::vector<Buffer *> m_spUniforms;
@@ -78,7 +80,7 @@ namespace pe
         Image *m_irradianceHistory = nullptr;
         Image *m_geometry = nullptr; // per pixel: packed normal, view distance, frames averaged
         Image *m_geometryHistory = nullptr;
-        Image *m_adaptiveMap = nullptr; // per 8x8 sub-tile: adaptive probe slot + 1, 0 = none
+        Image *m_adaptiveMap = nullptr; // per half-tile: adaptive probe slot + 1, 0 = none
         mat4 m_viewProj{};
         vec4 m_camPos{};
         mat4 m_pendingViewProj{};

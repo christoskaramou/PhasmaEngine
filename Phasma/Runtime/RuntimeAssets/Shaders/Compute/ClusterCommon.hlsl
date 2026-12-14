@@ -86,6 +86,17 @@ float3 PeSafeNormalize(float3 v)
 }
 
 #ifdef STRUCTURES_H_
+float PeClusterDisplacementPad(Mesh_Constants mesh, ByteAddressBuffer frameData)
+{
+    // Indexed visibility can still displace a rooted mesh without a traversal dispatch.
+    const bool opaque = mesh.renderType == 1u || mesh.renderType == 2u;
+    [branch]
+    if (opaque && mesh.clusterBvhRootCount != 0u && (mesh.editorFlags & PE_EDITOR_FLAG_DISPLACED) != 0u)
+        return asfloat(frameData.Load(mesh.meshDataOffset + 140u)); // NodeGpuData world radius, excluding WPO
+
+    return 0.0f;
+}
+
 float PeLoadDisplacementScale(Mesh_Constants mc,
                               StructuredBuffer<MaterialGpuData> matTable,
                               ByteAddressBuffer matBytes)
@@ -194,16 +205,14 @@ float PeMatrixMaxScale(float4x4 world)
 
 bool PeAABBInFrustum(float3 aabbMin, float3 aabbMax, float4 planes[6])
 {
-    float3 center = aabbMin * 0.5 + aabbMax * 0.5;
-    float3 halfSize = aabbMax * 0.5 - aabbMin * 0.5;
-
     for (int i = 0; i < 6; ++i)
     {
         float3 normal = planes[i].xyz;
-        float d = planes[i].w;
-        float dist = dot(normal, center) + d;
-        float radius = dot(abs(normal), halfSize);
-        if (dist < -radius)
+        // A rounded midpoint can move a distant tile's touching edge outside the plane.
+        float3 support = float3(normal.x >= 0.0 ? aabbMax.x : aabbMin.x,
+                                normal.y >= 0.0 ? aabbMax.y : aabbMin.y,
+                                normal.z >= 0.0 ? aabbMax.z : aabbMin.z);
+        if (dot(normal, support) + planes[i].w < 0.0)
             return false;
     }
 
@@ -276,7 +285,33 @@ bool PeAABBOccluded(float3 aabbMin, float3 aabbMax, Texture2D<float> hiZPyramid,
     tileDepth = min(tileDepth, hiZPyramid.Load(int3(c0.x, c1.y, mip)));
     tileDepth = min(tileDepth, hiZPyramid.Load(int3(c1.x, c1.y, mip)));
 
-    return nearestZ <= tileDepth * (1.0 - occBias);
+    // Reverse-Z raster accepts equal depth. A negative scene bias must not reject closer surfaces.
+    bool occluded = nearestZ < tileDepth * (1.0 - max(occBias, 0.0));
+
+#ifdef VOXEL_HIZ
+    // A changed blocker behind the minimum sampled depth cannot have supplied the occlusion.
+    if (occluded && nearestDamage >= tileDepth)
+    {
+        uint2 first = min(uint2(uvMin * 32.0), 31u);
+        uint2 last = min(uint2(uvMax * 32.0), 31u);
+        uint columns = (0xffffffffu << first.x) & (0xffffffffu >> (31u - last.x));
+        [loop]
+        for (uint y = first.y; y <= last.y; ++y)
+        {
+            if ((damageRows[y >> 2u][y & 3u] & columns) != 0u)
+                return false;
+        }
+    }
+#endif
+
+    return occluded;
+}
+
+float PeClusterScaledError(float error, float scale, float projScale)
+{
+    // Reassociation can put BVH pruning and exact emission on opposite sides of the same cut.
+    precise float scaledError = error * scale * projScale;
+    return scaledError;
 }
 
 float PeClusterProjectedError(float4 bounds, float error, float4x4 world, float scale,
@@ -285,7 +320,7 @@ float PeClusterProjectedError(float4 bounds, float error, float4x4 world, float 
     float3 center = mul(float4(bounds.xyz, 1.0), world).xyz;
     float radius = bounds.w * scale;
     float dist = orthographic != 0u ? 1.0 : max(distance(center, camPos) - radius, 0.01);
-    return error * scale * projScale / dist;
+    return PeClusterScaledError(error, scale, projScale) / dist;
 }
 
 float PeClusterMinProjectedError(float4 bounds, float minFinerError, float4x4 world, float scale,
@@ -297,7 +332,7 @@ float PeClusterMinProjectedError(float4 bounds, float minFinerError, float4x4 wo
     float3 center = mul(float4(bounds.xyz, 1.0), world).xyz;
     float radius = bounds.w * scale;
     float maxDist = orthographic != 0u ? 1.0 : max(distance(center, camPos) + radius, 0.01);
-    return minFinerError * scale * projScale / maxDist;
+    return PeClusterScaledError(minFinerError, scale, projScale) / maxDist;
 }
 
 bool PeClusterNodePassesLodAndFrustumPadded(ClusterBvhNode node, float4x4 world, float scale,
@@ -312,16 +347,15 @@ bool PeClusterNodePassesLodAndFrustumPadded(ClusterBvhNode node, float4x4 world,
     float3 center = mul(float4(node.bounds.xyz, 1.0), world).xyz;
     float radius = node.bounds.w * scale + boundsPad;
     float camDist = orthographic != 0u ? 1.0 : distance(center, camPos);
-    float scaleProj = scale * projScale;
 
     float coarserDist = orthographic != 0u ? 1.0 : max(camDist - radius, 0.01);
-    if (node.maxCoarserError * scaleProj / coarserDist <= errorPixels)
+    if (PeClusterScaledError(node.maxCoarserError, scale, projScale) / coarserDist <= errorPixels)
         return false;
 
     if (allowFinerPrune && node.minFinerError > 0.0)
     {
         float finerDist = orthographic != 0u ? 1.0 : max(camDist + radius, 0.01);
-        if (node.minFinerError * scaleProj / finerDist > errorPixels)
+        if (PeClusterScaledError(node.minFinerError, scale, projScale) / finerDist > errorPixels)
             return false;
     }
 

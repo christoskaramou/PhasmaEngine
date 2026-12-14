@@ -10,6 +10,7 @@ namespace pe
     class PassInfo;
     class PassInfoAsset;
     class ImageView;
+    class Sampler;
     class Scene;
 
     struct PushConstants_GBuffer
@@ -79,6 +80,7 @@ namespace pe
         Scene *m_scene = nullptr;
         uint64_t m_lastGeometryVersion = 0;
         ImageView *m_lastVoxelAtlasView = nullptr;
+        Sampler *m_terrainSplatSampler = nullptr;
         ImageView *m_lastTerrainSplatView = nullptr;
         bool m_openpbrActive = false;
     };

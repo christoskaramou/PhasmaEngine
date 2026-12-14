@@ -65,7 +65,7 @@ namespace pe
 
     void GridPass::UpdateDescriptorSets()
     {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             const auto &sets = m_passInfo->GetDescriptors(i);
             PE_ERROR_IF(sets.empty() || !sets[0], "GridPass: descriptor set 0 was not reflected");

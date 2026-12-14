@@ -3,7 +3,6 @@
 #include "API/AccelerationStructure.h"
 #include "API/Vulkan/VulkanHeaders.h"
 
-
 namespace pe
 {
     struct AccelerationStructureAccess
@@ -48,6 +47,12 @@ namespace pe
                          const std::vector<uint32_t> &maxPrimitiveCounts,
                          PeAccelerationStructureBuildFlags flags,
                          vk::DeviceAddress scratchAddress = 0);
+    void UpdateVulkanBLAS(AccelerationStructure *as,
+                          CommandBuffer *cmd,
+                          const vk::AccelerationStructureGeometryKHR &geometry,
+                          uint32_t triangles,
+                          PeAccelerationStructureBuildFlags flags,
+                          uint64_t scratchAddress);
     void BuildVulkanTLAS(AccelerationStructure *as,
                          CommandBuffer *cmd,
                          uint32_t instanceCount,

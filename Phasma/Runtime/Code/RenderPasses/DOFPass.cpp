@@ -32,7 +32,19 @@ namespace pe
             float sensorHeight;
             float imageHeight;
             uint32_t flags;
+            uint32_t outerSamples;
         };
+
+        constexpr int kDofPresetSamples[] = {48, 96, 160, 256};
+
+        int EffectiveDofSamples(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.dof_quality);
+            if (tier == QualityTier::Custom)
+                return std::clamp(pp.dof_samples, 16, 256);
+
+            return kDofPresetSamples[static_cast<int>(tier)];
+        }
 
         DOFPushConstants MakePushConstants(Image *displayRT, Image *transparentDepth)
         {
@@ -40,6 +52,7 @@ namespace pe
             pc.maxRadius = std::max(ActivePostProcessProfile().dof_blur_range, 0.5f);
             pc.blend = ActivePostProcessBlend().dof;
             pc.imageHeight = displayRT->GetHeight_f();
+            pc.outerSamples = static_cast<uint32_t>(EffectiveDofSamples(ActivePostProcessProfile()));
 
             OpenPBRForwardPass *forward = GetGlobalComponent<OpenPBRForwardPass>();
             if (transparentDepth && forward && forward->GetTransparentDepth() == transparentDepth)
@@ -125,6 +138,11 @@ namespace pe
         }
     } // namespace
 
+    std::string DOFQualityDetail(const PostProcessProfile &pp)
+    {
+        return std::to_string(EffectiveDofSamples(pp)) + " outer taps";
+    }
+
     void DOFPass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
@@ -191,7 +209,7 @@ namespace pe
 
         Image *transparentDepth = m_transparentDepth ? m_transparentDepth : m_depth;
         Image *opaqueDepth = m_opaqueDepth ? m_opaqueDepth : m_depth;
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             Descriptor *prepass = m_prepassInfo->GetDescriptors(i)[0];
             prepass->SetImageView(0, m_frameImage->GetSRV());

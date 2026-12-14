@@ -23,7 +23,7 @@ namespace pe
             auto *screenProbes = GetGlobalComponent<ScreenProbePass>();
             if (!screenProbes || !screenProbes->GetFilteredSH())
                 return {};
-            return {screenProbes->GetFilteredSH(), screenProbes->GetProbePositions(), screenProbes->GetProbeNormals(), screenProbes->GetGeometry(),
+            return {screenProbes->GetFilteredSH(), screenProbes->GetProbePositions(), screenProbes->GetProbeNormals(), screenProbes->GetGeometryHistory(),
                     screenProbes->GetAdaptiveMap()};
         }
     } // namespace
@@ -43,9 +43,9 @@ namespace pe
         m_material = rs.GetRenderTarget("srm");
         m_rtDepth = nullptr;
         CreateImages();
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
-        m_lrUniforms.resize(RHII.GetSwapchainImageCount());
-        m_boundGIUniforms.assign(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount());
+        m_lrUniforms.resize(RHII.GetFrameSlotCount());
+        m_boundGIUniforms.assign(RHII.GetFrameSlotCount(), nullptr);
     }
 
     void ReflectionPass::CreateImages()
@@ -57,8 +57,6 @@ namespace pe
         DestroyImages();
         m_data.width = width;
         m_data.height = height;
-        m_data.tilesX = (width + 15) / 16;
-        m_data.tilesY = (height + 15) / 16;
         auto create = [](const char *name, uint32_t w, uint32_t h)
         {
             ImageDesc desc{};
@@ -197,12 +195,23 @@ namespace pe
 
     void ReflectionPass::Update()
     {
-        RayTracingPass::Update();
         Scene *scene = GetActiveScene();
+        // A frame rendered without this pass (reflections toggled off, no TLAS) leaves history that no longer matches the view.
+        const bool reset = m_historyScene != scene || m_historyGeneration != scene->GetGeneration() || !m_lastUpdate ||
+                           RequireActiveSceneRendererHost().GetRenderedFrames() > m_lastUpdate;
+        // The base update may refresh just this frame and publish the new probe pointers.
+        // Invalidate every slot before that can hide a grid change from the other frames.
+        if (reset || m_boundProbeImages != ScreenProbeImages())
+            RebindDescriptorSets();
+
+        const auto budget = EffectiveReflectionBudget(Settings::Get<SceneSettings>());
+        m_reflectionMaxDistance = budget.maxDistance;
+        RayTracingPass::Update();
+
         Camera *camera = scene->GetActiveCamera();
         const uint32_t frame = RHII.GetFrameIndex();
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-        if ((gi && gi->GetProbeUniform(frame) && m_boundGIUniforms[frame] != gi->GetProbeUniform(frame)) || m_boundProbeImages != ScreenProbeImages())
+        if (gi && gi->GetProbeUniform(frame) && m_boundGIUniforms[frame] != gi->GetProbeUniform(frame))
             RebindDescriptorSets();
         // The velocity target comes and goes with the settings that need it (SceneNeedsVelocityRT).
         if (Image *velocity = RequireActiveSceneRendererHost().GetRenderTarget("velocity"); velocity != m_velocity)
@@ -213,26 +222,28 @@ namespace pe
 
         RebindStaleFrame();
         m_data.hasVelocity = m_velocity ? 1u : 0u;
-        // A frame rendered without this pass (GI toggled off, no TLAS) leaves history that no longer matches the view.
-        const bool reset = m_historyScene != scene || m_historyGeneration != scene->GetGeneration() || !m_lastUpdate ||
-                           RequireActiveSceneRendererHost().GetRenderedFrames() > m_lastUpdate;
         m_data.invViewProj = camera->GetInvViewProjection();
         m_data.prevViewProj = m_viewProj;
-        m_data.camPos = vec4(camera->GetPosition(), 1.f);
-        m_data.prevCamPos = m_camPos;
+        m_data.camPos = vec4(camera->GetPosition(), static_cast<float>(budget.samples));
+        const auto *screen = GetGlobalComponent<ScreenProbePass>();
+        const float spacing = screen ? screen->GetData().prevCamPos.w : 16.f;
+        m_data.tilesX = screen ? screen->GetData().tilesX : 0;
+        m_data.tilesY = screen ? screen->GetData().tilesY : 0;
+        m_data.adaptiveRows = screen ? screen->GetData().adaptiveRows : 0;
+        m_data.prevCamPos = vec4(vec3(m_camPos), spacing);
         m_data.frame = static_cast<uint32_t>(RHII.GetFrameCounter()); // the GI uniform's frame, which the rays use
-        m_data.reset = reset ? 1u : 0u;
+
+        const bool budgetChanged = m_historyMaxDistance != budget.maxDistance || m_camPos.w != m_data.camPos.w;
+        m_data.reset = reset || budgetChanged || m_historySpacing != spacing ? 1u : 0u;
+
         m_data.viewProj = camera->GetProjectionNoJitter() * camera->GetView();
         m_pendingViewProj = m_data.viewProj;
         m_pendingCamPos = m_data.camPos;
-        BufferRange range{};
-        range.data = &m_data;
-        range.size = sizeof(m_data);
-        m_lrUniforms[frame]->Copy(1, &range, false);
     }
 
     void ReflectionPass::DeclareInputs(RGBuilder &builder)
     {
+        DeclareSkinningInput(builder);
         for (Image *image : {m_depth, m_normal, m_material})
         {
             builder.ReadRayTracing(image);
@@ -278,11 +289,21 @@ namespace pe
         RebindStaleFrame();
 
         const uint32_t frame = RHII.GetFrameIndex();
-        if (m_boundProbeImages.empty() || (m_staleDescriptorFrames & (1u << frame)) != 0u)
+        if (!GetSpecular(frame))
         {
             m_scene = nullptr;
             return;
         }
+
+        // ScreenProbes updates after ReflectionPass::Update and can still skip its dispatch.
+        const auto *screen = GetGlobalComponent<ScreenProbePass>();
+        if (!screen || screen->GetData().frame != m_data.frame || screen->GetData().reset)
+            m_data.reset = 1u;
+
+        BufferRange range{};
+        range.data = &m_data;
+        range.size = sizeof(m_data);
+        m_lrUniforms[frame]->Copy(1, &range, false);
 
         Scene *scene = m_scene;
         RayTracingPass::ExecutePass(cmd);
@@ -296,6 +317,8 @@ namespace pe
         m_historyGeneration = scene->GetGeneration();
         m_viewProj = m_pendingViewProj;
         m_camPos = m_pendingCamPos;
+        m_historyMaxDistance = m_reflectionMaxDistance;
+        m_historySpacing = m_data.prevCamPos.w;
         m_lastUpdate = RequireActiveSceneRendererHost().GetRenderedFrames() + 1; // this frame's number
     }
 

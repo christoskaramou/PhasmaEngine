@@ -1,10 +1,9 @@
 // The hit side of MaterialHitHead.slang: rebuild the surface with the visibility path's reconstruction, then run the
-// hit's shape. Skinned meshes and sprites are not in the TLAS, so every hit triangle is rigid.
+// hit's shape. Deformed triangles are already in world space with identity TLAS transforms.
 
 // The instance's world transform comes from the TLAS (row-vector form), so the surface stays on the traced ray.
-PeTriangle PeHitTriangle(uint instanceId)
+PeTriangle PeHitTriangle(uint instanceId, uint3 indices)
 {
-    const uint3 indices = GetIndices(instanceId, PrimitiveIndex());
     const uint verticesOffset = meshInfos[instanceId].vertexOffset;
     const float4x3 m = ObjectToWorld4x3();
 
@@ -16,7 +15,14 @@ PeTriangle PeHitTriangle(uint instanceId)
     t.c0 = float4(0.0, 0.0, 0.0, 0.0);
     t.c1 = float4(0.0, 0.0, 0.0, 0.0);
     t.c2 = float4(0.0, 0.0, 0.0, 0.0);
-    t.deformed = false;
+    const uint base = meshInfos[instanceId].deformedOffset;
+    t.deformed = base != 0u;
+    if (t.deformed)
+    {
+        RT_LoadPose(base, indices.x, t.v0.position, t.v0.normal, t.v0.tangent);
+        RT_LoadPose(base, indices.y, t.v1.position, t.v1.normal, t.v1.tangent);
+        RT_LoadPose(base, indices.z, t.v2.position, t.v2.normal, t.v2.tangent);
+    }
 
     return t;
 }
@@ -141,10 +147,13 @@ void pe_hit_closest(inout HitPayload payload, in BuiltInTriangleIntersectionAttr
 {
     const uint instanceId = InstanceID();
     const uint constantsId = meshInfos[instanceId].constantsIndex;
+
     const uint shape = PeHitShape(constantsId);
-    const PeTriangle tri = PeHitTriangle(instanceId);
+    const uint3 indices = GetIndices(instanceId, PrimitiveIndex());
+    const PeTriangle tri = PeHitTriangle(instanceId, indices);
     const float3 b = float3(1.0 - attr.barycentrics.x - attr.barycentrics.y, attr.barycentrics.x, attr.barycentrics.y);
 
+    RT_PrimaryMotion(payload, instanceId, indices, b);
     PeSurfacePoint sp = PeSurfaceAtBarycentrics(tri, b);
     PeBendLimbNormal(tri, -normalize(WorldRayDirection()), sp);
 
@@ -251,7 +260,8 @@ void pe_hit_any(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     }
 
     const uint shape = PeHitShape(constantsId);
-    const PeTriangle tri = PeHitTriangle(instanceId);
+    const uint3 indices = GetIndices(instanceId, PrimitiveIndex());
+    const PeTriangle tri = PeHitTriangle(instanceId, indices);
     const float3 b = float3(1.0 - attr.barycentrics.x - attr.barycentrics.y, attr.barycentrics.x, attr.barycentrics.y);
     const PeSurfacePoint sp = PeSurfaceAtBarycentrics(tri, b);
 

@@ -1,5 +1,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
+#include "../Common/IBL.hlsl"
 
 // Sampler Declarations
 TexSamplerDecl(0, 0, Color)
@@ -7,6 +8,10 @@ TexSamplerDecl(1, 0, Depth)
 TexSamplerDecl(2, 0, Normal)
 TexSamplerDecl(3, 0, MetallicRoughness)
 TexSamplerDecl(4, 0, Albedo)
+CubeSamplerDecl(6, 0, Cube)
+TexSamplerDecl(7, 0, LutIBL)
+TexSamplerDecl(8, 0, Ssao)
+TexSamplerDecl(9, 0, Transparency)
 
 struct PushConstants_SSRBlend
 {
@@ -20,16 +25,14 @@ struct PushConstants_SSRBlend
 {
     float4 cb_camPos;
     float4 cb_camFront;
-    float4 cb_size;
-    float4 cb_dummy1;
+    float4 cb_env; // LightPass's IBL intensity (0 = IBL off), fog density, fog start and cb_ssao AO flags
+    float4 cb_march; // x: maximum steps, y: thickness coefficient
     float4x4 cb_projection;
     float4x4 cb_view;
     float4x4 cb_invProj;
 }
 
 // Constants for better readability and tweaking
-static const float SSR_DELTA_THRESHOLD = 0.001f;
-static const int SSR_MAX_LOOPS = 30;
 static const int SSR_MIN_LOOPS = 5;
 static const float SSR_ANGLE_THRESHOLD = 0.1;
 
@@ -39,24 +42,16 @@ float2 GetUVFromViewPos(float3 view_position)
     return NdcToUv(clip.xy / clip.w);
 }
 
-// Fresnel-Schlick approximation
-float3 FresnelSchlick(float cosTheta, float3 F0)
+// Marches the view-space reflection ray: rgb = the lit colour it hits, a = hit confidence (screen-edge fade), 0 = miss.
+float4 ScreenSpaceReflections(float3 position, float3 normal, float3 incident, bool orthographic, float2 originUV)
 {
-    return F0 + (1.0f - F0) * pow(1.0 - cosTheta, 5.0f);
-}
-
-// Screen space reflections with improvements
-float3 ScreenSpaceReflections(float3 position, float3 normal, float metallic, float roughness, float3 albedo)
-{
-    float3 reflection = reflect(normalize(position), normalize(normal));
-    float VdotR       = saturate(dot(normalize(position), normalize(reflection)));
-    float3 F0         = lerp(0.04f, albedo, metallic);
-    float3 fresnel    = FresnelSchlick(VdotR, F0) * (1.0f - roughness);
+    float3 reflection = reflect(incident, normalize(normal));
+    float VdotR       = saturate(dot(incident, normalize(reflection)));
     float3 step       = reflection;
     float3 new_pos    = position + step;
 
     float angleFactor = 1.0 - abs(VdotR); // Closer to 1 means the vectors are more perpendicular
-    int loops = int(lerp(float(SSR_MAX_LOOPS), float(SSR_MIN_LOOPS), angleFactor));
+    int loops = int(lerp(cb_march.x, float(SSR_MIN_LOOPS), angleFactor));
 
     if(abs(VdotR) < SSR_ANGLE_THRESHOLD)
     {
@@ -76,17 +71,35 @@ float3 ScreenSpaceReflections(float3 position, float3 normal, float metallic, fl
             continue;
         }
 
-        float depth_sample       = DepthAt(Depth, sampler_Depth, uv);
-        float actual_view_depth  = abs(GetPosFromUV(uv, depth_sample, cb_invProj).z);
-        float curr_view_depth    = abs(new_pos.z);
-        float delta              = curr_view_depth - actual_view_depth;
-        float adaptive_threshold = SSR_DELTA_THRESHOLD * (1.0 + curr_view_depth);
+        float depth_sample = DepthAt(Depth, sampler_Depth, uv);
 
-        if (abs(delta) < 0.01f)
+        // Reverse Z: 0 is the sky at the far plane, which the ray can only pass in front of
+        if (depth_sample == 0.0f)
         {
+            new_pos += step + 0.000001;
+            continue;
+        }
+
+        // Orthographic +Z stays ordered across the eye plane; the footprint scales with half-height, not Z.
+        float surfaceZ = GetPosFromUV(uv, depth_sample, cb_invProj).z;
+        float delta = orthographic ? new_pos.z - surfaceZ : abs(new_pos.z) - abs(surfaceZ);
+        float scale = orthographic ? abs(cb_invProj[1][1]) : abs(new_pos.z);
+        float adaptive_threshold = cb_march.y * (1.0 + scale);
+
+        if (abs(delta) < adaptive_threshold)
+        {
+            if (orthographic)
+            {
+                uint width, height;
+                Depth.GetDimensions(width, height);
+                float2 size = float2(width, height);
+                if (all(uint2(uv * size) == uint2(originUV * size)))
+                    return 0.0;
+            }
+
             float3 color = Color.Sample(sampler_Color, uv).xyz;
             float2 fade  = 1.0f - abs(uv * 2.0f - 1.0f);
-            return color * fresnel * min(fade.x, fade.y);
+            return float4(color, saturate(min(fade.x, fade.y)));
         }
 
         // If delta is positive, we moved through the surface, so we need to reduce the step and invert the direction
@@ -104,32 +117,90 @@ float3 ScreenSpaceReflections(float3 position, float3 normal, float metallic, fl
     return 0.0;
 }
 
+// LightingPS's specular occlusion from the AO target; cb_env.w holds its cb_ssao flags (2 = GTAO, 8 = bent normals).
+float SpecularOcclusion(float2 uv, float3 R, float roughness, bool transparent)
+{
+    uint flags = uint(cb_env.w);
+    if (flags == 0u || transparent)
+        return 1.0f;
+
+    float4 ao = SampleAO(Ssao, sampler_Ssao, uv);
+    if ((flags & 2u) == 0u)
+        return ao.r;
+
+    float3 bentNormal = ao.rgb * 2.0f - 1.0f;
+    if ((flags & 8u) == 0u || dot(bentNormal, bentNormal) <= 1e-6f)
+        return ao.a;
+
+    return ComputeBentSpecularOcclusion(R, normalize(bentNormal), ao.a, roughness);
+}
+
+// The weight LightPass gives its cubemap specular (ImageBasedLighting's Fr and specular occlusion, then
+// LightingPS's transmission and fog lerps); a reflection that replaces the cubemap carries the same weight.
+float3 SpecularWeight(float2 uv, float3 position, float3 N, float3 V, float3 R, float4 metRough, float4 albedo)
+{
+    float roughness = metRough.g;
+    float3 F0       = lerp(0.04f, albedo.rgb, metRough.b);
+    float NdV       = clamp(dot(N, V), 0.001f, 1.0f);
+    float2 envBRDF  = LutIBL.SampleLevel(sampler_LutIBL, float2(NdV, roughness), 0.0f).xy;
+    float E_spec    = envBRDF.x + envBRDF.y;
+    float3 Fr       = (F0 * envBRDF.x + envBRDF.y) * (1.0f + F0 * (1.0f / max(E_spec, 0.001f) - 1.0f));
+
+    // Match LightTransparent's discard and source alpha; opaque cutouts contribute at full weight.
+    bool transparent    = Transparency.SampleLevel(sampler_Transparency, uv, 0.0f).r >= 0.5f;
+    float opacity       = transparent ? albedo.a : 1.0f;
+    float specOcclusion = SpecularOcclusion(uv, R, roughness, transparent) * metRough.r;
+    float transmission  = 1.0f - saturate(metRough.a) * 0.8f;
+    float fog           = exp(-max(length(position) - cb_env.z, 0.0f) * cb_env.y);
+
+    return Fr * specOcclusion * transmission * fog * opacity;
+}
+
+// ImageBasedLighting's prefiltered cubemap sample, times the IBL intensity LightPass applies.
+float3 CubeSpecular(float3 R, float roughness)
+{
+    float width, height, levels;
+    Cube.GetDimensions(0, width, height, levels);
+
+    return Cube.SampleLevel(sampler_Cube, R, roughness * max(0.0f, levels - 1.0f)).rgb * cb_env.x;
+}
+
 // Main Pixel Shader
 PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
     PS_OUTPUT_Color output;
 
-    float3 albedo            = Albedo.Sample(sampler_Albedo, input.uv).xyz;
+    float4 albedo            = Albedo.Sample(sampler_Albedo, input.uv);
     if (pc.linearColor != 0)
-        albedo = SrgbToLinear(albedo);
+        albedo.rgb = SrgbToLinear(albedo.rgb);
     float4 color             = Color.Sample(sampler_Color, input.uv);
     float depth              = DepthAt(Depth, sampler_Depth, input.uv);
 
+    output.color = color;
     if (depth == 0.0)
-    {
-        output.color = color;
         return output;
-    }
 
     float3 position          = GetPosFromUV(input.uv, depth, cb_invProj);
-    float4 tangent_normal    = float4(Normal.Sample(sampler_Normal, input.uv).xyz * 2.0 - 1.0, 0.0);
-    float3 normal            = normalize(mul(tangent_normal, cb_view).xyz);
+    float3 worldNormal       = normalize(Normal.Sample(sampler_Normal, input.uv).xyz * 2.0 - 1.0);
+    float3 normal            = normalize(mul(float4(worldNormal, 0.0), cb_view).xyz);
     float4 metallicRoughness = MetallicRoughness.Sample(sampler_MetallicRoughness, input.uv);
-    float metallic           = metallicRoughness.b;
     float roughness          = metallicRoughness.g;
 
-    float3 ssr = ScreenSpaceReflections(position, normal, metallic, roughness, albedo);
-    output.color = float4(color.rgb + ssr * saturate(pc.blend), color.a);
+    bool orthographic = cb_projection[3][3] != 0.0f;
+    float3 incident = orthographic ? float3(0.0f, 0.0f, 1.0f) : normalize(position);
+    float4 hit = ScreenSpaceReflections(position, normal, incident, orthographic, input.uv);
+    float confidence = hit.a * (1.0f - roughness) * saturate(pc.blend);
+    if (confidence <= 0.0f)
+        return output;
+
+    // World space for the cubemap: cb_view's rotation is orthonormal, so multiplying from the left inverts it
+    float3 V = orthographic ? normalize(-cb_camFront.xyz) : normalize(mul((float3x3)cb_view, -incident));
+    float3 R = reflect(-V, worldNormal);
+
+    // Replace, not add: the hit swaps out the cubemap specular LightPass wrote, in proportion to its confidence
+    float3 weight      = SpecularWeight(input.uv, position, worldNormal, V, R, metallicRoughness, albedo);
+    float3 replacement = weight * (hit.rgb - CubeSpecular(R, roughness));
+    output.color.rgb   = max(color.rgb + confidence * replacement, 0.0f);
 
     return output;
 }

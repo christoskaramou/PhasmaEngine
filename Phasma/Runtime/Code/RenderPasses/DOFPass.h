@@ -2,6 +2,9 @@
 
 namespace pe
 {
+    struct PostProcessProfile;
+    std::string DOFQualityDetail(const PostProcessProfile &pp);
+
     class Image;
     class CommandBuffer;
     class PassInfo;

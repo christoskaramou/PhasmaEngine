@@ -16,7 +16,7 @@ namespace pe
 
     void Scene::InitLightBuffers()
     {
-        uint32_t count = RHII.GetSwapchainImageCount();
+        uint32_t count = RHII.GetFrameSlotCount();
         m_lightUniforms.resize(count);
         m_lightStorageBuffers.resize(count);
 

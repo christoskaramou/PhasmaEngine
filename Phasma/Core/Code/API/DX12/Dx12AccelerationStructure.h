@@ -6,7 +6,6 @@
 
 #include <d3d12.h>
 
-
 namespace pe
 {
     struct Dx12AccelerationStructureAccess
@@ -50,6 +49,11 @@ namespace pe
                        const std::vector<Dx12RtTriangleGeometry> &geometries,
                        PeAccelerationStructureBuildFlags flags,
                        uint64_t scratchAddress = 0);
+    void UpdateDx12BLAS(AccelerationStructure *as,
+                        CommandBuffer *cmd,
+                        const Dx12RtTriangleGeometry &geometry,
+                        PeAccelerationStructureBuildFlags flags,
+                        uint64_t scratchAddress);
     void BuildDx12TLAS(AccelerationStructure *as,
                        CommandBuffer *cmd,
                        uint32_t instanceCount,

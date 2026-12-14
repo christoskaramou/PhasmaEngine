@@ -40,12 +40,15 @@ namespace pe::voxel
         ArenaHandle Upload(CommandBuffer *cmd, const MeshData &mesh, const vec3 &sectionOrigin,
                            uint32_t hostDataOffset, const MeshRuntime &runtime, bool transparent = false);
 
-        // Queue a handle for removal. The GPU swap-remove + range free happen in Update(); freed
+        bool HasRoomForPair() const;
+
+        // Queue a handle for removal. FlushReleases tombstones the draw; freed
         // ranges are retired a few frames later so no stale two-phase-occlusion draw reuses them.
         void Release(const ArenaHandle &handle);
 
-        // Per-frame, with the frame command buffer: retire matured ranges, then process queued
-        // removals (records the swap-removes into `cmd`).
+        void FlushReleases(CommandBuffer *cmd);
+
+        // Advance retirement once per frame and drain queued unloads.
         void Update(CommandBuffer *cmd);
 
         // Grow the dedicated voxel buffers when a free list crosses its high-water mark, so dense
@@ -87,6 +90,8 @@ namespace pe::voxel
 
         uint32_t m_nextId = 1;
         uint64_t m_tick = 0;
+        bool m_vertexMiss = false;
+        bool m_indexMiss = false;
         // Frames-in-flight + two-phase-occlusion temporal latency. A removed section's ranges must not
         // be handed to a new upload for at least this many Update() ticks, or a stale filtered draw
         // could index reused geometry.

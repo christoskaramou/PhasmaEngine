@@ -550,6 +550,7 @@ namespace pe
         Buffer *GetVoxelIndexBuffer() { return m_voxelIndexBuf; }
         Buffer *GetLightUniform(uint32_t frame) { return m_lightUniforms[frame]; }
         Buffer *GetLightStorage(uint32_t frame) { return m_lightStorageBuffers[frame]; }
+        bool HasForwardPlusLights() const { return m_lightsUBO.numPointLights || m_lightsUBO.numSpotLights; }
         std::vector<SceneDirectionalLight> &GetDirectionalLights() { return m_directionalLights; }
         std::vector<ScenePointLight> &GetPointLights() { return m_pointLights; }
         std::vector<SceneSpotLight> &GetSpotLights() { return m_spotLights; }
@@ -668,6 +669,7 @@ namespace pe
         bool IsClusterSwRasterActive() const { return IsClusterSwRasterAvailable(); }
         Buffer *GetVisibilityBuffer() const { return m_visibility; }
         bool HasTransparentMeshes() const { return m_hasTransparentMeshes; }
+        bool MayHaveAlphaCutCasters() const { return m_mayHaveAlphaCutCasters; }
         bool HasAlphaBlendMeshes() const { return m_hasAlphaBlendMeshes; }
         bool HasTransmissionMeshes() const { return m_hasTransmissionMeshes; }
         bool HasLinesMeshes() const { return m_hasLinesMeshes; }
@@ -688,9 +690,8 @@ namespace pe
             bool dofOnly; // Hybrid traces this Transmission mesh: draw only its depth-of-field depth, no colour
         };
 
-        // The forward pass's draws, far to near by the distance from the camera to each mesh's world bounds centre
-        // (CullingCS's transparent sort key); hidden, pending and disabled nodes are skipped as culling skips them.
-        std::vector<OpenPBRForwardDraw> GetOpenPBRForwardDraws(const vec3 &cameraPosition) const;
+        // Match CullingCS: sort bounds centres far to near by signed orthographic depth or perspective distance.
+        std::vector<OpenPBRForwardDraw> GetOpenPBRForwardDraws(const Camera &camera) const;
 
         // While OpenPBR is effective, forward meshes leave the TLAS transparent mask (0x80): Hybrid's transparent-only
         // primary trace would paint their legacy hit over the forward pass. Other rays (0xFF) still hit them.
@@ -903,6 +904,17 @@ namespace pe
             uint32_t constantsIndex = 0;
             uint32_t nodeIndex = 0;
             uint32_t meshSlot = 0;
+            uint32_t deformedOffset = 0;
+            AccelerationStructure *blas = nullptr;
+        };
+
+        struct SkinBlas
+        {
+            uint32_t instance;
+            int mesh;
+            bool transparent;
+            uint64_t offset;
+            AccelerationStructure *blas;
         };
 
         struct alignas(16) MeshInfoGPU
@@ -927,6 +939,7 @@ namespace pe
         void CopyIndices(CommandBuffer *cmd);
         void UpdateClusterGeometry();
         bool BuildClusterMeshlets();
+        bool RefreshClusterMeshShaderMode();
         void CopyVertices(CommandBuffer *cmd);
         void CreateStorageBuffers();
         void MarkUniformsDirty();
@@ -943,11 +956,13 @@ namespace pe
         void CreateOpenPBRSamplers();
         void CreateMaterialTable();
         void CreateDrawInstanceBuffers();
-        void CreateMeshConstants(CommandBuffer *cmd);
+        void CreateMeshConstants(CommandBuffer *cmd, bool refreshBounds = false);
+        static float ClusterDisplacementPad(const Mesh &mesh, const NodeGpuData &node);
+        void RefreshClusterBounds(uint32_t nodeIndex);
         void EnsureStreamedMeshSafeEnds();
         // One mesh's Mesh_Constants, derived from the current Mesh/material/node state. Shared by the
         // full rebuild (CreateMeshConstants) and the in-place streamed update (UpdateStreamedMesh).
-        Mesh_Constants ComputeMeshConstants(uint32_t nodeIndex, int meshIndex) const;
+        Mesh_Constants ComputeMeshConstants(uint32_t nodeIndex, int meshIndex);
         struct PushConstants_ClusterCull
         {
             uint32_t enableFrustumCulling = 0;
@@ -995,9 +1010,13 @@ namespace pe
         void AliasOrDirtyBlas(int meshIndex, int sourceMeshIndex); // geometry-sharing copy reuses the source BLAS
         void BuildAccelerationStructures(CommandBuffer *cmd);      // full BLAS+TLAS rebuild
         void BuildAllBLASes(CommandBuffer *cmd);                   // only BLAS build, populates m_blasByMesh
-        void BuildTLASFromInstances(CommandBuffer *cmd);           // only TLAS build, uses m_blasByMesh
-        bool BlasOpacityStale() const;                             // a mesh left the opacity class its BLAS bakes
-        void RebuildTLASOnly();                                    // creates cmd, rebuilds TLAS, submits
+        void RetireSkinBlases();
+        bool PrepareSkinBlases();
+        void AllocateSkinBlases();
+        void RecordSkinBlases(CommandBuffer *cmd, Buffer *pose);
+        void BuildTLASFromInstances(CommandBuffer *cmd); // only TLAS build, uses m_blasByMesh
+        bool BlasOpacityStale() const;                   // a mesh left the opacity class its BLAS bakes
+        void RebuildTLASOnly();                          // creates cmd, rebuilds TLAS, submits
         void RetireTLASUpdateInstanceBuffers();
         size_t RTInstanceDescSize() const;
         Buffer *CreateRTInstanceBuffer(const std::string &name) const;
@@ -1065,7 +1084,7 @@ namespace pe
         uint32_t m_openpbrSkinningVertexBytes = 0;
         uint32_t m_openpbrSkinningBufferBytes = 0;
 
-        // LOD params UBO (one per swapchain image), bound at CullingCS binding 16. Byte-identical to the
+        // LOD params UBO (one per frame slot), bound at CullingCS binding 16. Byte-identical to the
         // cbuffer LodUBO: enabled/bias + three world-unit switch distances; refilled each frame from
         // SceneSettings in UpdateLodUniforms.
         struct LodUBOData
@@ -1122,6 +1141,7 @@ namespace pe
         uint32_t m_indirectCapacity = 1;
         uint32_t m_meshIndirectCapacity = 1;
         bool m_hasTransparentMeshes = false;
+        bool m_mayHaveAlphaCutCasters = false;
         bool m_hasAlphaBlendMeshes = false;
 
         // Web profile: each cull bucket's meshes this frame, the transparent ones back to front (BuildWebDraws).
@@ -1195,6 +1215,10 @@ namespace pe
         uint64_t m_geometryVersion = 0;
 
         // Ray tracing
+        std::vector<SkinBlas> m_skinBlases;
+        Buffer *m_skinBlasBuffer = nullptr;
+        uint64_t m_skinScratchSize = 0;
+        uint64_t m_refitScratchAddress = 0;
         std::vector<AccelerationStructure *> m_blases;
         std::unordered_map<int, AccelerationStructure *> m_blasByMesh; // keyed by mesh index, persistent across TLAS-only rebuilds
         std::unordered_map<int, bool> m_blasTransparent;               // the opacity class each mesh's BLAS was built in
@@ -1306,6 +1330,12 @@ namespace pe
         std::vector<uint32_t> m_clusterMeshletVertexStore;
         std::vector<uint32_t> m_clusterMeshletTriangleStore;
         bool m_clusterMeshletsValid = false;
+
+        // Both depth phases must use the mode published with the mesh constants, even after a late settings edit.
+        friend class DepthPass;
+        friend class DepthLatePass;
+        bool m_useClusterMeshShaders = false;
+
         // Generated hierarchies by {vertexOffset, vertexCount, indexOffset, indexCount}: the geometry stores are
         // append-only until the scene is cleared, so a range always holds the same geometry.
         std::map<std::array<uint32_t, 4>, std::shared_ptr<const ClusterGeometry>> m_generatedClusters;
@@ -1380,6 +1410,22 @@ namespace pe
 
             m_dirtyShadowBounds.push_back(aabb);
         }
+
+        friend class CullingPass;
+
+        // A visibility change can arrive after upload. Publish damage with node data, not at draw time.
+        struct VoxelDamage
+        {
+            AABB bounds[64];
+            uint32_t count = 0;
+            bool full = false;
+
+            void Add(const AABB &box);
+        };
+
+        VoxelDamage m_pendingVoxelDamage;
+        VoxelDamage m_uploadedVoxelDamage;
+        uint32_t m_voxelDamageFrame = UINT32_MAX;
 
         bool m_nodesDirty = false;
         uint64_t m_transformVersion = 0;

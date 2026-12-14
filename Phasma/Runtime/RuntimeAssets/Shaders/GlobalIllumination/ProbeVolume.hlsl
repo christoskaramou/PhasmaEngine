@@ -38,8 +38,14 @@ float4 ScreenReflectionsAt(float2 uv)
     return 0.0.xxxx;
 }
 #else
+#ifdef GI_LIGHTING
+// Desktop binds the packed bake to both live atlas slots when no rays can be traced.
+#define GI_DISTANCE_PROBE (gi_rayCount == 0 ? ProbeCascadeProbes() : 0u)
+#define GI_VARIANCE(m) (gi_rayCount == 0 ? (m).y * (m).y : (m).y - (m).x * (m).x)
+#else
 #define GI_DISTANCE_PROBE 0
 #define GI_VARIANCE(moments) ((moments).y - (moments).x * (moments).x)
+#endif
 #ifdef GI_LIGHTING
 [[vk::binding(0, 3)]] cbuffer ProbeLightingVolume
 {
@@ -59,7 +65,7 @@ float4 ScreenReflectionsAt(float2 uv)
 [[vk::binding(2, 3)]] Texture2D<float4> gi_lightingDistance;
 [[vk::binding(3, 3)]] SamplerState gi_lightingSampler;
 [[vk::binding(4, 3)]] Texture2D<float4> gi_screenIrradiance; // ScreenProbePass: rgb irradiance, a = coverage
-[[vk::binding(5, 3)]] Texture2D<float4> gi_reflections; // ReflectionPass: rgb prefiltered radiance, a > 0: has data
+[[vk::binding(5, 3)]] Texture2D<float4> gi_reflections; // RGB radiance, signed history count: 0 miss, negative fades to IBL
 #define gi_irradiance gi_lightingIrradiance
 #define gi_distance gi_lightingDistance
 #define gi_sampler gi_lightingSampler
@@ -162,10 +168,17 @@ float ProbeLargestSpacing(uint cascade)
     return max(spacing.x, max(spacing.y, spacing.z));
 }
 
+float3 ProbeGridPosition(float3 origin, float3 cell, float3 spacing)
+{
+    // Keep the ray origin and the history comparison on the same float grid.
+    precise float3 position = origin + cell * spacing;
+    return position;
+}
+
 float3 ProbePosition(uint probe)
 {
     uint cascade = ProbeCascade(probe);
-    return gi_originSpacing[cascade].xyz + float3(ProbeCell(probe)) * gi_spacing[cascade].xyz;
+    return ProbeGridPosition(gi_originSpacing[cascade].xyz, float3(ProbeCell(probe)), gi_spacing[cascade].xyz);
 }
 
 float ProbeMaxDistance(uint cascade)
@@ -243,10 +256,28 @@ bool ProbeHistoryIndex(uint probe, out uint oldProbe)
     if ((gi_reset & 1u) != 0)
         return false;
     uint cascade = ProbeCascade(probe);
-    int3 oldCell = int3(ProbeCell(probe)) +
-                   int3(round((gi_originSpacing[cascade].xyz - gi_historyOriginSpacing[cascade].xyz) / gi_spacing[cascade].xyz));
-    if (any(oldCell < 0) || any(oldCell >= int(gi_gridSize)))
+
+    float3 origin = gi_originSpacing[cascade].xyz;
+    float3 previous = gi_historyOriginSpacing[cascade].xyz;
+    if (all(origin == previous))
+    {
+        oldProbe = probe;
+        return true;
+    }
+
+    float3 spacing = gi_spacing[cascade].xyz;
+    float3 cell = float3(ProbeCell(probe));
+    float3 oldCell = cell + round((origin - previous) / spacing);
+    if (!all(oldCell >= 0.0) || !all(oldCell < float(gi_gridSize)))
         return false;
+
+    // At wide coordinates rounding varies per cell. Compare the actual probe positions,
+    // not just the origin shift, allowing roundoff up to 1% of a cell.
+    float3 position = ProbeGridPosition(origin, cell, spacing);
+    float3 oldPosition = ProbeGridPosition(previous, oldCell, spacing);
+    if (!all(abs(position - oldPosition) <= 0.01 * spacing))
+        return false;
+
     oldProbe = ProbeIndex(cascade, uint3(oldCell));
     return true;
 }

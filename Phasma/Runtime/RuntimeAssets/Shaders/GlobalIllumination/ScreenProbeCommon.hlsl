@@ -1,6 +1,6 @@
 #ifndef SCREEN_PROBE_COMMON_H
 #define SCREEN_PROBE_COMMON_H
-// Screen probes (ScreenProbePass): a probe per 16x16 pixel tile, 8x8 rays each, plus adaptive probes on the 8x8
+// Screen probes (ScreenProbePass): a probe per pixel tile, 8x8 rays each, plus adaptive probes on the half-spacing
 // sub-tile grid where those cannot interpolate a pixel (Lumen's adaptive placement). Probe images are tilesX x
 // (tilesY + adaptiveRows): uniform probes first, then adaptive slot k at (k % tilesX, tilesY + k / tilesX). Ray images
 // are 8x that, SH images tilesX*9 wide (one texel per L2 coefficient, rgb).
@@ -8,7 +8,7 @@
 
 #ifdef SCREEN_PROBES
 [[vk::binding(5, 2)]] Texture2D<float4> sp_worldRadiance; // GI_RadianceHistory: 16x16 octahedral radiance per world probe
-[[vk::binding(6, 2)]] Texture2D<float4> sp_probePositions; // xyz world position, w view distance (0 = no probe)
+[[vk::binding(6, 2)]] Texture2D<float4> sp_probePositions; // xyz world position, w footprint scale (0 = no probe)
 [[vk::binding(7, 2)]] Texture2D<float4> sp_probeNormals;
 #else
 // Not binding 0: DX12 maps it to b0, the push-constant register. No comment after the declaration: the DX12
@@ -19,7 +19,7 @@
     float4x4 sp_prevViewProj; // last frame's, without TAA jitter
     float4x4 sp_viewProj;     // this frame's, without TAA jitter
     float4 sp_camPos;
-    float4 sp_prevCamPos;
+    float4 sp_prevCamPos; // xyz previous camera position, w uniform probe spacing in pixels
     uint sp_tilesX;
     uint sp_tilesY;
     uint sp_width;
@@ -74,6 +74,23 @@ float3 ScreenProbeSHIrradiance(ScreenProbeSH sh, float3 normal)
 }
 
 #ifndef SCREEN_PROBES
+bool ScreenProbeOrthographic()
+{
+    return sp_invViewProj[3][3] != 0.0;
+}
+
+float ScreenProbeScale(float3 position)
+{
+    return ScreenProbeOrthographic() ? length(sp_invViewProj[1].xyz) : length(position - sp_camPos.xyz);
+}
+
+bool ScreenProbeProjectionMatches()
+{
+    // A translated perspective VP can have nonzero [3][3]. Only parallel rays have constant clip w.
+    const bool wasOrtho = all(float3(sp_prevViewProj[0][3], sp_prevViewProj[1][3], sp_prevViewProj[2][3]) == 0.0);
+    return wasOrtho == ScreenProbeOrthographic();
+}
+
 // Where a surface point sat last frame, in this frame's pixel coordinates (integers are pixel centres): this pixel
 // moved by its velocity (G-buffer, previous minus current NDC without TAA jitter, as Unreal's), so moving objects
 // keep their history; without the velocity target, by the camera motion alone. Both are unjittered, so a still
@@ -84,11 +101,20 @@ float2 ScreenProbePreviousCoord(float3 position, uint2 pixel, float2 velocity, o
     const float4 previous = mul(float4(position, 1.0), sp_prevViewProj);
     const float4 current = mul(float4(position, 1.0), sp_viewProj);
     valid = previous.w > 0.0 && current.w > 0.0;
+    objectMotion = 0.0;
+    if (!valid)
+        return 0.0.xx;
+
     const float2 size = float2(sp_width, sp_height);
     const float2 camera = (previous.xy / previous.w - current.xy / current.w) * 0.5 * size;
     const float2 motion = sp_hasVelocity != 0 ? velocity * 0.5 * size : camera;
-    objectMotion = length(motion - camera);
-    return float2(pixel) + motion;
+    const float2 coord = float2(pixel) + motion;
+    const float distance = length(motion - camera);
+
+    // Both resolves floor to int before testing individual taps. Keep partial bilinear footprints at either edge.
+    valid = all(coord > -1.0) && all(coord < size) && (asuint(distance) & 0x7f800000u) != 0x7f800000u;
+    objectMotion = valid ? distance : 0.0;
+    return valid ? coord : 0.0.xx;
 }
 #endif
 
@@ -99,8 +125,7 @@ float3 ScreenProbeSHRadiance(ScreenProbeSH sh, float3 direction, float band1)
     return ScreenProbeSHEvaluate(sh, direction, band1, min(band1 * band1 * band1, 0.25));
 }
 
-// How well a probe stands for a pixel: how close it lies to the pixel's plane (falling off over 1% of the view
-// distance) x how far its normal agrees.
+// Plane falloff over 1% of the footprint scale (perspective distance or ortho half-height) times normal agreement.
 float ScreenProbeWeight(float4 probe, float3 probeNormal, float3 position, float3 normal, float viewDistance)
 {
     if (probe.w <= 0.0)
@@ -123,7 +148,7 @@ void ScreenProbeAccumulate(Texture2D<float4> positions, Texture2D<float4> normal
     total += weight;
 }
 
-// The probe an 8x8 sub-tile holds (adaptiveMap: slot + 1, 0 = none) as a tile coordinate of the probe images.
+// The probe a sub-tile holds (adaptiveMap: slot + 1, 0 = none) as a tile coordinate of the probe images.
 bool ScreenProbeAdaptiveTile(Texture2D<uint> adaptiveMap, int2 subTile, uint2 tiles, out int2 tile)
 {
     const uint slot = adaptiveMap.Load(int3(subTile, 0));
@@ -131,8 +156,9 @@ bool ScreenProbeAdaptiveTile(Texture2D<uint> adaptiveMap, int2 subTile, uint2 ti
     return slot > 0;
 }
 
+#ifndef SCREEN_PROBES
 // The SH around a pixel, blended as Lumen upsamples screen probes: the four nearest uniform probes (bilinear on the
-// 16 px grid) and the adaptive probes of the four nearest 8x8 sub-tiles (bilinear on that grid), each weighted by
+// uniform grid) and the adaptive probes of the four nearest sub-tiles (bilinear on that grid), each weighted by
 // plane distance and normal (ScreenProbeAccumulate). Returns the total weight (0: no probe fits).
 float ScreenProbeGatherSH(Texture2D<float4> positions, Texture2D<float4> normals, Texture2D<float4> sh, Texture2D<uint> adaptiveMap,
                           uint2 tiles, uint2 pixel, float3 position, float3 normal, float viewDistance,
@@ -141,10 +167,10 @@ float ScreenProbeGatherSH(Texture2D<float4> positions, Texture2D<float4> normals
     [unroll] for (uint i = 0; i < SCREEN_PROBE_SH_TEXELS; ++i)
         result.c[i] = 0.0.xxx;
     float total = 0.0;
-    const float2 grid = (float2(pixel) + 0.5) / 16.0 - 0.5;
+    const float2 grid = (float2(pixel) + 0.5) / sp_prevCamPos.w - 0.5;
     const int2 base = int2(floor(grid));
     const float2 fraction = grid - float2(base);
-    const float2 subGrid = (float2(pixel) + 0.5) / 8.0 - 0.5;
+    const float2 subGrid = (float2(pixel) + 0.5) / (sp_prevCamPos.w * 0.5) - 0.5;
     const int2 subBase = int2(floor(subGrid));
     const float2 subFraction = subGrid - float2(subBase);
     [unroll] for (uint corner = 0; corner < 4; ++corner)
@@ -168,8 +194,9 @@ float ScreenProbeGatherSH(Texture2D<float4> positions, Texture2D<float4> normals
     }
     return total;
 }
+#endif
 
-// Resolve history per pixel: view distance (half float) | octahedral normal (2 x 5 bits) | frames averaged (6 bits).
+// Resolve history per pixel: radial distance or signed sqrt axial depth (half) | octahedral normal (2 x 5 bits) | frames averaged (6 bits).
 uint ScreenProbePackGeometry(float3 normal, float distance, uint frames)
 {
     uint2 oct = uint2(saturate(ProbeOctEncode(normal)) * 31.0 + 0.5);
@@ -182,6 +209,45 @@ void ScreenProbeUnpackGeometry(uint packed, out float3 normal, out float distanc
     normal = ProbeOctDecode(float2((packed >> 16) & 31u, (packed >> 21) & 31u) / 31.0);
     frames = packed >> 26;
 }
+
+#ifndef SCREEN_PROBES
+float ScreenProbePixelSize(uint2 pixel, float2 size, float depth, float3 position)
+{
+    // At large world coordinates two adjacent unprojected positions can round to the same float.
+    return ScreenProbeOrthographic()
+               ? 2.0 * length(sp_invViewProj[0].xyz) / size.x
+               : length(GetPosFromUV((float2(pixel) + float2(1.5, 0.5)) / size, depth, sp_invViewProj) - position);
+}
+
+float2 ScreenProbeHistoryDepth(float3 position, float pixelSize, float objectMotion)
+{
+    // The previous VP's depth gradient points backward, including after a camera rotation.
+    const float3 gradient = float3(sp_prevViewProj[0][2], sp_prevViewProj[1][2], sp_prevViewProj[2][2]);
+    const float3 delta = position - sp_prevCamPos.xyz;
+    const float expected = ScreenProbeOrthographic() ? -dot(delta, normalize(gradient)) : length(delta);
+    // A moving surface's own motion also changes its distance: allow as much as it moved across the screen, in
+    // world units at this depth (the size of a pixel here times the pixels it moved beyond the camera motion).
+    const float movedBy = objectMotion * pixelSize;
+    // A pixel of slope tolerance plus the signed sqrt half's worst-case relative roundoff after squaring.
+    const float tolerance = ScreenProbeOrthographic() ? pixelSize + 0.001 * abs(expected) : 0.03 * expected;
+    return float2(expected, tolerance + movedBy);
+}
+
+bool ScreenProbeHistoryTap(uint packed, float3 normal, float2 depthRange, out uint oldFrames)
+{
+    oldFrames = 0u;
+    if (packed == 0u)
+        return false;
+
+    float3 oldNormal;
+    float oldDistance;
+    ScreenProbeUnpackGeometry(packed, oldNormal, oldDistance, oldFrames);
+    if (ScreenProbeOrthographic())
+        oldDistance *= abs(oldDistance);
+
+    return abs(oldDistance - depthRange.x) <= depthRange.y && dot(oldNormal, normal) >= 0.9;
+}
+#endif
 
 #ifdef SCREEN_PROBES
 // Radiance arriving along `direction` at a screen probe from the world probes' far-field radiance cache, for a ray

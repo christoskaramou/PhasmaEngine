@@ -17,6 +17,7 @@
 
 [[vk::push_constant]] PushConstants_GBuffer pc;
 [[vk::binding(0, 1)]] SamplerState terrain_sampler : register(s0, space1);
+[[vk::binding(10, 1)]] SamplerState splat_sampler : register(s10, space1);
 [[vk::binding(1, 1)]] Texture2D<float4> gTerrainSplat : register(t1, space1);
 [[vk::binding(2, 1)]] Texture2D<float4> gLayer0 : register(t2, space1); // grass
 [[vk::binding(3, 1)]] Texture2D<float4> gLayer1 : register(t3, space1); // rock
@@ -97,11 +98,8 @@ PS_OUTPUT_Gbuffer mainPS(PS_INPUT_Gbuffer input)
         w.z *= (1.0f - w.y);
         w.w *= (1.0f - w.y);
 
-        // Painted splat overrides the auto selection where its weight sum is non-trivial. saturate:
-        // the shared sampler is REPEAT (layers tile), but the splat is an authored per-world map that
-        // must edge-clamp — tiles straddling/outside the footprint have uv beyond [0,1] and would
-        // otherwise wrap in weights from the opposite edge.
-        const float4 sp = gTerrainSplat.Sample(terrain_sampler, saturate(input.uv));
+        // Saturation alone cannot stop linear taps wrapping across the footprint edge.
+        const float4 sp = gTerrainSplat.Sample(splat_sampler, saturate(input.uv));
         const float spSum = sp.x + sp.y + sp.z + sp.w;
         float4 weight = spSum > 0.01f ? sp : w;
         weight /= (weight.x + weight.y + weight.z + weight.w + 1e-4f);

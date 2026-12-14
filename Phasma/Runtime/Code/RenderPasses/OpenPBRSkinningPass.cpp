@@ -23,7 +23,7 @@ namespace pe
         };
         static_assert(sizeof(SkinningConstants) == 112, "Skinning push constants must match OpenPBRSkinningCS.hlsl");
 
-        void DispatchSkinning(CommandBuffer *cmd, const Scene &scene)
+        void DispatchSkinning(CommandBuffer *cmd, const Scene &scene, bool trace)
         {
             constexpr uint32_t maxGroups = 65535u;
             const uint32_t jobs = scene.GetOpenPBRSkinningJobCount();
@@ -33,7 +33,9 @@ namespace pe
 
             // Mirrors Scene::DispatchCullingPhase: the camera passes cull with these planes.
             Camera *camera = scene.GetCameras().empty() ? nullptr : scene.GetCameras()[0];
-            if (camera && Settings::Get<SceneSettings>().frustum_culling)
+            if (trace)
+                pc.frustumCulling = 2u;
+            else if (camera && Settings::Get<SceneSettings>().frustum_culling)
             {
                 pc.frustumCulling = 1u;
                 const auto &planes = camera->GetFrustumPlanes();
@@ -101,11 +103,18 @@ namespace pe
                             .accessMask = PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_WRITE});
         cmd->BindPipeline(*m_passInfo);
 
-        DispatchSkinning(cmd, *scene);
+        const auto &settings = Settings::Get<SceneSettings>();
+        const bool trace = scene->GetTLAS() && (settings.render_mode != RenderMode::Raster || settings.global_illumination);
+        DispatchSkinning(cmd, *scene, trace);
 
-        cmd->BufferBarrier({.buffer = buffer,
-                            .stageMask = PE_STAGE_VERTEX_SHADER | PE_STAGE_COMPUTE_SHADER,
-                            .accessMask = PE_ACCESS_SHADER_READ});
+        BufferBarrierInfo ready{};
+        ready.buffer = buffer;
+        ready.stageMask = PE_STAGE_VERTEX_SHADER | PE_STAGE_COMPUTE_SHADER;
+        ready.accessMask = PE_ACCESS_SHADER_READ;
+        if (trace)
+            ready.stageMask |= PE_STAGE_ACCELERATION_STRUCTURE_BUILD_KHR | PE_STAGE_RAY_TRACING_SHADER_KHR;
+
+        cmd->BufferBarrier(ready);
         cmd->EndDebugRegion();
     }
 

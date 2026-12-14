@@ -10,9 +10,10 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
     PS_OUTPUT_Color output;
 
-    float3 color = Color.Sample(sampler_Color, input.uv).rgb;
+    float4 source = Color.Sample(sampler_Color, input.uv);
+    float3 color = source.rgb;
 
-    // Lift / Gamma / Gain (ASC CDL-style) applied in linear-ish display space.
+    // Lift / Gamma / Gain (ASC CDL-style) operate on display values, without another transfer.
     // pc.intensity mixes between the graded and untouched color.
     float3 lift = pc.lift.rgb;
     float3 gamma = max(pc.gamma.rgb, float3(0.01, 0.01, 0.01));
@@ -35,6 +36,6 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     // Volume blend: fade the whole effect back toward the unprocessed input.
     finalColor = lerp(color, finalColor, saturate(pc.blend) * mask);
 
-    output.color = float4(finalColor, 1.0);
+    output.color = float4(finalColor, source.a);
     return output;
 }

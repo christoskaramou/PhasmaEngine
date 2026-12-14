@@ -33,6 +33,8 @@ namespace pe
     // Direct visibility-buffer material shading skips fat G-buffer MRT writes and shades clustered pixels in LightOpaque.
     bool SceneUsesClusterDirectShading();
     bool SceneUsesVirtualShadowMaps();
+    // Why SceneUsesVirtualShadowMaps() is false (a short phrase for logs), or nullptr while it is true.
+    const char *VirtualShadowMapsOffReason();
     bool SceneUsesVisibilityBuffer();
     // The device has no bindless textures (WebGPU, or Vulkan under PHASMA_CAPS_PROFILE=webgpu): the web profile's
     // shader variants and per-mesh draws (WebGPU RHI spec decision 6).
@@ -76,8 +78,7 @@ namespace pe
 
     SceneRenderTargets CreateDefaultSceneRenderTargets(SceneRenderTargetMap &renderTargets,
                                                        SceneRenderTargetMap &depthStencilTargets,
-                                                       bool hasRayTracingGeometry,
-                                                       bool scaleOutput);
+                                                       bool hasRayTracingGeometry);
 
     // Synchronize optional velocity membership and configurable normal/velocity formats. Returns
     // true if membership or format changed (callers should refresh GBuffer pipelines/attachments).

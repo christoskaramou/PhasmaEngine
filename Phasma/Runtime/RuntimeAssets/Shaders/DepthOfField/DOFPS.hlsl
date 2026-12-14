@@ -9,7 +9,6 @@
 static const float GOLDEN_ANGLE = 2.39996323;
 static const float INNER_STEP = 0.5;   // dense spiral out to INNER_RADIUS: blurs of a few pixels are sampled finely
 static const float INNER_RADIUS = 6.0;
-static const uint OUTER_SAMPLES = 160; // equal-area spiral from INNER_RADIUS to the tile's reach
 
 struct Gathered
 {
@@ -66,8 +65,10 @@ float3 DepthOfField(int2 pixel, float4 centre, int2 size)
         angle += GOLDEN_ANGLE;
     }
 
-    const float outerStep = max(INNER_STEP, (reach * reach - innerEnd * innerEnd) / (2.0 * OUTER_SAMPLES));
-    for (uint i = 0; i < OUTER_SAMPLES && radius < reach; ++i)
+    // pc.outerSamples taps on an equal-area spiral from INNER_RADIUS to the tile's reach: fewer taps take longer
+    // steps, so the radius reached and the per-area weights (the normalisation) do not depend on the count.
+    const float outerStep = max(INNER_STEP, (reach * reach - innerEnd * innerEnd) / (2.0 * pc.outerSamples));
+    for (uint i = 0; i < pc.outerSamples && radius < reach; ++i)
     {
         Gather(g, Tap(pixel, angle, radius, last), centre.a, centreRadius, radius, outerStep, inverseFocus, scale);
         radius += outerStep / radius;

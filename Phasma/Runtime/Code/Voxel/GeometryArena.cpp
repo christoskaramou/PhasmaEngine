@@ -29,6 +29,8 @@ namespace pe::voxel
         m_retire.clear();
         m_nextId = 1;
         m_tick = 0;
+        m_vertexMiss = false;
+        m_indexMiss = false;
     }
 
     ArenaHandle GeometryArena::Upload(CommandBuffer *cmd, const MeshData &mesh, const vec3 &sectionOrigin,
@@ -46,6 +48,7 @@ namespace pe::voxel
         const uint32_t vtxOff = m_vtxAlloc->Alloc(vertCount);
         if (vtxOff == FreeListAllocator::kInvalid)
         {
+            m_vertexMiss = true;
             PE_WARN("GeometryArena::Upload: vertex arena OOM (need %u, used %u)", vertCount, m_vtxAlloc->Used());
             return invalid;
         }
@@ -54,6 +57,7 @@ namespace pe::voxel
         if (idxOff == FreeListAllocator::kInvalid)
         {
             m_vtxAlloc->Free(vtxOff, vertCount);
+            m_indexMiss = true;
             PE_WARN("GeometryArena::Upload: index arena OOM (need %u bytes, used %u)", idxBytes, m_idxAlloc->Used());
             return invalid;
         }
@@ -98,6 +102,13 @@ namespace pe::voxel
         return h;
     }
 
+    bool GeometryArena::HasRoomForPair() const
+    {
+        // A retired slot is still unavailable even though its draw is already dead.
+        const size_t occupied = m_entries.size() + m_retire.size();
+        return m_scene && m_scene->GetArenaSlotBase() + occupied + 2u <= m_scene->GetMeshIndirectCapacity();
+    }
+
     void GeometryArena::Release(const ArenaHandle &handle)
     {
         if (!handle.valid || handle.id == 0)
@@ -139,6 +150,11 @@ namespace pe::voxel
             m_retire.swap(stillPending);
         }
 
+        FlushReleases(cmd);
+    }
+
+    void GeometryArena::FlushReleases(CommandBuffer *cmd)
+    {
         // Tombstone queued removals now (zeroes the slot's draw/visibility so it stops rendering this
         // frame); its slot + ranges become reusable only after kRetireDelay. No swap-remove relocation,
         // so no slot's constants are CPU-rewritten while an in-flight frame still reads them.
@@ -167,10 +183,13 @@ namespace pe::voxel
         // Grow at 80% used so one frame's worth of uploads can't spill past capacity before the next
         // check (uploadBudgetPerFrame * worst-section-verts << 20% of the pool at any sane radius).
         // ponytail: 80% + 1.5x is a fixed heuristic; tune if a frame can ever exceed the 20% headroom.
-        const bool vtxPressure =
-            vtxCap > 0 && static_cast<uint64_t>(m_vtxAlloc->Used()) * 100u >= static_cast<uint64_t>(vtxCap) * 80u;
-        const bool idxPressure =
-            idxCap > 0 && static_cast<uint64_t>(m_idxAlloc->Used()) * 100u >= static_cast<uint64_t>(idxCap) * 80u;
+        // Fragmentation or a large section can fail first-fit below the high-water mark.
+        const bool vtxPressure = m_vertexMiss ||
+                                 (vtxCap > 0 &&
+                                  static_cast<uint64_t>(m_vtxAlloc->Used()) * 100u >= static_cast<uint64_t>(vtxCap) * 80u);
+        const bool idxPressure = m_indexMiss ||
+                                 (idxCap > 0 &&
+                                  static_cast<uint64_t>(m_idxAlloc->Used()) * 100u >= static_cast<uint64_t>(idxCap) * 80u);
         if (!vtxPressure && !idxPressure)
             return;
 
@@ -179,6 +198,8 @@ namespace pe::voxel
 
         if (m_scene->GrowArenaVoxelCapacity(cmd, newVtxCap, static_cast<size_t>(newIdxCap)))
         {
+            m_vertexMiss = false;
+            m_indexMiss = false;
             if (vtxPressure)
                 m_vtxAlloc->Grow(newVtxCap);
             if (idxPressure)
@@ -200,6 +221,8 @@ namespace pe::voxel
         m_idxByteBase = 0;
         m_nextId = 1;
         m_tick = 0;
+        m_vertexMiss = false;
+        m_indexMiss = false;
         m_scene = nullptr;
     }
 } // namespace pe::voxel

@@ -21,9 +21,22 @@ namespace pe
             PassInfo *pass = nullptr;
             FullscreenPassDesc desc;
             const void *owner = nullptr;
+            uint32_t frameCount = 0;
             bool failed = false; // its shader failed; skipped until re-added
         };
         std::unordered_map<std::string, Entry> s_passes;
+
+        void RetirePass(PassInfo *&pass)
+        {
+            if (!pass)
+                return;
+
+            // A later script may remove a draw already recorded but not yet submitted.
+            CommandBuffer::RetirePipelines(*pass);
+            RHII.AddToDeletionQueue([retired = pass]()
+                                    { delete retired; });
+            pass = nullptr;
+        }
 
         void Record(const std::string &name, Entry &e, CommandBuffer *cmd)
         {
@@ -36,9 +49,16 @@ namespace pe
             Image *normal = host->GetRenderTarget("normal");
             if (!target || !depth || !normal)
                 return;
+
+            // PassInfo fixes the descriptor ring at construction.
+            const uint32_t frameCount = RHII.GetFrameSlotCount();
+            if (e.pass && (e.frameCount != frameCount || e.pass->colorFormats.front() != target->GetFormat()))
+                RetirePass(e.pass);
+
             if (!e.pass)
             {
                 e.pass = new PassInfo();
+                e.frameCount = frameCount;
                 e.pass->name = name;
                 e.pass->pVertShader = Shader::Create({.sourcePath = Path::ResolveAsset(e.desc.shader),
                                                       .entryPoint = "mainVS",
@@ -62,15 +82,7 @@ namespace pe
             desc->SetImageView(0, depth->GetSRV(), depth->GetSampler());
             desc->SetImageView(1, normal->GetSRV(), normal->GetSampler());
             desc->Update();
-            ImageBarrierInfo depthBarrier{};
-            depthBarrier.image = depth;
-            depthBarrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            depthBarrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-            depthBarrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-            cmd->ImageBarrier(depthBarrier);
-            ImageBarrierInfo normalBarrier = depthBarrier;
-            normalBarrier.image = normal;
-            cmd->ImageBarrier(normalBarrier);
+
             const float w = target->GetWidth_f(), h = target->GetHeight_f();
             Attachment att{};
             att.image = target;
@@ -101,11 +113,8 @@ namespace pe
         Entry &entry = s_passes[name];
         // Re-added with another shader, or after its shader failed: rebuilt on next use.
         if (entry.pass && (entry.failed || entry.desc.shader != desc.shader))
-        {
-            RHII.WaitDeviceIdle();
-            delete entry.pass;
-            entry.pass = nullptr;
-        }
+            RetirePass(entry.pass);
+
         entry.failed = false;
         entry.desc = desc;
         entry.owner = owner;
@@ -129,7 +138,7 @@ namespace pe
                     Log::Error("[Render] fullscreen pass '" + name + "' failed; pass disabled: " + error.what());
                 }
             },
-            owner);
+            owner, {"depthStencil", "normal"}, {"viewport"});
     }
 
     bool RemoveFullscreenPass(const std::string &name)
@@ -138,15 +147,13 @@ namespace pe
         if (it == s_passes.end())
             return false;
         UnregisterScriptRenderPass(name);
-        RHII.WaitDeviceIdle();
-        delete it->second.pass;
+        RetirePass(it->second.pass);
         s_passes.erase(it);
         return true;
     }
 
     void ClearFullscreenPasses(const void *owner)
     {
-        bool waited = false;
         for (auto it = s_passes.begin(); it != s_passes.end();)
         {
             if (it->second.owner != owner)
@@ -154,13 +161,13 @@ namespace pe
                 ++it;
                 continue;
             }
-            UnregisterScriptRenderPass(it->first);
-            if (it->second.pass && !waited)
-            {
-                RHII.WaitDeviceIdle();
-                waited = true;
-            }
-            delete it->second.pass;
+
+            // Lua may have replaced this name without using the native cache.
+            const ScriptRenderPass *pass = FindScriptRenderPass(it->first);
+            if (pass && pass->owner == owner)
+                UnregisterScriptRenderPass(it->first);
+
+            RetirePass(it->second.pass);
             it = s_passes.erase(it);
         }
     }

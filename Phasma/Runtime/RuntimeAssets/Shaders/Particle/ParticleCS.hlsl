@@ -1,6 +1,16 @@
 #include "../Common/Structures.hlsl"
 
-[[vk::push_constant]] PushConstants_Particle pc;
+struct SimulationConstants
+{
+    uint firstParticle;
+    float deltaTime;
+    uint endParticle;
+    float totalTime;
+    uint emitterCount;
+    uint blockBase;
+};
+
+[[vk::push_constant]] SimulationConstants pc;
 [[vk::binding(0, 0)]] RWStructuredBuffer<Particle> particles;
 [[vk::binding(1, 0)]] StructuredBuffer<ParticleEmitter> emitters;
 
@@ -19,6 +29,25 @@ float rand(inout uint seed)
     return float(seed >> 8) * (1.0 / 16777216.0);
 }
 
+uint FindEmitter(uint index)
+{
+    // First exclusive end above this absolute slot, skipping zero-count emitters.
+    uint emitterIndex = 0;
+    uint upper = pc.emitterCount;
+    while (emitterIndex < upper)
+    {
+        uint mid = emitterIndex + (upper - emitterIndex) / 2;
+        ParticleEmitter candidate = emitters[mid];
+        if (candidate.offset + candidate.count <= index)
+            emitterIndex = mid + 1;
+        else
+            upper = mid;
+    }
+
+    return emitterIndex;
+}
+
+#ifndef PARTICLE_SCHEDULE
 // Reset particle
 void Reset(inout Particle p, inout uint seed, ParticleEmitter emitter, uint emitterIndex)
 {
@@ -72,30 +101,22 @@ void Reset(inout Particle p, inout uint seed, ParticleEmitter emitter, uint emit
 [numthreads(256, 1, 1)]
 void mainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    uint index = DTid.x;
-    
-    if (index >= pc.particleCount)
+#ifdef PARTICLE_INDIRECT
+    if (DTid.x >= simSlots[0])
         return;
 
-    // Find which emitter owns this particle
-    ParticleEmitter emitter;
-    uint emitterIndex = 0;
-    bool found = false;
-    
-    for (uint i = 0; i < pc.emitterCount; i++)
-    {
-        ParticleEmitter e = emitters[i];
-        if (index >= e.offset && index < (e.offset + e.count))
-        {
-            emitter = e;
-            emitterIndex = i;
-            found = true;
-            break;
-        }
-    }
-    
-    if (!found)
-        return; // Should not happen if pc.particleCount matches
+    uint index = simSlots[1 + DTid.x];
+#else
+    uint index = pc.firstParticle + DTid.x;
+    if (index >= pc.endParticle)
+        return;
+
+#endif
+    uint emitterIndex = FindEmitter(index);
+    if (emitterIndex >= pc.emitterCount)
+        return;
+
+    ParticleEmitter emitter = emitters[emitterIndex];
 
     // Update Life
     particles[index].position.w -= pc.deltaTime;
@@ -162,3 +183,4 @@ void mainCS(uint3 DTid : SV_DispatchThreadID)
         particles[index].extra.x = float(emitterIndex);
     }
 }
+#endif

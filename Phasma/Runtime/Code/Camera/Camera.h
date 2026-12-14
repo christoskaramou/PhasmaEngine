@@ -74,6 +74,8 @@ namespace pe
             return m_viewProjection;
         }
         inline mat4 GetPreviousViewProjection() const { return m_previousViewProjection; }
+        // Current NDC -> previous NDC for the infinitely distant sky, which writes no velocity.
+        mat4 GetSkyReprojection() const;
         inline mat4 GetInvView() const
         {
             EnsureDerivedCurrent();

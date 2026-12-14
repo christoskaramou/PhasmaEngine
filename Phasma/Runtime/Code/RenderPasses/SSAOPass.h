@@ -2,6 +2,9 @@
 
 namespace pe
 {
+    struct PostProcessProfile;
+    std::string SSAOQualityDetail(const PostProcessProfile &pp);
+
     class CommandBuffer;
     class Buffer;
     class Image;

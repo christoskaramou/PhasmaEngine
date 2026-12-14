@@ -374,7 +374,7 @@ namespace pe
             return;
 
         // RAII scopes: both our profiler and Tracy end automatically on early returns
-        CpuProfileScope peScope(pass.name.c_str());
+        CpuProfileScope peScope(pass.profileName);
 #ifdef PE_TRACY
         ZoneScoped;
         ZoneName(pass.name.c_str(), pass.name.size());

@@ -101,6 +101,7 @@ namespace pe
         void Update();
         // Adopts reflected descriptors, hash, shaders, and pipeline state; caller manages any prior shaders on *this.
         void Adopt(PassInfo &&other);
+        size_t GetDescriptorFrameCount() const { return m_descriptorsPF.size(); }
         const std::vector<Descriptor *> &GetDescriptors(uint32_t frame) const { return m_descriptorsPF[frame]; }
         uint64_t GetDescriptorsGeneration() const { return m_descriptorsGeneration; }
         std::vector<std::vector<Descriptor *>> TakeDescriptors();

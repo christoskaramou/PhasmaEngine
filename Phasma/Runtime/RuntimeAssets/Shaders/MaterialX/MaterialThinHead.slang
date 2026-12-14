@@ -4,7 +4,6 @@
 // MaterialX colour includes emission.
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
-#include "VisibilityCommon.slang"
 
 struct PushConstants_MaterialThin
 {
@@ -43,6 +42,9 @@ struct PushConstants_MaterialThin
 
 [[vk::binding(0, 1)]] Texture2D pe_textures[] : register(t0, space100);
 [[vk::binding(9, 0)]] SamplerState pe_samplers[18];
+
+#define PE_VISIBILITY_MATERIAL 1
+#include "VisibilityCommon.slang"
 
 // Pass 1 evaluates graph inputs with lighting disabled.
 #define PE_REFRACTION_TWO_SIDED false

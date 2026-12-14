@@ -884,6 +884,9 @@ namespace pe
         // Only initial texture loaders promote to opaque; any subsequent staged upload invalidates
         // conservatively so unsubmitted command buffers or partial-mip edits never falsely clear alpha.
         MarkZeroAlphaUnknown();
+        if (mipLevel == 0)
+            m_mipmapsGenerated = false;
+
         m_impl->CopyDataToImageStaged(cmd, data, size, baseArrayLayer, layerCount, mipLevel);
     }
 

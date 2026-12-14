@@ -102,7 +102,7 @@ namespace pe
         s_writeIndex ^= 1;
     }
 
-    void Profiler::BeginScope(const char *name)
+    void Profiler::BeginScope(const char *name, const std::shared_ptr<const std::string> *owner)
     {
         const auto start = ProfilerClock::now();
         const uint32_t writeIndex = s_writeIndex;
@@ -111,6 +111,11 @@ namespace pe
         if (index < s_entries[writeIndex].size())
         {
             Entry &entry = s_entries[writeIndex][index];
+            if (owner)
+                entry.nameOwner = *owner;
+            else if (entry.nameOwner)
+                entry.nameOwner.reset();
+
             entry.name = name;
             entry.depth = s_currentDepth;
             entry.timeMs = 0.0f;

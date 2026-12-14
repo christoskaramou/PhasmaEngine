@@ -1,20 +1,5 @@
 #include "Lighting.hlsl"
 
-float3 OrthoSkyDirection(float2 uv)
-{
-    float2 ndc = UvToNdc(uv);
-
-    float3 orthoCenter = GetPosFromUV(float2(0.5, 0.5), 0.0, cb_invViewProj);
-    float3 orthoRight  = GetPosFromUV(float2(1.0, 0.5), 0.0, cb_invViewProj) - orthoCenter;
-    float3 orthoUp     = GetPosFromUV(float2(0.5, 1.0), 0.0, cb_invViewProj) - orthoCenter;
-    float aspect       = length(orthoRight) / max(length(orthoUp), FLT_EPSILON);
-    float tanHalfFovY  = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
-
-    return normalize(cb_camForward.xyz +
-                     normalize(orthoRight) * ndc.x * aspect * tanHalfFovY +
-                     normalize(orthoUp) * ndc.y * tanHalfFovY);
-}
-
 PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
     PS_OUTPUT_Color output;
@@ -40,12 +25,16 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         return output;
     }
 
-    float4 albedo    = Albedo.Sample(sampler_Albedo, input.uv);
-    if (pc.passType == 0u && (pc.shadow_debug_mode & 0x200u) != 0u && albedo.a <= 0.0f)
+    // Thin cluster resolve writes zero normal alpha. Ordinary albedo alpha can round to zero in RGBA8.
+    float4 normalSample = Normal.Sample(sampler_Normal, input.uv);
+    if (pc.passType == 0u && (pc.shadow_debug_mode & 0x200u) != 0u && normalSample.a <= 0.0f)
         discard;
+
+    float4 albedo = Albedo.Sample(sampler_Albedo, input.uv);
     if (cb_linearColor != 0)
         albedo.rgb = SrgbToLinear(albedo.rgb);
-    float3 normal    = normalize(Normal.Sample(sampler_Normal, input.uv).xyz * 2.0 - 1.0);
+
+    float3 normal    = normalize(normalSample.xyz * 2.0 - 1.0);
     float4 metRough  = MetRough.Sample(sampler_MetRough, input.uv);
     float4 emissionSample = Emission.Sample(sampler_Emission, input.uv);
     float3 emmission = emissionSample.xyz;
@@ -64,29 +53,26 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float3 bentNormal = normal;
     bool hasBentNormal = false;
 
-    if (cb_ssao != 0u)
+    // Both AO targets describe opaque depth and normals, before transparent G-buffer writes.
+    if (cb_ssao != 0u && pc.passType == 0u)
     {
+        float4 aoSample = SampleAO(Ssao, sampler_Ssao, input.uv);
         if ((cb_ssao & 2u) != 0u)
         {
-            // Packed GTAO is computed from opaque depth/normals; transparent surfaces keep materialAO only.
-            if (pc.passType == 0u)
+            screenAO = aoSample.a;
+            if ((cb_ssao & 8u) != 0u)
             {
-                float4 aoSample = SampleAO(Ssao, sampler_Ssao, input.uv);
-                screenAO = aoSample.a;
-                if ((cb_ssao & 8u) != 0u)
+                float3 rawBent = aoSample.rgb * 2.0f - 1.0f;
+                if (dot(rawBent, rawBent) > 1e-6f)
                 {
-                    float3 rawBent = aoSample.rgb * 2.0f - 1.0f;
-                    if (dot(rawBent, rawBent) > 1e-6f)
-                    {
-                        bentNormal = normalize(rawBent);
-                        hasBentNormal = true;
-                    }
+                    bentNormal = normalize(rawBent);
+                    hasBentNormal = true;
                 }
             }
         }
         else
         {
-            screenAO = SampleAO(Ssao, sampler_Ssao, input.uv).r;
+            screenAO = aoSample.r;
         }
     }
 
@@ -123,7 +109,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         if (shadowDebugMode == 1u)
         {
 #ifndef PE_WEB_PROFILE
-            if (vsmEnabled != 0u)
+            if (vsmEnabled == 1u)
             {
                 output.color = float4(VsmDebugColor(wolrdPos, 1u), 1.0f);
                 return output;
@@ -141,7 +127,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         if (shadowDebugMode == 3u)
         {
 #ifndef PE_WEB_PROFILE
-            if (vsmEnabled != 0u)
+            if (vsmEnabled == 1u)
             {
                 output.color = float4(VsmDebugColor(wolrdPos, 3u), 1.0f);
                 return output;
@@ -177,7 +163,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         for (uint j = 0; j < cb_numSpotLights; ++j)
             fragColor += ComputeSpotLight(j, material, wolrdPos, V, normal, diffuseOcclusion, energyCompensation);
     }
-    else
+    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u)
     {
         uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
         uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
@@ -238,16 +224,17 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         const float3 indirectOcclusion = cb_screenProbes != 0 && pc.passType == 0 ? materialAO.xxx : diffuseOcclusion;
         fragColor += indirect.rgb * material.albedo * diffuseWeight * indirectOcclusion * (gi_intensity * indirectWeight / PI);
     }
-    // Reflections (ReflectionPass) replace the cubemap specular where they have data: ray-traced and GI-lit, with
-    // the sky (and the IBL intensity) only where rays miss.
+
+    // Keep the environment separate so IBL intensity only scales the cubemap.
     float cubeSpecular = 1.0;
     if (cb_reflections != 0 && pc.passType == 0)
     {
         float4 reflection = ScreenReflectionsAt(input.uv);
-        if (reflection.a > 0.0)
+        if (reflection.a != 0.0)
         {
-            fragColor += reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation * specOcclusion;
-            cubeSpecular = 0.0;
+            cubeSpecular = ReflectionEnvironmentWeight(reflection.a, material.roughness);
+            const float3 reflected = reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y);
+            fragColor += reflected * energyCompensation * specOcclusion * (1.0 - cubeSpecular);
         }
     }
     // Image Based Lighting

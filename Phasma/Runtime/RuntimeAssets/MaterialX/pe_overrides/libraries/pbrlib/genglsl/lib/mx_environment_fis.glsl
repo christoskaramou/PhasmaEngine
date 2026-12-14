@@ -3,13 +3,19 @@
 vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 alpha, int distribution, FresnelData fd)
 {
     float3 traced;
+    vec3 tracedContribution = vec3(0.0);
     if (pe_traced_reflection(traced))
     {
-        N = mx_forward_facing_normal(N, V);
-        float NdotV = clamp(dot(N, V), M_FLOAT_EPS, 1.0);
+        float NdotV = clamp(dot(mx_forward_facing_normal(N, V), V), M_FLOAT_EPS, 1.0);
         vec3 FG = mx_ggx_dir_albedo(NdotV, mx_average_alpha(alpha), fd);
         FG = fd.refraction ? vec3(1.0) - FG : FG;
-        return traced * FG;
+        tracedContribution = traced * FG;
+#ifdef PE_PRELUDE
+        if (pe_reflection_env_weight == 0.0)
+            return tracedContribution;
+#else
+        return tracedContribution;
+#endif
     }
 
 #ifdef PE_MATERIAL_HIT
@@ -76,10 +82,14 @@ vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 alpha, int distributio
     }
 
     // Apply the global component of the geometric term and normalize.
-    radiance /= G1V * float(envRadianceSamples);
+    if (envRadianceSamples > 0)
+        radiance /= max(G1V * float(envRadianceSamples), M_FLOAT_EPS);
 
-    // Return the final radiance.
-    return (pe_env_samples() == 0 ? vec3(0.0) : radiance);
+#ifdef PE_PRELUDE
+    return lerp(tracedContribution, radiance, pe_reflection_env_weight);
+#else
+    return radiance;
+#endif
 }
 
 vec3 mx_environment_irradiance(vec3 N)

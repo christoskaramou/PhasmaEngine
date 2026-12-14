@@ -219,22 +219,54 @@ namespace pe
             v.AddMember("ssao_bias", p.ssao_bias, alloc);
             v.AddMember("ssao_intensity", p.ssao_intensity, alloc);
             v.AddMember("ssao_power", p.ssao_power, alloc);
+            v.AddMember("ssao_quality", p.ssao_quality, alloc);
             v.AddMember("ssao_samples", p.ssao_samples, alloc);
             v.AddMember("gtao", p.gtao, alloc);
             v.AddMember("gtao_radius", p.gtao_radius, alloc);
             v.AddMember("gtao_falloff", p.gtao_falloff, alloc);
             v.AddMember("gtao_intensity", p.gtao_intensity, alloc);
             v.AddMember("gtao_power", p.gtao_power, alloc);
+            v.AddMember("gtao_quality", p.gtao_quality, alloc);
             v.AddMember("gtao_slices", p.gtao_slices, alloc);
             v.AddMember("gtao_steps", p.gtao_steps, alloc);
             v.AddMember("gtao_multi_bounce", p.gtao_multi_bounce, alloc);
             v.AddMember("gtao_bent_normals", p.gtao_bent_normals, alloc);
             v.AddMember("fxaa", p.fxaa, alloc);
+            v.AddMember("fxaa_quality", p.fxaa_quality, alloc);
+            v.AddMember("fxaa_search_steps", p.fxaa_search_steps, alloc);
+            v.AddMember("fxaa_subpixel", p.fxaa_subpixel, alloc);
+            v.AddMember("upsample_quality", p.upsample_quality, alloc);
+            v.AddMember("upsample_filter", p.upsample_filter, alloc);
             v.AddMember("taa", p.taa, alloc);
+            v.AddMember("taa_quality", p.taa_quality, alloc);
+            v.AddMember("taa_full_neighborhood", p.taa_full_neighborhood, alloc);
+            v.AddMember("taa_bicubic_history", p.taa_bicubic_history, alloc);
+            v.AddMember("taa_variance_clip", p.taa_variance_clip, alloc);
+            v.AddMember("taa_filtered_current", p.taa_filtered_current, alloc);
             v.AddMember("cas_sharpening", p.cas_sharpening, alloc);
             v.AddMember("cas_sharpness", p.cas_sharpness, alloc);
             v.AddMember("ssr", p.ssr, alloc);
+            v.AddMember("ssr_quality", p.ssr_quality, alloc);
+            v.AddMember("ssr_max_steps", p.ssr_max_steps, alloc);
+
+            // Both JSON writers truncate at six decimals. Round before writing to avoid drift across saves.
+            const auto rounded = [](float value, double fallback)
+            {
+                return std::isfinite(value) ? std::round(value * 1e6) / 1e6 : fallback;
+            };
+
+            v.AddMember("ssr_thickness", rounded(p.ssr_thickness, 0.001), alloc);
             v.AddMember("tonemapping", p.tonemapping, alloc);
+            v.AddMember("exposure_ev", rounded(p.exposure_ev, 0.0), alloc);
+            v.AddMember("auto_exposure", p.auto_exposure, alloc);
+            v.AddMember("auto_exposure_quality", p.auto_exposure_quality, alloc);
+            v.AddMember("auto_exposure_stride", p.auto_exposure_stride, alloc);
+            v.AddMember("auto_exposure_low_percent", rounded(p.auto_exposure_low_percent, 5.0), alloc);
+            v.AddMember("auto_exposure_high_percent", rounded(p.auto_exposure_high_percent, 95.0), alloc);
+            v.AddMember("auto_exposure_min_ev", rounded(p.auto_exposure_min_ev, -8.0), alloc);
+            v.AddMember("auto_exposure_max_ev", rounded(p.auto_exposure_max_ev, 8.0), alloc);
+            v.AddMember("auto_exposure_brighten", rounded(p.auto_exposure_brighten, 1.0), alloc);
+            v.AddMember("auto_exposure_darken", rounded(p.auto_exposure_darken, 3.0), alloc);
             v.AddMember("color_grading", p.color_grading, alloc);
             v.AddMember("color_grading_lift_r", p.color_grading_lift_r, alloc);
             v.AddMember("color_grading_lift_g", p.color_grading_lift_g, alloc);
@@ -251,11 +283,16 @@ namespace pe
             v.AddMember("color_grading_mask", rapidjson::Value(p.color_grading_mask.c_str(), alloc), alloc);
             v.AddMember("dof", p.dof, alloc);
             v.AddMember("dof_blur_range", p.dof_blur_range, alloc);
+            v.AddMember("dof_quality", p.dof_quality, alloc);
+            v.AddMember("dof_samples", p.dof_samples, alloc);
             v.AddMember("bloom", p.bloom, alloc);
             v.AddMember("bloom_strength", p.bloom_strength, alloc);
             v.AddMember("bloom_range", p.bloom_range, alloc);
+            v.AddMember("bloom_quality", p.bloom_quality, alloc);
+            v.AddMember("bloom_levels", p.bloom_levels, alloc);
             v.AddMember("motion_blur", p.motion_blur, alloc);
             v.AddMember("motion_blur_strength", p.motion_blur_strength, alloc);
+            v.AddMember("motion_blur_quality", p.motion_blur_quality, alloc);
             v.AddMember("motion_blur_samples", p.motion_blur_samples, alloc);
             v.AddMember("IBL", p.IBL, alloc);
             v.AddMember("IBL_intensity", p.IBL_intensity, alloc);
@@ -274,22 +311,73 @@ namespace pe
             F("ssao_bias", p.ssao_bias);
             F("ssao_intensity", p.ssao_intensity);
             F("ssao_power", p.ssao_power);
+            I("ssao_quality", p.ssao_quality);
             I("ssao_samples", p.ssao_samples);
             B("gtao", p.gtao);
             F("gtao_radius", p.gtao_radius);
             F("gtao_falloff", p.gtao_falloff);
             F("gtao_intensity", p.gtao_intensity);
             F("gtao_power", p.gtao_power);
+            I("gtao_quality", p.gtao_quality);
             I("gtao_slices", p.gtao_slices);
             I("gtao_steps", p.gtao_steps);
             B("gtao_multi_bounce", p.gtao_multi_bounce);
             B("gtao_bent_normals", p.gtao_bent_normals);
             B("fxaa", p.fxaa);
+            I("fxaa_quality", p.fxaa_quality);
+            I("fxaa_search_steps", p.fxaa_search_steps);
+            F("fxaa_subpixel", p.fxaa_subpixel);
+            I("upsample_quality", p.upsample_quality);
+            I("upsample_filter", p.upsample_filter);
             B("taa", p.taa);
+            I("taa_quality", p.taa_quality);
+            B("taa_full_neighborhood", p.taa_full_neighborhood);
+            B("taa_bicubic_history", p.taa_bicubic_history);
+            B("taa_variance_clip", p.taa_variance_clip);
+            B("taa_filtered_current", p.taa_filtered_current);
             B("cas_sharpening", p.cas_sharpening);
             F("cas_sharpness", p.cas_sharpness);
-            B("ssr", p.ssr);
+            p.ssr = v.HasMember("ssr") && v["ssr"].IsBool() && v["ssr"].GetBool();
+            p.ssr_quality = v.HasMember("ssr_quality") && v["ssr_quality"].IsInt()
+                                ? v["ssr_quality"].GetInt()
+                                : static_cast<int>(QualityTier::High);
+            p.ssr_max_steps = v.HasMember("ssr_max_steps") && v["ssr_max_steps"].IsInt()
+                                  ? v["ssr_max_steps"].GetInt()
+                                  : 30;
+            const double thickness = v.HasMember("ssr_thickness") && v["ssr_thickness"].IsNumber()
+                                         ? v["ssr_thickness"].GetDouble()
+                                         : 0.001;
+            p.ssr_thickness = std::abs(thickness) <= std::numeric_limits<float>::max()
+                                  ? static_cast<float>(thickness)
+                                  : 0.001f;
+
             B("tonemapping", p.tonemapping);
+
+            const PostProcessProfile defaults{};
+            p.auto_exposure = v.HasMember("auto_exposure") && v["auto_exposure"].IsBool() && v["auto_exposure"].GetBool();
+            auto readInt = [&](const char *key, int fallback)
+            {
+                return v.HasMember(key) && v[key].IsInt() ? v[key].GetInt() : fallback;
+            };
+            auto readFloat = [&](const char *key, float fallback)
+            {
+                if (!v.HasMember(key) || !v[key].IsNumber())
+                    return fallback;
+
+                const double number = v[key].GetDouble();
+                return std::abs(number) <= std::numeric_limits<float>::max() ? static_cast<float>(number) : fallback;
+            };
+
+            p.exposure_ev = readFloat("exposure_ev", defaults.exposure_ev);
+            p.auto_exposure_quality = readInt("auto_exposure_quality", defaults.auto_exposure_quality);
+            p.auto_exposure_stride = readInt("auto_exposure_stride", defaults.auto_exposure_stride);
+            p.auto_exposure_low_percent = readFloat("auto_exposure_low_percent", defaults.auto_exposure_low_percent);
+            p.auto_exposure_high_percent = readFloat("auto_exposure_high_percent", defaults.auto_exposure_high_percent);
+            p.auto_exposure_min_ev = readFloat("auto_exposure_min_ev", defaults.auto_exposure_min_ev);
+            p.auto_exposure_max_ev = readFloat("auto_exposure_max_ev", defaults.auto_exposure_max_ev);
+            p.auto_exposure_brighten = readFloat("auto_exposure_brighten", defaults.auto_exposure_brighten);
+            p.auto_exposure_darken = readFloat("auto_exposure_darken", defaults.auto_exposure_darken);
+
             B("color_grading", p.color_grading);
             F("color_grading_lift_r", p.color_grading_lift_r);
             F("color_grading_lift_g", p.color_grading_lift_g);
@@ -307,14 +395,34 @@ namespace pe
                 p.color_grading_mask = v["color_grading_mask"].GetString();
             B("dof", p.dof);
             F("dof_blur_range", p.dof_blur_range);
+            I("dof_quality", p.dof_quality);
+            I("dof_samples", p.dof_samples);
             B("bloom", p.bloom);
             F("bloom_strength", p.bloom_strength);
             F("bloom_range", p.bloom_range);
+            I("bloom_quality", p.bloom_quality);
+            I("bloom_levels", p.bloom_levels);
             B("motion_blur", p.motion_blur);
             F("motion_blur_strength", p.motion_blur_strength);
+            I("motion_blur_quality", p.motion_blur_quality);
             I("motion_blur_samples", p.motion_blur_samples);
             B("IBL", p.IBL);
             F("IBL_intensity", p.IBL_intensity);
+
+            // Saved before these tiers existed: a non-default count reads as Custom so the scene looks the same
+            // (each High preset is the old default).
+            auto LegacyCustom = [&](const char *qualityKey, int &quality, bool changed)
+            {
+                if (changed && !v.HasMember(qualityKey))
+                    quality = static_cast<int>(QualityTier::Custom);
+            };
+
+            const bool gtaoChanged = p.gtao_slices != defaults.gtao_slices || p.gtao_steps != defaults.gtao_steps;
+            LegacyCustom("ssao_quality", p.ssao_quality, p.ssao_samples != defaults.ssao_samples);
+            LegacyCustom("gtao_quality", p.gtao_quality, gtaoChanged);
+            LegacyCustom("motion_blur_quality",
+                         p.motion_blur_quality,
+                         p.motion_blur_samples != defaults.motion_blur_samples);
         }
 
         // The scene's pipeline: render path, pass toggles and orders, the default post-process profile, and the
@@ -322,7 +430,8 @@ namespace pe
         void AddPipelineMembers(rapidjson::Value &settings, rapidjson::Document::AllocatorType &allocator,
                                 const SceneSettings &s)
         {
-            settings.AddMember("render_mode", static_cast<int>(s.render_mode), allocator);
+            const RenderMode mode = s.requested_render_mode <= RenderMode::RayTracing ? s.requested_render_mode : s.render_mode;
+            settings.AddMember("render_mode", static_cast<int>(mode), allocator);
             settings.AddMember("hdr", s.hdr, allocator);
             settings.AddMember("linear_color", s.linear_color, allocator);
             settings.AddMember("openpbr", s.openpbr, allocator);
@@ -356,10 +465,17 @@ namespace pe
             settings.AddMember("cluster_page_pool_mb", s.cluster_page_pool_mb, allocator);
             settings.AddMember("cluster_debug_mode", s.cluster_debug_mode, allocator);
             settings.AddMember("global_illumination", s.global_illumination, allocator);
+            settings.AddMember("screen_probes_quality", s.screen_probes_quality, allocator);
+            settings.AddMember("screen_probe_spacing", s.screen_probe_spacing, allocator);
             settings.AddMember("gi_probe_spacing", s.gi_probe_spacing, allocator);
             settings.AddMember("gi_intensity", s.gi_intensity, allocator);
             settings.AddMember("gi_hysteresis", s.gi_hysteresis, allocator);
             settings.AddMember("gi_traced_visibility", s.gi_traced_visibility, allocator);
+            settings.AddMember("rt_reflections", s.rt_reflections, allocator);
+            settings.AddMember("rt_reflections_quality", s.rt_reflections_quality, allocator);
+            const float distance = s.rt_reflections_max_distance;
+            settings.AddMember("rt_reflections_max_distance", std::isfinite(distance) ? distance : 10000.f, allocator);
+            settings.AddMember("rt_reflections_samples", s.rt_reflections_samples, allocator);
             settings.AddMember("shadows", s.shadows, allocator);
             settings.AddMember("virtual_shadow_maps", s.virtual_shadow_maps, allocator);
             settings.AddMember("shadow_map_size", s.shadow_map_size, allocator);
@@ -615,9 +731,34 @@ namespace pe
             gSettings.gi_intensity = readFiniteFloat("gi_intensity", 1.f, 0.f, 16.f);
             gSettings.gi_hysteresis = readFiniteFloat("gi_hysteresis", 0.999f, 0.f, 0.999f);
 
+            const auto probeTier = settings.FindMember("screen_probes_quality");
+            gSettings.screen_probes_quality = probeTier != settings.MemberEnd() && probeTier->value.IsInt()
+                                                  ? probeTier->value.GetInt()
+                                                  : static_cast<int>(QualityTier::High);
+            const auto spacing = settings.FindMember("screen_probe_spacing");
+            gSettings.screen_probe_spacing = spacing != settings.MemberEnd() && spacing->value.IsInt()
+                                                 ? spacing->value.GetInt()
+                                                 : 16;
+
             const auto tracedVisibility = settings.FindMember("gi_traced_visibility");
             gSettings.gi_traced_visibility = tracedVisibility == settings.MemberEnd() || !tracedVisibility->value.IsBool() ||
                                              tracedVisibility->value.GetBool();
+
+            const auto rtReflections = settings.FindMember("rt_reflections");
+            gSettings.rt_reflections = rtReflections == settings.MemberEnd() || !rtReflections->value.IsBool() ||
+                                       rtReflections->value.GetBool();
+
+            const auto tier = settings.FindMember("rt_reflections_quality");
+            gSettings.rt_reflections_quality = tier != settings.MemberEnd() && tier->value.IsInt()
+                                                   ? tier->value.GetInt()
+                                                   : static_cast<int>(QualityTier::High);
+            const auto taps = settings.FindMember("rt_reflections_samples");
+            gSettings.rt_reflections_samples = taps != settings.MemberEnd() && taps->value.IsInt()
+                                                   ? taps->value.GetInt()
+                                                   : 9;
+            gSettings.rt_reflections_max_distance = readFiniteFloat("rt_reflections_max_distance", 10000.f,
+                                                                    std::numeric_limits<float>::lowest(),
+                                                                    std::numeric_limits<float>::max());
 
             gSettings.cluster_geometry = settings.HasMember("cluster_geometry") && settings["cluster_geometry"].IsBool() &&
                                          settings["cluster_geometry"].GetBool();
@@ -690,7 +831,7 @@ namespace pe
             if (settings.HasMember("dynamic_rendering"))
                 gSettings.dynamic_rendering = settings["dynamic_rendering"].GetBool() && RHII.GetCaps().dynamicRendering;
             if (settings.HasMember("render_mode"))
-                gSettings.render_mode = ClampRenderModeToRayTracingSupport(
+                gSettings.SetRenderMode(
                     static_cast<RenderMode>(settings["render_mode"].GetInt()), RHII.GetCaps().rayTracing);
             if (settings.HasMember("use_Disney_PBR"))
                 gSettings.use_Disney_PBR = settings["use_Disney_PBR"].GetBool();
@@ -728,9 +869,23 @@ namespace pe
             ApplyWebProfileSettings();
         }
 
-        void ApplySceneSettingsMembers(const rapidjson::Value &settings)
+        void RestoreSceneSettings(const rapidjson::Value &document)
         {
             auto &gSettings = Settings::Get<SceneSettings>();
+            // Legacy files omit newer fields. Start with scene defaults, not the last scene's profile.
+            static_cast<PostProcessProfile &>(gSettings) = PostProcessProfile{};
+            if (!document.HasMember("settings") || !document["settings"].IsObject())
+            {
+                gSettings.screen_probes_quality = static_cast<int>(QualityTier::High);
+                gSettings.screen_probe_spacing = 16;
+                gSettings.rt_reflections = true;
+                gSettings.rt_reflections_quality = static_cast<int>(QualityTier::High);
+                gSettings.rt_reflections_max_distance = 10000.f;
+                gSettings.rt_reflections_samples = 9;
+                return;
+            }
+
+            const auto &settings = document["settings"];
             const std::string previousSkyboxPath = gSettings.skybox_path;
             const std::array<float, 3> previousSkyboxRotation = gSettings.skybox_rotation;
             ApplyPipelineMembers(settings);
@@ -3555,12 +3710,8 @@ namespace pe
             m_cameras.pop_back();
         }
 
-        if (d.HasMember("settings"))
-        {
-            const auto &settings = d["settings"];
-            ApplySceneSettingsMembers(settings);
-            MarkUniformsDirty();
-        }
+        RestoreSceneSettings(d);
+        MarkUniformsDirty();
 
         ParseSceneScriptManifest(d, m_scriptManifest);
 
@@ -5928,13 +6079,10 @@ namespace pe
         }
 
         // 6. Restore global settings
+        RestoreSceneSettings(d);
         if (d.HasMember("settings"))
-        {
-            const auto &settings = d["settings"];
-            ApplySceneSettingsMembers(settings);
             EnsureSkyboxNodeFromSettings(false);
-            MarkUniformsDirty();
-        }
+        MarkUniformsDirty();
 
         ParseSceneScriptManifest(d, m_scriptManifest);
 

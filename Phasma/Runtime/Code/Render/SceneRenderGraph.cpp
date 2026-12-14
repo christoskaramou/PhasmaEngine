@@ -5,6 +5,7 @@
 #include "API/Shader.h"
 #include "Project/ProjectSelection.h"
 #include "Render/ScenePerception.h"
+#include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
 #include "Render/ScriptRenderPasses.h"
 #include "RenderPasses/AabbsPass.h"
@@ -93,6 +94,9 @@ namespace pe
              &SceneRenderGraphPassComponents::gbufferTransparent},
             {SceneRenderGraphPassId::LightTransparent, 700, "LightTransparent",
              &SceneRenderGraphPassComponents::lightTransparent},
+            // Replace deferred specular before Hybrid and forward glass composite over it
+            // and before forward coverage changes the deferred transparency mask.
+            {SceneRenderGraphPassId::SSR, 750, "SSR", &SceneRenderGraphPassComponents::ssr},
             {SceneRenderGraphPassId::OpenPBRForward, 805, "OpenPBRForward",
              &SceneRenderGraphPassComponents::openpbrForward},
             // After Hybrid's transparent trace and the MaterialX forward pass, which both write glass over the viewport:
@@ -102,7 +106,6 @@ namespace pe
             {SceneRenderGraphPassId::RTDepthResolve, 810, "RTDepthResolve", &SceneRenderGraphPassComponents::rtDepthResolve},
             {SceneRenderGraphPassId::ParticleCompute, 900, "ParticleCompute",
              &SceneRenderGraphPassComponents::particleCompute},
-            {SceneRenderGraphPassId::SSR, 1000, "SSR", &SceneRenderGraphPassComponents::ssr},
             {SceneRenderGraphPassId::Aabbs, 1200, "Aabbs", &SceneRenderGraphPassComponents::aabbs},
             {SceneRenderGraphPassId::TAA, 1300, "TAA", &SceneRenderGraphPassComponents::taa},
             {SceneRenderGraphPassId::Upsample, 1500, "Upsample", &SceneRenderGraphPassComponents::upsample},
@@ -338,8 +341,7 @@ namespace pe
 
         // Runs a step that creates a pass's shaders. In the browser a module missing from the bake would abort the
         // page; instead the pass is released and stays off, and the editor and game keep running without it.
-        // ponytail: passes that only run alongside it (Sharpen after TAA, for example) are not switched with it. The
-        // upgrade is to revert the setting that enabled it.
+        // SceneRendererCore::IsPassEnabled routes a failed TAA initialization to Upsample.
         template <class Step>
         bool RunPassShaderStep(const SceneRenderGraphPassDesc &desc, IRenderPassComponent *component, Step &&step)
         {
@@ -350,6 +352,14 @@ namespace pe
             }
             catch (const ShaderVariantMissingError &error)
             {
+                // Keep the resolve target alive: downstream passes still need this frame at display size.
+                if (desc.id == SceneRenderGraphPassId::Upsample)
+                {
+                    static_cast<UpsamplePass *>(component)->UseBlitFallback();
+                    Log::Error(std::string("[Render] 'Upsample' using copy or blit: ") + error.what());
+                    return true;
+                }
+
                 ReleaseSceneRenderGraphPassComponent(component);
                 CommandBuffer::ClearFramebufferCache();
                 s_unavailablePasses[static_cast<size_t>(desc.id)] = true;
@@ -380,12 +390,15 @@ namespace pe
 
     uint32_t DefaultSceneRenderGraphPassOrder(SceneRenderGraphPassId passId)
     {
+        if (passId == SceneRenderGraphPassId::Particle && SceneUsesHDR())
+            return 1600;
+
         if (!SceneUsesHDR())
         {
             if (passId == SceneRenderGraphPassId::Tonemap)
                 return 1600;
             if (passId == SceneRenderGraphPassId::Sharpen)
-                return 1400;
+                return 1550; // after TAA (1300) and Upsample (1500), before Tonemap
             if (passId == SceneRenderGraphPassId::FXAA)
                 return 1100;
             if (passId == SceneRenderGraphPassId::ColorGrading)
@@ -401,6 +414,13 @@ namespace pe
                                    const SceneRenderGraphPassComponents &components,
                                    SceneRenderGraphPassCondition isPassEnabled)
     {
+        if (components.particle && isPassEnabled(SceneRenderGraphPassId::Particle))
+        {
+            auto *particle = static_cast<ParticlePass *>(components.particle);
+            const bool defaults = Settings::Get<SceneSettings>().render_pass_orders.empty();
+            particle->SetOrderGraph(defaults && components.tonemap ? nullptr : &renderGraph);
+        }
+
         for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
         {
             auto condition = [isPassEnabled, passId = desc.id]()
@@ -532,7 +552,7 @@ namespace pe
 
         // Each frame waits for the frame that used its command buffer before recording, so once more frames than
         // there are in flight have started since a pass last ran, the GPU is done with everything it owns.
-        const uint32_t releaseAfter = std::max(kSceneRenderGraphPassReleaseFrames, RHII.GetSwapchainImageCount() + 1);
+        const uint32_t releaseAfter = std::max(kSceneRenderGraphPassReleaseFrames, RHII.GetFrameSlotCount() + 1);
         const uint32_t frame = RHII.GetFrameCounter();
         bool released = false;
         for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
@@ -676,6 +696,464 @@ namespace pe
         return scenePasses;
     }
 
+    namespace
+    {
+        using Pass = SceneRenderGraphPassId;
+
+        std::string TierLabel(int tier)
+        {
+            constexpr const char *names[] = {"Low", "Medium", "High", "Ultra", "Custom"};
+            if (tier != static_cast<int>(ResolveQualityTier(tier)))
+                return "Invalid (" + std::to_string(tier) + ")";
+
+            return names[tier];
+        }
+
+        struct QualityReport
+        {
+            const SceneSettings &gs = Settings::Get<SceneSettings>();
+            SceneRendererHost *host = GetActiveSceneRendererHost();
+            Scene *scene = host && host->GetDisplayRT() ? GetActiveScene() : nullptr;
+            const PostProcessProfile &pp = scene ? ActivePostProcessProfile()
+                                                 : static_cast<const PostProcessProfile &>(gs);
+            std::vector<RenderQualityStatus> rows;
+
+            bool Scheduled(Pass id) const
+            {
+                return scene && host->IsPassEnabled(id);
+            }
+
+            std::string Missing(Pass id, const char *gate) const
+            {
+                if (!host)
+                    return "No active renderer";
+                if (!host->GetDisplayRT())
+                    return "Renderer targets inactive";
+                if (!scene)
+                    return "No active scene";
+                if (IsSceneRenderGraphPassUnavailable(id))
+                {
+                    for (const auto &desc : kSceneRenderGraphPasses)
+                    {
+                        if (desc.id == id)
+                            return std::string(desc.name) + ": Web shader unavailable";
+                    }
+                }
+                if (gate && *gate)
+                    return gate;
+
+                return "Pass not scheduled";
+            }
+
+            RenderQualityStatus &Add(const char *key, Pass id, bool requested, const char *gate, std::string detail)
+            {
+                const bool on = Scheduled(id);
+                auto &row = rows.emplace_back();
+                row.feature = key;
+                row.requested = requested ? "On" : "Off";
+                row.effective = on ? "On" : "Off";
+                if (on)
+                    row.detail = std::move(detail);
+                else if (requested || !scene)
+                    row.reason = Missing(id, gate);
+
+                return row;
+            }
+
+            void Post(const char *key, Pass id, bool requested, bool active, const char *gate,
+                      std::string detail, int baseTier = 0, int tier = 0, bool scalable = true)
+            {
+                auto &row = Add(key, id, requested, gate, std::move(detail));
+                const bool on = Scheduled(id);
+                if (scalable && requested)
+                    row.requested = TierLabel(baseTier);
+                if (scalable && on)
+                    row.effective = TierLabel(static_cast<int>(ResolveQualityTier(tier)));
+
+                if (!scene)
+                    return;
+
+                if (active && !on)
+                    row.reason = Missing(id, gate);
+                if (active != on && on)
+                    row.reason = "Previous schedule still active";
+
+                const bool overrideTier = scalable && active && baseTier != tier;
+                if (requested != active || overrideTier)
+                {
+                    if (!active && !on)
+                        row.reason.clear();
+
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += &pp == &DisabledPostProcessProfile() ? "Scene Settings inactive" : "Post-process volume";
+                }
+
+                if (scalable && on && tier != static_cast<int>(ResolveQualityTier(tier)))
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += TierLabel(tier) + " tier defaults to High";
+                }
+            }
+
+            template <class T>
+            void CheckVariant(Pass id)
+            {
+                if (!Scheduled(id))
+                    return;
+
+                auto *pass = GetGlobalComponent<T>();
+                if (!pass || pass->MatchesQuality(pp))
+                    return;
+
+                auto &row = rows.back();
+                row.effective = "Previous variant";
+                row.reason = "Requested shader variant not active";
+                row.detail.clear();
+                if constexpr (std::is_same_v<T, BloomStage<4>>)
+                {
+                    if (!pass->HasResolveInputs())
+                        row.effective = "Off";
+                }
+            }
+
+            void Exposure()
+            {
+                auto &row = rows.emplace_back();
+                row.feature = "auto_exposure";
+                row.requested = gs.auto_exposure ? TierLabel(gs.auto_exposure_quality) : "Off";
+                row.effective = "Off";
+
+                const auto note = [&](const std::string &reason)
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += reason;
+                };
+
+                const auto s = EffectiveAutoExposure(pp);
+                const auto base = EffectiveAutoExposure(gs);
+                const bool limits = base.lowPercent != s.lowPercent || base.highPercent != s.highPercent ||
+                                    base.minEV != s.minEV || base.maxEV != s.maxEV;
+                const bool rates = base.brighten != s.brighten || base.darken != s.darken;
+                const bool tier = gs.auto_exposure_quality != pp.auto_exposure_quality || base.stride != s.stride;
+                if (gs.auto_exposure != pp.auto_exposure || (pp.auto_exposure && (limits || rates || tier)))
+                    note(&pp == &DisabledPostProcessProfile() ? "Scene Settings inactive" : "Post-process volume");
+
+                if (!pp.auto_exposure)
+                    return;
+
+                auto *pass = Scheduled(Pass::Tonemap) ? GetGlobalComponent<TonemapPass>() : nullptr;
+                if (!pass)
+                    note(Missing(Pass::Tonemap, "Tonemap requires HDR or tonemapping"));
+                else if (!pass->HasMeter())
+                    note(pass->MeterFailure().empty() ? "Awaiting Tonemap execution" : pass->MeterFailure());
+                else
+                    ExposureDetail(row, s);
+            }
+
+            void ExposureDetail(RenderQualityStatus &row, const AutoExposureSettings &s)
+            {
+                const auto tier = ResolveQualityTier(pp.auto_exposure_quality);
+                row.effective = TierLabel(static_cast<int>(tier));
+                row.detail = "stride " + std::to_string(s.stride) + " px";
+                if (static_cast<int>(tier) != pp.auto_exposure_quality)
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += TierLabel(pp.auto_exposure_quality) + " tier defaults to High";
+                }
+
+                const bool percentile = pp.auto_exposure_low_percent != s.lowPercent ||
+                                        pp.auto_exposure_high_percent != s.highPercent;
+                const bool bounds = pp.auto_exposure_min_ev != s.minEV || pp.auto_exposure_max_ev != s.maxEV;
+                const bool speed = pp.auto_exposure_brighten != s.brighten || pp.auto_exposure_darken != s.darken;
+                const bool stride = tier == QualityTier::Custom && pp.auto_exposure_stride != s.stride;
+                if (percentile || bounds || speed || stride)
+                    row.detail += "; settings adjusted to valid range";
+            }
+
+            void ResolveAA()
+            {
+                Exposure();
+                Post("taa", Pass::TAA, gs.taa, pp.taa, nullptr, TAAQualityDetail(pp), gs.taa_quality, pp.taa_quality);
+                CheckVariant<TAAPass>(Pass::TAA);
+                const char *taaGate = Scheduled(Pass::TAA) ? "TAA handles reconstruction" : "TAA selected but unavailable";
+                Post("upsample", Pass::Upsample, true, true, pp.taa ? taaGate : nullptr,
+                     UpsampleQualityDetail(pp), gs.upsample_quality, pp.upsample_quality);
+
+                if (Scheduled(Pass::Upsample))
+                {
+                    if (pp.taa && IsSceneRenderGraphPassUnavailable(Pass::TAA))
+                        rows.back().reason = taaGate;
+
+                    auto *pass = GetGlobalComponent<UpsamplePass>();
+                    if (pass && pass->UsesCopy())
+                    {
+                        auto &row = rows.back();
+                        row.effective = "Copy";
+                        row.reason = pp.taa ? "TAA unavailable; matching dimensions and format"
+                                            : "Matching dimensions and format";
+                        row.detail = "Unfiltered copy";
+                    }
+                    else if (pass && pass->UsesBlitFallback())
+                    {
+                        auto &row = rows.back();
+                        row.effective = "Blit";
+                        row.reason = "Upsample shader unavailable";
+                        row.detail = "Linear blit";
+                    }
+                    else
+                        CheckVariant<UpsamplePass>(Pass::Upsample);
+                }
+
+                auto fxaa = FXAAQualityDetail(pp);
+                if (Scheduled(Pass::TAA))
+                    fxaa += " stacked with TAA";
+
+                Post("fxaa", Pass::FXAA, gs.fxaa, pp.fxaa, nullptr, fxaa, gs.fxaa_quality, pp.fxaa_quality);
+                CheckVariant<FXAAPass>(Pass::FXAA);
+                Post("cas_sharpening", Pass::Sharpen, gs.cas_sharpening, pp.cas_sharpening, nullptr,
+                     "CAS after reconstruction", 0, 0, false);
+            }
+
+            void Effects(const char *rasterGate)
+            {
+                const int levels = EffectiveBloomLevels(pp);
+                Pass bloom = Pass::BloomV;
+                for (Pass stage : {Pass::BloomBF, Pass::BloomDown2, Pass::BloomDown3, Pass::BloomDown4, Pass::BloomH})
+                {
+                    if ((stage == Pass::BloomDown3 && levels < 3) || (stage == Pass::BloomDown4 && levels < 4))
+                        continue;
+
+                    if (!Scheduled(stage))
+                    {
+                        bloom = stage;
+                        break;
+                    }
+                }
+
+                Post("bloom", bloom, gs.bloom, pp.bloom, nullptr,
+                     std::to_string(levels) + " levels", gs.bloom_quality, pp.bloom_quality);
+                CheckVariant<BloomStage<4>>(bloom);
+                Post("dof", Pass::DOF, gs.dof, pp.dof, nullptr, DOFQualityDetail(pp), gs.dof_quality, pp.dof_quality);
+                Post("motion_blur", Pass::MotionBlur, gs.motion_blur, pp.motion_blur, nullptr,
+                     MotionBlurQualityDetail(pp), gs.motion_blur_quality, pp.motion_blur_quality);
+
+                if (rasterGate && Scheduled(Pass::MotionBlur))
+                    rows.back().detail += "; traced primary-hit velocity and depth";
+
+#if defined(PE_ANDROID)
+                const char *aoGate = "AO disabled on Android";
+#else
+                const char *aoGate = rasterGate;
+#endif
+                const char *ssaoGate = aoGate;
+                if (!aoGate && pp.gtao)
+                    ssaoGate = Scheduled(Pass::GTAO) ? "GTAO takes priority" : "GTAO selected but unavailable";
+
+                Post("ssao", Pass::SSAO, gs.ssao, pp.ssao, ssaoGate, SSAOQualityDetail(pp),
+                     gs.ssao_quality, pp.ssao_quality);
+                Post("gtao", Pass::GTAO, gs.gtao, pp.gtao, aoGate, GTAOQualityDetail(pp),
+                     gs.gtao_quality, pp.gtao_quality);
+            }
+
+            void SSRQuality(const char *gate)
+            {
+                const int steps = EffectiveSSRMaxSteps(pp);
+                const float thickness = EffectiveSSRThickness(pp);
+                Post("ssr_quality", Pass::SSR, gs.ssr, pp.ssr, gate,
+                     "5-" + std::to_string(steps) + " march steps, thickness " + std::to_string(thickness),
+                     gs.ssr_quality, pp.ssr_quality);
+
+                auto &row = rows.back();
+                row.requested = TierLabel(gs.ssr_quality);
+                if (!Scheduled(Pass::SSR))
+                {
+                    if (row.reason.empty())
+                        row.reason = "SSR disabled";
+
+                    return;
+                }
+
+                const bool custom = pp.ssr_quality == static_cast<int>(QualityTier::Custom);
+                const bool stepsOverride = custom && gs.ssr_max_steps != pp.ssr_max_steps;
+                const bool thicknessOverride = gs.ssr_thickness != pp.ssr_thickness &&
+                                               !(std::isnan(gs.ssr_thickness) && std::isnan(pp.ssr_thickness));
+                if (gs.ssr == pp.ssr && gs.ssr_quality == pp.ssr_quality && (stepsOverride || thicknessOverride))
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += "Post-process volume";
+                }
+
+                if (custom && steps != pp.ssr_max_steps)
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += "Custom steps adjusted from " + std::to_string(pp.ssr_max_steps);
+                }
+
+                if (thickness != pp.ssr_thickness)
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+
+                    row.reason += "Thickness adjusted from " + std::to_string(pp.ssr_thickness);
+                }
+            }
+
+            void ScreenProbeQuality(const char *gate)
+            {
+                auto &row = Add("screen_probes_quality", Pass::ScreenProbes, true, gate, {});
+                row.requested = TierLabel(gs.screen_probes_quality);
+                if (!Scheduled(Pass::ScreenProbes))
+                    return;
+
+                const auto *screen = GetGlobalComponent<ScreenProbePass>();
+                if (!screen || !screen->GetFilteredSH())
+                {
+                    row.effective = "Off";
+                    row.reason = "Screen probe grid unavailable";
+                    return;
+                }
+
+                const auto &grid = screen->GetData();
+                const int spacing = static_cast<int>(grid.prevCamPos.w);
+                const auto tier = ResolveQualityTier(gs.screen_probes_quality);
+                row.effective = TierLabel(static_cast<int>(tier));
+                row.detail = std::to_string(spacing) + " px, " + std::to_string(grid.tilesX) + " x " +
+                             std::to_string(grid.tilesY) + " tiles, " + std::to_string(grid.adaptiveRows) + " adaptive rows";
+                if (spacing != EffectiveScreenProbeSpacing(gs))
+                {
+                    row.effective = TierLabel(static_cast<int>(QualityTier::Custom));
+                    row.reason = "Active grid differs from requested spacing (device limits or pending update)";
+                }
+                else if (row.requested != row.effective)
+                    row.reason = row.requested + " tier defaults to High";
+                else if (tier == QualityTier::Custom && spacing != gs.screen_probe_spacing)
+                    row.reason = "Custom spacing adjusted from " + std::to_string(gs.screen_probe_spacing) + " px";
+            }
+
+            void ReflectionQuality(const char *gate)
+            {
+                if (!gs.rt_reflections)
+                    gate = "RT reflections off";
+
+                auto &row = Add("rt_reflections_quality", Pass::Reflections, true, gate, {});
+                row.requested = TierLabel(gs.rt_reflections_quality);
+                if (!Scheduled(Pass::Reflections))
+                    return;
+
+                const auto tier = ResolveQualityTier(gs.rt_reflections_quality);
+                const auto budget = EffectiveReflectionBudget(gs);
+                row.effective = TierLabel(static_cast<int>(tier));
+                row.detail = std::to_string(budget.maxDistance) + " world units, " +
+                             std::to_string(budget.samples) + " spatial taps including centre";
+                if (row.requested != row.effective)
+                    row.reason = row.requested + " tier defaults to High";
+                else if (tier == QualityTier::Custom)
+                {
+                    if (budget.maxDistance != gs.rt_reflections_max_distance || budget.samples != gs.rt_reflections_samples)
+                    {
+                        row.reason = "Custom budget adjusted from " + std::to_string(gs.rt_reflections_max_distance) +
+                                     " world units, " + std::to_string(gs.rt_reflections_samples) + " spatial taps";
+                    }
+                }
+            }
+
+            void Lighting(bool raster, bool rt, const char *rasterGate)
+            {
+                const char *rtGate = nullptr;
+                if (scene && !RHII.GetCaps().rayTracing)
+                    rtGate = "Ray tracing unsupported by active device/API";
+                else if (scene && !scene->GetTLAS())
+                    rtGate = "No ray tracing geometry (TLAS)";
+
+                auto &mode = Add("render_mode", Pass::RayTracing, true, rtGate, "Scheduled passes");
+                const RenderMode requested = gs.requested_render_mode;
+                if (requested == RenderMode::Raster)
+                    mode.requested = "Raster";
+                else if (requested == RenderMode::Hybrid)
+                    mode.requested = "Hybrid";
+                else if (requested == RenderMode::RayTracing)
+                    mode.requested = "RayTracing";
+                else
+                    mode.requested = "Invalid (" + std::to_string(static_cast<int>(requested)) + ")";
+
+                mode.effective = rt ? (raster ? "Hybrid" : "RayTracing") : (raster ? "Raster" : "Off");
+                if (requested > RenderMode::RayTracing)
+                    mode.reason = "Invalid render mode";
+                else if (!rt && !raster)
+                    mode.reason = Missing(Pass::LightOpaque, nullptr);
+                else if (mode.requested == mode.effective)
+                    mode.reason.clear();
+                else if (rt)
+                    mode.reason = "Scheduled mode differs from settings";
+
+                auto &gi = Add("global_illumination", Pass::GlobalIllumination, gs.global_illumination, rtGate,
+                               Scheduled(Pass::ScreenProbes) ? "GI with screen probes" : "GI without screen probes");
+
+                if (raster && gs.global_illumination && !Scheduled(Pass::GlobalIllumination))
+                {
+                    auto *opaque = GetGlobalComponent<LightOpaquePass>();
+                    if (opaque && opaque->GetBakedProbes())
+                    {
+                        gi.effective = "Baked";
+                        gi.detail = "Static irradiance and distance probes";
+                    }
+                    else
+                        gi.reason += "; no usable scene bake";
+                }
+
+                const char *reflectionGate = gs.global_illumination ? rtGate : "Global illumination off";
+                ScreenProbeQuality(rasterGate ? rasterGate : reflectionGate);
+                Add("rt_reflections", Pass::Reflections, gs.rt_reflections,
+                    rasterGate ? rasterGate : reflectionGate, "GI reflections");
+                ReflectionQuality(rasterGate ? rasterGate : reflectionGate);
+
+                const char *ssrGate = rasterGate;
+                if (raster && !reflectionGate && gs.rt_reflections)
+                {
+                    ssrGate = Scheduled(Pass::Reflections) ? "GI reflections replace SSR"
+                                                           : "GI reflections selected but unavailable";
+                }
+
+                Post("ssr", Pass::SSR, gs.ssr, pp.ssr, ssrGate, "Screen space", 0, 0, false);
+                SSRQuality(ssrGate);
+
+                const char *vsmGate = scene ? VirtualShadowMapsOffReason() : nullptr;
+                if (!SceneSettingsActive())
+                    vsmGate = "Scene Settings inactive";
+
+                auto &vsm = Add("virtual_shadow_maps", Pass::VirtualShadowMap, gs.virtual_shadow_maps,
+                                rasterGate ? rasterGate : vsmGate, "Virtual shadow pages");
+                if (gs.virtual_shadow_maps && Scheduled(Pass::Shadow) && !Scheduled(Pass::VirtualShadowMap))
+                    vsm.effective = "Shadow maps";
+            }
+        };
+    } // namespace
+
+    std::vector<RenderQualityStatus> GetRenderQualityReport()
+    {
+        QualityReport report;
+        const bool raster = report.Scheduled(Pass::LightOpaque);
+        const bool rt = report.Scheduled(Pass::RayTracing);
+        const char *rasterGate = rt && !raster ? "Full ray tracing (no raster lighting)" : nullptr;
+
+        report.ResolveAA();
+        report.Effects(rasterGate);
+        report.Lighting(raster, rt, rasterGate);
+        return std::move(report.rows);
+    }
+
     void UpdateSceneRenderGraphPassStates(std::span<bool> passEnabled, bool hasRayTracingGeometry)
     {
         PE_ASSERT(passEnabled.size() >= kSceneRenderGraphPassCount, "Scene render graph pass state span is too small");
@@ -706,23 +1184,27 @@ namespace pe
 
         const bool renderRaster = (gs.render_mode != RenderMode::RayTracing) || !hasRayTracingGeometry;
         const bool renderRayTracing = (gs.render_mode != RenderMode::Raster) && hasRayTracingGeometry;
-        const bool needVelocity = SceneNeedsVelocityRT(hasRayTracingGeometry);
+        const bool traceSkins = renderRayTracing || (gs.global_illumination && hasRayTracingGeometry);
         const bool renderSSR = pp.ssr && renderRaster;
-        // As in Unreal, Lumen reflections (ReflectionPass, on with GI) replace screen-space reflections.
-        const bool lumenReflections = gs.global_illumination && hasRayTracingGeometry;
+        // As in Unreal, Lumen reflections (ReflectionPass, on with GI unless rt_reflections is off) replace
+        // screen-space reflections. Off, lighting keeps its cubemap specular (LightPass ActiveReflections).
+        const bool lumenReflections = gs.global_illumination && gs.rt_reflections && hasRayTracingGeometry;
 #if defined(PE_ANDROID)
-        // LightPass forces m_ubo.ssao = 0 on Android until native AO passes are validated there; skip GTAO compute too.
+        // LightPass forces m_ubo.ssao = 0 on Android until native AO passes are validated there; skip the AO compute too.
         const bool gtaoEnabled = false;
+        const bool ssaoEnabled = false;
 #else
         const bool gtaoEnabled = pp.gtao;
+        const bool ssaoEnabled = pp.ssao && !gtaoEnabled;
 #endif
         const bool renderGTAO = gtaoEnabled && renderRaster;
-        const bool renderSSAO = pp.ssao && !gtaoEnabled && renderRaster;
+        const bool renderSSAO = ssaoEnabled && renderRaster;
         const bool probeGizmoToggled = gs.draw_gi_probes || gs.draw_screen_probes;
         const bool probeGizmos = gs.global_illumination && hasRayTracingGeometry && probeGizmoToggled;
         const bool editorOverlays = gs.draw_aabbs || gs.draw_grid || probeGizmos;
-        const bool needDepth = renderRaster || needVelocity || pp.dof || pp.motion_blur || editorOverlays;
-        const bool needGBuffer = renderRaster || needVelocity || renderSSR || renderSSAO || renderGTAO;
+        // Full RT supplies motion and depth, but TAA still reads the G-buffer's emissive and transparency masks.
+        const bool needGBuffer = renderRaster || pp.taa;
+        const bool needDepth = needGBuffer || pp.dof || editorOverlays;
 
         const bool useVsm = SceneUsesVirtualShadowMaps() && settingsActive;
 
@@ -732,12 +1214,10 @@ namespace pe
             const bool dx12RenderRaster = renderRaster || !dx12RayTracing;
             const bool dx12RtOnly = dx12RayTracing && !dx12RenderRaster;
             const bool dx12RenderTAA = pp.taa && (dx12RenderRaster || dx12RtOnly);
-            const bool dx12NeedVelocity = needVelocity;
-            const bool dx12NeedDepth = dx12RenderRaster || dx12NeedVelocity || editorOverlays;
-            const bool dx12NeedGBuffer = dx12RenderRaster || dx12NeedVelocity;
+            const bool dx12NeedDepth = needGBuffer || editorOverlays;
 
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Culling, true);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && dx12NeedDepth);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && (dx12NeedDepth || traceSkins));
             SetPassEnabled(passEnabled,
                            SceneRenderGraphPassId::Shadow,
                            settingsActive && gs.shadows && dx12RenderRaster && !useVsm);
@@ -745,52 +1225,51 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && dx12NeedDepth);
-            // Phase 2 + late depth gate on needDepth (not needGBuffer): whenever the depth prepass
+            // Phase 2 + late depth gate on needDepth (not renderRaster): whenever the depth prepass
             // draws set A only, set B must be added back so depth-only consumers (DOF/motion/etc) see
-            // a complete depth buffer. needGBuffer is a subset of needDepth, so this never under-runs.
+            // a complete depth buffer.
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && dx12NeedDepth);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, dx12NeedGBuffer);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
-                           SceneUsesClusterVisBuffer() && dx12NeedGBuffer);
+                           SceneUsesClusterVisBuffer() && needGBuffer);
             SetPassEnabled(passEnabled,
                            SceneRenderGraphPassId::VoxelHiZ,
                            gs.occlusion_culling && dx12NeedDepth && hasArenaVoxels);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, pp.ssao && !gtaoEnabled && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, ssaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
                            gs.forward_plus && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.global_illumination && hasRayTracingGeometry);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.global_illumination && hasRayTracingGeometry && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, gs.global_illumination && hasRayTracingGeometry && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Lines, dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::RayTracing, dx12RayTracing);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::RTDepthResolve, dx12RtOnly);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ParticleCompute, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Particle, dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ParticleCompute, true);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Particle, true);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, pp.ssr && dx12RenderRaster && !lumenReflections);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Aabbs, gs.draw_aabbs);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, dx12RenderTAA);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, dx12RenderTAA && pp.cas_sharpening);
+            // One sharpening stage after whichever resolve ran (TAA or Upsample; exactly one always does).
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.cas_sharpening);
             SetPassEnabled(passEnabled,
                            SceneRenderGraphPassId::Upsample,
                            (!pp.taa && dx12RenderRaster) || (dx12RtOnly && !dx12RenderTAA));
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
-            SetPassEnabled(passEnabled,
-                           SceneRenderGraphPassId::ColorGrading,
-                           pp.color_grading && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && EffectiveBloomLevels(pp) >= 3);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && EffectiveBloomLevels(pp) >= 4);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ProbeGizmos, probeGizmos);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::SelectionOutline,
@@ -815,7 +1294,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && needDepth);
-        // Phase 2 + late depth gate on needDepth (not needGBuffer): whenever the depth prepass draws
+        // Phase 2 + late depth gate on needDepth (not renderRaster): whenever the depth prepass draws
         // set A only, set B must be added back so depth-only consumers see a complete depth buffer.
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && needDepth);
@@ -831,7 +1310,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.global_illumination && hasRayTracingGeometry);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.global_illumination && hasRayTracingGeometry && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, gs.global_illumination && hasRayTracingGeometry && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Lines, renderRaster);
@@ -845,14 +1324,15 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Aabbs, gs.draw_aabbs);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, pp.taa);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.taa && pp.cas_sharpening);
+        // One sharpening stage after whichever resolve ran (TAA or Upsample).
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.cas_sharpening);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Upsample, !pp.taa);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && EffectiveBloomLevels(pp) >= 3);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && EffectiveBloomLevels(pp) >= 4);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
@@ -865,7 +1345,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::SelectionOutline,
                        gs.selection_outline && (renderRaster || renderRayTracing));
 
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && needDepth);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && (needDepth || traceSkins));
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::VisibilityDebug, SceneUsesOpenPBRDebug() && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialThin,
                        materialModules && renderRaster);
@@ -879,6 +1359,13 @@ namespace pe
                                               const SceneRenderGraphPassComponents &components,
                                               const SceneRenderGraphPassCondition &isPassEnabled)
     {
+        if (components.screenProbes && isPassEnabled(SceneRenderGraphPassId::ScreenProbes))
+            static_cast<ScreenProbePass *>(components.screenProbes)->SyncGrid();
+
+        // Publish one immutable fallback for quality reporting and all parallel lighting updates.
+        if (components.lightOpaque)
+            static_cast<LightOpaquePass *>(components.lightOpaque)->SyncBakedProbes();
+
         // Pipeline creation follows dirty-built module IDs before concurrent descriptor updates.
         if (Scene *scene = GetActiveScene())
         {
@@ -913,16 +1400,17 @@ namespace pe
             }
         }
 
-        // Publish shadow cascades before consumers (LightPass, ReflectionPass, RayTracingPass) read them concurrently.
-        IRenderPassComponent *updatedShadow = nullptr;
-        if (components.shadow && ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.shadow))
+        // Publish shadow cascades, then reflection descriptor readiness, before lighting reads them.
+        for (auto *pass : {components.shadow, components.reflections})
         {
+            if (!pass || !ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, pass))
+                continue;
+
             for (auto &rc : renderPassComponents)
             {
-                if (rc == components.shadow)
+                if (rc == pass)
                 {
                     rc->Update();
-                    updatedShadow = rc;
                     break;
                 }
             }
@@ -932,7 +1420,10 @@ namespace pe
         futures.reserve(renderPassComponents.size());
         for (auto &rc : renderPassComponents)
         {
-            if (rc == updatedShadow || !ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, rc))
+            if (rc == components.shadow || rc == components.reflections)
+                continue;
+
+            if (!ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, rc))
                 continue;
 
             futures.push_back(ThreadPool::Update.Enqueue([rc]()

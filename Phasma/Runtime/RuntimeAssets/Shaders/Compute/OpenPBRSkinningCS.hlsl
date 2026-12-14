@@ -1,6 +1,7 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
+#include "ClusterCommon.hlsl"
 
 struct PushConstants_Skinning
 {
@@ -8,7 +9,7 @@ struct PushConstants_Skinning
     uint jobsOffset;
     uint jobBase;
     uint frustumCulling;
-    float4 frustumPlanes[6]; // the camera cull's planes: skins it drops are drawn nowhere that reads this buffer
+    float4 frustumPlanes[6];
 };
 
 [[vk::push_constant]] PushConstants_Skinning pc;
@@ -77,25 +78,12 @@ PeDeformedVertex PeSkinVertex(uint source, uint node)
     return vertex;
 }
 
-// Same test as CullingCS, so every skin the camera passes draw is still written.
-bool PeSkinInFrustum(float3 aabbMin, float3 aabbMax)
-{
-    for (int i = 0; i < 6; i++)
-    {
-        float3 normal = pc.frustumPlanes[i].xyz;
-        float d = pc.frustumPlanes[i].w;
-        float3 center = (aabbMin + aabbMax) * 0.5;
-        float3 halfSize = (aabbMax - aabbMin) * 0.5;
-        float dist = dot(normal, center) + d;
-        float radius = dot(abs(normal), halfSize);
-        if (dist < -radius)
-            return false;
-    }
-    return true;
-}
-
 bool PeSkinDrawn(Mesh_Constants mesh, uint node, uint dataBytes)
 {
+    // BLAS builds read even masked instances. TLAS masks, not camera visibility, gate ray hits.
+    if (pc.frustumCulling == 2u)
+        return true;
+
     const uint2 visibility = frameData.Load2(node + 128u);
     if (visibility.x == 0u)
         return false;
@@ -105,7 +93,10 @@ bool PeSkinDrawn(Mesh_Constants mesh, uint node, uint dataBytes)
     if (pc.frustumCulling == 0u || PeUsesGeneratedMask(mesh) || !skinBounds)
         return true;
 
-    return PeSkinInFrustum(asfloat(frameData.Load3(visibility.y)), asfloat(frameData.Load3(visibility.y + 16u)));
+    const float boundsPad = PeClusterDisplacementPad(mesh, frameData);
+    return PeAABBInFrustum(asfloat(frameData.Load3(visibility.y)) - boundsPad,
+                           asfloat(frameData.Load3(visibility.y + 16u)) + boundsPad,
+                           pc.frustumPlanes);
 }
 
 [numthreads(64, 1, 1)]

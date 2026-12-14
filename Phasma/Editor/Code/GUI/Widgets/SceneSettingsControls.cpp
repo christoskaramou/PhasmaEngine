@@ -32,8 +32,8 @@ namespace pe
                 rtScale = gSettings.render_scale;
                 lastCommittedScale = gSettings.render_scale;
             }
-            ImGui::Text("Resolution: %d x %d", static_cast<int>(RHII.GetWidthf() * gSettings.render_scale),
-                        static_cast<int>(RHII.GetHeightf() * gSettings.render_scale));
+            ImGui::Text("Resolution: %u x %u", ScaledRenderDimension(RHII.GetWidthf(), gSettings.render_scale),
+                        ScaledRenderDimension(RHII.GetHeightf(), gSettings.render_scale));
             ImGui::DragFloat(ui::LabelLeft("Quality"), &rtScale, 0.01f, kMinRenderScale, kMaxRenderScale);
             ui::ItemTooltip("Render-scale preview; click Apply to recreate render targets.");
             if (ImGui::Button("Apply"))

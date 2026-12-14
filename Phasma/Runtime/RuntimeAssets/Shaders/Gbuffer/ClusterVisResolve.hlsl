@@ -567,6 +567,40 @@ float3 ComputeDebugColor(uint debugMode, bool streamingEnabled, uint2 px, uint4 
 #endif
 
 #ifndef GBUFFER_NO_VELOCITY
+float4x4 PreviousClusterJoint(uint palette, uint index, uint count)
+{
+    if (index >= count)
+        return identity_mat;
+
+    return LoadFrameMatrix(palette + index * 64u);
+}
+
+// OpenPBRSkinningCS stores the undisplaced previous clip but only the current normal.
+// Match its skin transform and DepthVS's world-space height before projecting the previous pose.
+float4 PreviousDisplacedClip(uint vertexIndex, uint node, float height)
+{
+    uint o = pc.verticesOffset + vertexIndex * 96u;
+    uint4 joints = pe_geometry.Load4(o + 64u);
+    float4 weights = asfloat(pe_geometry.Load4(o + 80u));
+    precise float4x4 joint = identity_mat;
+    if (joints.w != SPRITE_FRAME_BLEND_MARKER && weights.x + weights.y + weights.z + weights.w > 0.0f)
+    {
+        uint count = pe_frameData.Load(node + 136u);
+        uint palette = node + 144u + count * 64u;
+        joint = mul(PreviousClusterJoint(palette, joints.x, count), weights.x) +
+                mul(PreviousClusterJoint(palette, joints.y, count), weights.y) +
+                mul(PreviousClusterJoint(palette, joints.z, count), weights.z) +
+                mul(PreviousClusterJoint(palette, joints.w, count), weights.w);
+    }
+
+    float4x4 world = mul(joint, LoadFrameMatrix(node + 64u));
+    float3 position = mul(float4(asfloat(pe_geometry.Load3(o)), 1.0f), world).xyz;
+    float3 normal = mul(asfloat(pe_geometry.Load3(o + 20u)), remove_scale3x3((float3x3)world));
+    position += SafeNormalize(normalize(normal)) * height;
+
+    return mul(float4(position, 1.0f), LoadFrameMatrix(64u));
+}
+
 GBUFFER_VELOCITY_TYPE ComputeClusterVelocity(Mesh_Constants mc,
                                              bool isUniform,
                                              bool isDeformed,
@@ -906,9 +940,22 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
         float4 h0 = SampleArrayLevel(v0.uv, heightTexIdx);
         float4 h1 = SampleArrayLevel(v1.uv, heightTexIdx);
         float4 h2 = SampleArrayLevel(v2.uv, heightTexIdx);
-        v0.position += SafeNormalize(v0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
-        v1.position += SafeNormalize(v1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
-        v2.position += SafeNormalize(v2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+        float height0 = PeComputeHeightOffset(h0, useLuminance, dispScale);
+        float height1 = PeComputeHeightOffset(h1, useLuminance, dispScale);
+        float height2 = PeComputeHeightOffset(h2, useLuminance, dispScale);
+        v0.position += SafeNormalize(v0.normal) * height0;
+        v1.position += SafeNormalize(v1.normal) * height1;
+        v2.position += SafeNormalize(v2.normal) * height2;
+
+#ifndef GBUFFER_NO_VELOCITY
+        [branch]
+        if (isDeformed)
+        {
+            prevClip0 = PreviousDisplacedClip(vis.y, mc.meshDataOffset, height0);
+            prevClip1 = PreviousDisplacedClip(vis.z, mc.meshDataOffset, height1);
+            prevClip2 = PreviousDisplacedClip(vis.w, mc.meshDataOffset, height2);
+        }
+#endif
     }
 
     if (!isDeformed)
@@ -956,7 +1003,8 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
         normalWS = ComputePerturbedWorldNormal(mc, isDeformed, v0, v1, v2, worldRotation, N, b, uv, ddxUv, ddyUv);
 
     PS_OUTPUT_ClusterThin thinOut;
-    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
+    // LightingPS skips direct-shaded pixels. Only the normal is present in every thin layout.
+    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 0.0f);
 
 #if defined(CLUSTER_THIN_SRM) || defined(CLUSTER_THIN_ALBEDO)
     MaterialGpuData mat = LoadMaterial(mc, uniformMesh);
@@ -1107,9 +1155,22 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
         float4 h0 = SampleArrayLevel(v0.uv, heightTexIdx);
         float4 h1 = SampleArrayLevel(v1.uv, heightTexIdx);
         float4 h2 = SampleArrayLevel(v2.uv, heightTexIdx);
-        v0.position += SafeNormalize(v0.normal) * PeComputeHeightOffset(h0, useLuminance, dispScale);
-        v1.position += SafeNormalize(v1.normal) * PeComputeHeightOffset(h1, useLuminance, dispScale);
-        v2.position += SafeNormalize(v2.normal) * PeComputeHeightOffset(h2, useLuminance, dispScale);
+        float height0 = PeComputeHeightOffset(h0, useLuminance, dispScale);
+        float height1 = PeComputeHeightOffset(h1, useLuminance, dispScale);
+        float height2 = PeComputeHeightOffset(h2, useLuminance, dispScale);
+        v0.position += SafeNormalize(v0.normal) * height0;
+        v1.position += SafeNormalize(v1.normal) * height1;
+        v2.position += SafeNormalize(v2.normal) * height2;
+
+#ifndef GBUFFER_NO_VELOCITY
+        [branch]
+        if (isDeformed)
+        {
+            prevClip0 = PreviousDisplacedClip(vis.y, mc.meshDataOffset, height0);
+            prevClip1 = PreviousDisplacedClip(vis.z, mc.meshDataOffset, height1);
+            prevClip2 = PreviousDisplacedClip(vis.w, mc.meshDataOffset, height2);
+        }
+#endif
     }
 
     if (!isDeformed)
@@ -1233,7 +1294,7 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     output.albedo = float4(linearColor ? LinearToSrgb(combinedColor.xyz) : combinedColor.xyz, combinedColor.a);
     output.metRough = float4(occlusion, roughness, metallic, 0.0f);
     float nightEmissive = mat.attenuationColor.w;
-    output.emissive = float4(emissive, nightEmissive > 0.5f ? 0.0f : combinedColor.a);
+    output.emissive = float4(emissive, nightEmissive > 0.5f ? 0.0f : 1.0f);
     output.transparency = 0.0f;
 
 #ifndef GBUFFER_NO_VELOCITY

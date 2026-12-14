@@ -19,6 +19,8 @@ namespace pe
         void Destroy() override;
 
     private:
-        Image *m_inputImage = nullptr;
+        Image *ResolveInput() const;
+
+        std::vector<std::pair<uint64_t, uint64_t>> m_boundViews;
     };
 } // namespace pe

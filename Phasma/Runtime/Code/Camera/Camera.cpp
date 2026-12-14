@@ -1,5 +1,6 @@
 #include "Camera/Camera.h"
 #include "API/RHI.h"
+#include "Render/SceneRenderGraph.h"
 #include "RenderPasses/TAAPass.h"
 
 namespace pe
@@ -130,6 +131,20 @@ namespace pe
         m_derivedDirty = false;
     }
 
+    mat4 Camera::GetSkyReprojection() const
+    {
+        // Lighting uses a perspective sky ray even for orthographic cameras. Remove
+        // translation and projection jitter: neither moves an infinitely distant sky.
+        const float tanHalfFovY = tan(Fovy() * 0.5f);
+        mat4 skyProjection(0.f);
+        skyProjection[0][0] = 1.f / (GetAspect() * tanHalfFovY);
+        skyProjection[1][1] = 1.f / tanHalfFovY;
+        skyProjection[2][3] = 1.f;
+        skyProjection[3][2] = 1.f;
+
+        return skyProjection * mat4(mat3(GetPreviousView())) * mat4(mat3(GetInvView())) * inverse(skyProjection);
+    }
+
     void Camera::ComputeProjectionNoJitter() const
     {
         const float aspect = GetAspect();
@@ -187,7 +202,7 @@ namespace pe
 
         ComputeProjectionNoJitter();
         if (m_projectionMode != CameraProjectionMode::Orthographic &&
-            ActivePostProcessProfile().taa &&
+            ActivePostProcessProfile().taa && !IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId::TAA) &&
             (m_projJitter.x != 0.0f || m_projJitter.y != 0.0f))
         {
             const mat4 jitterMat = translate(mat4(1.0f), vec3(m_projJitter.x, m_projJitter.y, 0.f));
@@ -225,7 +240,7 @@ namespace pe
         m_projection = m_projectionNoJitter;
 
         if (m_projectionMode != CameraProjectionMode::Orthographic &&
-            ActivePostProcessProfile().taa &&
+            ActivePostProcessProfile().taa && !IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId::TAA) &&
             s_cameraRuntimeCallbacks.updateProjectionJitter)
         {
             vec2 jitter;

@@ -163,7 +163,7 @@ namespace
     template <typename Bind>
     void BindSet0(PassInfo &info, Bind &&bind)
     {
-        for (uint32_t frame = 0; frame < RHII.GetSwapchainImageCount(); ++frame)
+        for (uint32_t frame = 0; frame < RHII.GetFrameSlotCount(); ++frame)
         {
             Descriptor *set0 = info.GetDescriptors(frame)[0];
             bind(set0);

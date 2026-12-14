@@ -1118,7 +1118,10 @@ namespace pe
             const bool wrongMultiPageGroup =
                 rec.multiPageGroup != kClusterPageInvalid && rec.multiPageGroup != m_activeMultiPageGroup;
             const bool stale = frameCounter > rec.lastUsedFrame + staleWindow;
-            const bool suppressed = IsPageColdSuppressed(it->pageId, rec.lastPriority);
+            // Reserved groups retry missing siblings until complete. Reapplying cold admission here
+            // would discard each successful read if priority returns to the evicted value.
+            const bool suppressed = rec.multiPageGroup == kClusterPageInvalid &&
+                                    IsPageColdSuppressed(it->pageId, rec.lastPriority);
             if (rec.resident || wrongMultiPageGroup || !AllParentsResident(it->pageId) ||
                 !CanStreamPageOrGroup(it->pageId) || stale || suppressed)
             {

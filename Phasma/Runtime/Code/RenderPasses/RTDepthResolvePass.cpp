@@ -47,7 +47,7 @@ namespace pe
 
     void RTDepthResolvePass::UpdateDescriptorSets()
     {
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             const auto &sets = m_passInfo->GetDescriptors(i);
             PE_ERROR_IF(sets.empty() || !sets[0], "RTDepthResolvePass: descriptor set 0 was not reflected");

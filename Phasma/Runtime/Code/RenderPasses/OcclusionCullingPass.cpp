@@ -176,7 +176,7 @@ namespace pe
 
         auto createOcclusionBuffers = [](std::vector<Buffer *> &buffers, const char *name)
         {
-            buffers.resize(RHII.GetSwapchainImageCount());
+            buffers.resize(RHII.GetFrameSlotCount());
             for (auto &uniform : buffers)
             {
                 uniform = Buffer::Create({

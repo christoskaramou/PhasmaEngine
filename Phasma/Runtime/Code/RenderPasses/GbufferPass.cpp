@@ -7,6 +7,7 @@
 #include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
+#include "API/Sampler.h"
 #include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "Scene/HingeField.h"
@@ -74,6 +75,11 @@ namespace pe
                 pi.pFragShader = Shader::Create(desc);
                 Shader::Destroy(oldFrag);
             }
+
+            // SRM alpha is transmission, not opacity. Blending with it leaves the background material
+            // on alpha-blended surfaces, including zero AO and roughness over sky.
+            if (pi.blendEnable && pi.colorBlendAttachments.size() > 2)
+                pi.colorBlendAttachments[2].blendEnable = false;
 
             // .pass lists 6 color blends: n,a,srm,velocity,emissive,transparency → drop velocity.
             if (!writeVelocity && pi.colorBlendAttachments.size() >= 6)
@@ -297,7 +303,7 @@ namespace pe
             if (!voxelPipelineReady)
                 return;
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 const auto &sets = m_voxelPassInfo->GetDescriptors(i);
                 if (sets.size() <= 1)
@@ -320,7 +326,16 @@ namespace pe
                 m_lastTerrainSplatView = nullptr;
                 return;
             }
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+
+            if (!m_terrainSplatSampler)
+            {
+                SamplerDesc desc = scene.GetDefaultSampler()->GetDesc();
+                desc.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                desc.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                m_terrainSplatSampler = Sampler::Create(desc, "TerrainSplat");
+            }
+
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 const auto &sets = m_terrainPassInfo->GetDescriptors(i);
                 if (sets.size() <= 1)
@@ -328,6 +343,7 @@ namespace pe
 
                 Descriptor *setTex = sets[1];
                 setTex->SetSampler(0, scene.GetDefaultSampler());
+                setTex->SetSampler(10, m_terrainSplatSampler);
                 setTex->SetImageView(1, scene.GetTerrainSplatView());
                 for (int l = 0; l < 4; ++l)
                     setTex->SetImageView(2 + l, scene.GetTerrainLayerView(l));
@@ -344,7 +360,7 @@ namespace pe
             m_lastGeometryVersion = geoVersion;
 
             // Update ALL frames' texture descriptors since buffers changed
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get()})
                 {
@@ -650,6 +666,14 @@ namespace pe
             Shader::Destroy(m_terrainPassInfo->pFragShader);
             m_terrainPassInfo.reset();
         }
+
+        if (m_terrainSplatSampler)
+        {
+            RHII.AddToDeletionQueue([sampler = m_terrainSplatSampler]() mutable
+                                    { Sampler::Destroy(sampler); });
+            m_terrainSplatSampler = nullptr;
+        }
+
         if (m_hingePassInfo)
         {
             Shader::Destroy(m_hingePassInfo->pVertShader);
@@ -783,7 +807,7 @@ namespace pe
             if (!voxelPipelineReady)
                 return;
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 const auto &sets = m_voxelPassInfo->GetDescriptors(i);
                 if (sets.size() <= 1)
@@ -802,7 +826,7 @@ namespace pe
             m_lastGeometryVersion = geoVersion;
 
             // Update ALL frames' texture descriptors since buffers changed
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 const auto &sets = m_passInfo->GetDescriptors(i);
                 Descriptor *setTextures = sets[1];
@@ -878,7 +902,7 @@ namespace pe
         pushConstants.jointsCount = static_cast<uint32_t>(m_scene->GetMaxJointCount());
         pushConstants.projJitter = camera->GetProjJitter();
         pushConstants.prevProjJitter = camera->GetPrevProjJitter();
-        pushConstants.passType = 1u;
+        pushConstants.passType = hasAlphaBlendMeshes && hasTransmissionMeshes ? 3u : 1u;
         pushConstants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
         pushConstants.openpbrForward = SceneUsesOpenPBR() ? 1u : 0u;
         uint32_t frame = RHII.GetFrameIndex();
@@ -897,8 +921,7 @@ namespace pe
             m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaBlend(frame), m_scene->GetCullingCountersBuffer(frame), 2, m_scene->GetMeshCount());
             cmd->EndPass();
         }
-
-        if (hasTransmissionMeshes)
+        else if (hasTransmissionMeshes)
         {
             pushConstants.passType = 2u;
             cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferTransparentPass_Transmission");
@@ -916,11 +939,8 @@ namespace pe
 
         if (hasVoxelWater)
         {
-            // Voxel water: dedicated voxel pipeline + buffers, drawn UNCULLED per section (water is
-            // sparse). firstInstance = slot drives the voxel VS's identity-host transform + section-origin
-            // AABB; passType=1 makes the voxel PS write the transparency mask so LightTransparent composites
-            // it like standard transparent meshes. ponytail: route through a cull bucket if water coverage
-            // ever grows enough to matter.
+            // The CPU filters sections by owner visibility and frustum. Keep the original slot as
+            // firstInstance so the voxel VS reads the matching host transform and section origin.
             pushConstants.passType = 1u;
             cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferTransparentPass_VoxelWater");
             cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());

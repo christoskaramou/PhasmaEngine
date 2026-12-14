@@ -155,7 +155,9 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     // Keep zero-alpha-factor, cutaway, and OpenPBR generated-mask meshes on HW raster;
     // standard AlphaCut / zero-alpha-texture clusters are alpha-tested in ClusterSwRasterCS.
     bool keepHwAlpha = constants.baseColorAlpha <= 0.0f || PeUsesGeneratedMask(constants);
+    // Bind-pose bounds cannot certify the SW eye-plane and pixel guards after skinning.
     bool swRoutingEnabled = clusterVisBufferEnabled != 0u &&
+                            !isDeformed &&
                             clusterSwQueueCapacity > 0u &&
                             clusterViewportWidth > 0u &&
                             clusterViewportHeight > 0u &&
@@ -402,6 +404,13 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
                               (fitsSwGuard &&
                                maxPx <= PE_CLUSTER_SW_MAX_PIXELS &&
                                avgTriSpan <= PE_CLUSTER_SW_MAX_AVG_TRI_PIXELS);
+
+                    // Orthographic far-plane samples can equal the clear depth. Only HW accepts equality.
+                    if (pc.clusterOrthographic != 0u)
+                    {
+                        float minZ = c000.z + min(dx.z, 0.0) + min(dy.z, 0.0) + min(dz.z, 0.0);
+                        routeSw = routeSw && minZ > 0.0;
+                    }
                 }
             }
 

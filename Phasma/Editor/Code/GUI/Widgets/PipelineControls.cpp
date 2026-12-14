@@ -1,6 +1,7 @@
 #include "PipelineControls.h"
 #include "API/RHI.h"
 #include "GUI/Helpers.h"
+#include "Render/SceneRenderGraph.h"
 #include "RenderPasses/LightPass.h"
 #include "RenderPasses/RayTracingPass.h"
 
@@ -120,41 +121,90 @@ namespace pe
             {"IBL", "Image-based ambient lighting and reflections sampled from the active sky environment."},
             {"IBL_intensity", "Multiplier on sky image-based lighting contribution."},
             {"global_illumination", "Hardware ray-traced diffuse GI and screen-space probe bounce lighting (requires RT support; forces HDR)."},
+            {"screen_probes_quality", "Screen probe spacing in render pixels: Low 32, Medium 24, High 16, Ultra 8. Custom: spacing below."},
+            {"screen_probe_spacing", "Custom tier only: 8 to 32 render pixels, rounded to the nearest multiple of 8 (ties up)."},
             {"gi_probe_spacing", "World-unit spacing between irradiance probes in the GI volume."},
             {"gi_intensity", "Multiplier on indirect global illumination bounce radiance."},
             {"gi_hysteresis", "Temporal blend weight for GI probe history (higher = smoother and less noise, slower to react to light changes)."},
             {"gi_traced_visibility", "Trace shadow rays during GI probe updates for accurate indirect occlusion."},
+            {"rt_reflections", "Ray-traced reflections with GI (replace SSR). Off: SSR, if enabled, and sky/cubemap specular."},
+            {"rt_reflections_quality", "GI reflection distance (world units) / spatial taps: Low 50/5, Medium 250/7, High 10000/9, "
+                                       "Ultra 10000/17. Custom uses the values below. At most one reflection ray per eligible pixel."},
+            {"rt_reflections_max_distance", "Custom tier only: maximum trace distance in world units (1 to 10000)."},
+            {"rt_reflections_samples", "Custom tier only: spatial resolve taps including the centre (1 to 17), not rays."},
             {"ssao", "Screen-Space Ambient Occlusion (FFX CACAO) for contact darkening in crevices (superseded when GTAO is on)."},
             {"ssao_radius", "World-space sampling radius for SSAO occlusion checks."},
             {"ssao_bias", "Angle/depth threshold that ignores shallow surface variations to prevent SSAO self-occlusion."},
             {"ssao_intensity", "Strength multiplier applied to SSAO darkening."},
             {"ssao_power", "Contrast exponent shaping the SSAO falloff curve."},
-            {"ssao_samples", "Sample count per pixel for SSAO (higher = cleaner, higher GPU cost)."},
+            {"ssao_quality", "SSAO samples per pixel. Low 8, Medium 12, High 16, Ultra 32. Custom: the sample count below."},
+            {"ssao_samples", "Custom tier only: sample count per pixel for SSAO (higher = cleaner, higher GPU cost)."},
             {"gtao", "Ground Truth Ambient Occlusion (supersedes SSAO when enabled)."},
             {"gtao_radius", "World-space horizon search radius for GTAO."},
             {"gtao_falloff", "Distance falloff curve controlling how quickly distant occluders fade out."},
             {"gtao_intensity", "Strength multiplier applied to GTAO darkening."},
             {"gtao_power", "Contrast exponent shaping the GTAO occlusion curve."},
-            {"gtao_slices", "Number of directional horizon slices sampled per pixel in GTAO."},
-            {"gtao_steps", "Number of raymarch steps along each GTAO horizon slice."},
+            {"gtao_quality", "GTAO slices x steps per pixel. Low 1x2, Medium 2x2, High 3x3, Ultra 8x4. Custom: the two values below."},
+            {"gtao_slices", "Custom tier only: number of directional horizon slices sampled per pixel in GTAO."},
+            {"gtao_steps", "Custom tier only: number of raymarch steps along each GTAO horizon slice."},
             {"gtao_multi_bounce", "Approximate colored multi-bounce inter-reflections using surface albedo (Jimenez et al.)."},
             {"gtao_bent_normals", "Use the unoccluded horizon direction to steer diffuse IBL and specular occlusion."},
-            {"ssr", "Screen-Space Reflections for glossy surfaces (disabled automatically when RT GI reflections are active)."},
+            {"ssr", "Screen-Space Reflections for glossy surfaces (disabled automatically when GI's ray-traced reflections are on)."},
+            {"ssr_quality", "Maximum march steps: Low 14, Medium 22, High 30, Ultra 48. Custom uses the step limit below."},
+            {"ssr_max_steps", "Custom only: 5 to 64 march steps. Ray angle determines the budget from 5 to this maximum."},
+            {"ssr_thickness", "All tiers: hit tolerance = coefficient (0.0001 to 0.01) times (1 + scale). "
+                              "Scale is absolute view depth in perspective or half the view height in orthographic projection."},
 
             // Post-process
             {"taa", "Temporal Anti-Aliasing: jitters the camera and blends history frames to smooth jagged edges and shimmer."},
-            {"cas_sharpening", "AMD Contrast Adaptive Sharpening run after TAA to restore crisp texture detail."},
+            {"taa_quality", "TAA work per pixel. Low: 5-tap cross, bilinear history. Medium: 3x3 colour neighbourhood, bicubic history. "
+                            "High: adds variance clipping. Ultra: adds filtered reconstruction of the current frame. Custom: the four switches below."},
+            {"taa_full_neighborhood", "Custom tier only: sample 3x3 colours and check depth at the centre and four corners. "
+                                      "When off, both use the centre and four axial neighbours."},
+            {"taa_bicubic_history", "Custom tier only: Catmull-Rom history sampling (sharper in motion) instead of bilinear."},
+            {"taa_variance_clip", "Custom tier only: clip history to the neighbourhood's mean and deviation (less ghosting)."},
+            {"taa_filtered_current", "Custom tier only: Gaussian reconstruction of the current frame (smoother edges, slightly softer)."},
+            {"upsample_quality", "Spatial upscale from render resolution to the output, used while TAA is off (a plain copy when the sizes match). "
+                                 "Low: bilinear. Medium: Catmull-Rom. High: Lanczos-2. Ultra: edge-adaptive (stretches the filter along edges). "
+                                 "Medium and up clamp to the nearest texels so edges do not ring. Custom: the filter below."},
+            {"upsample_filter", "Custom tier only: 0 bilinear, 1 Catmull-Rom, 2 Lanczos-2, 3 edge-adaptive."},
+            {"cas_sharpening", "Robust Contrast Adaptive Sharpening, run once on the final image after TAA or the spatial upscale. "
+                               "Limited so edges cannot overshoot into halos, and eased off on isolated noisy pixels."},
             {"cas_sharpness", "Sharpening strength for CAS (0 = none, 1 = maximum)."},
-            {"fxaa", "Fast Approximate Anti-Aliasing post-process pass on the display image."},
+            {"fxaa", "Fast Approximate Anti-Aliasing. Stacks with TAA when both are on (no automatic disable): with an LDR scene "
+                     "it smooths the render-resolution image before TAA, with HDR it runs on the final image after tonemapping "
+                     "and sharpening, which softens the sharpening. Most scenes want one or the other."},
+            {"fxaa_quality", "FXAA work per pixel. Low: the original single-pass blur. Medium, High, Ultra: walk each edge 4, 8 or 12 "
+                             "taps to find its ends, with sub-pixel smoothing 0.5, 0.75 or 1. Custom: the two values below."},
+            {"fxaa_search_steps", "Custom tier only: edge-search taps each way (0 = the Low tier's single-pass blur, up to 12)."},
+            {"fxaa_subpixel", "Custom tier only: smoothing of features smaller than a pixel (0 keeps them sharp, 1 smooths fully)."},
             {"tonemapping", "Apply ACES filmic tone mapping when converting scene color to display range."},
+            {"exposure_ev", "Manual exposure in stops (0 = unchanged, +1 doubles the brightness), applied before tone mapping. "
+                            "Takes effect whenever the Tonemap pass runs: with HDR, or with Tonemapping on."},
+            {"auto_exposure", "Meter scene luminance toward 18% gray when HDR or Tonemapping runs. Manual EV adds compensation."},
+            {"auto_exposure_quality", "Sample every 8/4/2/1 pixels on each axis for Low/Medium/High/Ultra. Custom uses stride."},
+            {"auto_exposure_stride", "Custom only: spacing between samples on each axis (1 to 16 pixels)."},
+            {"auto_exposure_low_percent", "Ignore luminance below this percentile (0 to 99%)."},
+            {"auto_exposure_high_percent", "Ignore luminance above this percentile (at least one point above Low, up to 100%)."},
+            {"auto_exposure_min_ev", "Lowest automatic exposure in stops (-16 to +16 EV), before compensation."},
+            {"auto_exposure_max_ev", "Highest automatic exposure in stops (Minimum to +16 EV), before compensation."},
+            {"auto_exposure_brighten", "Exposure increase in dark scenes (0.01 to 20 EV/s)."},
+            {"auto_exposure_darken", "Exposure decrease in bright scenes (0.01 to 20 EV/s)."},
             {"bloom", "Bright-pass glow halo around high-luminance highlights and emissive surfaces."},
             {"bloom_strength", "Intensity multiplier of the bloom glow added to the final image."},
             {"bloom_range", "Spread/radius scale of the bloom blur kernel."},
+            {"bloom_quality", "Glow levels rendered and blended. Low 2, Medium 3, High and Ultra 4 (the widest levels are skipped "
+                              "and the last one kept takes their weight). Custom: the level count below."},
+            {"bloom_levels", "Custom tier only: glow levels, 2 to 4."},
             {"dof", "Physically based Depth of Field driven by the active camera's Lens (f-stop, focus distance, sensor height)."},
             {"dof_blur_range", "Maximum circle-of-confusion blur radius in pixels for Depth of Field."},
+            {"dof_quality", "Outer gather taps per pixel (same blur size, fewer taps = noisier). Low 48, Medium 96, High 160, "
+                            "Ultra 256. Custom: the tap count below."},
+            {"dof_samples", "Custom tier only: outer gather taps per pixel, 16 to 256."},
             {"motion_blur", "Per-pixel directional blur along screen-space velocity vectors."},
             {"motion_blur_strength", "Scale factor on motion-blur smear length."},
-            {"motion_blur_samples", "Number of taps along each pixel's velocity vector (higher = smoother blur, higher GPU cost)."},
+            {"motion_blur_quality", "Taps along each pixel's velocity. Low 6, Medium 10, High 16, Ultra 24. Custom: the sample count below."},
+            {"motion_blur_samples", "Custom tier only: number of taps along each pixel's velocity vector (higher = smoother blur, higher GPU cost)."},
             {"color_grading", "Lift/Gamma/Gain color wheels plus saturation, contrast, and optional strength mask."},
             {"color_grading_lift_r", "Shadow (dark-tone) red channel offset."},
             {"color_grading_lift_g", "Shadow (dark-tone) green channel offset."},
@@ -178,6 +228,9 @@ namespace pe
 
     namespace
     {
+        // Indexed by QualityTier (Settings.h).
+        constexpr const char *kQualityTierNames[] = {"Low", "Medium", "High", "Ultra", "Custom"};
+
         bool DrawDebugModeCombo(const char *label,
                                 const sol::object &value,
                                 const char *const *items,
@@ -219,6 +272,26 @@ namespace pe
         bool changed = false;
         std::function<void(const ExposedVar &)> draw = [&](const ExposedVar &var)
         {
+            const auto sibling = [&](std::string_view key, double fallback)
+            {
+                for (const auto &candidate : vars)
+                {
+                    if (candidate.name != key)
+                        continue;
+
+                    const auto field = get(candidate);
+                    if (field.is<double>() && std::isfinite(field.as<double>()))
+                        return field.as<double>();
+
+                    break;
+                }
+
+                return fallback;
+            };
+
+            if (var.name == "auto_exposure_stride" && sibling("auto_exposure_quality", 4.0) != 4.0)
+                return;
+
             const sol::object value = get(var);
             const std::string label = ui::ExposedLabel(var.name);
             sol::object edited;
@@ -272,6 +345,76 @@ namespace pe
                                            selected))
                         edited = sol::make_object(L, static_cast<double>(selected));
                 }
+                else if (var.name == "ssr_quality" || var.name == "auto_exposure_quality")
+                {
+                    const double number = value.is<double>() ? value.as<double>() : 2.0;
+                    const bool valid = number >= 0 && number <= 4 && std::trunc(number) == number;
+                    int tier = valid ? static_cast<int>(number) : 2;
+                    if (ImGui::Combo(ui::LabelLeft(label.c_str(), 11.f), &tier, kQualityTierNames,
+                                     IM_ARRAYSIZE(kQualityTierNames)))
+                        edited = sol::make_object(L, static_cast<double>(tier));
+                }
+                else if (var.name == "auto_exposure_stride")
+                {
+                    const double number = value.is<double>() ? value.as<double>() : 2.0;
+                    int stride = std::isfinite(number) ? static_cast<int>(std::clamp(number, 1.0, 16.0)) : 2;
+                    if (ImGui::SliderInt(ui::LabelLeft(label.c_str()), &stride, 1, 16, "%d px", ImGuiSliderFlags_AlwaysClamp))
+                        edited = sol::make_object(L, static_cast<double>(stride));
+                }
+                else if (var.name.starts_with("auto_exposure_"))
+                {
+                    float low = 0.01f;
+                    float high = 20.f;
+                    const char *format = "%.2f EV/s";
+                    if (var.name.ends_with("_percent"))
+                    {
+                        const bool upper = var.name == "auto_exposure_high_percent";
+                        const double lower = upper ? sibling("auto_exposure_low_percent", 5.0) : 0.0;
+                        low = upper ? static_cast<float>(std::clamp(lower, 0.0, 99.0)) + 1.f : 0.f;
+                        high = upper ? 100.f : 99.f;
+                        format = "%.2f %%";
+                    }
+                    else if (var.name.ends_with("_ev"))
+                    {
+                        const bool upper = var.name == "auto_exposure_max_ev";
+                        const double lower = upper ? sibling("auto_exposure_min_ev", -8.0) : -16.0;
+                        low = static_cast<float>(std::clamp(lower, -16.0, 16.0));
+                        high = 16.f;
+                        format = "%.2f EV";
+                    }
+
+                    const double n = value.is<double>() ? value.as<double>() : low;
+                    float v = std::isfinite(n) ? static_cast<float>(std::clamp(n, double(low), double(high))) : low;
+                    const auto flags = ImGuiSliderFlags_AlwaysClamp;
+                    if (ImGui::SliderFloat(ui::LabelLeft(label.c_str()), &v, low, high, format, flags))
+                        edited = sol::make_object(L, static_cast<double>(v));
+                }
+                else if (var.name == "ssr_max_steps")
+                {
+                    const double number = value.is<double>() ? value.as<double>() : 30.0;
+                    int steps = std::isfinite(number) ? static_cast<int>(std::clamp(number, 5.0, 64.0)) : 30;
+                    if (ImGui::SliderInt(ui::LabelLeft(label.c_str()), &steps, 5, 64, "%d", ImGuiSliderFlags_AlwaysClamp))
+                        edited = sol::make_object(L, static_cast<double>(steps));
+                }
+                else if (var.name == "ssr_thickness")
+                {
+                    const double number = value.is<double>() ? value.as<double>() : 0.001;
+                    float thickness = std::isfinite(number) ? static_cast<float>(std::clamp(number, 0.0001, 0.01)) : 0.001f;
+                    if (ImGui::SliderFloat(ui::LabelLeft(label.c_str()), &thickness, 0.0001f, 0.01f,
+                                           "%.5f", ImGuiSliderFlags_AlwaysClamp))
+                        edited = sol::make_object(L, static_cast<double>(thickness));
+                }
+                else if (var.name.ends_with("_quality"))
+                {
+                    int selected = 0;
+
+                    if (DrawDebugModeCombo(label.c_str(),
+                                           value,
+                                           kQualityTierNames,
+                                           IM_ARRAYSIZE(kQualityTierNames),
+                                           selected))
+                        edited = sol::make_object(L, static_cast<double>(selected));
+                }
                 else
                 {
                     double number = value.is<double>() ? value.as<double>() : 0.0;
@@ -322,13 +465,24 @@ namespace pe
         {
             const char *rtModeNames[] = {"Raster", "Hybrid", "Ray Tracing"};
             const bool rtSupported = RHII.GetCaps().rayTracing;
-            int currentMode = static_cast<int>(ClampRenderModeToRayTracingSupport(gs.render_mode, rtSupported));
-            const int modeCount = rtSupported ? 3 : 1;
-            if (ImGui::Combo(ui::LabelLeft("Render Mode", 11.f), &currentMode, rtModeNames, modeCount) &&
-                currentMode != static_cast<int>(gs.render_mode))
+            const int currentMode = static_cast<int>(ClampRenderModeToRayTracingSupport(gs.render_mode, rtSupported));
+            const bool fallback = gs.requested_render_mode != gs.render_mode;
+            const char *preview = fallback && !rtSupported ? "Raster (fallback)" : rtModeNames[currentMode];
+            if (ImGui::BeginCombo(ui::LabelLeft("Render Mode", 11.f), preview))
             {
-                changed = true;
-                EventSystem::PushEvent(EventType::SetRenderMode, static_cast<RenderMode>(currentMode));
+                const int modeCount = rtSupported ? 3 : 1;
+                for (int i = 0; i < modeCount; ++i)
+                {
+                    const auto mode = static_cast<RenderMode>(i);
+                    const bool selected = mode == gs.requested_render_mode;
+                    if (ImGui::Selectable(rtModeNames[i], selected) && !selected)
+                    {
+                        changed = true;
+                        EventSystem::PushEvent(EventType::SetRenderMode, mode);
+                    }
+                }
+
+                ImGui::EndCombo();
             }
             ui::ItemTooltip("Switch between raster, hybrid, and full ray-tracing render paths.");
         }
@@ -358,9 +512,34 @@ namespace pe
         return changed;
     }
 
+    static void DrawRenderQualityReport()
+    {
+        if (!ImGui::TreeNode("Render quality: requested -> effective"))
+            return;
+
+        ImGui::TextWrapped("Based on the latest pass schedule, not GPU timings.");
+        const auto report = GetRenderQualityReport();
+        if (report.empty())
+            ImGui::TextWrapped("No render quality data available.");
+
+        for (const auto &status : report)
+        {
+            ImGui::TextWrapped("%s: %s -> %s", status.feature.c_str(), status.requested.c_str(), status.effective.c_str());
+            if (!status.reason.empty())
+                ImGui::TextWrapped("Reason: %s", status.reason.c_str());
+
+            if (!status.detail.empty())
+                ImGui::TextWrapped("%s", status.detail.c_str());
+        }
+
+        ImGui::TreePop();
+    }
+
     bool DrawPipelineControls()
     {
         bool changed = DrawPipelineRenderPathControls();
+        DrawRenderQualityReport();
+
         if (!HasGlobalSystem<ScriptSystem>()) // the Animator runs no scripts
             return changed;
         ScriptSystem *ss = GetGlobalSystem<ScriptSystem>();

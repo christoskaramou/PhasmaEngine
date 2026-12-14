@@ -70,24 +70,43 @@ namespace pe
             return std::max(1u, snapped);
         }
 
-        Image *CreateShadowDepthTexture(uint32_t index, uint32_t mapSize)
+        constexpr uint32_t kLocalTile = 512;
+        constexpr uint32_t kLocalColumns = 7;
+        constexpr uint32_t kLocalWidth = kLocalColumns * kLocalTile;
+        constexpr uint32_t kLocalHeight = 4 * kLocalTile;
+
+        void SetShadowTile(CommandBuffer *cmd, uint32_t tile, uint32_t size)
+        {
+            const int x = static_cast<int>((tile % kLocalColumns) * size);
+            const int y = static_cast<int>((tile / kLocalColumns) * size);
+            const float extent = static_cast<float>(size);
+            cmd->SetViewport(static_cast<float>(x), static_cast<float>(y), extent, extent);
+            cmd->SetScissor(x, y, size, size);
+        }
+
+        Image *CreateShadowDepthTexture(uint32_t index, uint32_t mapSize, bool local = false)
         {
             ImageDesc desc{};
             desc.format = RHII.GetDepthFormat();
             desc.width = mapSize;
-            desc.height = mapSize;
+            desc.height = local ? kLocalHeight : mapSize;
             desc.usage = PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
                          PE_IMAGE_USAGE_SAMPLED |
                          PE_IMAGE_USAGE_TRANSFER_DST;
             desc.clearColor = vec4(Color::Depth, Color::Stencil, 0.0f, 1.0f);
-            desc.name = "ShadowMap_" + std::to_string(index);
+            desc.name = local ? "LocalShadowAtlas" : "ShadowMap_" + std::to_string(index);
 
             Image *texture = Image::Create(desc);
+            if (!texture)
+                throw std::bad_alloc();
+
             try
             {
                 texture->SetClearColor(desc.clearColor);
                 texture->CreateRTV();
                 texture->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+                if (local && (!texture->GetRTV() || !texture->GetSRV()))
+                    throw std::bad_alloc();
             }
             catch (...)
             {
@@ -98,22 +117,27 @@ namespace pe
             return texture;
         }
 
-        Image *CreateShadowTintTexture(uint32_t index, uint32_t mapSize)
+        Image *CreateShadowTintTexture(uint32_t index, uint32_t mapSize, bool local = false)
         {
             ImageDesc desc{};
             desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
             desc.width = std::max(1u, mapSize / 2u);
-            desc.height = desc.width;
+            desc.height = local ? kLocalHeight / 2 : desc.width;
             desc.usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED;
             desc.clearColor = vec4(1.0f, 1.0f, 1.0f, Color::Depth);
-            desc.name = "ShadowTint_" + std::to_string(index);
+            desc.name = local ? "LocalShadowTint" : "ShadowTint_" + std::to_string(index);
 
             Image *tint = Image::Create(desc);
+            if (!tint)
+                throw std::bad_alloc();
+
             try
             {
                 tint->SetClearColor(desc.clearColor);
                 tint->CreateRTV();
                 tint->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+                if (local && (!tint->GetRTV() || !tint->GetSRV()))
+                    throw std::bad_alloc();
             }
             catch (...)
             {
@@ -145,6 +169,9 @@ namespace pe
                 .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
                 .name = "Shadows_uniform_buffer",
             });
+            if (!uniform)
+                throw std::bad_alloc();
+
             try
             {
                 uniform->Map();
@@ -189,7 +216,7 @@ namespace pe
                 !sampler ||
                 textures.size() < cascadeCount ||
                 tints.size() < cascadeCount ||
-                uniforms.size() < RHII.GetSwapchainImageCount())
+                uniforms.size() < RHII.GetFrameSlotCount())
             {
                 return false;
             }
@@ -321,7 +348,7 @@ namespace pe
         m_attachments[0].loadOp = PE_LOAD_OP_CLEAR;
         m_attachments[0].storeOp = PE_STORE_OP_STORE;
 
-        m_uniforms.resize(RHII.GetSwapchainImageCount());
+        m_uniforms.resize(RHII.GetFrameSlotCount());
     }
 
     void ShadowPass::UpdatePassInfo()
@@ -408,12 +435,16 @@ namespace pe
 
         if (!m_cullPassInfo)
             m_cullPassInfo = std::make_shared<PassInfo>();
+        std::vector<Define> cullDefines;
+        if (!SceneUsesWebProfile())
+            cullDefines.push_back({"VSM_ALPHA_CUT", "1"});
+
         m_cullPassInfo->name = "shadow_cull_pipeline";
         m_cullPassInfo->pCompShader =
             Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ShadowCullCS.hlsl",
                             .entryPoint = "mainCS",
                             .stage = PE_SHADER_STAGE_COMPUTE,
-                            .defines = std::vector<Define>{}});
+                            .defines = cullDefines});
         m_cullPassInfo->Update();
 
         if (!SceneUsesWebProfile())
@@ -435,7 +466,7 @@ namespace pe
                 Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/ClusterEmitCS.hlsl",
                                 .entryPoint = "mainCS",
                                 .stage = PE_SHADER_STAGE_COMPUTE,
-                                .defines = std::vector<Define>{Define{"SHADOW", "1"}}});
+                                .defines = std::vector<Define>{{"SHADOW", "1"}, {"VSM_ALPHA_CUT", "1"}}});
             m_clusterEmitPassInfo->Update();
         }
         else
@@ -452,8 +483,11 @@ namespace pe
             }
         }
 
-        if (m_maskEnabled)
-            UpdateFallbackPassInfo();
+        if (!SceneUsesWebProfile())
+        {
+            ConfigureAlphaCutShadow(m_alphaCutPassInfo, "shadows_alpha_cut", m_maskEnabled, false);
+            ConfigureAlphaCutShadow(m_alphaCutPullPassInfo, "shadows_alpha_cut_pull", m_maskEnabled, true);
+        }
 
         UpdateTintPassInfo();
         m_masks.Rebuild();
@@ -495,34 +529,6 @@ namespace pe
         info.Update();
     }
 
-    void ShadowPass::UpdateFallbackPassInfo()
-    {
-        if (!m_fallbackPassInfo)
-            m_fallbackPassInfo = std::make_shared<PassInfo>();
-
-        const std::vector<Define> defines{{"PE_GENERATED_MASK", "1"}, {"PE_MASK_FALLBACK", "1"}, {"VISIBILITY", "1"}};
-        PassInfo &info = *m_fallbackPassInfo;
-        info.name = "shadows_mask_fallback_pipeline";
-        info.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
-                                           .entryPoint = "mainVS",
-                                           .stage = PE_SHADER_STAGE_VERTEX,
-                                           .defines = defines});
-        info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Shadows/ShadowsVS.hlsl",
-                                           .entryPoint = "mainLegacyPS",
-                                           .stage = PE_SHADER_STAGE_FRAGMENT,
-                                           .defines = defines});
-        info.dynamicStates = m_passInfo->dynamicStates;
-        info.cullMode = m_passInfo->cullMode;
-        info.depthFormat = m_passInfo->depthFormat;
-        info.depthTestEnable = true;
-        info.depthWriteEnable = true;
-        info.depthBiasEnable = true;
-        info.depthBiasConstantFactor = m_passInfo->depthBiasConstantFactor;
-        info.depthBiasClamp = m_passInfo->depthBiasClamp;
-        info.depthBiasSlopeFactor = m_passInfo->depthBiasSlopeFactor;
-        info.Update();
-    }
-
     void ShadowPass::BindScene(PassInfo &info, Scene &scene)
     {
         const uint32_t frame = RHII.GetFrameIndex();
@@ -552,15 +558,24 @@ namespace pe
                 set->SetBuffer(8, lodUbo);
         }
         set->Update();
+
+        if (sets.size() > 1 && sets[1])
+        {
+            sets[1]->SetBuffer(0, scene.GetMeshConstants());
+            sets[1]->SetSampler(1, scene.GetDefaultSampler());
+            sets[1]->Update();
+        }
     }
 
-    void ShadowPass::DrawTints(CommandBuffer *cmd, uint32_t cascade, const PushConstants_Shadows &pc, bool shadowCull,
+    void ShadowPass::DrawTints(CommandBuffer *cmd, Image *target, uint32_t tile, bool clear,
+                               const PushConstants_Shadows &pc, bool shadowCull,
                                uint32_t regularCount)
     {
-        m_tintAttachment.image = m_tints[cascade];
-        cmd->BeginPass(1, &m_tintAttachment, "Tint_" + std::to_string(cascade));
-        cmd->SetViewport(0.f, 0.f, m_tints[cascade]->GetWidth_f(), m_tints[cascade]->GetHeight_f());
-        cmd->SetScissor(0, 0, m_tints[cascade]->GetWidth(), m_tints[cascade]->GetHeight());
+        Attachment attachment = m_tintAttachment;
+        attachment.image = target;
+        attachment.loadOp = clear ? PE_LOAD_OP_CLEAR : PE_LOAD_OP_LOAD;
+        cmd->BeginPass(1, &attachment, "Tint_" + std::to_string(tile));
+        SetShadowTile(cmd, tile, target == m_localTint ? kLocalTile / 2 : target->GetWidth());
         cmd->BindPipeline(*m_tintPassInfo);
         cmd->SetConstants(pc);
         cmd->PushConstants();
@@ -590,24 +605,20 @@ namespace pe
         cmd->EndPass();
     }
 
-    void ShadowPass::DrawFallback(CommandBuffer *cmd, const PushConstants_Shadows &pc,
-                                  Buffer *indirect, Buffer *counters, uint32_t counter, uint32_t capacity)
+    void ShadowPass::DrawAlphaCut(CommandBuffer *cmd, const PushConstants_Shadows &pc,
+                                  Buffer *indirect, Buffer *counters, bool pull)
     {
-        if (!SceneUsesOpenPBR() || m_scene->GetOpenPBRMaskModules().empty() || !m_fallbackPassInfo)
-            return;
-
         const auto &settings = Settings::Get<SceneSettings>();
-        cmd->BindPipeline(*m_fallbackPassInfo);
+        cmd->BindPipeline(pull ? *m_alphaCutPullPassInfo : *m_alphaCutPassInfo);
         cmd->SetDepthBias(settings.depth_bias[0], settings.depth_bias[1], settings.depth_bias[2]);
         cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+        if (!pull)
+            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+
         m_scene->BindDrawIdBuffer(cmd);
         cmd->SetConstants(pc);
         cmd->PushConstants();
-        if (counters)
-            cmd->DrawIndexedIndirectCount(indirect, 0, counters, counter * sizeof(uint32_t), capacity);
-        else
-            cmd->DrawIndexedIndirect(indirect, 0, capacity);
+        cmd->DrawIndexedIndirectCount(indirect, 0, counters, 3u * sizeof(uint32_t), m_scene->GetIndirectCapacity());
     }
 
     bool ShadowPass::RequestCascadeCount(uint32_t cascadeCount)
@@ -680,7 +691,7 @@ namespace pe
                 out.ownsSampler = true;
             }
 
-            const uint32_t swapCount = RHII.GetSwapchainImageCount();
+            const uint32_t swapCount = RHII.GetFrameSlotCount();
             const size_t uniformSize = RHII.AlignUniform(std::max(1u, cascades) * sizeof(mat4));
             out.uniforms.reserve(swapCount);
             for (uint32_t i = 0; i < swapCount; ++i)
@@ -1012,6 +1023,80 @@ namespace pe
         return cascade < 4 ? m_texelSizeWorld[cascade] : 0.0f;
     }
 
+    Buffer *ShadowPass::GetLocalUniform(uint32_t frame) const
+    {
+        return frame < m_localUniforms.size() ? m_localUniforms[frame] : nullptr;
+    }
+
+    void ShadowPass::DestroyLocalTargets()
+    {
+        Image::Destroy(m_localAtlas);
+        Image::Destroy(m_localTint);
+        for (auto *buffer : m_localUniforms)
+            Buffer::Destroy(buffer);
+
+        m_localUniforms.clear();
+    }
+
+    void ShadowPass::SyncLocalTargets(bool enabled)
+    {
+        Scene *scene = GetActiveScene();
+        const bool desktop = !SceneUsesWebProfile() && RHII.GetApi() != PE_GRAPHICS_API_WEBGPU;
+        const bool supported = enabled && scene && HasLiveResources() && desktop;
+        m_localViews = {};
+        if (supported && Settings::Get<SceneSettings>().reverse_depth && scene->GetActiveCamera())
+            BuildLocalShadowViews(*scene, scene->GetActiveCamera(), m_localViews);
+
+        const uint32_t frames = RHII.GetFrameSlotCount();
+        const bool active = m_localViews.vsmEnabled == 2 && frames && MaxSupportedShadowMapSize() >= kLocalWidth;
+        const bool tint = active && scene->HasTransmissionMeshes() && scene->GetMeshCount();
+        if (!active || tint != m_failedTintRequest)
+            m_localAllocationFailed = false;
+        if (m_localAllocationFailed)
+            return;
+
+        if (m_localAtlas && (!active || frames != m_localUniforms.size() || tint != (m_localTint != nullptr)))
+        {
+            RHII.WaitDeviceIdle();
+            CommandBuffer::ClearFramebufferCache();
+            if (!active || frames != m_localUniforms.size())
+            {
+                DestroyLocalTargets();
+            }
+            else if (!tint)
+                Image::Destroy(m_localTint);
+        }
+
+        if (!active || (m_localAtlas && (!tint || m_localTint)))
+            return;
+
+        CreateLocalTargets(frames, tint);
+    }
+
+    void ShadowPass::CreateLocalTargets(uint32_t frames, bool tint)
+    {
+        try
+        {
+            if (!m_localAtlas)
+            {
+                m_localAtlas = CreateShadowDepthTexture(0, kLocalWidth, true);
+                m_localUniforms.reserve(frames);
+                for (uint32_t frame = 0; frame < frames; ++frame)
+                    m_localUniforms.push_back(CreateShadowUniformBuffer(RHII.AlignUniform(sizeof(VsmUniforms))));
+            }
+
+            if (tint)
+                m_localTint = CreateShadowTintTexture(0, kLocalWidth, true);
+        }
+        catch (...)
+        {
+            DestroyLocalTargets();
+            m_localAllocationFailed = true;
+            m_failedTintRequest = tint;
+            PE_WARN("[ShadowPass] Local atlas allocation failed; keeping directional shadows only");
+        }
+    }
+
     void ShadowPass::Update()
     {
         auto &gSettings = Settings::Get<SceneSettings>();
@@ -1021,6 +1106,14 @@ namespace pe
             CalculateCascades(camera_main);
 
             const uint32_t frame = RHII.GetFrameIndex();
+            if (Buffer *local = GetLocalUniform(frame))
+            {
+                BufferRange range{};
+                range.data = &m_localViews;
+                range.size = sizeof(m_localViews);
+                local->Copy(1, &range, false);
+            }
+
             const uint32_t cascadeCount =
                 std::min<uint32_t>(m_cascadeCount, static_cast<uint32_t>(m_cascades.size()));
             if (frame < m_uniforms.size() && m_uniforms[frame] && cascadeCount > 0u)
@@ -1036,7 +1129,8 @@ namespace pe
             m_masks.Update(scene);
             if (scene.GetMeshCount() > 0)
             {
-                for (PassInfo *info : {m_passInfo.get(), m_clusterPullPassInfo.get(), m_voxelPassInfo.get(), m_fallbackPassInfo.get(), m_tintPassInfo.get()})
+                for (PassInfo *info : {m_passInfo.get(), m_clusterPullPassInfo.get(), m_voxelPassInfo.get(),
+                                       m_alphaCutPassInfo.get(), m_alphaCutPullPassInfo.get(), m_tintPassInfo.get()})
                 {
                     if (info && info->pVertShader)
                         BindScene(*info, scene);
@@ -1053,6 +1147,11 @@ namespace pe
 
     void ShadowPass::DeclareOutputs(RGBuilder &builder)
     {
+        if (m_localAtlas)
+            builder.OutputDepth(m_localAtlas);
+        if (m_localTint)
+            builder.OutputColor(m_localTint);
+
         for (auto *texture : m_textures)
         {
             if (!texture)
@@ -1084,23 +1183,27 @@ namespace pe
         float cascadeSplits[8];
 
         float nearClip = camera->GetNearPlane();
-        float farClip = std::max(gSettings.shadow_distance, nearClip + 1.0f);
+        // Receivers clamp forward distance to zero. Keep the negative slab in cascade 0,
+        // but distribute the splits over the nonnegative distances the shaders select.
+        const float minZ = std::max(nearClip, 0.0f);
+        float farClip = std::max(gSettings.shadow_distance, minZ + 1.0f);
         float clipRange = farClip - nearClip;
         // Fixed bounds: one shadow map over a world-space sphere (cascade 0; the rest are not drawn or sampled).
         const bool fixedBounds = gSettings.shadow_fixed_bounds && gSettings.shadow_bounds_radius > 0.0f;
 
-        float minZ = nearClip;
-        float maxZ = nearClip + clipRange;
+        const float maxZ = nearClip + clipRange;
 
         float range = maxZ - minZ;
-        float ratio = maxZ / minZ;
+        // At zero, interpolate log(1 + z) instead of taking log(0).
+        const float ratio = minZ > 0.0f ? maxZ / minZ : 1.0f + maxZ;
 
         // Calculate split depths based on view camera frustum
         // Based on method presented in https://developer.nvidia.com/gpugems/GPUGems3/gpugems3_ch10.html
         for (uint32_t i = 0; i < cascades; i++)
         {
             float p = (i + 1) / static_cast<float>(cascades);
-            float log = minZ * std::pow(ratio, p);
+            const float scale = std::pow(ratio, p);
+            const float log = minZ > 0.0f ? minZ * scale : scale - 1.0f;
             float uniform = minZ + range * p;
             float lambda = std::clamp(gSettings.shadow_cascade_lambda, 0.0f, 1.0f);
             float d = lambda * (log - uniform) + uniform;
@@ -1133,7 +1236,7 @@ namespace pe
             {
                 const float halfHeight = std::max(0.001f, camera->GetOrthographicSize()) * 0.5f;
                 const float halfWidth = halfHeight * aspect;
-                projection = ortho(-halfWidth, halfWidth, -halfHeight, halfHeight, nearClip, farClip);
+                projection = ortho(-halfWidth, halfWidth, -halfHeight, halfHeight, farClip, nearClip);
             }
             else
             {
@@ -1222,6 +1325,34 @@ namespace pe
             cmd->ClearDepthStencils(m_textures);
     }
 
+    uint32_t ShadowPass::LocalTile(uint32_t index) const
+    {
+        const uint32_t spots = m_localViews.vsmSpotCount;
+        return index < spots ? index : kVsmMaxSpotLights + index - spots;
+    }
+
+    const mat4 &ShadowPass::LocalMatrix(uint32_t tile) const
+    {
+        if (tile < kVsmMaxSpotLights)
+            return m_localViews.vsmSpotViewProj[tile];
+
+        return m_localViews.vsmPointFaceViewProj[tile - kVsmMaxSpotLights];
+    }
+
+    float ShadowPass::LocalTexelSize(uint32_t tile) const
+    {
+        // Match VSM's mid-range footprint. Row length removes the rigid light-view rotation.
+        if (tile < kVsmMaxSpotLights)
+        {
+            const mat4 &vp = LocalMatrix(tile);
+            const float scale = glm::length(vec3(vp[0][1], vp[1][1], vp[2][1]));
+            return m_localViews.vsmSpotParams[tile].y / (kLocalTile * scale);
+        }
+
+        const uint32_t light = (tile - kVsmMaxSpotLights) / kVsmPointFacesPerLight;
+        return m_localViews.vsmPointPosRange[light].w / kLocalTile;
+    }
+
     void ShadowPass::ExecutePass(CommandBuffer *cmd)
     {
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
@@ -1235,7 +1366,7 @@ namespace pe
             return;
         }
 
-        if (m_scene->GetMeshCount() == 0)
+        if (!m_localAtlas && m_scene->GetMeshCount() == 0)
         {
             ClearDepths(cmd);
         }
@@ -1249,7 +1380,7 @@ namespace pe
 
             // The cull also drops set_visible(false) casters, so it runs with frustum culling off too, against
             // planes that keep everything (n = 0, d = 1).
-            const bool shadowCull = m_cullPassInfo && m_cullPassInfo->pCompShader;
+            const bool shadowCull = m_scene->GetMeshCount() && m_cullPassInfo && m_cullPassInfo->pCompShader;
             std::array<vec4, 6> keepAll{};
             keepAll.fill(vec4(0.f, 0.f, 0.f, 1.f));
 
@@ -1265,7 +1396,9 @@ namespace pe
             const uint32_t regularCount = hasVoxels ? arenaBase : meshCount;
             const uint32_t voxelCount = hasVoxels ? meshCount - arenaBase : 0u;
 
-            m_masks.Prepare(cmd, *m_scene);
+            const bool drawMasks = regularCount > 0 && !web && m_scene->MayHaveAlphaCutCasters();
+            if (drawMasks)
+                m_masks.Prepare(cmd, *m_scene);
 
             const bool pullPipelineReady = !web &&
                                            m_clusterPullPassInfo &&
@@ -1286,18 +1419,24 @@ namespace pe
                 m_cascadeCount,
                 static_cast<uint32_t>(std::min({m_textures.size(), m_tints.size(), m_cascades.size(), m_cascadePlanes.size()})));
             const bool fixedBounds = gSettings.shadow_fixed_bounds && gSettings.shadow_bounds_radius > 0.0f;
-            for (uint32_t i = 0; i < cascades; i++)
+            const uint32_t sunViews = fixedBounds ? std::min(cascades, 1u) : cascades;
+            const uint32_t spots = m_localViews.vsmSpotCount;
+            const uint32_t faces = m_localViews.vsmPointLightCount * kVsmPointFacesPerLight;
+            const uint32_t views = sunViews + (m_localAtlas ? spots + faces : 0u);
+            for (uint32_t i = 0; i < views; ++i)
             {
-                if (fixedBounds && i > 0)
-                    break; // one map over the fixed bounds; lighting never samples the others
-
-                const float texelSizeWorld = GetCascadeTexelSizeWorld(i);
+                const bool local = i >= sunViews;
+                const bool clear = i <= sunViews;
+                const uint32_t tile = local ? LocalTile(i - sunViews) : 0u;
+                pushConstants.vp = local ? LocalMatrix(tile) : m_cascades[i];
+                const auto &viewPlanes = local ? ExtractFrustumPlanes(pushConstants.vp) : m_cascadePlanes[i];
+                const float texelSizeWorld = local ? LocalTexelSize(tile) : GetCascadeTexelSizeWorld(i);
                 const bool clusterTraversalActive = canUseClustersBase && texelSizeWorld > 0.0f;
                 const bool useClusterPull = clusterTraversalActive && hasStreamedVerts;
 
                 if (shadowCull)
                 {
-                    const vec4 *planes = gSettings.frustum_culling ? m_cascadePlanes[i].data() : keepAll.data();
+                    const vec4 *planes = gSettings.frustum_culling ? viewPlanes.data() : keepAll.data();
                     const ClusterCullPipelines clusterPipelines =
                         clusterTraversalActive
                             ? ClusterCullPipelines{m_clusterTraversePassInfo.get(), m_clusterEmitPassInfo.get()}
@@ -1310,75 +1449,80 @@ namespace pe
                                                 clusterPipelines);
                 }
 
-                pushConstants.vp = m_cascades[i];
+                Attachment attachment = m_attachments[0];
+                attachment.image = local ? m_localAtlas : m_textures[i];
+                attachment.loadOp = clear ? PE_LOAD_OP_CLEAR : PE_LOAD_OP_LOAD;
+                const auto name = local ? "LocalShadow_" + std::to_string(tile) : "Cascade_" + std::to_string(i);
+                cmd->BeginPass(1, &attachment, name);
+                SetShadowTile(cmd, tile, local ? kLocalTile : attachment.image->GetWidth());
 
-                PassInfo &passInfo = useClusterPull ? *m_clusterPullPassInfo : *m_passInfo;
-                Attachment &attachment = m_attachments[0];
-                attachment.image = m_textures[i];
-
-                cmd->BeginPass(1, m_attachments.data(), "Cascade_" + std::to_string(i));
-                cmd->SetViewport(0.f, 0.f, attachment.image->GetWidth_f(), attachment.image->GetHeight_f());
-                cmd->SetScissor(0, 0, attachment.image->GetWidth(), attachment.image->GetHeight());
-                cmd->BindPipeline(passInfo);
-                cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
-                cmd->SetConstants(pushConstants);
-                cmd->PushConstants();
-
-                if (shadowCull)
+                // Without a compacted list all desktop casters need the coverage test.
+                PassInfo &regular = !web && !shadowCull ? *m_alphaCutPassInfo : *m_passInfo;
+                PassInfo &passInfo = useClusterPull ? *m_clusterPullPassInfo : regular;
+                if (meshCount)
                 {
-                    Buffer *regularIndirect = m_scene->GetShadowIndirectRegular(frame);
-                    Buffer *voxelIndirect = m_scene->GetShadowIndirectVoxels(frame);
-                    Buffer *counters = m_scene->GetShadowCullCounters(frame);
+                    cmd->BindPipeline(passInfo);
+                    cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                    cmd->SetConstants(pushConstants);
+                    cmd->PushConstants();
 
-                    cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-                    if (!useClusterPull)
+                    if (shadowCull)
+                    {
+                        Buffer *regularIndirect = m_scene->GetShadowIndirectRegular(frame);
+                        Buffer *voxelIndirect = m_scene->GetShadowIndirectVoxels(frame);
+                        Buffer *counters = m_scene->GetShadowCullCounters(frame);
+
+                        cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+                        if (!useClusterPull)
+                            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                        m_scene->BindDrawIdBuffer(cmd);
+                        if (web)
+                            m_scene->DrawWebShadowCasters(cmd, false);
+                        else if (regularCount > 0)
+                            cmd->DrawIndexedIndirectCount(regularIndirect, 0, counters, 0, m_scene->GetIndirectCapacity());
+
+                        if (webVoxels || (hasVoxels && voxelCount > 0))
+                        {
+                            cmd->BindPipeline(*m_voxelPassInfo);
+                            cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                            cmd->SetConstants(pushConstants);
+                            cmd->PushConstants();
+                            cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
+                            cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
+                            if (webVoxels)
+                                m_scene->DrawWebVoxels(cmd, regularIndirect);
+                            else
+                                cmd->DrawIndexedIndirectCount(voxelIndirect, 0, counters, sizeof(uint32_t), voxelCount);
+
+                            cmd->BindPipeline(passInfo);
+                            cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                        }
+                    }
+                    else
+                    {
+                        cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
                         cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
-                    m_scene->BindDrawIdBuffer(cmd);
-                    if (web)
-                        m_scene->DrawWebShadowCasters(cmd, false);
-                    else if (regularCount > 0)
-                        cmd->DrawIndexedIndirectCount(regularIndirect, 0, counters, 0, m_scene->GetIndirectCapacity());
+                        m_scene->BindDrawIdBuffer(cmd);
+                        if (regularCount > 0)
+                            cmd->DrawIndexedIndirect(m_scene->GetIndirectAll(), 0, regularCount);
 
-                    if (webVoxels || (hasVoxels && voxelCount > 0))
-                    {
-                        cmd->BindPipeline(*m_voxelPassInfo);
-                        cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
-                        cmd->SetConstants(pushConstants);
-                        cmd->PushConstants();
-                        cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
-                        cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
-                        if (webVoxels)
-                            m_scene->DrawWebVoxels(cmd, regularIndirect);
-                        else
-                            cmd->DrawIndexedIndirectCount(voxelIndirect, 0, counters, sizeof(uint32_t), voxelCount);
-
-                        cmd->BindPipeline(passInfo);
-                        cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                        if (hasVoxels && voxelCount > 0)
+                        {
+                            cmd->BindPipeline(*m_voxelPassInfo);
+                            cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                            cmd->SetConstants(pushConstants);
+                            cmd->PushConstants();
+                            cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
+                            cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
+                            cmd->DrawIndexedIndirect(m_scene->GetIndirectAll(),
+                                                     static_cast<size_t>(arenaBase) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE,
+                                                     voxelCount);
+                            cmd->BindPipeline(passInfo);
+                            cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
+                        }
                     }
                 }
-                else
-                {
-                    cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-                    cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
-                    m_scene->BindDrawIdBuffer(cmd);
-                    if (regularCount > 0)
-                        cmd->DrawIndexedIndirect(m_scene->GetIndirectAll(), 0, regularCount);
 
-                    if (hasVoxels && voxelCount > 0)
-                    {
-                        cmd->BindPipeline(*m_voxelPassInfo);
-                        cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
-                        cmd->SetConstants(pushConstants);
-                        cmd->PushConstants();
-                        cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
-                        cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
-                        cmd->DrawIndexedIndirect(m_scene->GetIndirectAll(),
-                                                 static_cast<size_t>(arenaBase) * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE,
-                                                 voxelCount);
-                        cmd->BindPipeline(passInfo);
-                        cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
-                    }
-                }
                 HingeField *hinges = m_scene->GetHingeField();
                 if (hinges && hinges->Ready() && hinges->CastsShadows() && m_hingePassInfo && m_hingePassInfo->pVertShader)
                 {
@@ -1387,39 +1531,41 @@ namespace pe
                     set->Update();
 
                     PushConstants_HingeShadow hingeConstants{};
-                    hingeConstants.vp = m_cascades[i];
+                    hingeConstants.vp = pushConstants.vp;
                     hingeConstants.time = hinges->GetClock();
                     hingeConstants.generation = hinges->GetGeneration();
 
                     cmd->BindPipeline(*m_hingePassInfo);
                     cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
                     const vec3 eye = GetActiveScene()->GetActiveCamera()->GetPosition();
-                    hinges->ForEachVisible(m_cascadePlanes[i], eye, [&](uint32_t first, uint32_t count, uint32_t)
+                    hinges->ForEachVisible(viewPlanes, eye, [&](uint32_t first, uint32_t count, uint32_t)
                                            {
                         hingeConstants.base = first;
                         cmd->SetConstants(hingeConstants);
                         cmd->PushConstants();
                         cmd->Draw(HingeField::kNearVertices, count, 0, 0); });
-                    cmd->BindPipeline(passInfo);
-                    cmd->SetDepthBias(gSettings.depth_bias[0], gSettings.depth_bias[1], gSettings.depth_bias[2]);
                 }
 
-                // The cull lists generated-mask casters apart (counter 3); without it the replays walk every caster.
+                // Counter 3 holds both legacy cutouts and generated masks, as in VSM.
                 Buffer *maskIndirect = shadowCull ? m_scene->GetShadowIndirectMask(frame)
                                                   : m_scene->GetIndirectAll();
                 Buffer *maskCounters = shadowCull ? m_scene->GetShadowCullCounters(frame) : nullptr;
                 const uint32_t maskCounter = 3u;
-                if (regularCount > 0 && !web)
+                if (drawMasks)
                 {
-                    DrawFallback(cmd, pushConstants, maskIndirect, maskCounters, maskCounter, regularCount);
-                    m_masks.Draw(cmd, *m_scene, maskIndirect, maskCounters, maskCounter, regularCount, true, &m_cascades[i]);
+                    if (shadowCull)
+                        DrawAlphaCut(cmd, pushConstants, maskIndirect, maskCounters, useClusterPull);
+
+                    m_masks.Draw(cmd, *m_scene, maskIndirect, maskCounters, maskCounter,
+                                 shadowCull ? m_scene->GetIndirectCapacity() : regularCount, true, &pushConstants.vp);
                 }
 
                 cmd->EndPass();
 
                 // Lighting reads the tint maps only on frames they were drawn (PushConstants_Lighting::shadow_tint).
-                if (m_scene->HasTransmissionMeshes() && regularCount > 0)
-                    DrawTints(cmd, i, pushConstants, shadowCull, regularCount);
+                Image *tint = local ? m_localTint : m_tints[i];
+                if (tint && m_scene->HasTransmissionMeshes() && regularCount > 0)
+                    DrawTints(cmd, tint, tile, clear, pushConstants, shadowCull, regularCount);
             }
         }
 
@@ -1440,7 +1586,7 @@ namespace pe
         if (m_cascadeCount == targetCascades &&
             m_shadowMapSize == targetMapSize &&
             HasLiveResources() &&
-            m_uniforms.size() == RHII.GetSwapchainImageCount())
+            m_uniforms.size() == RHII.GetFrameSlotCount())
         {
             return;
         }
@@ -1522,6 +1668,8 @@ namespace pe
     void ShadowPass::Destroy()
     {
         DestroyResources();
+        DestroyLocalTargets();
+        m_localAllocationFailed = false;
         if (m_clusterPullPassInfo)
         {
             Shader::Destroy(m_clusterPullPassInfo->pVertShader);

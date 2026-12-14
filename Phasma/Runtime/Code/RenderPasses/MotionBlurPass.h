@@ -2,6 +2,9 @@
 
 namespace pe
 {
+    struct PostProcessProfile;
+    std::string MotionBlurQualityDetail(const PostProcessProfile &pp);
+
     class Image;
 
     class MotionBlurPass : public IRenderPassComponent

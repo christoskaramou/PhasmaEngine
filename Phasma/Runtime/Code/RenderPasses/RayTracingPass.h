@@ -33,6 +33,8 @@ namespace pe
         vec4 cascadeTexel;
         vec4 shadowParams; // normal bias, PCF radius in texels, 1 / map size, cascade count
         mat4 shadowCascades[4];
+        vec2 jitterDelta;
+        uint32_t primaryMotion;
     };
 
     class RayTracingPass : public IRenderPassComponent
@@ -75,9 +77,12 @@ namespace pe
         static void HandleHitGroupFailure(const OpenPBRHitSet &set, size_t group, const std::string &error);
 
     protected:
+        static void DeclareSkinningInput(RGBuilder &builder);
+
         void BuildTracePipeline();
         void UpdateShapeSlots();
 
+        float m_reflectionMaxDistance = 0.f;
         bool m_probeTracing = false;
         bool m_screenProbes = false;                 // probe tracing for ScreenProbePass
         bool m_reflections = false;                  // probe tracing for ReflectionPass
@@ -99,9 +104,18 @@ namespace pe
         Buffer *m_giFallbackUniform = nullptr;
         Scene *m_scene = nullptr;
         Image *m_display = nullptr;
-        Image *m_rtDepth = nullptr;                // primary-hit depth for RTDepthResolvePass (full RT mode)
-        AccelerationStructure *m_tlas = nullptr;   // used to check if tlas is updated
-        std::vector<Buffer *> m_boundLightStorage; // per frame: a grown light buffer replaces the old one
+        Image *m_primaryVelocity = nullptr;
+        ::PeFormat m_velocityFormat = PE_FORMAT_UNDEFINED;
+        Image *m_rtDepth = nullptr;              // primary-hit depth for RTDepthResolvePass (full RT mode)
+        AccelerationStructure *m_tlas = nullptr; // used to check if tlas is updated
+        struct FrameBindings
+        {
+            Buffer *lightStorage = nullptr;
+            uint64_t skinningId = 0;
+            uint64_t meshInfoId = 0;
+        };
+
+        std::vector<FrameBindings> m_frameBindings;
         std::vector<Buffer *> m_uniforms;
         uint64_t m_lastGeometryVersion = 0;
         OpenPBRHitSet m_hitSet;                 // the MaterialX hit groups after the legacy group, in SBT order

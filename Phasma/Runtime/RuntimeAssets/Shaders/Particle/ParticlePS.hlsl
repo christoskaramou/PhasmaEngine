@@ -77,6 +77,7 @@ struct ParticleDepthInput
     float2 uv2 : TEXCOORD2;
     float blendFactor : TEXCOORD3;
     nointerpolation float4 depthParameters : TEXCOORD4;
+    nointerpolation float2 depthJitter : TEXCOORD5;
 };
 
 PS_OUTPUT_Particle mainPS(ParticleDepthInput input)
@@ -85,8 +86,8 @@ PS_OUTPUT_Particle mainPS(ParticleDepthInput input)
 
     uint depthWidth, depthHeight;
     sceneDepth.GetDimensions(depthWidth, depthHeight);
-    float2 outputSize = float2(abs(input.depthParameters.x), input.depthParameters.y);
-    int2 depthPixel = clamp(int2(input.pos.xy / outputSize * float2(depthWidth, depthHeight)),
+    float2 depthUV = input.pos.xy / abs(input.depthParameters.xy) + input.depthJitter;
+    int2 depthPixel = clamp(int2(depthUV * float2(depthWidth, depthHeight)),
                            int2(0, 0), int2(depthWidth, depthHeight) - 1);
     float surfaceDepth = sceneDepth.Load(int3(depthPixel, 0));
     float gap = input.depthParameters.x < 0.0
@@ -107,11 +108,19 @@ PS_OUTPUT_Particle mainPS(ParticleDepthInput input)
     
     // Combine with particle color
     output.color = input.color * texColor;
-    output.color *= saturate(gap / 0.10); // Screen blending needs RGB faded too, over the last 10 cm.
-    
-    // Discard if alpha is too low
-    if (output.color.a < 0.01)
-        discard;
-    
+    float fade = saturate(gap / 0.10);
+    if (input.depthParameters.y < 0.0)
+    {
+        // SRC_ALPHA + ONE applies coverage once and leaves the scene alpha intact.
+        output.color.rgb = max(output.color.rgb, 0.0);
+        output.color.a = saturate(output.color.a) * fade;
+    }
+    else
+    {
+        output.color *= fade; // Screen blending needs RGB faded too.
+        if (output.color.a < 0.01)
+            discard;
+    }
+
     return output;
 }

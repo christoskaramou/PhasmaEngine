@@ -1,10 +1,19 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 
+// Glow levels read (BloomPass.cpp EffectiveBloomLevels): the ones beyond it are not declared, bound or rendered.
+#ifndef BLOOM_LEVELS
+#define BLOOM_LEVELS 4
+#endif
+
 TexSamplerDecl(0, 0, NearGlow)
 TexSamplerDecl(1, 0, MidGlow)
+#if BLOOM_LEVELS >= 3
 TexSamplerDecl(2, 0, FarGlow)
+#endif
+#if BLOOM_LEVELS >= 4
 TexSamplerDecl(3, 0, Veil)
+#endif
 
 [[vk::push_constant]] PushConstants_Bloom pc;
 
@@ -24,9 +33,18 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float spread = range / (range + 0.6);
     float3 a = Reconstruct(NearGlow, sampler_NearGlow, input.uv, TextureSize(0, NearGlow).xy);
     float3 b = Reconstruct(MidGlow, sampler_MidGlow, input.uv, TextureSize(0, MidGlow).xy);
+
+    // The last level present takes the weight of the ones skipped, so the total stays the same.
+#if BLOOM_LEVELS >= 4
     float3 c = Reconstruct(FarGlow, sampler_FarGlow, input.uv, TextureSize(0, FarGlow).xy);
     float3 d = Reconstruct(Veil, sampler_Veil, input.uv, TextureSize(0, Veil).xy);
     float3 tail = lerp(b, lerp(c, d, spread), spread);
+#elif BLOOM_LEVELS == 3
+    float3 c = Reconstruct(FarGlow, sampler_FarGlow, input.uv, TextureSize(0, FarGlow).xy);
+    float3 tail = lerp(b, c, spread);
+#else
+    float3 tail = b;
+#endif
 
     PS_OUTPUT_Color output;
     output.color = float4(lerp(a, tail, spread), 1.0);

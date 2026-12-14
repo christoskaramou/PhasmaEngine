@@ -78,12 +78,13 @@ def required_editor_variants():
                       "Particle/ParticleVS"),
         (FRAGMENT, "mainPS", "Depth/DepthPS Utilities/GridPS Utilities/LinesPS Utilities/AABBsPS "
                        "Utilities/AdditivePS Outline/OutlineMaskPS Outline/OutlineCompositePS Perception/ObjectIdPS Tonemap/TonemapPS "
-                       "SSR/SSRPS Utilities/UpsamplePS FXAA/FXAAPS Bloom/BrightFilterPS Bloom/DownsamplePS "
-                       "Bloom/ResolvePS Bloom/CompositePS ColorGrading/ColorGradingPS DepthOfField/DOFPS MotionBlur/MotionBlurPS "
+                       "SSR/SSRPS Bloom/BrightFilterPS Bloom/DownsamplePS "
+                       "Bloom/CompositePS ColorGrading/ColorGradingPS DepthOfField/DOFPS MotionBlur/MotionBlurPS "
                        "Particle/ParticlePS"),
         (COMPUTE, "mainCS", "Compute/ShadowCullCS Compute/BitonicSortCS Compute/SSAOCS Particle/ParticleCS "
+                       "Particle/ParticleCompactCS Particle/ParticleScheduleCS Particle/ParticleSimIndirectCS "
                        "DepthOfField/DOFPrepassCS DepthOfField/DOFTileDilateCS"),
-        (COMPUTE, "main", "Sharpen/RCAS TAA/TAA"),
+        (COMPUTE, "main", "Sharpen/RCAS"),
         (COMPUTE, "clearCS", "Perception/ObjectIdClearCS"),
         (COMPUTE, "reduceCS", "Perception/ObjectIdReduceCS"),
     ]:
@@ -91,7 +92,21 @@ def required_editor_variants():
             yield path, stage, entry, ()
 
     yield "Compute/CullingCS", COMPUTE, "mainCS", (("VOXEL_HIZ", "1"),)
-    yield "TAA/TAA", COMPUTE, "main", (("HDR_SCENE", "1"),)
+    # Match the Custom variants and the define order passed to Shader::Create.
+    yield "Tonemap/AutoExposureHistogram", COMPUTE, "main", ()
+    yield "Tonemap/AutoExposureReduce", COMPUTE, "main", ()
+    yield "Tonemap/TonemapPS", FRAGMENT, "mainPS", (("AUTO_EXPOSURE", "1"),)
+    for flags in range(16):
+        defines = (("TAA_FLAGS", f"{flags}u"),)
+        yield "TAA/TAA", COMPUTE, "main", defines
+        yield "TAA/TAA", COMPUTE, "main", (*defines, ("HDR_SCENE", "1"))
+    for steps in range(13):
+        yield "FXAA/FXAAPS", FRAGMENT, "mainPS", (("FXAA_STEPS", str(steps)),)
+    for kernel in range(4):
+        yield "Utilities/UpsamplePS", FRAGMENT, "mainPS", (("UPSAMPLE_FILTER", str(kernel)),)
+    for levels in range(2, 5):
+        yield "Bloom/ResolvePS", FRAGMENT, "mainPS", (("BLOOM_LEVELS", str(levels)),)
+
     for define in ("SSAO_BLUR_PASS", "SSAO_UPSAMPLE_PASS"):
         yield "Compute/SSAOCS", COMPUTE, "mainCS", ((define, "1"),)
 

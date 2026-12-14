@@ -15,6 +15,24 @@ float SampleMask(float2 uv, float2 texel)
     return Mask.Sample(sampler_Mask, clamp(uv, 0.5 * texel, 1.0 - 0.5 * texel)).r;
 }
 
+// Average the solid band and native fade samples over the mask pixel's display footprint.
+// A one-pixel line at half resolution thus contributes half coverage, not zero or two pixels.
+float ScaledCoverage(float start, float pitch, float solid, float fade)
+{
+    float end = start + pitch;
+    float coverage = clamp(solid - start, 0.0, pitch);
+    float fadeStart = max(start - solid, 0.0);
+    float fadeEnd = min(end - solid, fade);
+
+    [loop] for (float i = floor(fadeStart); i < fadeEnd; i += 1.0)
+    {
+        float weight = min(i + 1.0, fadeEnd) - max(i, fadeStart);
+        coverage += weight * (1.0 - smoothstep(0.0, fade, i + 1.0));
+    }
+
+    return coverage / pitch;
+}
+
 // X-ray selection outline from an R8 coverage mask. A bounded ring search estimates the signed
 // pixel distance to the silhouette edge; the line is solid out to `thickness` and smoothsteps off
 // over `outerFade` outward / `innerFade` inward.
@@ -29,7 +47,9 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float innerFade = pc.params0.w;
     float outerFade = pc.params1.x;
 
-    float reach = thickness + max(innerFade, outerFade) + 1.0;
+    float2 displayPitch = pc.params1.yz;
+    bool integrateCoverage = any(displayPitch != 1.0) || frac(thickness) != 0.0;
+    float reach = (thickness + max(innerFade, outerFade)) / min(displayPitch.x, displayPitch.y) + 1.0;
     float center = SampleMask(input.uv, texel);
 
     // Cheap reject: pixel is neither inside a selected silhouette nor within `reach` of one.
@@ -40,8 +60,10 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         float2 d = float2(cos(a), sin(a)) * texel;
         coarse = max(coarse, SampleMask(input.uv + d * reach, texel));
         coarse = max(coarse, SampleMask(input.uv + d * (reach * 0.5), texel));
+        if (integrateCoverage)
+            coarse = max(coarse, SampleMask(input.uv + d, texel));
     }
-    if (coarse < 0.5)
+    if (integrateCoverage ? coarse <= 0.0 : coarse < 0.5)
     {
         // No selected silhouette in reach: leave the frame untouched (do NOT write a
         // transparent texel — that would replace display if blend is disabled).
@@ -50,19 +72,27 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         return output;
     }
 
-    // Distance (px) to the nearest silhouette edge.
+    // Keep unit mask steps so a thin silhouette cannot fall between display-spaced samples.
     bool inside = center > 0.5;
-    float dist = reach;
+    float dist = integrateCoverage ? reach * max(displayPitch.x, displayPitch.y) : reach;
+    float pitch = 1.0;
     [loop] for (int dir = 0; dir < 16; ++dir)
     {
         float a = 0.39269908 * dir; // 22.5 deg steps
-        float2 dirStep = float2(cos(a), sin(a)) * texel;
+        float2 direction = float2(cos(a), sin(a));
+        float2 dirStep = direction * texel;
         [loop] for (float r = 1.0; r <= reach; r += 1.0)
         {
             float s = SampleMask(input.uv + dirStep * r, texel);
             if ((s > 0.5) != inside)
             {
-                dist = min(dist, r);
+                float stepPx = integrateCoverage ? length(direction * displayPitch) : 1.0;
+                float candidate = integrateCoverage ? (r - 1.0) * stepPx : r;
+                if (candidate < dist)
+                {
+                    dist = candidate;
+                    pitch = stepPx;
+                }
                 break;
             }
         }
@@ -70,7 +100,9 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
     float sd = inside ? -dist : dist; // <0 inside the object, >0 outside
     float alpha;
-    if (sd >= 0.0)
+    if (integrateCoverage)
+        alpha = ScaledCoverage(dist, pitch, inside ? 0.0 : thickness, inside ? innerFade : outerFade);
+    else if (sd >= 0.0)
         alpha = 1.0 - smoothstep(thickness, thickness + max(outerFade, 1e-3), sd);
     else
         alpha = 1.0 - smoothstep(0.0, max(innerFade, 1e-3), -sd);

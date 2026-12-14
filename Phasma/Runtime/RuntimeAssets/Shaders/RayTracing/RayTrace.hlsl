@@ -1,5 +1,13 @@
 #include "RTCommon.hlsl"
 
+#if RT_MOTION == 1
+[[vk::image_format("rg16f")]][[vk::binding(14, 1)]] RWTexture2D<float2> rtVelocity;
+#elif RT_MOTION == 2
+[[vk::image_format("rgba16f")]][[vk::binding(14, 1)]] RWTexture2D<float4> rtVelocity;
+#elif RT_MOTION == 3
+[[vk::image_format("rgba32f")]][[vk::binding(14, 1)]] RWTexture2D<float4> rtVelocity;
+#endif
+
 [shader("raygeneration")]
 void raygeneration()
 {
@@ -55,7 +63,8 @@ void raygeneration()
     }
     float3 position = GetPosFromUV((float2(pixel) + 0.5) / float2(width, height), depth, cb_invViewProj);
     float3 N = normalize(lr_traceNormal.Load(int3(pixel, 0)).xyz * 2.0 - 1.0);
-    float3 V = normalize(cb_camPos.xyz - position);
+    float receiverScale;
+    float3 V = ReflectionView(cb_invViewProj, cb_camPos.xyz - position, receiverScale);
     float4 sample = ReflectionSample(N, V, roughness, ReflectionRandom(pixel, gi_frame));
     if (dot(sample.xyz, N) <= 0.0)
     {
@@ -63,10 +72,10 @@ void raygeneration()
         return;
     }
     RayDesc ray;
-    ray.Origin = position + N * max(0.01, 0.002 * length(cb_camPos.xyz - position));
+    ray.Origin = position + N * max(0.01, 0.002 * receiverScale);
     ray.Direction = sample.xyz;
     ray.TMin = 0.001;
-    ray.TMax = 10000.0;
+    ray.TMax = cb_camPos.w; // ReflectionPass primary trace distance in world units
     HitPayload payload = (HitPayload)0;
     payload.t = -1.0;
     payload.alpha = 1.0;
@@ -76,7 +85,7 @@ void raygeneration()
     float pixelWidth;
     float pixelSpread;
     RT_PixelCone(float(height), pixelWidth, pixelSpread);
-    payload.coneWidth = pixelWidth + pixelSpread * length(cb_camPos.xyz - position);
+    payload.coneWidth = pixelWidth + pixelSpread * receiverScale;
     payload.coneSpread = pixelSpread + roughness * roughness;
     payload.skipBlended = 0; // a mirror shows glass and alpha-blend surfaces (2026-11-05)
     TraceRay(tlas, RAY_FLAG_NONE, 0xFF, 0, 0, 0, ray, payload);
@@ -151,7 +160,9 @@ void raygeneration()
     float3 dirView = normalize(pView.xyz);
     if (cb_orthographicCamera != 0)
     {
-        originView = float3(pView.x, pView.y, 0.0);
+        // A scripted orthographic near plane can lie behind the camera. Ray distances cannot be negative.
+        float originZ = min(0.0, cb_camPos.w);
+        originView = float3(pView.x, pView.y, originZ);
         dirView = float3(0.0, 0.0, 1.0);
     }
 
@@ -169,34 +180,39 @@ void raygeneration()
     // 1 = Hybrid
     // 2 = RayTracing
     uint mask = 0xFF;       // Trace all geometry
-    float tMax = 100000.0;  // Unlimited distance
-
-    // Hybrid only: RayTracingPass declares the depth read only then, since full RT may run no depth pass.
-    if (cb_renderMode != 2)
+    // Clip both modes against view planes. Use near directly to avoid cancellation in ortho unprojection.
+    float tMin = (cb_camPos.w - originView.z) / dirView.z;
+    float tMax = 3.402823466e+38f; // Infinite reverse-Z perspective
+    if (cb_orthographicCamera != 0)
     {
-        // Read depth from raster
-        float opaqueDepth = depthBuffer.Load(int3(launchIndex.xy, 0)).r;
+        float4 farView = mul(float4(ndc, 0.0, 1.0), invProjection);
+        tMax = max(tMin, farView.z / farView.w - originView.z);
+    }
 
-        // Calculate distance to surface
-        float4 pViewOpaque = mul(float4(ndc.x, ndc.y, opaqueDepth, 1.0), invProjection);
-        pViewOpaque.xyz /= pViewOpaque.w;
-        float opaqueDist = length(pViewOpaque.xyz - originView);
-
+    if (cb_renderMode == 1)
+    {
         mask = 0x80; // Transparent only
-        // Clamped by raster depth — which includes transparent surfaces (the "transparent" pass variant
-        // writes depth), so at a glass pixel the nearest depth IS the glass. Overshoot slightly so the
-        // ray reliably reaches it; the transparent-only mask keeps opaque geometry unexposed.
-        tMax = opaqueDist * 1.001 + 0.001;
+        // Full RT may have no raster depth. Zero leaves the camera far limit intact in either projection.
+        float opaqueDepth = depthBuffer.Load(int3(launchIndex.xy, 0)).r;
+        if (opaqueDepth > 0.0)
+        {
+            float opaqueDist = cb_orthographicCamera != 0
+                ? tMin + (1.0 - opaqueDepth) * (tMax - tMin)
+                : tMin / opaqueDepth;
+
+            // Raster depth can be the glass itself. Allow a small overshoot, never beyond the far plane.
+            tMax = min(tMax, opaqueDist * 1.001 + 0.001);
+        }
     }
 
     RayDesc ray;
     ray.Origin    = originWorld;
     ray.Direction = dirWorld;
-    ray.TMin      = 0.001;
+    ray.TMin      = tMin;
     ray.TMax      = tMax;
 
     // Payload init
-    HitPayload payload;
+    HitPayload payload = (HitPayload)0;
     payload.radiance = 0.0.xxx;
     payload.t        = -1.0;
     payload.hitKind  = 0;
@@ -235,13 +251,26 @@ void raygeneration()
     if (cb_renderMode == 2)
     {
         float deviceZ = 0.0; // reverse-Z far
-        if (payload.t > 0.0)
+        if (payload.t >= 0.0)
         {
             float3 hitWorld = originWorld + dirWorld * payload.t;
             float4 clip = mul(float4(hitWorld, 1.0), GetViewProjection());
             deviceZ = clip.w > 0.0 ? saturate(clip.z / clip.w) : 0.0;
         }
         rtDepth[launchIndex.xy] = deviceZ;
+
+#if RT_MOTION
+        // The primary ray goes through this jittered pixel center. Sky uses the consumers' own reprojection.
+        float2 motion = 0.0.xx;
+        if (payload.t >= 0.0 && payload.previousXYW.z != 0.0)
+            motion = payload.previousXYW.xy / payload.previousXYW.z - ndc + cb_jitterDelta;
+
+#if RT_MOTION == 1
+        rtVelocity[launchIndex.xy] = motion;
+#else
+        rtVelocity[launchIndex.xy] = float4(motion, 0.0, 0.0);
+#endif
+#endif
     }
 #endif
 }
@@ -270,9 +299,9 @@ void anyhit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes a
     uint primitiveId = PrimitiveIndex();
 
     uint3 indices = GetIndices(instanceId, primitiveId);
-    Vertex v0 = SkinVertex(GetVertex(instanceId, indices.x), constantsId);
-    Vertex v1 = SkinVertex(GetVertex(instanceId, indices.y), constantsId);
-    Vertex v2 = SkinVertex(GetVertex(instanceId, indices.z), constantsId);
+    Vertex v0 = GetVertex(instanceId, indices.x);
+    Vertex v1 = GetVertex(instanceId, indices.y);
+    Vertex v2 = GetVertex(instanceId, indices.z);
 
     float3 barycentricCoords = float3(1.0f - attr.barycentrics.x - attr.barycentrics.y, attr.barycentrics.x, attr.barycentrics.y);
     float2 uv = v0.uv * barycentricCoords.x + v1.uv * barycentricCoords.y + v2.uv * barycentricCoords.z;
@@ -306,10 +335,10 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     uint primitiveId = PrimitiveIndex();
     uint3 indices = GetIndices(instanceId, primitiveId);
 
-    // Interpolate vertex attributes (apply skinning if weighted)
-    Vertex v0 = SkinVertex(GetVertex(instanceId, indices.x), constantsId);
-    Vertex v1 = SkinVertex(GetVertex(instanceId, indices.y), constantsId);
-    Vertex v2 = SkinVertex(GetVertex(instanceId, indices.z), constantsId);
+    // Interpolate vertex attributes
+    Vertex v0 = GetVertex(instanceId, indices.x);
+    Vertex v1 = GetVertex(instanceId, indices.y);
+    Vertex v2 = GetVertex(instanceId, indices.z);
 
     float3 barycentricCoords = float3(1.0f - attr.barycentrics.x - attr.barycentrics.y, attr.barycentrics.x, attr.barycentrics.y);
 
@@ -576,7 +605,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         if (clampToHybridOpaqueDepth)
             ray.TMax = max(0.0, payload.opaqueTMax - RayTCurrent() - 0.001);
 
-        HitPayload transPayload;
+        HitPayload transPayload = (HitPayload)0;
         transPayload.radiance = 0.0.xxx;
         transPayload.t        = -1.0;
         transPayload.hitKind  = 0;
@@ -661,6 +690,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     if (isTransmissive && dot(WorldRayDirection(), normalWorld) <= 0.0)
         lighting += emissive;
 
+    RT_PrimaryMotion(payload, instanceId, indices, barycentricCoords);
     payload.radiance = lighting;
     payload.t        = RayTCurrent();
     payload.hitKind  = HitKind();

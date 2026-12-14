@@ -4,6 +4,7 @@
 #include "API/RHI.h"
 #include "API/Surface.h"
 #include "Base/EventSystem.h"
+#include "Render/SceneRenderGraph.h"
 #include "Render/SceneRenderTargets.h"
 #include "RenderPasses/ShadowPass.h"
 #include "UI/RuntimeUi.h"
@@ -22,7 +23,12 @@ namespace pe
         {"forward_plus", &SceneSettings::forward_plus},
         {"fxaa", &SceneSettings::fxaa},
         {"taa", &SceneSettings::taa},
+        {"taa_full_neighborhood", &SceneSettings::taa_full_neighborhood},
+        {"taa_bicubic_history", &SceneSettings::taa_bicubic_history},
+        {"taa_variance_clip", &SceneSettings::taa_variance_clip},
+        {"taa_filtered_current", &SceneSettings::taa_filtered_current},
         {"ssr", &SceneSettings::ssr},
+        {"auto_exposure", &SceneSettings::auto_exposure},
         {"dof", &SceneSettings::dof},
         {"bloom", &SceneSettings::bloom},
         {"motion_blur", &SceneSettings::motion_blur},
@@ -40,6 +46,7 @@ namespace pe
         {"lod_enabled", &SceneSettings::lod_enabled},
         {"global_illumination", &SceneSettings::global_illumination},
         {"gi_traced_visibility", &SceneSettings::gi_traced_visibility},
+        {"rt_reflections", &SceneSettings::rt_reflections},
         {"hdr", &SceneSettings::hdr},
         {"linear_color", &SceneSettings::linear_color},
         {"openpbr", &SceneSettings::openpbr},
@@ -79,14 +86,24 @@ namespace pe
         {"lod_bias", &SceneSettings::lod_bias},
         {"gi_probe_spacing", &SceneSettings::gi_probe_spacing},
         {"gi_intensity", &SceneSettings::gi_intensity},
+        {"rt_reflections_max_distance", &SceneSettings::rt_reflections_max_distance},
         {"gi_hysteresis", &SceneSettings::gi_hysteresis},
         {"cluster_error_pixels", &SceneSettings::cluster_error_pixels},
         {"shadow_lod_bias", &SceneSettings::shadow_lod_bias},
         {"cas_sharpness", &SceneSettings::cas_sharpness},
+        {"fxaa_subpixel", &SceneSettings::fxaa_subpixel},
+        {"ssr_thickness", &SceneSettings::ssr_thickness},
         {"dof_blur_range", &SceneSettings::dof_blur_range},
         {"bloom_strength", &SceneSettings::bloom_strength},
         {"bloom_range", &SceneSettings::bloom_range},
         {"motion_blur_strength", &SceneSettings::motion_blur_strength},
+        {"exposure_ev", &SceneSettings::exposure_ev},
+        {"auto_exposure_low_percent", &SceneSettings::auto_exposure_low_percent},
+        {"auto_exposure_high_percent", &SceneSettings::auto_exposure_high_percent},
+        {"auto_exposure_min_ev", &SceneSettings::auto_exposure_min_ev},
+        {"auto_exposure_max_ev", &SceneSettings::auto_exposure_max_ev},
+        {"auto_exposure_brighten", &SceneSettings::auto_exposure_brighten},
+        {"auto_exposure_darken", &SceneSettings::auto_exposure_darken},
         {"color_grading_lift_r", &SceneSettings::color_grading_lift_r},
         {"color_grading_lift_g", &SceneSettings::color_grading_lift_g},
         {"color_grading_lift_b", &SceneSettings::color_grading_lift_b},
@@ -124,9 +141,29 @@ namespace pe
     static const std::unordered_map<std::string_view, int SceneSettings::*> s_intSettings = {
         {"openpbr_env_samples", &SceneSettings::openpbr_env_samples},
         {"motion_blur_samples", &SceneSettings::motion_blur_samples},
+        {"taa_quality", &SceneSettings::taa_quality},
+        {"fxaa_quality", &SceneSettings::fxaa_quality},
+        {"ssr_quality", &SceneSettings::ssr_quality},
+        {"auto_exposure_quality", &SceneSettings::auto_exposure_quality},
+        {"auto_exposure_stride", &SceneSettings::auto_exposure_stride},
+        {"fxaa_search_steps", &SceneSettings::fxaa_search_steps},
+        {"ssr_max_steps", &SceneSettings::ssr_max_steps},
+        {"upsample_quality", &SceneSettings::upsample_quality},
+        {"upsample_filter", &SceneSettings::upsample_filter},
         {"ssao_samples", &SceneSettings::ssao_samples},
         {"gtao_slices", &SceneSettings::gtao_slices},
         {"gtao_steps", &SceneSettings::gtao_steps},
+        {"ssao_quality", &SceneSettings::ssao_quality},
+        {"screen_probes_quality", &SceneSettings::screen_probes_quality},
+        {"screen_probe_spacing", &SceneSettings::screen_probe_spacing},
+        {"rt_reflections_quality", &SceneSettings::rt_reflections_quality},
+        {"rt_reflections_samples", &SceneSettings::rt_reflections_samples},
+        {"gtao_quality", &SceneSettings::gtao_quality},
+        {"dof_quality", &SceneSettings::dof_quality},
+        {"dof_samples", &SceneSettings::dof_samples},
+        {"bloom_quality", &SceneSettings::bloom_quality},
+        {"bloom_levels", &SceneSettings::bloom_levels},
+        {"motion_blur_quality", &SceneSettings::motion_blur_quality},
         {"shadow_debug_mode", &SceneSettings::shadow_debug_mode},
         {"cluster_debug_mode", &SceneSettings::cluster_debug_mode},
     };
@@ -246,9 +283,25 @@ namespace pe
         return true;
     }
 
+    // Bulk pipeline restores use SetSceneSettingNumber directly so authored tiers win in either order.
+    void SelectCustomForLuaCount(PostProcessProfile &profile, std::string_view name)
+    {
+        constexpr int custom = static_cast<int>(QualityTier::Custom);
+        if (name == "ssao_samples")
+            profile.ssao_quality = custom;
+        else if (name == "gtao_slices" || name == "gtao_steps")
+            profile.gtao_quality = custom;
+        else if (name == "motion_blur_samples")
+            profile.motion_blur_quality = custom;
+    }
+
     bool SetSceneSettingNumber(std::string_view name, double value)
     {
         if (!std::isfinite(value))
+            return false;
+
+        const bool exposure = name == "exposure_ev" || name.starts_with("auto_exposure_");
+        if ((name == "ssr_thickness" || exposure) && std::abs(value) > std::numeric_limits<float>::max())
             return false;
 
         if (double applied = 0.0; UiReferenceSetting(name, &value, applied))
@@ -382,6 +435,22 @@ namespace pe
                                       {
                 sol::table settings_table = lua.create_named_table("settings");
 
+                settings_table.set_function("get_render_quality", [](sol::this_state ts) -> sol::table {
+                    sol::state_view lua(ts);
+                    sol::table report = lua.create_table();
+                    for (const auto &status : GetRenderQualityReport())
+                    {
+                        sol::table entry = lua.create_table();
+                        entry["requested"] = status.requested;
+                        entry["effective"] = status.effective;
+                        entry["reason"] = status.reason;
+                        entry["detail"] = status.detail;
+                        report[status.feature] = entry;
+                    }
+
+                    return report;
+                });
+
                 settings_table.set_function("get", [](const std::string &name, sol::this_state ts) -> sol::object {
                     sol::state_view lua(ts);
                     auto &gs = Settings::Get<SceneSettings>();
@@ -439,7 +508,8 @@ namespace pe
                     }
                     else if (value.is<float>() || value.is<double>())
                     {
-                        SetSceneSettingNumber(name, value.as<double>());
+                        if (SetSceneSettingNumber(name, value.as<double>()))
+                            SelectCustomForLuaCount(gs, name);
                     }
                 });
 
@@ -457,8 +527,7 @@ namespace pe
                 settings_table.set_function("set_render_mode", [](const std::string &mode) {
                     auto it = s_renderModeMap.find(std::string_view(mode));
                     if (it != s_renderModeMap.end())
-                        Settings::Get<SceneSettings>().render_mode =
-                            ClampRenderModeToRayTracingSupport(it->second, RHII.GetCaps().rayTracing);
+                        Settings::Get<SceneSettings>().SetRenderMode(it->second, RHII.GetCaps().rayTracing);
                 });
 
                 settings_table.set_function("is_ray_tracing_supported", []() -> bool {

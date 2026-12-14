@@ -34,7 +34,7 @@ namespace pe
                 display->GetFormat() != RHII.GetSwapchainFormat())
                 return false;
 
-            const auto &pp = Settings::Get<SceneSettings>();
+            const auto &pp = ActivePostProcessProfile();
             if (pp.taa || pp.bloom || pp.tonemapping || pp.dof || pp.motion_blur || pp.color_grading ||
                 pp.fxaa || pp.ssr || pp.cas_sharpening)
                 return false;
@@ -88,7 +88,7 @@ namespace pe
                 initCmd->Begin();
             }
 
-            m_sceneRenderer.CreateRenderTargets(false, !m_overlay);
+            m_sceneRenderer.CreateRenderTargets();
             m_sceneRenderer.LoadSky(initCmd);
 
             m_sceneRenderer.CreateRenderPassComponents(SupportsRayTracingPass(), initCmd);
@@ -190,14 +190,28 @@ namespace pe
 
     void RuntimeSceneRenderer::BuildRenderGraph()
     {
-        const bool deferBloom = !SceneUsesHDR();
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomBF, deferBloom);
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown2, deferBloom);
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown3, deferBloom);
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown4, deferBloom);
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomH, deferBloom);
-        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomV, deferBloom);
+        const bool ldr = !SceneUsesHDR();
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomBF, ldr);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown2, ldr);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown3, ldr);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomDown4, ldr);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomH, ldr);
+        m_sceneRenderer.SetPassDeferred(SceneRenderGraphPassId::BloomV, ldr);
         m_scriptRenderPassesRevision = GetScriptRenderPassesRevision();
+
+        // The swapchain isn't sampleable. In LDR, "hdrDisplay" aliases the offscreen display
+        // in the target map, outside the per-frame "display" override.
+        const auto needsOffscreenDisplay = [ldr](const ScriptRenderPass &pass)
+        {
+            if (std::ranges::find(pass.reads, "display") != pass.reads.end())
+                return true;
+
+            return ldr &&
+                   (std::ranges::find(pass.reads, "hdrDisplay") != pass.reads.end() ||
+                    std::ranges::find(pass.writes, "hdrDisplay") != pass.writes.end());
+        };
+        m_scriptsNeedOffscreenDisplay = std::ranges::any_of(GetScriptRenderPasses(), needsOffscreenDisplay);
+
         RenderGraph &renderGraph = m_sceneRenderer.GetRenderGraph();
         renderGraph.Clear();
 
@@ -217,7 +231,8 @@ namespace pe
         }
 
         // Screenshot frames read the offscreen display: the swapchain may lack TRANSFER_SRC and must reach Present in PRESENT.
-        const bool directPresent = !m_overlay && !m_screenshotRequested && CanDirectPresentToSwapchain(m_sceneRenderer);
+        const bool directPresent = !m_overlay && !m_screenshotRequested && !m_scriptsNeedOffscreenDisplay &&
+                                   CanDirectPresentToSwapchain(m_sceneRenderer);
         if (directPresent)
             m_sceneRenderer.SetFrameDisplayOverride(RHII.GetSwapchain()->GetImage(imageIndex));
 
@@ -364,7 +379,7 @@ namespace pe
         Settings::Get<SceneSettings>().preferred_present_mode = surface->GetPresentMode();
         RHII.CreateSwapchain(surface);
 
-        m_sceneRenderer.CreateRenderTargets(hasRTGeom, !m_overlay);
+        m_sceneRenderer.CreateRenderTargets(hasRTGeom);
         const bool isDx12 = UsesDx12RenderOrchestration();
         const PeBarrierSync semaphoreStageFlags = isDx12 ? PE_STAGE_NONE : PE_STAGE_ALL_COMMANDS;
         m_sceneRenderer.CreateFrameResources(RHII.GetSwapchainImageCount(),
@@ -386,7 +401,7 @@ namespace pe
         RHII.WaitDeviceIdle();
         WaitAllFramesCommands();
         const bool hasRTGeom = SupportsRayTracingPass() && m_scene.GetTLAS() != nullptr;
-        m_sceneRenderer.CreateRenderTargets(hasRTGeom, !m_overlay);
+        m_sceneRenderer.CreateRenderTargets(hasRTGeom);
         m_sceneRenderer.ResizeRenderPassComponents(RHII.GetWidth(), RHII.GetHeight(), hasRTGeom);
         BuildRenderGraph();
     }

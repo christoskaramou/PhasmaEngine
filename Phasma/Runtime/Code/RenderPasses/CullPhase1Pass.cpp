@@ -176,7 +176,7 @@ namespace pe
     {
         (void)cmd;
 
-        m_prevOcclusionUniforms.resize(RHII.GetSwapchainImageCount());
+        m_prevOcclusionUniforms.resize(RHII.GetFrameSlotCount());
         for (auto &uniform : m_prevOcclusionUniforms)
         {
             uniform = Buffer::Create({

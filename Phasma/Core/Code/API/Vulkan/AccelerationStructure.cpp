@@ -154,6 +154,29 @@ namespace pe
         cmd->MemoryBarrier(barrier);
     }
 
+    void UpdateVulkanBLAS(AccelerationStructure *as,
+                          CommandBuffer *cmd,
+                          const vk::AccelerationStructureGeometryKHR &geometry,
+                          uint32_t triangles,
+                          PeAccelerationStructureBuildFlags flags,
+                          uint64_t scratchAddress)
+    {
+        vk::AccelerationStructureBuildGeometryInfoKHR info{};
+        info.type = vk::AccelerationStructureTypeKHR::eBottomLevel;
+        info.flags = ToVkAccelerationStructureBuildFlags(flags);
+        info.mode = vk::BuildAccelerationStructureModeKHR::eUpdate;
+        info.srcAccelerationStructure = GetVulkanAccelerationStructure(as);
+        info.dstAccelerationStructure = info.srcAccelerationStructure;
+        info.geometryCount = 1;
+        info.pGeometries = &geometry;
+        info.scratchData.deviceAddress = scratchAddress;
+
+        vk::AccelerationStructureBuildRangeInfoKHR range{};
+        range.primitiveCount = triangles;
+        const auto *ranges = &range;
+        BuildAccelerationStructures(cmd, 1, &info, &ranges);
+    }
+
     void BuildVulkanTLAS(AccelerationStructure *as,
                          CommandBuffer *cmd,
                          uint32_t instanceCount,

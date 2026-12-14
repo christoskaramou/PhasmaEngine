@@ -128,7 +128,7 @@ namespace pe
         {
             m_lastGeometryVersion = geoVersion;
 
-            for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
                 for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get(), m_clusterPullPassInfo.get(), m_clusterPullPassInfoDS.get()})
                 {
@@ -146,7 +146,7 @@ namespace pe
                 }
             }
 
-            UpdateClusterMeshSet1(scene, RHII.GetSwapchainImageCount(), m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
+            UpdateClusterMeshSet1(scene, RHII.GetFrameSlotCount(), m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
         }
 
         if (scene.GetMeshCount() > 0)
@@ -220,10 +220,8 @@ namespace pe
         const bool streamingActive = m_scene->IsClusterStreamingActive();
         const bool drawClusterHw = clusterVis && m_scene->HasClusterGeometry();
         const bool useClusterMeshShaders = drawClusterHw &&
-                                           (m_scene->HasClusterMeshlets() || streamingActive) &&
+                                           m_scene->m_useClusterMeshShaders &&
                                            m_visibility &&
-                                           RHII.GetCaps().meshShaders &&
-                                           Settings::Get<SceneSettings>().cluster_mesh_shaders &&
                                            m_clusterMeshPassInfo &&
                                            m_clusterMeshPassInfo->pMeshShader &&
                                            m_clusterMeshPassInfoDS &&
@@ -289,8 +287,11 @@ namespace pe
             cmd->DrawIndexedIndirectCount(m_scene->GetOccClusterHwDSB(frame), 0, countersB, 11 * sizeof(uint32_t), clusterCap);
         }
 
-        m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutSSB(frame), countersB, 1, meshMaxDraws, false);
-        m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutDSB(frame), countersB, 6, meshMaxDraws, true);
+        m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutSSB(frame), countersB, 1, meshMaxDraws, false,
+                     nullptr, 0, &pushConstants.cutaway);
+        m_masks.Draw(cmd, *m_scene, m_scene->GetOccAlphaCutDSB(frame), countersB, 6, meshMaxDraws, true,
+                     nullptr, 0, &pushConstants.cutaway);
+
         if (useClusterMeshShaders)
         {
             const uint32_t meshClusterCap = clusterCap | (streamingActive ? 0x80000000u : 0u);

@@ -21,7 +21,14 @@ struct PushConstants_OpenPBRMask
     uint moduleIndex;
     uint shape; // the module's slot in its shape group (GetOpenPBRShapeSlot)
     float4 cameraPosition;
+#ifdef PE_MASK_SHADOW
     float4x4 lightViewProjection;
+#else
+    float4 cutawayA;
+    float4 cutawayB;
+    float4 cutawayParams;
+    float4 padding;
+#endif
 };
 
 struct PushConstants_f2
@@ -264,9 +271,6 @@ struct VS_OUTPUT_Position
 struct VS_OUTPUT_Position_Uv
 {
     float2 uv : TEXCOORD0;
-#ifdef PE_MASK_FALLBACK
-    nointerpolation uint maskEligible : TEXCOORD1;
-#endif
 #ifdef PE_SHADOW_TINT
     nointerpolation float3 transmittance : TEXCOORD2;
 #endif
@@ -488,7 +492,9 @@ struct PerFrameData_Particle
     float4 cameraRight;
     float4 cameraUp;
     float4 cameraPosition;
-    float4 cameraForward;
+    uint firstParticle;
+    uint emitterCount;
+    uint2 padding;
 };
 
 struct VS_OUTPUT_Particle

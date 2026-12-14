@@ -117,6 +117,20 @@ namespace pe
             info.reset();
         }
 
+        // Horizon slices and steps per slice; High is the gtao_slices / gtao_steps default.
+        constexpr int kGtaoPresetSlices[] = {1, 2, 3, 8};
+        constexpr int kGtaoPresetSteps[] = {2, 2, 3, 4};
+
+        std::pair<int, int> EffectiveGtaoSlicesSteps(const PostProcessProfile &pp)
+        {
+            const QualityTier tier = ResolveQualityTier(pp.gtao_quality);
+            if (tier == QualityTier::Custom)
+                return {std::clamp(pp.gtao_slices, 1, 16), std::clamp(pp.gtao_steps, 1, 16)};
+
+            const int index = static_cast<int>(tier);
+            return {kGtaoPresetSlices[index], kGtaoPresetSteps[index]};
+        }
+
         vec4 ComputeUvToView(const mat4 &invProj, bool isOrtho)
         {
             auto unprojectCorner = [&](float ndcX, float ndcY) -> vec4
@@ -149,6 +163,12 @@ namespace pe
         }
     } // namespace
 
+    std::string GTAOQualityDetail(const PostProcessProfile &pp)
+    {
+        const auto [slices, steps] = EffectiveGtaoSlicesSteps(pp);
+        return std::to_string(slices) + " slices x " + std::to_string(steps) + " steps";
+    }
+
     void GTAOPass::Init()
     {
         if (!m_depthCopyPassInfo)
@@ -164,7 +184,7 @@ namespace pe
             m_upsamplePassInfo = std::make_shared<PassInfo>();
 
         AcquireTargets();
-        m_uniforms.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount(), nullptr);
     }
 
     void GTAOPass::AcquireTargets()
@@ -238,7 +258,7 @@ namespace pe
     {
         (void)cmd;
 
-        m_uniforms.resize(RHII.GetSwapchainImageCount(), nullptr);
+        m_uniforms.resize(RHII.GetFrameSlotCount(), nullptr);
         for (Buffer *&uniform : m_uniforms)
         {
             if (uniform)
@@ -262,7 +282,7 @@ namespace pe
     void GTAOPass::UpdateDescriptorSets()
     {
         if (!m_depth || !m_normalRT || !m_depthPyramid || !m_rawRT || !m_blurRT || !m_gtaoRT ||
-            m_uniforms.size() != RHII.GetSwapchainImageCount())
+            m_uniforms.size() != RHII.GetFrameSlotCount())
             return;
 
         const uint32_t mips = m_depthPyramid->GetMipLevels();
@@ -298,7 +318,7 @@ namespace pe
             DestroyReduceDescriptors();
         }
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); ++i)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); ++i)
         {
             if (!m_uniforms[i])
                 continue;
@@ -374,8 +394,9 @@ namespace pe
         const float falloff = std::clamp(gSettings.gtao_falloff, 0.05f, 0.99f);
         const float intensity = std::max(gSettings.gtao_intensity, 0.0f) * gtaoBlend;
         const float power = std::max(gSettings.gtao_power, 0.001f);
-        const float slices = static_cast<float>(std::clamp(gSettings.gtao_slices, 1, 16));
-        const float steps = static_cast<float>(std::clamp(gSettings.gtao_steps, 1, 16));
+        const auto [sliceCount, stepCount] = EffectiveGtaoSlicesSteps(gSettings);
+        const float slices = static_cast<float>(sliceCount);
+        const float steps = static_cast<float>(stepCount);
         const uint32_t mips = m_depthPyramid->GetMipLevels();
         const float maxMip = static_cast<float>(mips > 0 ? mips - 1 : 0);
         const float temporalIndex = gSettings.taa ? static_cast<float>(RHII.GetFrameCounter() % 64u) : 0.0f;

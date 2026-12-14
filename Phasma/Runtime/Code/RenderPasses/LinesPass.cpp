@@ -1,5 +1,6 @@
 #include "LinesPass.h"
 #include "Render/SceneRenderTargets.h"
+#include "API/Buffer.h"
 #include "API/Command.h"
 #include "API/Descriptor.h"
 #include "API/Image.h"
@@ -110,17 +111,24 @@ namespace pe
     void LinesPass::Update()
     {
         Scene &scene = *GetActiveScene();
+        if (!scene.HasLinesMeshes() && !scene.HasAdditiveMeshes() && !scene.HasUnlitAlphaMeshes())
+            return;
+
         const uint32_t frame = RHII.GetFrameIndex();
+        Buffer *storage = scene.GetUniforms(frame);
+        if (!storage || storage->Size() < sizeof(mat4))
+            return;
+
         if (scene.HasLinesMeshes())
         {
             const auto &sets = m_passInfo->GetDescriptors(frame);
             Descriptor *setUniforms = sets[0];
-            setUniforms->SetBuffer(0, scene.GetUniforms(frame));
+            setUniforms->SetBuffer(0, storage);
             setUniforms->Update();
 
             const auto &outlineSets = m_spriteOutlinePassInfo->GetDescriptors(frame);
             Descriptor *outlineUniforms = outlineSets[0];
-            outlineUniforms->SetBuffer(0, scene.GetUniforms(frame));
+            outlineUniforms->SetBuffer(0, storage);
             outlineUniforms->Update();
         }
 
@@ -130,7 +138,7 @@ namespace pe
             if (geoVersion != m_lastGeometryVersion)
             {
                 m_lastGeometryVersion = geoVersion;
-                for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+                for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
                 {
                     for (PassInfo *info : {m_unlitAlphaPassInfo.get(), m_additivePassInfo.get()})
                     {
@@ -146,14 +154,14 @@ namespace pe
             {
                 const auto &sets = m_unlitAlphaPassInfo->GetDescriptors(frame);
                 Descriptor *uniforms = sets[0];
-                uniforms->SetBuffer(0, scene.GetUniforms(frame));
+                uniforms->SetBuffer(0, storage);
                 uniforms->Update();
             }
             if (scene.HasAdditiveMeshes())
             {
                 const auto &sets = m_additivePassInfo->GetDescriptors(frame);
                 Descriptor *uniforms = sets[0];
-                uniforms->SetBuffer(0, scene.GetUniforms(frame));
+                uniforms->SetBuffer(0, storage);
                 uniforms->Update();
             }
         }
@@ -166,6 +174,41 @@ namespace pe
         m_scene = nullptr;
         if (!scene->HasLinesMeshes() && !scene->HasAdditiveMeshes() && !scene->HasUnlitAlphaMeshes())
             return;
+
+        Buffer *geometry = scene->GetBuffer();
+        Buffer *storage = scene->GetUniforms(RHII.GetFrameIndex());
+        if (!geometry || !storage || storage->Size() < sizeof(mat4))
+            return;
+
+        const size_t lastMatrix = storage->Size() - sizeof(mat4);
+        const auto forEachMesh = [&](RenderType targetType, const auto &draw)
+        {
+            for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
+            {
+                NodeId *node = scene->GetNodeId(i);
+                const NodeRuntime &rt = scene->GetNodeRuntime(node);
+                if (rt.gpuPending || !rt.hasUniformData || !rt.gpuData.renderVisible)
+                    continue;
+
+                if (rt.dataOffset > lastMatrix || rt.dataOffset > UINT32_MAX - (sizeof(mat4) - 1))
+                    continue;
+
+                if (!scene->IsNodeHierarchyEnabled(node))
+                    continue;
+
+                for (int meshIdx : scene->GetMeshRefs(node))
+                {
+                    if (!scene->IsValidMeshIndex(meshIdx))
+                        continue;
+
+                    const Mesh &mesh = scene->GetMesh(meshIdx);
+                    if (mesh.renderType != targetType || mesh.indexCount == 0)
+                        continue;
+
+                    draw(mesh, meshIdx, static_cast<uint32_t>(rt.dataOffset));
+                }
+            }
+        };
 
         struct PushConstants_Lines
         {
@@ -188,82 +231,50 @@ namespace pe
         cmd->BeginPass(2, m_attachments.data(), "LinesPass");
         cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
         cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
-        cmd->BindIndexBuffer(scene->GetBuffer(), 0);
+        cmd->BindIndexBuffer(geometry, 0);
 
         if (scene->HasLinesMeshes())
         {
             cmd->BindPipeline(*m_passInfo);
-            cmd->BindVertexBuffer(scene->GetBuffer(), scene->GetPositionsOffset());
+            cmd->BindVertexBuffer(geometry, scene->GetPositionsOffset());
             scene->BindDrawIdBuffer(cmd);
 
-            for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
+            const auto drawLine = [&](const Mesh &mesh, int, uint32_t offset)
             {
-                NodeId *node = scene->GetNodeId(i);
-                const NodeRuntime &rt = scene->GetNodeRuntime(node);
-                if (rt.gpuPending || rt.gpuData.renderVisible == 0u)
-                    continue;
+                vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
+                                                      : (mesh.material ? mesh.material->emissiveFactor : vec3(1.f));
+                vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
+                                                       : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
+                // Emissive is the line color when set (lit shading is meaningless for
+                // guide lines); base_color is the fallback.
+                constants.color = dot(emissive, emissive) > 0.f ? vec4(SceneColor(emissive), baseColor.a)
+                                                                : vec4(SceneColor(vec3(baseColor)), baseColor.a);
+                constants.meshDataOffset = offset;
 
-                const auto &refs = scene->GetMeshRefs(node);
-                if (refs.empty())
-                    continue;
-
-                for (int meshIdx : refs)
-                {
-                    if (meshIdx < 0)
-                        continue;
-
-                    const Mesh &mesh = scene->GetMesh(meshIdx);
-                    if (mesh.renderType != RenderType::Lines || mesh.indexCount == 0)
-                        continue;
-
-                    vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                          : (mesh.material ? mesh.material->emissiveFactor : vec3(1.f));
-                    vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                           : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
-                    // Emissive is the line color when set (lit shading is meaningless for
-                    // guide lines); base_color is the fallback.
-                    constants.color = dot(emissive, emissive) > 0.f ? vec4(SceneColor(emissive), baseColor.a)
-                                                                    : vec4(SceneColor(vec3(baseColor)), baseColor.a);
-                    constants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
-
-                    cmd->SetConstants(constants);
-                    cmd->PushConstants();
-                    cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.vertexOffset, 0);
-                }
-            }
+                cmd->SetConstants(constants);
+                cmd->PushConstants();
+                cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.positionsOffset, 0);
+            };
+            forEachMesh(RenderType::Lines, drawLine);
 
             cmd->BindPipeline(*m_spriteOutlinePassInfo);
-            cmd->BindVertexBuffer(scene->GetBuffer(), scene->GetPositionsOffset());
+            cmd->BindVertexBuffer(geometry, scene->GetPositionsOffset());
             scene->BindDrawIdBuffer(cmd);
 
-            for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
+            const auto drawOutline = [&](const Mesh &mesh, int, uint32_t offset)
             {
-                NodeId *node = scene->GetNodeId(i);
-                const NodeRuntime &rt = scene->GetNodeRuntime(node);
-                if (rt.gpuPending || rt.gpuData.renderVisible == 0u)
-                    continue;
+                const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
+                                                            : mesh.material->emissiveFactor;
+                const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
+                                                             : mesh.material->baseColorFactor;
+                constants.color = vec4(SceneColor(emissive), baseColor.a);
+                constants.meshDataOffset = offset;
 
-                for (int meshIdx : scene->GetMeshRefs(node))
-                {
-                    if (meshIdx < 0)
-                        continue;
-
-                    const Mesh &mesh = scene->GetMesh(meshIdx);
-                    if (mesh.renderType != RenderType::SpriteOutline || mesh.indexCount == 0)
-                        continue;
-
-                    const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                                : mesh.material->emissiveFactor;
-                    const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                                 : mesh.material->baseColorFactor;
-                    constants.color = vec4(SceneColor(emissive), baseColor.a);
-                    constants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
-
-                    cmd->SetConstants(constants);
-                    cmd->PushConstants();
-                    cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.positionsOffset, 0);
-                }
-            }
+                cmd->SetConstants(constants);
+                cmd->PushConstants();
+                cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.positionsOffset, 0);
+            };
+            forEachMesh(RenderType::SpriteOutline, drawOutline);
         }
 
         const auto drawUnlitBatch = [&](PassInfo &passInfo, RenderType targetType)
@@ -272,55 +283,32 @@ namespace pe
             const size_t imageViewCount = scene->GetImageViews().size();
 
             cmd->BindPipeline(passInfo);
-            cmd->BindVertexBuffer(scene->GetBuffer(), scene->GetVerticesOffset());
+            cmd->BindVertexBuffer(geometry, scene->GetVerticesOffset());
 
-            for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
+            const auto drawUnlit = [&](const Mesh &mesh, int meshIdx, uint32_t offset)
             {
-                NodeId *node = scene->GetNodeId(i);
-                const NodeRuntime &rt = scene->GetNodeRuntime(node);
-                if (rt.gpuPending ||
-                    rt.gpuData.renderVisible == 0u ||
-                    rt.dataOffset == static_cast<size_t>(-1) ||
-                    !scene->IsNodeHierarchyEnabled(node))
-                {
-                    continue;
-                }
+                const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
+                                                             : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
+                const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
+                                                            : (mesh.material ? mesh.material->emissiveFactor : vec3(0.f));
+                const uint32_t texMask = mesh.materialInstance ? mesh.materialInstance->GetTextureMask()
+                                                               : (mesh.material ? mesh.material->textureMask : 0u);
+                const uint32_t baseIdx = scene->GetMeshRuntime(meshIdx).imageViewIndices[0];
+                const bool hasBaseColorTex = (texMask & TextureBit(TextureType::BaseColor)) != 0u &&
+                                             baseIdx < imageViewCount;
 
-                const auto &refs = scene->GetMeshRefs(node);
-                if (refs.empty())
-                    continue;
+                additiveConstants.baseColorFactor = baseColor;
+                additiveConstants.emissiveFactor = vec4(emissive, 0.f);
+                additiveConstants.meshDataOffset = offset;
+                additiveConstants.baseColorTexIdx = hasBaseColorTex ? baseIdx : ~0u;
+                additiveConstants.linearColor = linearColor;
+                additiveConstants.pad0 = 0u;
 
-                for (int meshIdx : refs)
-                {
-                    if (meshIdx < 0 || !scene->IsValidMeshIndex(meshIdx))
-                        continue;
-
-                    const Mesh &mesh = scene->GetMesh(meshIdx);
-                    if (mesh.renderType != targetType || mesh.indexCount == 0)
-                        continue;
-
-                    const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                                 : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
-                    const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                                : (mesh.material ? mesh.material->emissiveFactor : vec3(0.f));
-                    const uint32_t texMask = mesh.materialInstance ? mesh.materialInstance->GetTextureMask()
-                                                                   : (mesh.material ? mesh.material->textureMask : 0u);
-                    const uint32_t baseIdx = scene->GetMeshRuntime(meshIdx).imageViewIndices[0];
-                    const bool hasBaseColorTex = (texMask & TextureBit(TextureType::BaseColor)) != 0u &&
-                                                 baseIdx < imageViewCount;
-
-                    additiveConstants.baseColorFactor = baseColor;
-                    additiveConstants.emissiveFactor = vec4(emissive, 0.f);
-                    additiveConstants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
-                    additiveConstants.baseColorTexIdx = hasBaseColorTex ? baseIdx : ~0u;
-                    additiveConstants.linearColor = linearColor;
-                    additiveConstants.pad0 = 0u;
-
-                    cmd->SetConstants(additiveConstants);
-                    cmd->PushConstants();
-                    cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.vertexOffset, 0);
-                }
-            }
+                cmd->SetConstants(additiveConstants);
+                cmd->PushConstants();
+                cmd->DrawIndexed(mesh.indexCount, 1, mesh.indexOffset, mesh.vertexOffset, 0);
+            };
+            forEachMesh(targetType, drawUnlit);
         };
 
         if (scene->HasUnlitAlphaMeshes())

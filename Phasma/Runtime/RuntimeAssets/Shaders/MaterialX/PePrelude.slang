@@ -16,6 +16,7 @@ static float3 pe_ssaoDiffuse; // screen AO (possibly colored via multi-bounce), 
 static float3 pe_bentNormal;  // world-space bent normal, falls back to surface normal
 static bool pe_hasBentNormal;
 static float pe_roughness;
+static float pe_reflection_env_weight;
 static float pe_occlusion; // material AO, outside the graph
 
 float3 pe_view_direction(float3 P)
@@ -23,6 +24,19 @@ float3 pe_view_direction(float3 P)
     return cb_orthographicCamera != 0u
                ? normalize(-cb_camForward.xyz)
                : normalize(cb_camPos.xyz - P);
+}
+
+float3 pe_apply_fog(float3 color, float opacity)
+{
+    if (cb_fogDensity <= 0.0f)
+        return color;
+
+    const float3 dir = cb_orthographicCamera != 0u
+                           ? OrthoSkyDirection((float2(pe_pixel) + 0.5) / pc.framebufferSize)
+                           : -normalize(cb_camPos.xyz - pe_P);
+    const float amount = 1.0f - exp(-max(length(pe_P - cb_camPos.xyz) - cb_fogStart, 0.0f) * cb_fogDensity);
+    const float3 sky = pe_fogCube.SampleLevel(sampler_pe_fogCube, dir, 2.0f).xyz;
+    return lerp(color, sky * opacity, amount);
 }
 
 float3 pe_view_position()
@@ -83,8 +97,14 @@ void pe_light_sample(uint i, float3 P, out float3 L, out float3 radiance, out fl
         L = normalize(-toSurface);
         radiance = dist > range ? float3(0.0, 0.0, 0.0) : light.color.xyz * attenuation * light.color.w;
 #ifndef PE_WEB_PROFILE
-        if (cb_shadows != 0 && dist <= range)
-            occlusion = SampleVsmPointShadow(int(i), P, pe_N);
+        if (dist <= range)
+        {
+            const float3 visibility = SampleVsmPointShadow(int(i), P, pe_N);
+            if (vsmEnabled == 2u)
+                radiance *= visibility;
+            else
+                occlusion = visibility.x;
+        }
 #endif
         return;
     }
@@ -108,8 +128,14 @@ void pe_light_sample(uint i, float3 P, out float3 L, out float3 radiance, out fl
 
         radiance = dist > range ? float3(0.0, 0.0, 0.0) : light.color.xyz * attenuation * cone * light.color.w;
 #ifndef PE_WEB_PROFILE
-        if (cb_shadows != 0 && dist <= range && cone > 0.0)
-            occlusion = SampleVsmSpotShadow(i, P, pe_N);
+        if (dist <= range && cone > 0.0)
+        {
+            const float3 visibility = SampleVsmSpotShadow(i, P, pe_N);
+            if (vsmEnabled == 2u)
+                radiance *= visibility;
+            else
+                occlusion = visibility.x;
+        }
 #endif
         return;
     }
@@ -172,6 +198,7 @@ float3 pe_env_irradiance(float3 N)
 // Reflections replace every lobe at the G-buffer roughness pass 1 wrote, as in the prefilter override.
 bool pe_traced_reflection(out float3 radiance)
 {
+    pe_reflection_env_weight = 1.0;
     radiance = float3(0.0, 0.0, 0.0);
 #ifndef PE_FORWARD // traced reflections describe the opaque surface behind a forward pixel
     if (cb_reflections != 0)
@@ -181,8 +208,9 @@ bool pe_traced_reflection(out float3 radiance)
 
         const int2 texel = int2((float2(pe_pixel) + 0.5) * float2(width, height) / pc.framebufferSize);
         const float4 reflection = gi_reflections.Load(int3(texel, 0));
-        if (reflection.a > 0.0)
+        if (reflection.a != 0.0)
         {
+            pe_reflection_env_weight = ReflectionEnvironmentWeight(reflection.a, pe_roughness);
             const float3 V = pe_view_direction(pe_P);
             const float specAO = pe_hasBentNormal
                                      ? ComputeBentSpecularOcclusion(reflect(-V, pe_shadingN), pe_bentNormal, pe_ssao, pe_roughness)

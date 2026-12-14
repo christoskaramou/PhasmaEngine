@@ -12,7 +12,7 @@
 [[vk::image_format("rgba16f")]][[vk::binding(12, 0)]] RWTexture2D<float4> sp_irradianceOut;
 [[vk::image_format("r32ui")]][[vk::binding(13, 0)]] RWTexture2D<uint> sp_geometryOut;
 
-// Lumen's short-range AO (screen space): contact occlusion the screen probes, 16 px apart, do not resolve. Each frame
+// Lumen's short-range AO (screen space): contact occlusion the screen probes do not resolve. Each frame
 // SP_AO_RAYS cosine-distributed rays per pixel march SP_AO_STEPS steps through the depth buffer up to 2% of the screen
 // (Lumen's default, unverified); an occluder counts only within a slab as thick as that range, so a thin object in
 // front does not shadow what lies far behind it. Returns the share of rays that got out; bentNormal is their mean
@@ -55,9 +55,18 @@ float ScreenProbeShortRangeAO(uint2 pixel, float3 position, float3 normal, float
             const float sceneDepth = sp_resolveDepth.Load(int3(uv * size, 0));
             if (sceneDepth == 0.0)
                 continue;
-            const float sceneDistance = length(GetPosFromUV(uv, sceneDepth, sp_invViewProj) - sp_camPos.xyz);
-            const float sampleDistance = length(sample - sp_camPos.xyz);
-            occluded = sceneDistance < sampleDistance - pixelSize && sampleDistance - sceneDistance < range;
+            if (ScreenProbeOrthographic())
+            {
+                // Reverse Z increases toward the camera. One depth unit spans the entire parallel frustum.
+                const float gap = (sceneDepth - clip.z) * length(sp_invViewProj[2].xyz);
+                occluded = gap > pixelSize && gap < range;
+            }
+            else
+            {
+                const float sceneDistance = length(GetPosFromUV(uv, sceneDepth, sp_invViewProj) - sp_camPos.xyz);
+                const float sampleDistance = length(sample - sp_camPos.xyz);
+                occluded = sceneDistance < sampleDistance - pixelSize && sampleDistance - sceneDistance < range;
+            }
         }
         if (!occluded)
         {
@@ -87,8 +96,8 @@ void main(uint3 id : SV_DispatchThreadID)
     const float2 size = float2(sp_width, sp_height);
     const float3 position = GetPosFromUV((float2(pixel) + 0.5) / size, depth, sp_invViewProj);
     const float3 normal = normalize(sp_resolveNormal.Load(int3(pixel, 0)).xyz * 2.0 - 1.0);
-    const float viewDistance = length(position - sp_camPos.xyz);
-    const float pixelSize = length(GetPosFromUV((float2(pixel) + float2(1.5, 0.5)) / size, depth, sp_invViewProj) - position);
+    const float viewDistance = ScreenProbeScale(position);
+    const float pixelSize = ScreenProbePixelSize(pixel, size, depth, position);
 
     // The nearby screen probes' SH (ScreenProbeGatherSH), evaluated for the short-range bent normal and scaled by the
     // short-range AO, as Lumen applies them.
@@ -105,32 +114,26 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 history = 0.0.xxxx;
     float frames = 0.0;
     float historyWeight = 0.0;
-    if (sp_reset == 0)
+    if (sp_reset == 0 && ScreenProbeProjectionMatches())
     {
         bool valid;
         float objectMotion;
         const float2 coord = ScreenProbePreviousCoord(position, pixel, sp_resolveVelocity.Load(int3(pixel, 0)), valid, objectMotion);
         const int2 origin = int2(floor(coord));
         const float2 blend = coord - float2(origin);
-        const float expected = length(position - sp_prevCamPos.xyz);
-        // A moving surface's own motion also changes its distance: allow as much as it moved across the screen, in
-        // world units at this depth (the size of a pixel here times the pixels it moved beyond the camera motion).
-        const float movedBy = objectMotion * pixelSize;
+        const float2 depthRange = ScreenProbeHistoryDepth(position, pixelSize, objectMotion);
+
         [unroll] for (uint tap = 0; tap < 4; ++tap)
         {
             const int2 offset = int2(tap & 1, tap >> 1);
             const int2 texel = origin + offset;
             if (!valid || any(texel < 0) || any(texel >= int2(size)))
                 continue;
-            const uint packed = sp_geometryHistory.Load(int3(texel, 0));
-            if (packed == 0u)
-                continue;
-            float3 oldNormal;
-            float oldDistance;
             uint oldFrames;
-            ScreenProbeUnpackGeometry(packed, oldNormal, oldDistance, oldFrames);
-            if (abs(oldDistance - expected) > 0.03 * expected + movedBy || dot(oldNormal, normal) < 0.9)
+            const uint packed = sp_geometryHistory.Load(int3(texel, 0));
+            if (!ScreenProbeHistoryTap(packed, normal, depthRange, oldFrames))
                 continue;
+
             const float2 bilinear = lerp(1.0 - blend, blend, float2(offset));
             const float weight = bilinear.x * bilinear.y;
             history += sp_irradianceHistory.Load(int3(texel, 0)) * weight;
@@ -146,5 +149,14 @@ void main(uint3 id : SV_DispatchThreadID)
         result = lerp(history / historyWeight, current, 1.0 / count);
     }
     sp_irradianceOut[pixel] = result;
-    sp_geometryOut[pixel] = ScreenProbePackGeometry(normal, viewDistance, uint(count + 0.5));
+
+    float historyDepth = viewDistance;
+    if (ScreenProbeOrthographic())
+    {
+        // Preserve sign and extend half storage beyond 65504 world units.
+        const float axial = -dot(position - sp_camPos.xyz, normalize(sp_invViewProj[2].xyz));
+        historyDepth = sign(axial) * sqrt(abs(axial));
+    }
+
+    sp_geometryOut[pixel] = ScreenProbePackGeometry(normal, historyDepth, uint(count + 0.5));
 }

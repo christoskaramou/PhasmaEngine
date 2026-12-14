@@ -10,6 +10,8 @@ namespace pe
 {
     namespace
     {
+        size_t s_shaderReloadRevision = 0;
+
         bool ShaderReadsFile(Shader *shader, size_t fileHash)
         {
             if (shader->GetPathID() == fileHash)
@@ -220,7 +222,11 @@ namespace pe
                 if (passInfos[i]->GetDescriptorsGeneration() == oldGenerations[i])
                     passInfos[i]->RestoreDescriptors(std::move(oldDescriptors.byPass[i]));
                 else
-                    DestroyDescriptorSets(oldDescriptors.byPass[i]);
+                {
+                    // A live variant switch replaces every frame's sets while earlier frames can still use them.
+                    RHII.AddToDeletionQueue([retired = std::move(oldDescriptors.byPass[i])]() mutable
+                                            { DestroyDescriptorSets(retired); });
+                }
             }
         }
 
@@ -250,6 +256,11 @@ namespace pe
                 transparent->SetDescriptorsBound(bound);
         }
     } // namespace
+
+    size_t ShaderReloadRevision()
+    {
+        return s_shaderReloadRevision;
+    }
 
     bool ReloadRenderPassShaders(IRenderPassComponent &renderPass, std::optional<size_t> changedShaderHash)
     {
@@ -310,6 +321,9 @@ namespace pe
                                  std::optional<size_t> changedShaderHash)
     {
         RHII.WaitDeviceIdle();
+
+        // A failed variant can depend on includes absent from the working shader.
+        ++s_shaderReloadRevision;
 
         for (auto &renderPassComponent : renderPassComponents)
         {

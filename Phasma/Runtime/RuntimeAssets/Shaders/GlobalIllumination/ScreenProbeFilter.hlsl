@@ -11,7 +11,7 @@ groupshared float3 s_sh[SCREEN_PROBE_SH_TEXELS][64];
 
 // Lumen's spatial probe filter: a group per probe, thread t is direction bin t (8x8 world-space octahedral bins). A
 // bin's radiance is averaged with the same bin of the 3x3 neighbouring probes on the same surface (tent x facing^8 x
-// within 2% of the view distance of this probe's plane), but only where the neighbour's hit along that bin, seen from
+// within 2% of the footprint scale of this probe's plane), but only where the neighbour's hit along that bin, seen from
 // this probe, lies within 10 degrees of the bin (Lumen's angle check, unverified default): distant light is shared, an
 // occluder close to one probe is not. The filtered bins are projected onto L2 SH over the hemisphere above the surface
 // (the lower half is dark). Adaptive probes have no grid neighbours and keep their own bins.

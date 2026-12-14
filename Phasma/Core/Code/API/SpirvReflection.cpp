@@ -405,6 +405,23 @@ namespace pe
             const auto blockFlags = compiler.get_buffer_block_flags(resource.id);
             desc.kind = blockFlags.get(spv::DecorationNonWritable) ? PeBufferKind::Structured
                                                                    : PeBufferKind::StorageRW;
+
+            // Slang can emit scalar and vector views of one ByteAddressBuffer. Vulkan needs
+            // one layout binding and one heap mapping for both views, including cached shaders.
+            if (RHII.GetApi() == PE_GRAPHICS_API_VULKAN)
+            {
+                const auto sameBuffer = [&desc](const BufferReflection &other)
+                {
+                    const bool sameSlot = other.set == desc.set && other.binding == desc.binding;
+                    const bool sameLayout = other.kind == desc.kind && other.count == desc.count &&
+                                            other.bufferSize == desc.bufferSize;
+                    return sameSlot && sameLayout && other.name == desc.name;
+                };
+
+                if (std::any_of(refl.m_storageBuffers.begin(), refl.m_storageBuffers.end(), sameBuffer))
+                    continue;
+            }
+
             refl.m_storageBuffers.push_back(desc);
         }
 

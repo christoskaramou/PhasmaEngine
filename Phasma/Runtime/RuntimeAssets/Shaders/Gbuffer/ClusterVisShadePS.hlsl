@@ -395,21 +395,6 @@ float4 SampleSpriteGrad(VisVertex v0,
 #endif
 #endif
 
-float3 OrthoSkyDirection(float2 uv)
-{
-    float2 ndc = UvToNdc(uv);
-
-    float3 orthoCenter = GetPosFromUV(float2(0.5, 0.5), 0.0, cb_invViewProj);
-    float3 orthoRight = GetPosFromUV(float2(1.0, 0.5), 0.0, cb_invViewProj) - orthoCenter;
-    float3 orthoUp = GetPosFromUV(float2(0.5, 1.0), 0.0, cb_invViewProj) - orthoCenter;
-    float aspect = length(orthoRight) / max(length(orthoUp), FLT_EPSILON);
-    float tanHalfFovY = max(cb_skyboxTanHalfFovY, FLT_EPSILON);
-
-    return normalize(cb_camForward.xyz +
-                     normalize(orthoRight) * ndc.x * aspect * tanHalfFovY +
-                     normalize(orthoUp) * ndc.y * tanHalfFovY);
-}
-
 PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
 {
 #if !PE_VIS_SHADE_GEOM
@@ -705,7 +690,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         if (shadowDebugMode == 1u)
         {
 #ifndef PE_WEB_PROFILE
-            if (vsmEnabled != 0u)
+            if (vsmEnabled == 1u)
             {
                 output.color = float4(VsmDebugColor(worldPos, 1u), 1.0f);
                 return output;
@@ -725,7 +710,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         if (shadowDebugMode == 3u)
         {
 #ifndef PE_WEB_PROFILE
-            if (vsmEnabled != 0u)
+            if (vsmEnabled == 1u)
             {
                 output.color = float4(VsmDebugColor(worldPos, 3u), 1.0f);
                 return output;
@@ -760,7 +745,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         for (uint j = 0u; j < cb_numSpotLights; ++j)
             fragColor += ComputeSpotLight(j, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
     }
-    else
+    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u)
     {
         uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
         uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
@@ -826,10 +811,11 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     if (cb_reflections != 0u)
     {
         float4 reflection = ScreenReflectionsAt(input.uv);
-        if (reflection.a > 0.0f)
+        if (reflection.a != 0.0)
         {
-            fragColor += reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation * specOcclusion;
-            cubeSpecular = 0.0f;
+            cubeSpecular = ReflectionEnvironmentWeight(reflection.a, material.roughness);
+            const float3 reflected = reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y);
+            fragColor += reflected * energyCompensation * specOcclusion * (1.0 - cubeSpecular);
         }
     }
 

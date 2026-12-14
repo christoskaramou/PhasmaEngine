@@ -4,9 +4,23 @@
 
 #include <cstddef>
 #include <span>
+#include <string>
+#include <vector>
 
 namespace pe
 {
+    struct RenderQualityStatus
+    {
+        std::string feature;
+        std::string requested;
+        std::string effective;
+        std::string reason;
+        std::string detail;
+    };
+
+    // Render thread: current profile and latest pass schedule, not GPU draw counters.
+    std::vector<RenderQualityStatus> GetRenderQualityReport();
+
     class CommandBuffer;
     class IRenderPassComponent;
     class Scene;

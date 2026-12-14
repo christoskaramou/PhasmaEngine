@@ -118,12 +118,15 @@ PS_OUTPUT_Gbuffer mainPS(PS_INPUT_Gbuffer input)
     output.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
     // 8-bit albedo keeps sRGB precision (Unreal's GBuffer base colour is an sRGB target); its readers decode it.
     output.albedo = float4(pc.linearColor != 0 ? LinearToSrgb(combinedColor.xyz) : combinedColor.xyz, combinedColor.a);
-    float transmission = (pc.passType == 2) ? 1.0f : 0.0f;
+    // Mixed transparent draws share one depth-sorted list.
+    bool glass = pc.passType == 2u || (pc.passType == 3u && constants[id].renderType == 4u);
+    float transmission = glass ? 1.0f : 0.0f;
     output.metRough = float4(occlusion, roughness, metallic, transmission);
     // attenuationColor.w = nightEmissive flag; alpha 0 marks the pixel for the
     // opaque lighting pass to fade emissive where direct light is strong.
     float nightEmissive = mat.attenuationColor.w;
-    output.emissive = float4(emissive, nightEmissive > 0.5f ? 0.0f : combinedColor.a);
+    float emissionAlpha = pc.passType ? combinedColor.a : 1.0f;
+    output.emissive = float4(emissive, nightEmissive > 0.5f ? 0.0f : emissionAlpha);
     output.transparency = pc.passType ? 1.0f : 0.0f;
 
 #ifndef GBUFFER_NO_VELOCITY

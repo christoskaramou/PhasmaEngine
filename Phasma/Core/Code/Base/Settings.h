@@ -16,6 +16,11 @@ namespace pe
         return std::isfinite(scale) ? std::clamp(scale, kMinRenderScale, kMaxRenderScale) : kMaxRenderScale;
     }
 
+    inline uint32_t ScaledRenderDimension(float pixels, float scale)
+    {
+        return std::max(1u, static_cast<uint32_t>(pixels * scale));
+    }
+
     struct Settings
     {
     public:
@@ -84,6 +89,25 @@ namespace pe
         std::string name = "Loading";
     };
 
+    // Per-feature quality tier, stored as an int (<feature>_quality) in scenes and Lua. Low..Ultra select the
+    // feature's built-in budget; Custom uses the feature's own fields. Presets never write those fields, so
+    // leaving Custom and coming back keeps them.
+    enum class QualityTier : int
+    {
+        Low,
+        Medium,
+        High,
+        Ultra,
+        Custom
+    };
+
+    // A value outside the enum (hand-edited scene, bad script argument) reads as High, the default.
+    inline QualityTier ResolveQualityTier(int value)
+    {
+        const bool valid = value >= static_cast<int>(QualityTier::Low) && value <= static_cast<int>(QualityTier::Custom);
+        return valid ? static_cast<QualityTier>(value) : QualityTier::High;
+    }
+
     // Per-frame image-effect settings. Owned by the scene's SceneSettings (the default/global
     // profile, via the base slice below) and by each PostProcessVolume node; the render passes
     // read whichever profile the renderer resolves as active for the current frame through
@@ -96,22 +120,51 @@ namespace pe
         float ssao_bias = 0.025f;
         float ssao_intensity = 0.5f;
         float ssao_power = 1.0f;
-        int ssao_samples = 16;
+        int ssao_quality = static_cast<int>(QualityTier::High);
+        int ssao_samples = 16; // Custom tier only (SSAOPass.cpp EffectiveSsaoSamples lists the presets)
         bool gtao = false;
         float gtao_radius = 0.5f;
         float gtao_falloff = 0.615f;
         float gtao_intensity = 1.0f;
         float gtao_power = 1.5f;
+        int gtao_quality = static_cast<int>(QualityTier::High);
+        // Used by the Custom tier only (GTAOPass.cpp EffectiveGtaoSlicesSteps lists the presets).
         int gtao_slices = 3;
         int gtao_steps = 3;
         bool gtao_multi_bounce = true;
         bool gtao_bent_normals = true;
         bool fxaa = false;
+        int fxaa_quality = static_cast<int>(QualityTier::High);
+        // Used by the Custom tier only (FXAAPass.cpp EffectiveFxaaSteps / EffectiveFxaaSubpixel list the presets).
+        int fxaa_search_steps = 8;
+        float fxaa_subpixel = 0.75f;
+        // Spatial upscale used while TAA is off (UpsamplePass.cpp EffectiveUpsampleFilter lists the presets).
+        int upsample_quality = static_cast<int>(QualityTier::High);
+        int upsample_filter = 2; // Custom tier only: 0 bilinear, 1 Catmull-Rom, 2 Lanczos-2, 3 edge-adaptive
         bool taa = true;
+        int taa_quality = static_cast<int>(QualityTier::High);
+        // Used by the Custom tier only (TAAPass.cpp EffectiveTaaFlags lists what each preset picks).
+        bool taa_full_neighborhood = true;
+        bool taa_bicubic_history = true;
+        bool taa_variance_clip = true;
+        bool taa_filtered_current = false;
         bool cas_sharpening = true;
         float cas_sharpness = 0.5f;
         bool ssr = false;
+        int ssr_quality = static_cast<int>(QualityTier::High);
+        int ssr_max_steps = 30;       // Custom only
+        float ssr_thickness = 0.001f; // Hit tolerance scales with view depth or orthographic half-height
         bool tonemapping = false;
+        float exposure_ev = 0.0f; // manual exposure in stops, applied by the Tonemap pass before ACES
+        bool auto_exposure = false;
+        int auto_exposure_quality = 2;
+        int auto_exposure_stride = 2;
+        float auto_exposure_low_percent = 5.0f;
+        float auto_exposure_high_percent = 95.0f;
+        float auto_exposure_min_ev = -8.0f;
+        float auto_exposure_max_ev = 8.0f;
+        float auto_exposure_brighten = 1.0f;
+        float auto_exposure_darken = 3.0f;
         bool color_grading = false;
         // Keep each r/g/b triplet adjacent; the editor edits them with ImGui::DragFloat3.
         float color_grading_lift_r = 0.0f;
@@ -131,15 +184,76 @@ namespace pe
         std::string color_grading_mask{};
         bool dof = false;
         float dof_blur_range = 32.0f; // largest blur radius in pixels; the lens itself is the camera's
+        int dof_quality = static_cast<int>(QualityTier::High);
+        int dof_samples = 160; // Custom tier only: outer gather taps, 16-256 (DOFPass.cpp EffectiveDofSamples)
         bool bloom = false;
         float bloom_strength = 1.0f;
         float bloom_range = 1.0f;
+        int bloom_quality = static_cast<int>(QualityTier::High);
+        int bloom_levels = 4; // Custom tier only: glow levels, 2-4 (BloomPass.cpp EffectiveBloomLevels)
         bool motion_blur = true;
         float motion_blur_strength = 1.0f;
-        int motion_blur_samples = 16;
+        int motion_blur_quality = static_cast<int>(QualityTier::High);
+        int motion_blur_samples = 16; // Custom tier only (MotionBlurPass.cpp EffectiveMotionBlurSamples)
         bool IBL = true;
         float IBL_intensity = 1.0f;
     };
+
+    struct AutoExposureSettings
+    {
+        int stride;
+        float lowPercent;
+        float highPercent;
+        float minEV;
+        float maxEV;
+        float brighten;
+        float darken;
+    };
+
+    inline AutoExposureSettings EffectiveAutoExposure(const PostProcessProfile &p)
+    {
+        const auto tier = ResolveQualityTier(p.auto_exposure_quality);
+        const int stride = tier == QualityTier::Custom
+                               ? std::clamp(p.auto_exposure_stride, 1, 16)
+                               : 8 >> static_cast<int>(tier);
+
+        const auto limit = [](float value, float fallback, float low, float high)
+        {
+            return std::clamp(std::isfinite(value) ? value : fallback, low, high);
+        };
+        const float low = limit(p.auto_exposure_low_percent, 5.f, 0.f, 99.f);
+        const float minEV = limit(p.auto_exposure_min_ev, -8.f, -16.f, 16.f);
+
+        return {stride,
+                low,
+                limit(p.auto_exposure_high_percent, 95.f, low + 1.f, 100.f),
+                minEV,
+                limit(p.auto_exposure_max_ev, 8.f, minEV, 16.f),
+                limit(p.auto_exposure_brighten, 1.f, 0.01f, 20.f),
+                limit(p.auto_exposure_darken, 3.f, 0.01f, 20.f)};
+    }
+
+    inline int EffectiveSSRMaxSteps(const PostProcessProfile &profile)
+    {
+        switch (ResolveQualityTier(profile.ssr_quality))
+        {
+        case QualityTier::Low:
+            return 14;
+        case QualityTier::Medium:
+            return 22;
+        case QualityTier::Ultra:
+            return 48;
+        case QualityTier::Custom:
+            return std::clamp(profile.ssr_max_steps, 5, 64);
+        default:
+            return 30;
+        }
+    }
+
+    inline float EffectiveSSRThickness(const PostProcessProfile &profile)
+    {
+        return std::isfinite(profile.ssr_thickness) ? std::clamp(profile.ssr_thickness, 0.0001f, 0.01f) : 0.001f;
+    }
 
     // TODO: continue moving settings to their owning classes/components. Post-process now lives in
     // PostProcessProfile (inherited below so existing &SceneSettings::field member pointers and
@@ -169,10 +283,16 @@ namespace pe
         bool openpbr = false;        // OpenPBR via MaterialX on the visibility buffer (desktop)
         bool openpbr_debug = false;  // openpbr: write the visibility_debug reconstruction codes
         int openpbr_env_samples = 8; // openpbr: filtered importance samples per specular lobe, clamped 1-512
+        int screen_probes_quality = static_cast<int>(QualityTier::High);
+        int screen_probe_spacing = 16;
         float gi_probe_spacing = 2.f;
         float gi_intensity = 1.f;
         float gi_hysteresis = 0.999f;     // ceiling of the per-probe average; restarts on lighting changes
         bool gi_traced_visibility = true; // RT hits test each world probe with a ray: no thin-floor leaks, 8 rays per hit
+        bool rt_reflections = true;       // with GI: traced reflections replace SSR; off keeps SSR and cubemap specular
+        int rt_reflections_quality = static_cast<int>(QualityTier::High);
+        float rt_reflections_max_distance = 10000.f; // Custom, world units
+        int rt_reflections_samples = 9;              // Custom spatial taps including centre, not rays
         bool cluster_geometry = false;
         float cluster_error_pixels = 1.f;
         bool cluster_streaming = false;
@@ -266,6 +386,14 @@ namespace pe
         bool dynamic_rendering = true;
         bool ray_tracing_support = false;
         RenderMode render_mode = RenderMode::Hybrid;
+        RenderMode requested_render_mode = RenderMode::Hybrid;
+
+        void SetRenderMode(RenderMode mode, bool rayTracingSupported)
+        {
+            requested_render_mode = mode;
+            render_mode = ClampRenderModeToRayTracingSupport(mode, rayTracingSupported);
+        }
+
         bool use_Disney_PBR = true;
         PePresentMode preferred_present_mode = PE_PRESENT_MODE_FIFO;
         SceneViewAspectMode scene_view_aspect_mode = SceneViewAspectMode::Free;
@@ -278,6 +406,50 @@ namespace pe
         std::string pipeline_script;
         std::map<std::string, std::variant<bool, double, std::string>> pipeline_values;
     };
+
+    inline int EffectiveScreenProbeSpacing(const SceneSettings &settings)
+    {
+        switch (ResolveQualityTier(settings.screen_probes_quality))
+        {
+        case QualityTier::Low:
+            return 32;
+        case QualityTier::Medium:
+            return 24;
+        case QualityTier::Ultra:
+            return 8;
+        case QualityTier::Custom:
+            return ((std::clamp(settings.screen_probe_spacing, 8, 32) + 4) / 8) * 8;
+        default:
+            return 16;
+        }
+    }
+
+    struct ReflectionBudget
+    {
+        float maxDistance;
+        int samples;
+    };
+
+    inline ReflectionBudget EffectiveReflectionBudget(const SceneSettings &settings)
+    {
+        switch (ResolveQualityTier(settings.rt_reflections_quality))
+        {
+        case QualityTier::Low:
+            return {50.f, 5};
+        case QualityTier::Medium:
+            return {250.f, 7};
+        case QualityTier::Ultra:
+            return {10000.f, 17};
+        case QualityTier::Custom:
+        {
+            const float distance = settings.rt_reflections_max_distance;
+            return {std::isfinite(distance) ? std::clamp(distance, 1.f, 10000.f) : 10000.f,
+                    std::clamp(settings.rt_reflections_samples, 1, 17)};
+        }
+        default:
+            return {10000.f, 9};
+        }
+    }
 
     // Suppress per-TU instantiation — PhasmaCore.dll provides the one canonical instance.
     extern template PE_API SceneSettings &Settings::Get<SceneSettings>();

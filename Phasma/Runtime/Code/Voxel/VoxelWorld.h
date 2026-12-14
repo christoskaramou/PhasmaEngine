@@ -195,9 +195,7 @@ namespace pe::voxel
         void ProcessPendingMeshing();
         int ProcessReadyMeshUploads(CommandBuffer *cmd, int budget);
         // Uploads the section's opaque AND transparent (water) streams as two independent arena meshes.
-        // Returns false only on OPAQUE OOM (caller stops/retries the frame); transparent OOM is non-fatal
-        // (water for that section is skipped until a later pool grow). Out-handles are invalid when a
-        // stream is empty.
+        // On either failure, keep the future and any previous pair for retry.
         bool UploadSectionMesh(CommandBuffer *cmd, ColumnCoord coord, int si, const MeshData &mesh,
                                ArenaHandle &opaqueOut, ArenaHandle &transparentOut);
         void ReleaseColumn(ColumnState &state);

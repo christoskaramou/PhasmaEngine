@@ -108,8 +108,8 @@ namespace pe::GUIBackend
             initInfo.PipelineCache = nullptr;
             initInfo.DescriptorPool = pe::GetVulkanDescriptorPool(RHII.GetDescriptorPool());
             initInfo.Subpass = 0;
-            initInfo.MinImageCount = RHII.GetSwapchainImageCount();
-            initInfo.ImageCount = RHII.GetSwapchainImageCount();
+            initInfo.MinImageCount = 2;
+            initInfo.ImageCount = std::max(2u, RHII.GetFrameSlotCount());
             initInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
             initInfo.Allocator = nullptr;
             initInfo.CheckVkResultFn = nullptr;
@@ -136,7 +136,7 @@ namespace pe::GUIBackend
             ImGui_ImplDX12_InitInfo initInfo{};
             initInfo.Device = rhi->GetDevice();
             initInfo.CommandQueue = rhi->GetGraphicsQueue();
-            initInfo.NumFramesInFlight = static_cast<int>(RHII.GetSwapchainImageCount());
+            initInfo.NumFramesInFlight = static_cast<int>(RHII.GetFrameSlotCount());
             initInfo.RTVFormat = pe_dx12::Format(attachment->image->GetFormat());
             initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
             initInfo.SrvDescriptorHeap = rhi->GetCbvSrvUavHeap()->Get();

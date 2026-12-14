@@ -11,6 +11,8 @@
 #include "Particles/ParticleManager.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
+#include "Render/SceneRenderGraph.h"
+#include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
 
 namespace pe
@@ -20,12 +22,36 @@ namespace pe
         Destroy();
     }
 
+    bool ParticlePass::UsesEmissionTarget() const
+    {
+        using Pass = SceneRenderGraphPassId;
+        if (!SceneUsesHDR() || !RequireActiveSceneRendererHost().IsPassEnabled(Pass::Tonemap))
+            return false;
+
+        // Saved orders can be rejected at compile time. Follow the actual graph, not the saved values.
+        if (!m_orderGraph)
+            return true;
+
+        uint32_t particle = UINT32_MAX;
+        uint32_t tonemap = 0;
+        for (const auto &pass : m_orderGraph->GetPasses())
+        {
+            if (pass.id == static_cast<RenderGraph::PassID>(Pass::Particle))
+                particle = pass.order;
+            if (pass.id == static_cast<RenderGraph::PassID>(Pass::Tonemap) && pass.component)
+                tonemap = pass.order;
+        }
+
+        return particle < tonemap;
+    }
+
     void ParticlePass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
 
         m_attachments.resize(1);
-        m_attachments[0].image = rs->GetRenderTarget("display");
+        m_emission = SceneUsesHDR();
+        m_attachments[0].image = rs->GetRenderTarget(m_emission ? "hdrDisplay" : "display");
         m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
         m_attachments[0].storeOp = PE_STORE_OP_STORE;
     }
@@ -38,7 +64,7 @@ namespace pe
         m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Particle/ParticlePS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->blendEnable = true;
-        m_passInfo->colorBlendAttachments = {BlendState::ParticlesBlend};
+        m_passInfo->colorBlendAttachments = {m_emission ? BlendState::AdditiveAlpha : BlendState::ParticlesBlend};
         m_passInfo->colorFormats = {m_attachments[0].image->GetFormat()};
         m_passInfo->depthTestEnable = false;
         m_passInfo->depthWriteEnable = false;
@@ -69,10 +95,14 @@ namespace pe
         if (!particleBuffer)
             return;
 
-        for (uint32_t i = 0; i < RHII.GetSwapchainImageCount(); i++)
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             auto &descriptors = m_passInfo->GetDescriptors(i);
+            if (descriptors.size() < 2 || !descriptors[0] || !descriptors[1])
+                continue;
+
             descriptors[0]->SetBuffer(0, particleBuffer);
+            descriptors[0]->SetBuffer(2, particleBuffer);
 
             if (Buffer *emitterBuffer = scene.GetParticleManager()->GetEmitterBuffer(i))
                 descriptors[0]->SetBuffer(1, emitterBuffer);
@@ -81,7 +111,7 @@ namespace pe
 
             auto *pm = scene.GetParticleManager();
             const auto &textures = pm->GetTextures();
-            if (!textures.empty() && descriptors.size() > 1)
+            if (!textures.empty())
             {
                 std::vector<ImageView *> views;
                 for (auto *img : textures)
@@ -126,19 +156,41 @@ namespace pe
     void ParticlePass::DeclareInputs(RGBuilder &builder)
     {
         if (Scene *scene = GetActiveScene(); scene && scene->GetParticleManager())
-            builder.ReadBuffer(scene->GetParticleManager()->GetParticleBuffer());
+        {
+            auto *pm = scene->GetParticleManager();
+            builder.ReadBuffer(pm->GetParticleBuffer());
+            if (pm->GetParticleBuffer())
+            {
+                const uint32_t frame = RHII.GetFrameIndex();
+                builder.ReadBuffer(pm->GetDrawableIndices(frame));
+                builder.ReadBuffer(pm->GetParticleDrawArgs(frame));
+            }
+
+            if (!pm->GetSimulationRanges().empty())
+                builder.Read(RequireActiveSceneRendererHost().GetDepthStencilTarget("depthStencil"));
+        }
+    }
+
+    void ParticlePass::DeclareOutputs(RGBuilder &builder)
+    {
+        // Resolve display again for direct presentation; the swapchain image changes each frame.
+        auto &host = RequireActiveSceneRendererHost();
+        if (m_attachments.empty())
+            return;
+
+        m_emission = UsesEmissionTarget();
+        m_attachments[0].image = host.GetRenderTarget(m_emission ? "hdrDisplay" : "display");
+        IRenderPassComponent::DeclareOutputs(builder);
     }
 
     void ParticlePass::ExecutePass(CommandBuffer *cmd)
     {
-        if (!m_scene)
+        auto *pm = m_scene ? m_scene->GetParticleManager() : nullptr;
+        if (!cmd || !pm || pm->GetSimulationRanges().empty())
             return;
 
-        if (!m_scene->GetParticleManager())
-            return;
-
-        // Skip empty draw (pass stays Init'd — do not gate via SetPassEnabled).
-        if (m_scene->GetParticleManager()->GetParticleCount() == 0)
+        Image *display = m_attachments[0].image;
+        if (!display || !display->GetWidth() || !display->GetHeight())
             return;
 
         Buffer *particleBuffer = m_scene->GetParticleManager()->GetParticleBuffer();
@@ -151,27 +203,38 @@ namespace pe
             return;
 
         auto &descriptors = m_passInfo->GetDescriptors(frame);
-        if (!descriptors.empty())
-        {
-            descriptors[0]->SetBuffer(0, particleBuffer);
-            descriptors[0]->SetBuffer(1, emitterBuffer);
-            descriptors[0]->Update();
-        }
-
         Image *depth = RequireActiveSceneRendererHost().GetDepthStencilTarget("depthStencil");
-        if (!depth || descriptors.size() < 2)
+        if (!depth || descriptors.size() < 2 || !descriptors[0] || !descriptors[1])
             return;
+
+        Buffer *indices = pm->GetDrawableIndices(frame);
+        Buffer *args = pm->GetParticleDrawArgs(frame);
+        const uint32_t capacity = pm->GetParticleCount();
+        const bool validIndices = indices && capacity <= UINT32_MAX / 6 && indices->Size() / sizeof(uint32_t) >= capacity;
+        const bool validArgs = args && args->Size() >= PE_DRAW_INDIRECT_COMMAND_SIZE;
+        const bool compact = pm->HasCompactedDraw() && validIndices && validArgs;
+
+        descriptors[0]->SetBuffer(0, particleBuffer);
+        descriptors[0]->SetBuffer(1, emitterBuffer);
+        // Direct draws leave binding 2 unread, but still need a valid read-only storage view.
+        descriptors[0]->SetBuffer(2, compact ? indices : particleBuffer);
+        descriptors[0]->Update();
+
         descriptors[1]->SetImageView(16, depth->GetSRV());
         descriptors[1]->Update();
-        ImageBarrierInfo depthBarrier{};
-        depthBarrier.image = depth;
-        depthBarrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        depthBarrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        depthBarrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        cmd->ImageBarrier(depthBarrier);
 
-        // Honor per-frame display override (direct present to swapchain).
-        m_attachments[0].image = RequireActiveSceneRendererHost().GetRenderTarget("display");
+        const bool emission = m_emission;
+        const auto &blend = emission ? BlendState::AdditiveAlpha : BlendState::ParticlesBlend;
+        auto &currentBlend = m_passInfo->colorBlendAttachments[0];
+        if (currentBlend.srcColorBlendFactor != blend.srcColorBlendFactor ||
+            m_passInfo->colorFormats[0] != display->GetFormat())
+        {
+            CommandBuffer::RetirePipelines(*m_passInfo);
+            m_passInfo->colorFormats[0] = display->GetFormat();
+            currentBlend = blend;
+            // Only fixed-function state changed. Rehash without re-reflecting descriptors still in flight.
+            static_cast<Hashable &>(*m_passInfo).UpdateHash();
+        }
 
         // 1. Barrier: Wait for Compute Write to finish before Vertex Read
         BufferBarrierInfo barrier{};
@@ -181,23 +244,38 @@ namespace pe
         barrier.size = PE_WHOLE_SIZE;
         cmd->BufferBarrier(barrier);
 
+        if (compact)
+        {
+            barrier.buffer = indices;
+            cmd->BufferBarrier(barrier);
+
+            barrier.buffer = args;
+            barrier.stageMask = PE_STAGE_DRAW_INDIRECT;
+            barrier.accessMask = PE_ACCESS_INDIRECT_COMMAND_READ;
+            cmd->BufferBarrier(barrier);
+        }
+
         struct PushConstants
         {
             mat4 viewProjection;
             vec4 cameraRight;
             vec4 cameraUp;
             vec4 cameraPosition;
-            vec4 cameraForward;
+            uint32_t firstParticle;
+            uint32_t emitterCount;
+            vec2 depthJitter;
         } pc{};
+        static_assert(sizeof(PushConstants) == 128);
 
         Camera *camera = m_scene->GetActiveCamera();
         if (camera)
         {
-            pc.viewProjection = camera->GetViewProjection();
+            pc.viewProjection = emission ? camera->GetProjectionNoJitter() * camera->GetView()
+                                         : camera->GetViewProjection();
+            pc.depthJitter = emission ? camera->GetProjJitter() * 0.5f : vec2(0.f);
             pc.cameraRight = vec4(camera->GetRight(), 0.0f);
             pc.cameraUp = vec4(camera->GetUp(), 0.0f);
             pc.cameraPosition = vec4(camera->GetPosition(), 1.0f);
-            pc.cameraForward = vec4(camera->GetFront(), 0.0f);
         }
         // Spare .w components carry depth conversion and output resolution without growing the push constants.
         pc.cameraPosition.w = m_attachments[0].image->GetWidth_f();
@@ -215,8 +293,12 @@ namespace pe
                 pc.cameraRight.w = (farPlane - camera->GetNearPlane()) * (Settings::Get<SceneSettings>().reverse_depth ? 1.f : -1.f);
             }
         }
-        // ParticleVS uses .w as emitterCount for its defensive emitter-index guard.
-        pc.cameraForward.w = static_cast<float>(m_scene->GetParticleManager()->GetEmitterCount());
+
+        // Negative height marks linear emission; negative width already denotes orthographic depth.
+        if (emission)
+            pc.cameraUp.w = -pc.cameraUp.w;
+
+        pc.emitterCount = pm->GetEmitterCount();
 
         cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "ParticlePass");
         cmd->BindPipeline(*m_passInfo);
@@ -226,10 +308,23 @@ namespace pe
         cmd->SetViewport(0.0f, 0.0f, image->GetWidth_f(), image->GetHeight_f());
         cmd->SetScissor(0, 0, image->GetWidth(), image->GetHeight());
 
-        cmd->SetConstants(pc);
-        cmd->PushConstants();
-
-        cmd->Draw(m_scene->GetParticleManager()->GetParticleCount() * 6, 1, 0, 0);
+        if (compact)
+        {
+            pc.firstParticle = UINT32_MAX;
+            cmd->SetConstants(pc);
+            cmd->PushConstants();
+            cmd->DrawIndirect(args, 0, 1);
+        }
+        else
+        {
+            for (const auto &range : pm->GetSimulationRanges())
+            {
+                pc.firstParticle = range.first;
+                cmd->SetConstants(pc);
+                cmd->PushConstants();
+                cmd->Draw(range.count * 6, 1, 0, 0);
+            }
+        }
 
         cmd->EndPass();
     }
