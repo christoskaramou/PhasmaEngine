@@ -20,7 +20,7 @@
 
 namespace pwgpu
 {
-    void DestroyNativeImageViews(WGPUTextureViewImpl *view);
+    void DestroyNativeViewResources(WGPUTextureViewImpl *view);
 
     // §23.x lazy initialization key packing.
     static uint64_t MakeSubresourceKey(uint32_t mip, uint32_t layer, uint8_t aspect)
@@ -379,19 +379,19 @@ namespace pwgpu
     }
 
     static pe::Image *CreateDx12SliceShadowImage(WGPUTextureImpl *texture,
-                                                 uint32_t arrayLayers,
+                                                 const WGPUTextureViewDescriptor &resolved,
                                                  const std::string &viewName)
     {
-        if (!texture || !texture->image || arrayLayers == 0)
+        if (!texture || !texture->image || resolved.arrayLayerCount == 0)
             return nullptr;
 
         pe::ImageDesc shadowDesc{};
-        shadowDesc.width = texture->size.width;
-        shadowDesc.height = texture->size.height;
+        shadowDesc.width = std::max(1u, texture->size.width >> resolved.baseMipLevel);
+        shadowDesc.height = std::max(1u, texture->size.height >> resolved.baseMipLevel);
         shadowDesc.depth = 1;
-        shadowDesc.mipLevels = texture->mipLevelCount;
-        shadowDesc.arrayLayers = arrayLayers;
-        shadowDesc.cubeCompatible = (arrayLayers == 6u);
+        shadowDesc.mipLevels = resolved.mipLevelCount;
+        shadowDesc.arrayLayers = resolved.arrayLayerCount;
+        shadowDesc.cubeCompatible = (resolved.arrayLayerCount == 6u);
         shadowDesc.format = texture->image->GetFormat();
         shadowDesc.samples = texture->image->GetSamples();
         shadowDesc.imageType = PE_IMAGE_TYPE_2D;
@@ -447,7 +447,7 @@ namespace pwgpu
         }
         ivDesc.format = pwgpu::ToPeTextureViewFormat(texture, resolved.format);
         ivDesc.aspectMask = pwgpu::ToPeAspectMask(resolved.format, resolved.aspect);
-        ivDesc.baseMipLevel = resolved.baseMipLevel;
+        ivDesc.baseMipLevel = usingSliceShadow ? 0u : resolved.baseMipLevel;
         ivDesc.levelCount = resolved.mipLevelCount;
         ivDesc.baseArrayLayer = usingSliceShadow ? 0u : resolved.baseArrayLayer;
         ivDesc.layerCount = resolved.arrayLayerCount;
@@ -1178,7 +1178,7 @@ namespace pwgpu
                         view->storageBindingView || view->renderAttachmentView);
     }
 
-    void DestroyNativeImageViews(WGPUTextureViewImpl *view)
+    void DestroyNativeViewResources(WGPUTextureViewImpl *view)
     {
         if (!view)
             return;
@@ -1208,6 +1208,12 @@ namespace pwgpu
         destroyOne(view->textureBindingView);
         destroyOne(view->storageBindingView);
         destroyOne(view->renderAttachmentView);
+
+        if (view->dx12SliceShadowImage)
+        {
+            pe::Image::Destroy(view->dx12SliceShadowImage);
+            view->dx12SliceShadowImage = nullptr;
+        }
     }
 
     bool TextureViewNeedsDx12SliceShadowSync(const WGPUTextureViewImpl *view)
@@ -1277,7 +1283,7 @@ namespace pwgpu
         dstToCopy.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         dstToCopy.stageFlags = PE_STAGE_TRANSFER;
         dstToCopy.accessMask = PE_ACCESS_TRANSFER_WRITE;
-        dstToCopy.baseMipLevel = view->baseMipLevel;
+        dstToCopy.baseMipLevel = 0;
         dstToCopy.mipLevels = view->mipLevelCount;
         dstToCopy.baseArrayLayer = 0;
         dstToCopy.arrayLayers = layerCount;
@@ -1314,7 +1320,7 @@ namespace pwgpu
                     dstLoc.pResource = dstImg->GetResource();
                     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     dstLoc.SubresourceIndex =
-                        mip +
+                        m +
                         dstLayer * dstMipLevels +
                         plane * dstMipLevels * dstArrayLayers;
 
@@ -1333,7 +1339,7 @@ namespace pwgpu
         dstToRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         dstToRead.stageFlags = PE_STAGE_ALL_COMMANDS;
         dstToRead.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        dstToRead.baseMipLevel = view->baseMipLevel;
+        dstToRead.baseMipLevel = 0;
         dstToRead.mipLevels = view->mipLevelCount;
         dstToRead.baseArrayLayer = 0;
         dstToRead.arrayLayers = layerCount;
@@ -1364,7 +1370,7 @@ void TeardownTextureGpuResources(WGPUTextureImpl *texture)
         std::lock_guard<std::mutex> lock(texture->childViewsMutex);
         for (auto *cv : texture->childViews)
         {
-            pwgpu::DestroyNativeImageViews(cv);
+            pwgpu::DestroyNativeViewResources(cv);
         }
         texture->childViews.clear();
     }
@@ -1779,7 +1785,7 @@ extern "C"
                 if (needsSliceShadow)
                 {
                     view->dx12SliceShadowImage = pwgpu::CreateDx12SliceShadowImage(
-                        texture, resolved.arrayLayerCount, viewName);
+                        texture, resolved, viewName);
                     if (!view->dx12SliceShadowImage)
                     {
                         if (texture->device)
@@ -1844,12 +1850,7 @@ extern "C"
 
                 if (nativeCreationFailed)
                 {
-                    pwgpu::DestroyNativeImageViews(view);
-                    if (view->dx12SliceShadowImage)
-                    {
-                        pe::Image::Destroy(view->dx12SliceShadowImage);
-                        view->dx12SliceShadowImage = nullptr;
-                    }
+                    pwgpu::DestroyNativeViewResources(view);
                 }
             }
             else
@@ -2056,12 +2057,7 @@ extern "C"
             // until they are destroyed.
             pwgpu::DeferDestroy(texture ? texture->device : nullptr, [view, texture]()
                                 {
-                                    pwgpu::DestroyNativeImageViews(view);
-                                    if (view->dx12SliceShadowImage)
-                                    {
-                                        pe::Image::Destroy(view->dx12SliceShadowImage);
-                                        view->dx12SliceShadowImage = nullptr;
-                                    }
+                                    pwgpu::DestroyNativeViewResources(view);
                                     if (texture)
                                         wgpuTextureRelease(texture);
                                     delete view; });

@@ -3734,9 +3734,9 @@ static void RunArrayedSlice2dSwizzleSubtest(WGPUInstance instance, WGPUAdapter a
     texDesc.label = sv("smoke_slice2d_color_array");
     texDesc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     texDesc.dimension = WGPUTextureDimension_2D;
-    texDesc.size = {2, 2, 2};
+    texDesc.size = {32, 32, 2};
     texDesc.format = WGPUTextureFormat_RGBA8Unorm;
-    texDesc.mipLevelCount = 1;
+    texDesc.mipLevelCount = 6;
     texDesc.sampleCount = 1;
     WGPUTexture tex = wgpuDeviceCreateTexture(swDev, &texDesc);
     CHECK(tex != nullptr, "arrayed-slice RGBA8Unorm 2-layer texture created");
@@ -3789,14 +3789,14 @@ static void RunArrayedSlice2dSwizzleSubtest(WGPUInstance instance, WGPUAdapter a
 
         WGPUTexelCopyTextureInfo dst0{};
         dst0.texture = tex;
-        dst0.mipLevel = 0;
+        dst0.mipLevel = 4;
         dst0.origin = {0, 0, 0};
         dst0.aspect = WGPUTextureAspect_All;
         wgpuQueueWriteTexture(swQueue, &dst0, redLayer, sizeof(redLayer), &layout, &writeExtent);
 
         WGPUTexelCopyTextureInfo dst1{};
         dst1.texture = tex;
-        dst1.mipLevel = 0;
+        dst1.mipLevel = 4;
         dst1.origin = {0, 0, 1};
         dst1.aspect = WGPUTextureAspect_All;
         wgpuQueueWriteTexture(swQueue, &dst1, greenLayer, sizeof(greenLayer), &layout, &writeExtent);
@@ -3815,13 +3815,20 @@ static void RunArrayedSlice2dSwizzleSubtest(WGPUInstance instance, WGPUAdapter a
     viewDesc.format = WGPUTextureFormat_RGBA8Unorm;
     viewDesc.dimension = WGPUTextureViewDimension_2D;
     viewDesc.aspect = WGPUTextureAspect_All;
-    viewDesc.baseMipLevel = 0;
+    viewDesc.baseMipLevel = 4;
     viewDesc.mipLevelCount = 1;
     viewDesc.baseArrayLayer = 1;
     viewDesc.arrayLayerCount = 1;
     viewDesc.usage = WGPUTextureUsage_TextureBinding;
     WGPUTextureView view = tex ? wgpuTextureCreateView(tex, &viewDesc) : nullptr;
     CHECK(view != nullptr, "2D SRV view for baseArrayLayer=1 with swizzle {B, R, G, A} created");
+
+    if (pe::RHII.GetApi() == PE_GRAPHICS_API_DX12 && view)
+    {
+        const auto *shadow = view->dx12SliceShadowImage;
+        CHECK(shadow && shadow->GetWidth() == 2 && shadow->GetHeight() == 2 && shadow->GetMipLevels() == 1,
+              "DX12 single-mip shadow allocates only mip 4");
+    }
 
     const char *wgsl = R"(
 @group(0) @binding(0) var srcTex: texture_2d<f32>;
@@ -3918,6 +3925,14 @@ fn main() {
 
             CHECK(match, "2D SRV baseArrayLayer=1 with {B, R, G, A} swizzle reads layer 1 GREEN as BLUE (0,0,255,255)");
         }
+    }
+
+    if (tex && view)
+    {
+        wgpuTextureDestroy(tex);
+        wgpuTextureDestroy(tex);
+        CHECK(!view->dx12SliceShadowImage && !view->textureBindingView,
+              "destroy after readback releases native resources while the view remains live");
     }
 
     if (bg)
@@ -4171,12 +4186,12 @@ static void RunArrayedCubeSwizzleSubtest(WGPUInstance instance, WGPUAdapter adap
     texDesc.label = sv("smoke_cube_slice_array");
     texDesc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     texDesc.dimension = WGPUTextureDimension_2D;
-    texDesc.size = {kDim, kDim, 12};
+    texDesc.size = {4 * kDim, 4 * kDim, 12};
     texDesc.format = WGPUTextureFormat_RGBA8Unorm;
-    texDesc.mipLevelCount = 1;
+    texDesc.mipLevelCount = 5;
     texDesc.sampleCount = 1;
     WGPUTexture tex = wgpuDeviceCreateTexture(swDev, &texDesc);
-    CHECK(tex != nullptr, "12-layer RGBA8Unorm 4x4 cube-slice texture created");
+    CHECK(tex != nullptr, "12-layer RGBA8Unorm 16x16 cube-slice texture created");
 
     if (tex)
     {
@@ -4200,7 +4215,7 @@ static void RunArrayedCubeSwizzleSubtest(WGPUInstance instance, WGPUAdapter adap
         {
             WGPUTexelCopyTextureInfo dst{};
             dst.texture = tex;
-            dst.mipLevel = 0;
+            dst.mipLevel = 2;
             dst.origin = {0, 0, layer};
             dst.aspect = WGPUTextureAspect_All;
 
@@ -4222,8 +4237,8 @@ static void RunArrayedCubeSwizzleSubtest(WGPUInstance instance, WGPUAdapter adap
     viewDesc.format = WGPUTextureFormat_RGBA8Unorm;
     viewDesc.dimension = WGPUTextureViewDimension_Cube;
     viewDesc.aspect = WGPUTextureAspect_All;
-    viewDesc.baseMipLevel = 0;
-    viewDesc.mipLevelCount = 1;
+    viewDesc.baseMipLevel = 1;
+    viewDesc.mipLevelCount = 2;
     viewDesc.baseArrayLayer = 6;
     viewDesc.arrayLayerCount = 6;
     viewDesc.usage = WGPUTextureUsage_TextureBinding;
@@ -4251,7 +4266,7 @@ static void RunArrayedCubeSwizzleSubtest(WGPUInstance instance, WGPUAdapter adap
 
 @compute @workgroup_size(1)
 fn main() {
-    let px = textureSampleLevel(cubeTex, cubeSamp, vec3f(1.0, 0.0, 0.0), 0.0);
+    let px = textureSampleLevel(cubeTex, cubeSamp, vec3f(1.0, 0.0, 0.0), 1.0);
     outBuf[0] = u32(px.r * 255.0 + 0.5);
     outBuf[1] = u32(px.g * 255.0 + 0.5);
     outBuf[2] = u32(px.b * 255.0 + 0.5);
@@ -7169,6 +7184,8 @@ int main(int argc, char *argv[])
 
         if (std::strcmp(test, "surface") == 0)
             RunWindowsHwndSurfaceTest(instance, adapter, device, queue);
+        else if (std::strcmp(test, "slices") == 0)
+            RunArrayedSlice2dSrvTests(instance, adapter, device, queue);
         else if (std::strcmp(test, "indirect") == 0)
             RunIndirectFirstInstanceDefaultDeviceTest(instance, adapter, device, queue);
         else

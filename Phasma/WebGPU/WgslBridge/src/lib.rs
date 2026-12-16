@@ -16383,6 +16383,44 @@ fn lower_const_bitcast_call(
     Some(Ok(replacement))
 }
 
+// Function bodies are excluded from constant folding, but function names, including
+// forward declarations, still shadow predeclared constructors throughout the module.
+fn bitcast_shadowing_names(scan: &str, module: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for keyword in ["fn", "struct", "var", "const", "override"] {
+        let source = if keyword == "fn" { scan } else { module };
+        let mut pos = 0;
+        while let Some(start) = find_keyword_from(source, keyword, pos) {
+            pos = start + keyword.len();
+            if let Some(name) = declaration_name_after_source_keyword(source, start, keyword.len()) {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
+// Check before whitespace compaction, including nested and inferred constructors.
+// Leave unresolved calls intact for normal WGSL name and syntax validation.
+fn bitcast_tokens_foldable(call: &str, shadows: &HashSet<String>) -> bool {
+    let mut rest = call;
+    while let Some(start) = rest.find(is_unicode_ident_char) {
+        let token = &rest[start..];
+        let end = token.find(|c| !is_unicode_ident_char(c)).unwrap_or(token.len());
+        let next = token[end..].trim_start_matches(is_wgsl_blankspace);
+        if next.starts_with(is_unicode_ident_char) {
+            return false;
+        }
+        let type_or_call = rest[..start].trim_end_matches(is_wgsl_blankspace).ends_with('<')
+            || next.starts_with(['(', '<']);
+        if type_or_call && shadows.contains(&token[..end]) {
+            return false;
+        }
+        rest = next;
+    }
+    true
+}
+
 fn scan_const_bitcasts_source<F>(
     source: &str,
     constants: Option<&HashMap<String, f64>>,
@@ -16393,15 +16431,16 @@ fn scan_const_bitcasts_source<F>(
     if !source.contains("bitcast") {
         return;
     }
-    let masked = source_without_fn_bodies(&mask_comments_preserve_len(source));
+    let scan = mask_comments_preserve_len(source);
+    let masked = source_without_fn_bodies(&scan);
+    let shadows = bitcast_shadowing_names(&scan, &masked);
     let aliases = module_type_aliases(&masked);
-    let bytes = masked.as_bytes();
     let mut i = 0usize;
     while let Some(rel) = masked[i..].find("bitcast") {
         let start = i + rel;
         let end = start + "bitcast".len();
-        if (start > 0 && is_ident_char(bytes[start - 1]))
-            || (end < bytes.len() && is_ident_char(bytes[end]))
+        if masked[..start].ends_with(is_unicode_ident_char)
+            || masked[end..].starts_with(is_unicode_ident_char)
         {
             i = end;
             continue;
@@ -16410,6 +16449,10 @@ fn scan_const_bitcasts_source<F>(
             i = end;
             continue;
         };
+        if !bitcast_tokens_foldable(&masked[start..=close], &shadows) {
+            i = end;
+            continue;
+        }
         if let Some(replacement) = lower_const_bitcast_call(&target, &args, &aliases, constants) {
             if !visitor(start, close + 1, replacement) {
                 break;
@@ -22551,6 +22594,37 @@ fn load(t: texture_external, c: vec2u) -> vec4f { return textureLoad(t, c); }
             "const x = bitcast<i32>(2147483648);",
         ] {
             assert!(compile_with_meta(invalid).is_err(), "should fail: {invalid}");
+        }
+    }
+
+    #[test]
+    fn const_bitcast_preserves_tokens_and_shadowed_names() {
+        for invalid in [
+            "enable f16; const x = bitcast<f 16>(1h);",
+            "enable f16; const x = bitcast<f16>(f 16(1));",
+            "const x = bitcast<u 32>(1.0f);",
+            "const x = bitcast<u32>(f 32(1));",
+            "const x = bitcast<vec2<u/**/32>>(vec2f(1));",
+            "const x = bitcast<vec2u>(ve c2(1, 2));",
+            "const x = bitcast<vec2u>(vec2<f 32>(1));",
+            "const x = bitcast<u32>(f32(1)); fn f32(x: i32) -> i32 { return x; }",
+            "fn vec2f() {} const x = bitcast<vec2u>(vec2f());",
+            "const f32 = 1; const x = bitcast<u32>(f32(1));",
+            "struct u32 { a: i32 } const x = bitcast<u32>(1f);",
+        ] {
+            assert_eq!(lower_const_bitcasts_source(invalid, None), invalid);
+            assert!(compile_with_meta(invalid).is_err(), "should fail: {invalid}");
+        }
+
+        let prefixed = "const x = λbitcast<u32>(1f);";
+        assert_eq!(lower_const_bitcasts_source(prefixed, None), prefixed);
+
+        for valid in [
+            "const x = bitcast /*a*/ < u32 > ( f32 /*b*/ (1) );",
+            "const x = bitcast< vec2 /*a*/ < u32 > >(vec2 < f32 > (1, 2));",
+        ] {
+            assert!(!lower_const_bitcasts_source(valid, None).contains("bitcast"));
+            assert!(compile_with_meta(valid).is_ok(), "should compile: {valid}");
         }
     }
 
