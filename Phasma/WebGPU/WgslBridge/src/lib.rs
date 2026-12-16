@@ -262,7 +262,7 @@ fn module_declares_name_before(source: &str, name: &str, before: usize) -> bool 
     false
 }
 
-fn enclosing_function_body_start(source: &str, call_start: usize) -> Option<usize> {
+fn enclosing_function_starts(source: &str, call_start: usize) -> Option<(usize, usize)> {
     let mut pos = 0usize;
     let mut body_start = None;
     while let Some(fn_start) = find_keyword_from(source, "fn", pos) {
@@ -275,7 +275,7 @@ fn enclosing_function_body_start(source: &str, call_start: usize) -> Option<usiz
         if let Some(open) = open {
             if let Some(close) = find_matching_delimiter(source, open, b'{', b'}') {
                 if open < call_start && call_start < close {
-                    body_start = Some(open);
+                    body_start = Some((fn_start, open));
                 }
             }
         }
@@ -288,7 +288,7 @@ fn is_builtin_shadowed_at_call(source: &str, name: &str, call_start: usize) -> b
     if module_declares_name_before(source, name, call_start) {
         return true;
     }
-    if let Some(body_start) = enclosing_function_body_start(source, call_start) {
+    if let Some((_, body_start)) = enclosing_function_starts(source, call_start) {
         return range_declares_name(source, body_start + 1, call_start, name);
     }
     false
@@ -10261,16 +10261,10 @@ fn parse_fn_sig_params_and_types<'a>(sig: &'a str) -> (HashSet<&'a str>, String)
             return;
         };
 
-        let mut id_end = colon;
-        while id_end > 0 && pb[id_end - 1].is_ascii_whitespace() {
-            id_end -= 1;
-        }
-        let mut id_start = id_end;
-        while id_start > 0 && is_ident_char(pb[id_start - 1]) {
-            id_start -= 1;
-        }
-        if id_start < id_end {
-            param_names.insert(&param[id_start..id_end]);
+        let before = param[..colon].trim_end_matches(is_wgsl_blankspace);
+        let name = &before[before.trim_end_matches(is_unicode_ident_char).len()..];
+        if !name.is_empty() {
+            param_names.insert(name);
         }
 
         type_text.push(' ');
@@ -10304,7 +10298,7 @@ fn parse_fn_sig_params_and_types<'a>(sig: &'a str) -> (HashSet<&'a str>, String)
     (param_names, type_text)
 }
 
-fn body_references_unshadowed_ident(body: &str, name: &str) -> bool {
+fn body_references_unshadowed_ident(body: &str, name: &str, from: usize) -> bool {
     if identifier_occurrence_count(body, name) == 0 {
         return false;
     }
@@ -10360,42 +10354,30 @@ fn body_references_unshadowed_ident(body: &str, name: &str) -> bool {
                 }
                 i += 1;
             }
-            b if is_ident_char(b) => {
+            b if is_ident_char(b) || !b.is_ascii() => {
                 let start = i;
-                while i < bytes.len() && is_ident_char(bytes[i]) {
+                let Some((ident, end)) = read_wgsl_ident(body, start) else {
                     i += 1;
-                }
-                if b.is_ascii_digit() {
                     continue;
-                }
+                };
+                i = end;
 
                 let prev_is_dot = start > 0 && bytes[start - 1] == b'.';
-                let ident = &body[start..i];
                 if !prev_is_dot && matches!(ident, "let" | "var" | "const") {
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
+                    let mut j = skip_wgsl_blankspace(body, i);
                     if ident == "var" && j < bytes.len() && bytes[j] == b'<' {
-                        j = skip_angle_template(bytes, j);
-                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                            j += 1;
-                        }
+                        j = skip_wgsl_blankspace(body, skip_angle_template(bytes, j));
                     }
-                    if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
-                        let decl_start = j;
-                        j += 1;
-                        while j < bytes.len() && is_ident_char(bytes[j]) {
-                            j += 1;
-                        }
-                        if &body[decl_start..j] == name {
+                    if let Some((decl, end)) = read_wgsl_ident(body, j) {
+                        if decl == name {
                             if shadowed_at_depth.is_none() && shadow_closes_at_depth.is_none() {
                                 pending_shadow = Some((brace_depth, paren_depth > 0));
                             }
-                            i = j;
+                            i = end;
                         }
                     }
                 } else if !prev_is_dot
+                    && start >= from
                     && ident == name
                     && shadowed_at_depth.is_none()
                     && shadow_closes_at_depth.is_none()
@@ -10424,7 +10406,7 @@ fn ep_scan_references_ident(scan: &EntryPointScan<'_>, name: &str) -> bool {
     }
 
     scan.fn_bodies.iter().any(|(param_names, body)| {
-        !param_names.contains(name) && body_references_unshadowed_ident(body, name)
+        !param_names.contains(name) && body_references_unshadowed_ident(body, name, 0)
     })
 }
 
@@ -16219,36 +16201,32 @@ fn parse_abstract_int_bitcast_arg(expr: &str, expected_width: usize) -> Option<V
     Some(values)
 }
 
-fn find_bitcast_call(source: &str, start: usize) -> Option<(String, Vec<String>, usize)> {
-    let bytes = source.as_bytes();
-    let mut i = start + "bitcast".len();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= bytes.len() || bytes[i] != b'<' {
+fn find_bitcast_call<'a>(
+    source: &'a str,
+    start: usize,
+    shadows: &HashSet<String>,
+    aliases: &HashMap<String, String>,
+) -> Option<(&'a str, usize, usize)> {
+    if source[..start].ends_with(is_unicode_ident_char) || aliases.contains_key("bitcast") {
         return None;
     }
 
-    let target_start = i + 1;
-    let mut depth = 1i32;
-    i += 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    let target = source[target_start..i].trim().to_string();
-                    let name_len = i + 1 - start;
-                    let (args, close) = find_call_args(source, start, name_len)?;
-                    return Some((target, args, close));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+    let angle = skip_wgsl_blankspace(source, start + "bitcast".len());
+    let end = find_matching_angle(source, angle)?;
+    let open = skip_wgsl_blankspace(source, end + 1);
+    let close = find_matching_delimiter(source, open, b'(', b')')?;
+
+    // Check spelling before type compaction or argument trimming. The f16 probe
+    // parses the original argument, so only const folding must check its constructors.
+    if !bitcast_tokens_foldable(&source[start..open], |name| shadows.contains(name))
+        || source[start..=close]
+            .chars()
+            .any(|c| c.is_whitespace() && !is_wgsl_blankspace(c))
+    {
+        return None;
     }
-    None
+
+    Some((trim_wgsl_blankspace(&source[angle + 1..end]), open + 1, close))
 }
 
 fn format_wgsl_f32_literal(value: f32) -> Option<String> {
@@ -16402,7 +16380,7 @@ fn bitcast_shadowing_names(scan: &str, module: &str) -> HashSet<String> {
 
 // Check before whitespace compaction, including nested and inferred constructors.
 // Leave unresolved calls intact for normal WGSL name and syntax validation.
-fn bitcast_tokens_foldable(call: &str, shadows: &HashSet<String>) -> bool {
+fn bitcast_tokens_foldable(call: &str, shadowed: impl Fn(&str) -> bool) -> bool {
     let mut rest = call;
     while let Some(start) = rest.find(is_unicode_ident_char) {
         let token = &rest[start..];
@@ -16413,7 +16391,7 @@ fn bitcast_tokens_foldable(call: &str, shadows: &HashSet<String>) -> bool {
         }
         let type_or_call = rest[..start].trim_end_matches(is_wgsl_blankspace).ends_with('<')
             || next.starts_with(['(', '<']);
-        if type_or_call && shadows.contains(&token[..end]) {
+        if type_or_call && shadowed(&token[..end]) {
             return false;
         }
         rest = next;
@@ -16439,21 +16417,17 @@ fn scan_const_bitcasts_source<F>(
     while let Some(rel) = masked[i..].find("bitcast") {
         let start = i + rel;
         let end = start + "bitcast".len();
-        if masked[..start].ends_with(is_unicode_ident_char)
-            || masked[end..].starts_with(is_unicode_ident_char)
-        {
-            i = end;
-            continue;
-        }
-        let Some((target, args, close)) = find_bitcast_call(&masked, start) else {
+        let Some((target, args_start, close)) = find_bitcast_call(&masked, start, &shadows, &aliases) else {
             i = end;
             continue;
         };
-        if !bitcast_tokens_foldable(&masked[start..=close], &shadows) {
+        let body = &masked[args_start..close];
+        if !bitcast_tokens_foldable(body, |name| shadows.contains(name)) {
             i = end;
             continue;
         }
-        if let Some(replacement) = lower_const_bitcast_call(&target, &args, &aliases, constants) {
+        let args = split_top_level_args(&body.replace(is_wgsl_blankspace, " "));
+        if let Some(replacement) = lower_const_bitcast_call(target, &args, &aliases, constants) {
             if !visitor(start, close + 1, replacement) {
                 break;
             }
@@ -16576,29 +16550,6 @@ fn probe_argument_types(probe: &str, function: &str, expected: &str) -> Option<(
 
 fn probe_argument_is(probe: &str, function: &str, expected: &str) -> bool {
     probe_argument_types(probe, function, expected) == Some((1, 1))
-}
-
-// A bitcast call's target type, its argument text range (open + 1 .. close) and the end of the whole call.
-fn bitcast_call_parts(scan: &str, start: usize) -> Option<(String, usize, usize)> {
-    let (target, _, close) = find_bitcast_call(scan, start)?;
-    let bytes = scan.as_bytes();
-    let mut depth = 0i32;
-    let mut i = start + "bitcast".len();
-    while i < close {
-        match bytes[i] {
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let open = i + scan[i..close].find('(')?;
-    Some((target, open + 1, close))
 }
 
 // Type text without whitespace, with vecNh/i/u/f shorthands spelled out and `alias` names resolved.
@@ -16927,14 +16878,27 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
 
     let scan = mask_comments_preserve_len(source);
     let aliases = module_type_aliases(&scan);
+    let shadows = bitcast_shadowing_names(&scan, &source_without_fn_bodies(&scan));
     let mut calls: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut pos = 0usize;
     while let Some(start) = find_keyword_from(&scan, "bitcast", pos) {
         pos = start + "bitcast".len();
-        let Some((target, args_start, close)) = bitcast_call_parts(&scan, start) else {
+        let Some((target, args_start, close)) = find_bitcast_call(&scan, start, &shadows, &aliases) else {
             continue;
         };
-        let target = normalize_wgsl_type(&target, &aliases);
+        // The probe replaces the entire call header, including any references to locals.
+        if let Some((function, open)) = enclosing_function_starts(&scan, start) {
+            let (params, _) = parse_fn_sig_params_and_types(&scan[function..open]);
+            let body = &scan[open + 1..args_start];
+            let from = start - open - 1;
+            let header = &scan[start..args_start];
+            if !bitcast_tokens_foldable(header, |name| {
+                params.contains(name) || !body_references_unshadowed_ident(body, name, from)
+            }) {
+                continue;
+            }
+        }
+        let target = normalize_wgsl_type(target, &aliases);
         if scalar_or_vector_type(&target).is_some() {
             calls.push((start, args_start, close, target));
         }
@@ -22600,6 +22564,20 @@ fn load(t: texture_external, c: vec2u) -> vec4f { return textureLoad(t, c); }
     #[test]
     fn const_bitcast_preserves_tokens_and_shadowed_names() {
         for invalid in [
+            "enable f16; const x = bitcast<u 32>(vec2h(1h));",
+            "enable f16; const x = bitcast<vec2<f 16>>(1u);",
+            "enable f16; fn bitcast() {} const x = bitcast<vec2h>(1u);",
+            "enable f16; fn f(x: u32) { _ = bitcast<vec2<f/**/16>>(x); }",
+            "enable f16; fn f(x: u32) { _ = bitcast<vec2h>(x); } fn bitcast() {}",
+            "enable f16; fn f(x: u32) { let bitcast = 1; _ = bitcast<vec2h>(x); }",
+            "enable f16; fn f(x: u32, bitcast: u32) { _ = bitcast<vec2h>(x); }",
+            "enable f16; fn f(x: u32) { let vec2h = 1; _ = bitcast<vec2h>(x); }",
+            "alias bitcast = bool; const x = bitcast<u32>(1f);",
+            "const x = bitcast<u32>(1f); alias /**/ bitcast = bool;",
+            "enable f16; const x = bitcast<vec2h>(1u); alias bitcast = bool;",
+            "const x = bitcast<\u{a0}u32>(1f);",
+            "const x = bitcast<u32>(1f\u{a0});",
+            "enable f16; fn f(x: u32) { _ = bitcast<\u{a0}vec2h>(x); }",
             "enable f16; const x = bitcast<f 16>(1h);",
             "enable f16; const x = bitcast<f16>(f 16(1));",
             "const x = bitcast<u 32>(1.0f);",
@@ -22616,10 +22594,20 @@ fn load(t: texture_external, c: vec2u) -> vec4f { return textureLoad(t, c); }
             assert!(compile_with_meta(invalid).is_err(), "should fail: {invalid}");
         }
 
+        for valid in [
+            "enable f16; const x = bitcast<vec2</**/f16>>(1u);",
+            "enable f16; fn f(x: u32) { { let bitcast = 1; } _ = bitcast<vec2h>(x); }",
+            "enable f16; alias λ = vec2h; fn f(x: u32) { _ = bitcast<λ>(x); }",
+            "enable f16; fn f(x: u32) { _ = bitcast<\u{200e}H>(x); } alias H = vec2h;",
+        ] {
+            assert!(compile_with_meta(valid).is_ok(), "should compile: {valid}");
+        }
+
         let prefixed = "const x = λbitcast<u32>(1f);";
         assert_eq!(lower_const_bitcasts_source(prefixed, None), prefixed);
 
         for valid in [
+            "const x = bitcast\u{200e}<U>\u{200f}(\u{200e}1f); alias U = u32;",
             "const x = bitcast /*a*/ < u32 > ( f32 /*b*/ (1) );",
             "const x = bitcast< vec2 /*a*/ < u32 > >(vec2 < f32 > (1, 2));",
         ] {

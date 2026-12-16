@@ -390,6 +390,19 @@ namespace pwgpu
         shadowDesc.height = std::max(1u, texture->size.height >> resolved.baseMipLevel);
         shadowDesc.depth = 1;
         shadowDesc.mipLevels = resolved.mipLevelCount;
+
+        // DX12 may require a block-aligned top level. Prefix hidden mips instead of
+        // rounding the visible extent: doubling preserves both axes at the SRV base.
+        if (IsBCFormat(texture->format))
+        {
+            while (shadowDesc.width % 4 || shadowDesc.height % 4)
+            {
+                shadowDesc.width *= 2;
+                shadowDesc.height *= 2;
+                ++shadowDesc.mipLevels;
+            }
+        }
+
         shadowDesc.arrayLayers = resolved.arrayLayerCount;
         shadowDesc.cubeCompatible = (resolved.arrayLayerCount == 6u);
         shadowDesc.format = texture->image->GetFormat();
@@ -447,7 +460,9 @@ namespace pwgpu
         }
         ivDesc.format = pwgpu::ToPeTextureViewFormat(texture, resolved.format);
         ivDesc.aspectMask = pwgpu::ToPeAspectMask(resolved.format, resolved.aspect);
-        ivDesc.baseMipLevel = usingSliceShadow ? 0u : resolved.baseMipLevel;
+        ivDesc.baseMipLevel = usingSliceShadow
+                                  ? targetImage->GetMipLevels() - resolved.mipLevelCount
+                                  : resolved.baseMipLevel;
         ivDesc.levelCount = resolved.mipLevelCount;
         ivDesc.baseArrayLayer = usingSliceShadow ? 0u : resolved.baseArrayLayer;
         ivDesc.layerCount = resolved.arrayLayerCount;
@@ -1278,12 +1293,13 @@ namespace pwgpu
         srcToCopy.baseArrayLayer = view->baseArrayLayer;
         srcToCopy.arrayLayers = layerCount;
 
+        const UINT dstBaseMip = view->dx12SliceShadowImage->GetMipLevels() - view->mipLevelCount;
         pe::ImageBarrierInfo dstToCopy{};
         dstToCopy.image = view->dx12SliceShadowImage;
         dstToCopy.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         dstToCopy.stageFlags = PE_STAGE_TRANSFER;
         dstToCopy.accessMask = PE_ACCESS_TRANSFER_WRITE;
-        dstToCopy.baseMipLevel = 0;
+        dstToCopy.baseMipLevel = dstBaseMip;
         dstToCopy.mipLevels = view->mipLevelCount;
         dstToCopy.baseArrayLayer = 0;
         dstToCopy.arrayLayers = layerCount;
@@ -1320,7 +1336,7 @@ namespace pwgpu
                     dstLoc.pResource = dstImg->GetResource();
                     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     dstLoc.SubresourceIndex =
-                        m +
+                        dstBaseMip + m +
                         dstLayer * dstMipLevels +
                         plane * dstMipLevels * dstArrayLayers;
 
@@ -1339,7 +1355,7 @@ namespace pwgpu
         dstToRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         dstToRead.stageFlags = PE_STAGE_ALL_COMMANDS;
         dstToRead.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        dstToRead.baseMipLevel = 0;
+        dstToRead.baseMipLevel = dstBaseMip;
         dstToRead.mipLevels = view->mipLevelCount;
         dstToRead.baseArrayLayer = 0;
         dstToRead.arrayLayers = layerCount;

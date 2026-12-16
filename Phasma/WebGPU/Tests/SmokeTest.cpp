@@ -3713,6 +3713,9 @@ static void RunDepthStencilViewsSwizzleAndWriteTextureTest(WGPUInstance instance
     RunQueueWriteTextureStencilAndPartialSubtest(instance, device, queue);
 }
 
+static void CheckBlueSlice(WGPUInstance instance, WGPUDevice swDev, WGPUQueue swQueue,
+                           WGPUTexture tex, WGPUTextureView view, const char *wgsl);
+
 static void RunArrayedSlice2dSwizzleSubtest(WGPUInstance instance, WGPUAdapter adapter)
 {
     if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureComponentSwizzle) != WGPU_TRUE)
@@ -3844,7 +3847,23 @@ fn main() {
 }
 )";
 
-    WGPUShaderModule shader = CreateWgslShader(swDev, "smoke_slice2d_swizzle_shader", wgsl);
+    CheckBlueSlice(instance, swDev, swQueue, tex, view, wgsl);
+
+    if (view)
+        wgpuTextureViewRelease(view);
+    if (tex)
+        wgpuTextureRelease(tex);
+
+    wgpuDeviceDestroy(swDev);
+    wgpuQueueRelease(swQueue);
+    wgpuDeviceRelease(swDev);
+    wgpuAdapterRelease(swAdapter);
+}
+
+static void CheckBlueSlice(WGPUInstance instance, WGPUDevice swDev, WGPUQueue swQueue,
+                           WGPUTexture tex, WGPUTextureView view, const char *wgsl)
+{
+    WGPUShaderModule shader = CreateWgslShader(swDev, "smoke_slice2d_shader", wgsl);
 
     WGPUBindGroupLayoutEntry bglEntries[2] = {};
     bglEntries[0].binding = 0;
@@ -3858,34 +3877,34 @@ fn main() {
     bglEntries[1].buffer.minBindingSize = sizeof(uint32_t) * 4;
 
     WGPUBindGroupLayoutDescriptor bglDesc{};
-    bglDesc.label = sv("smoke_slice2d_swizzle_bgl");
+    bglDesc.label = sv("smoke_slice2d_bgl");
     bglDesc.entryCount = 2;
     bglDesc.entries = bglEntries;
     WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(swDev, &bglDesc);
 
     WGPUPipelineLayoutDescriptor plDesc{};
-    plDesc.label = sv("smoke_slice2d_swizzle_pl");
+    plDesc.label = sv("smoke_slice2d_pl");
     plDesc.bindGroupLayoutCount = 1;
     plDesc.bindGroupLayouts = &bgl;
     WGPUPipelineLayout pl = bgl ? wgpuDeviceCreatePipelineLayout(swDev, &plDesc) : nullptr;
 
     WGPUComputePipelineDescriptor cpDesc{};
-    cpDesc.label = sv("smoke_slice2d_swizzle_pipe");
+    cpDesc.label = sv("smoke_slice2d_pipe");
     cpDesc.layout = pl;
     cpDesc.compute.module = shader;
     cpDesc.compute.entryPoint = sv("main");
     WGPUComputePipeline pipeline =
         (shader && pl) ? wgpuDeviceCreateComputePipeline(swDev, &cpDesc) : nullptr;
-    CHECK(pipeline != nullptr, "arrayed-slice swizzle compute pipeline created");
+    CHECK(pipeline != nullptr, "arrayed-slice compute pipeline created");
 
     WGPUBufferDescriptor storageDesc{};
-    storageDesc.label = sv("smoke_slice2d_swizzle_out");
+    storageDesc.label = sv("smoke_slice2d_out");
     storageDesc.size = sizeof(uint32_t) * 4;
     storageDesc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
     WGPUBuffer storageBuf = wgpuDeviceCreateBuffer(swDev, &storageDesc);
 
     WGPUBufferDescriptor readDesc{};
-    readDesc.label = sv("smoke_slice2d_swizzle_readback");
+    readDesc.label = sv("smoke_slice2d_readback");
     readDesc.size = sizeof(uint32_t) * 4;
     readDesc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
     WGPUBuffer readBuf = wgpuDeviceCreateBuffer(swDev, &readDesc);
@@ -3899,31 +3918,31 @@ fn main() {
     bgEntries[1].size = sizeof(uint32_t) * 4;
 
     WGPUBindGroupDescriptor bgDesc{};
-    bgDesc.label = sv("smoke_slice2d_swizzle_bg");
+    bgDesc.label = sv("smoke_slice2d_bg");
     bgDesc.layout = bgl;
     bgDesc.entryCount = 2;
     bgDesc.entries = bgEntries;
     WGPUBindGroup bg =
         (bgl && view && storageBuf) ? wgpuDeviceCreateBindGroup(swDev, &bgDesc) : nullptr;
-    CHECK(bg != nullptr, "arrayed-slice swizzle bind group created");
+    CHECK(bg != nullptr, "arrayed-slice bind group created");
 
     if (pipeline && bg && storageBuf && readBuf)
     {
         uint32_t got[4] = {};
         const bool mapped =
             SubmitComputeAndReadback(instance, swDev, swQueue, pipeline, bg, storageBuf, readBuf, got, sizeof(got));
-        CHECK(mapped, "arrayed-slice swizzle readback mapped");
+        CHECK(mapped, "arrayed-slice readback mapped");
         if (mapped)
         {
             const bool match = got[0] == 0u && got[1] == 0u && got[2] == 255u && got[3] == 255u;
             if (!match)
             {
                 fprintf(stderr,
-                        "  SLICE2D_SWIZZLE MISMATCH: got (%u, %u, %u, %u), expected (0, 0, 255, 255)\n",
+                        "  SLICE2D MISMATCH: got (%u, %u, %u, %u), expected (0, 0, 255, 255)\n",
                         got[0], got[1], got[2], got[3]);
             }
 
-            CHECK(match, "2D SRV baseArrayLayer=1 with {B, R, G, A} swizzle reads layer 1 GREEN as BLUE (0,0,255,255)");
+            CHECK(match, "2D slice returns expected blue (0,0,255,255)");
         }
     }
 
@@ -3949,15 +3968,108 @@ fn main() {
         wgpuBindGroupLayoutRelease(bgl);
     if (shader)
         wgpuShaderModuleRelease(shader);
+}
+
+static void ReadBcSlice(WGPUInstance instance, WGPUDevice device, WGPUQueue queue,
+                        WGPUTexture tex, WGPUTextureView view, uint32_t baseMip)
+{
+    // One complete BC1 block per physical mip, red then blue (RGB565, selector zero).
+    const uint64_t blocks[] = {0xf800, 0x001f};
+    WGPUTexelCopyBufferLayout layout{};
+    layout.bytesPerRow = 8;
+    layout.rowsPerImage = 1;
+    const WGPUExtent3D extent{4, 4, 1};
+    WGPUTexelCopyTextureInfo dst{};
+    dst.texture = tex;
+    dst.origin.z = 1;
+    dst.aspect = WGPUTextureAspect_All;
+    for (uint32_t m = 0; m < 2; ++m)
+    {
+        dst.mipLevel = baseMip + m;
+        wgpuQueueWriteTexture(queue, &dst, &blocks[m], sizeof(blocks[m]), &layout, &extent);
+    }
+
+    const char *wgsl = R"(
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> outBuf: array<u32, 4>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let first = textureLoad(srcTex, vec2i(0), 0);
+    let last = textureLoad(srcTex, vec2i(0), 1);
+    outBuf[0] = textureDimensions(srcTex, 0).x - 2u;
+    outBuf[1] = textureDimensions(srcTex, 1).y - 1u;
+    outBuf[2] = u32(last.b * 255.0);
+    outBuf[3] = u32(first.r * 255.0);
+}
+)";
+    CheckBlueSlice(instance, device, queue, tex, view, wgsl);
+}
+
+static void CheckBcSlice(WGPUInstance instance, WGPUDevice device, WGPUQueue queue,
+                         WGPUExtent3D size, uint32_t baseMip, uint32_t topWidth,
+                         uint32_t topHeight, uint32_t prefix)
+{
+    WGPUTextureDescriptor desc{};
+    desc.size = size;
+    desc.dimension = WGPUTextureDimension_2D;
+    desc.format = WGPUTextureFormat_BC1RGBAUnorm;
+    desc.sampleCount = 1;
+    desc.mipLevelCount = baseMip + 2;
+    desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+    WGPUTexture tex = wgpuDeviceCreateTexture(device, &desc);
+
+    const bool cube = size.depthOrArrayLayers == 12;
+    WGPUTextureViewDescriptor vd{};
+    vd.dimension = cube ? WGPUTextureViewDimension_Cube : WGPUTextureViewDimension_2D;
+    vd.baseArrayLayer = cube ? 6 : 1;
+    vd.arrayLayerCount = cube ? 6 : 1;
+    vd.baseMipLevel = baseMip;
+    vd.mipLevelCount = 2;
+    WGPUTextureView view = tex ? wgpuTextureCreateView(tex, &vd) : nullptr;
+    CHECK(view && view->textureBindingView, "BC1 slice native view created");
+
+    if (view && pe::RHII.GetApi() == PE_GRAPHICS_API_DX12)
+    {
+        const auto *shadow = view->dx12SliceShadowImage;
+        const bool extent = shadow && shadow->GetWidth() == topWidth && shadow->GetHeight() == topHeight;
+        CHECK(extent && shadow->GetMipLevels() == prefix + 2, "BC1 shadow has minimal aligned top and mip prefix");
+    }
+
+    if (view && view->textureBindingView && size.width == 16)
+        ReadBcSlice(instance, device, queue, tex, view, baseMip);
+
     if (view)
         wgpuTextureViewRelease(view);
     if (tex)
         wgpuTextureRelease(tex);
+}
 
-    wgpuDeviceDestroy(swDev);
-    wgpuQueueRelease(swQueue);
-    wgpuDeviceRelease(swDev);
-    wgpuAdapterRelease(swAdapter);
+static void RunBcSliceTests(WGPUInstance instance, WGPUAdapter adapter)
+{
+    if (!wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC))
+    {
+        printf("  SKIP: adapter does not advertise texture-compression-bc\n");
+        return;
+    }
+
+    WGPUAdapter bcAdapter = nullptr;
+    WGPUDevice device = nullptr;
+    WGPUQueue queue = nullptr;
+    const bool created = RequestFeatureDevice(instance, WGPUFeatureName_TextureCompressionBC, bcAdapter, device, queue);
+    CHECK(created, "BC slice device created");
+    if (!created)
+        return;
+
+    CheckBcSlice(instance, device, queue, {16, 16, 2}, 3, 4, 4, 1);
+    CheckBcSlice(instance, device, queue, {28, 12, 2}, 3, 12, 4, 2);
+    CheckBcSlice(instance, device, queue, {28, 28, 12}, 3, 12, 12, 2);
+    CheckBcSlice(instance, device, queue, {32, 16, 2}, 2, 8, 4, 0);
+
+    wgpuDeviceDestroy(device);
+    wgpuQueueRelease(queue);
+    wgpuDeviceRelease(device);
+    wgpuAdapterRelease(bcAdapter);
 }
 
 static void RunArrayedSlice2dStencilSubtest(WGPUInstance instance,
@@ -5874,6 +5986,7 @@ static void RunArrayedSlice2dSrvTests(WGPUInstance instance,
 {
     printf("\n--- 28. Arrayed-Slice 2D & Cube SRVs (baseArrayLayer > 0) & Pipeline Switch ---\n");
 
+    RunBcSliceTests(instance, adapter);
     RunArrayedSlice2dSwizzleSubtest(instance, adapter);
     RunArrayedSlice2dStencilSubtest(instance, device, queue);
     RunArrayedCubeSwizzleSubtest(instance, adapter);
