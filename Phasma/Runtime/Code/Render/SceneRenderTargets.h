@@ -23,6 +23,7 @@ namespace pe
 
     // Velocity follows active TAA/motion blur and backend raster requirements.
     bool SceneNeedsVelocityRT(bool hasRayTracingGeometry);
+    bool SceneRequestsHDR();
     bool SceneUsesHDR();
     bool SceneUsesLinearColor();
     // openpbr is on and this platform/GPU runs the MaterialX visibility-buffer path (warns once when it cannot).

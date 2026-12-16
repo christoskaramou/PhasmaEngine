@@ -662,6 +662,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     float3 diffuseOcclusion = ((cb_ssao & 4u) != 0u)
                                   ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
                                   : occlusion.xxx;
+    const float3 directOcclusion = (cb_ssao & 2u) != 0u ? materialAO.xxx : diffuseOcclusion;
+
     float3 V = cb_orthographicCamera != 0u
                    ? normalize(-cb_camForward.xyz)
                    : normalize(cb_camPos.xyz - worldPos);
@@ -728,22 +730,22 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
             if (i == 0u)
                 light.color.rgb *= shadowTint;
 
-            fragColor += DirectLight(light, material, worldPos, V, normal, diffuseOcclusion, s, energyCompensation);
+            fragColor += DirectLight(light, material, worldPos, V, normal, directOcclusion, s, energyCompensation);
         }
     }
     else
     {
         for (uint i = 0u; i < cb_numDirectionalLights; ++i)
-            fragColor += DirectLight(LoadDirectionalLight(i), material, worldPos, V, normal, diffuseOcclusion, 1.0f, energyCompensation);
+            fragColor += DirectLight(LoadDirectionalLight(i), material, worldPos, V, normal, directOcclusion, 1.0f, energyCompensation);
     }
 
     if (cb_forwardPlus == 0u)
     {
         for (uint i = 0u; i < cb_numPointLights; ++i)
-            fragColor += ComputePointLight(i, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+            fragColor += ComputePointLight(i, material, worldPos, V, normal, directOcclusion, energyCompensation);
 
         for (uint j = 0u; j < cb_numSpotLights; ++j)
-            fragColor += ComputeSpotLight(j, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+            fragColor += ComputeSpotLight(j, material, worldPos, V, normal, directOcclusion, energyCompensation);
     }
     else if (cb_numPointLights != 0u || cb_numSpotLights != 0u)
     {
@@ -754,7 +756,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         if ((forwardPlusTileData.z & 1u) != 0u)
         {
             for (uint i = 0u; i < cb_numPointLights; ++i)
-                fragColor += ComputePointLight(i, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+                fragColor += ComputePointLight(i, material, worldPos, V, normal, directOcclusion, energyCompensation);
         }
         else
         {
@@ -764,14 +766,14 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
                                                worldPos,
                                                V,
                                                normal,
-                                               diffuseOcclusion,
+                                               directOcclusion,
                                                energyCompensation);
         }
 
         if ((forwardPlusTileData.z & 2u) != 0u)
         {
             for (uint j = 0u; j < cb_numSpotLights; ++j)
-                fragColor += ComputeSpotLight(j, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+                fragColor += ComputeSpotLight(j, material, worldPos, V, normal, directOcclusion, energyCompensation);
         }
         else
         {
@@ -781,13 +783,13 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
                                               worldPos,
                                               V,
                                               normal,
-                                              diffuseOcclusion,
+                                              directOcclusion,
                                               energyCompensation);
         }
     }
 
     for (uint k = 0u; k < cb_numAreaLights; ++k)
-        fragColor += ComputeAreaLight(k, material, worldPos, V, normal, diffuseOcclusion, energyCompensation);
+        fragColor += ComputeAreaLight(k, material, worldPos, V, normal, directOcclusion, energyCompensation);
 
     float4 indirect = ProbeLighting(worldPos, normal);
     if (cb_screenProbes != 0u)

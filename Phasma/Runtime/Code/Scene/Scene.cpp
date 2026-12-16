@@ -29,8 +29,16 @@ namespace pe
 {
     bool Scene::CanSharePrimitiveGeometry(const ModelAsset *model)
     {
-        return model && model->IsPrimitive() && !model->HasSkeleton() && !model->HasAnimations() &&
-               model->GetNodeCount() == 1 && model->GetMeshInfoCount() == 1 && model->GetNodeMesh(0) == 0;
+        if (!model || !model->IsPrimitive())
+            return false;
+
+        // The geometry key omits point coordinates and the ribbon normal.
+        const auto &type = model->GetPrimitiveType();
+        if (type == "polyline" || type == "polyline_ribbon")
+            return false;
+
+        const bool singleMesh = model->GetNodeCount() == 1 && model->GetMeshInfoCount() == 1 && model->GetNodeMesh(0) == 0;
+        return singleMesh && !model->HasSkeleton() && !model->HasAnimations();
     }
 
     std::string Scene::PrimitiveGeometryKey(const ModelAsset &model)

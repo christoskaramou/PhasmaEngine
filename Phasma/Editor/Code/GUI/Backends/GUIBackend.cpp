@@ -4,6 +4,7 @@
 #include "API/Queue.h"
 #include "API/RHI.h"
 #include "API/RenderPass.h"
+#include "Runtime/RuntimeHost.h"
 #if defined(PE_VULKAN)
 #include "API/Vulkan/RHI_Vulkan.h"
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
@@ -58,6 +59,9 @@ namespace pe::GUIBackend
         // The page has one canvas; docked windows stay inside it.
         return false;
 #elif defined(PE_WIN32)
+        if (IsNoActivateWindow(RHII.GetWindow()))
+            return false;
+
         return RHII.GetApi() == PE_GRAPHICS_API_VULKAN || RHII.GetApi() == PE_GRAPHICS_API_DX12;
 #else
         return RHII.GetApi() == PE_GRAPHICS_API_VULKAN;

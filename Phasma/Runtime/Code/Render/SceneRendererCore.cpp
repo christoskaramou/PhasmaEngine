@@ -88,14 +88,14 @@ namespace pe
     void SceneRendererCore::CreateRenderTargets(bool hasRayTracingGeometry)
     {
         m_colorFormatChanged = m_colorFormatChanged ||
-                               (m_viewportRT && (m_hdr != SceneUsesHDR() ||
+                               (m_viewportRT && (m_hdr != SceneRequestsHDR() ||
                                                  m_openpbr != SceneUsesOpenPBR() ||
                                                  m_visibilityBuffer != SceneUsesVisibilityBuffer()));
 
         if (m_openpbr != SceneUsesOpenPBR())
             SyncOpenPBREnvironment();
 
-        m_hdr = SceneUsesHDR();
+        m_hdr = SceneRequestsHDR();
         m_openpbr = SceneUsesOpenPBR();
         m_visibilityBuffer = SceneUsesVisibilityBuffer();
 
@@ -120,7 +120,7 @@ namespace pe
 
     bool SceneRendererCore::NeedsRenderScaleResize() const
     {
-        return m_displayRT && (m_renderTargetScale != Settings::Get<SceneSettings>().render_scale || m_hdr != SceneUsesHDR());
+        return m_displayRT && (m_renderTargetScale != Settings::Get<SceneSettings>().render_scale || m_hdr != SceneRequestsHDR());
     }
 
     bool SceneRendererCore::SyncOptionalRenderTargets(bool hasRayTracingGeometry)

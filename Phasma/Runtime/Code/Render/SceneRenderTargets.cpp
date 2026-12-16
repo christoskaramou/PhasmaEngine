@@ -4,6 +4,7 @@
 #include "API/RHI.h"
 #include "API/Sampler.h"
 #include "API/Swapchain.h"
+#include "Render/SceneRendererHost.h"
 #include "Scene/HingeField.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
@@ -47,10 +48,18 @@ namespace pe
 
     } // namespace
 
-    bool SceneUsesHDR()
+    bool SceneRequestsHDR()
     {
         const auto &settings = Settings::Get<SceneSettings>();
         return settings.hdr || settings.linear_color || (settings.global_illumination && RHII.GetCaps().rayTracing);
+    }
+
+    bool SceneUsesHDR()
+    {
+        // Scene load can rebuild pass orders before resize. Match the targets Tonemap actually has.
+        SceneRendererHost *host = GetActiveSceneRendererHost();
+        Image *viewport = host ? host->GetViewportRT() : nullptr;
+        return viewport ? viewport->GetFormat() != kDisplayColorFormat : SceneRequestsHDR();
     }
 
     bool SceneUsesLinearColor()
@@ -524,7 +533,7 @@ namespace pe
         }
 
         SceneRenderTargets targets{};
-        const ::PeFormat sceneColorFormat = SceneUsesHDR() ? PE_FORMAT_R16G16B16A16_SFLOAT : kDisplayColorFormat;
+        const ::PeFormat sceneColorFormat = SceneRequestsHDR() ? PE_FORMAT_R16G16B16A16_SFLOAT : kDisplayColorFormat;
         targets.depthStencil =
             CreateSceneDepthStencilTarget(depthStencilTargets,
                                           "depthStencil",
@@ -532,7 +541,7 @@ namespace pe
                                           PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST);
         targets.viewport =
             CreateSceneRenderTarget(renderTargets, "viewport", sceneColorFormat, PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST);
-        if (SceneUsesHDR())
+        if (SceneRequestsHDR())
             CreateSceneRenderTarget(renderTargets, "hdrDisplay", sceneColorFormat,
                                     PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST, false);
         targets.display = CreateSceneRenderTarget(renderTargets,

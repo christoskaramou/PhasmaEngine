@@ -14,6 +14,7 @@
 #include "GUI/SpriteAuthoring.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/ScenePerception.h"
+#include "Runtime/RuntimeHost.h"
 #include "Scene/Scene.h"
 #include "Scene/Material.h"
 #include "Scene/ModelAsset.h"
@@ -5611,7 +5612,7 @@ namespace pe
             state->resolvedV = winH > 0 ? static_cast<float>(clientY) / winH : v;
             ImVec2 pos{static_cast<float>(rx), static_cast<float>(ry)};
 
-            if (mainWin)
+            if (mainWin && !IsNoActivateWindow(mainWin))
                 SDL_WarpMouseInWindow(mainWin, clientX, clientY);
 
             bool handledByTabBar = false;

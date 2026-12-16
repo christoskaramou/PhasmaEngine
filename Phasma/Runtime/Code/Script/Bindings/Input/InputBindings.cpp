@@ -1,5 +1,6 @@
 #include "Script/ScriptSystem.h"
 #include "API/RHI.h"
+#include "Runtime/RuntimeHost.h"
 #include "Script/Bindings/Input/InputState.h"
 #include "Script/ScriptRuntimeHooks.h"
 
@@ -376,7 +377,7 @@ namespace pe
 
         bool SetRelativeMouse(bool enabled)
         {
-            if (enabled && !EditorViewportInputAllowed())
+            if (enabled && (!EditorViewportInputAllowed() || IsNoActivateWindow(RHII.GetWindow())))
                 return false;
 
             ResetMouseDelta();
@@ -711,7 +712,7 @@ namespace pe
                 // Warp mouse to center of window (useful when exiting relative mode)
                 input.set_function("warp_mouse_center", []() {
                     SDL_Window *window = RHII.GetWindow();
-                    if (window)
+                    if (window && !IsNoActivateWindow(window))
                     {
                         int w, h;
                         SDL_GetWindowSize(window, &w, &h);

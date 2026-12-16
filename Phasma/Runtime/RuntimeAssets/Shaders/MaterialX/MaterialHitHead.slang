@@ -6,10 +6,10 @@
 #include "VisibilityCommon.slang"
 
 // Set 1 after rtDepth (binding 3); ProbeVolume, ScreenProbeCommon and ReflectionCommon use sets 0, 2 and 3. DX12 maps
-// binding N to register N and an array to N..N+17, so the single sampler comes before the 18 graph samplers (s6-s23).
+// binding N to register N. Keep the graph sampler array after the environment (s5) and reflection shadow (s11) samplers.
 [[vk::binding(4, 1)]] ByteAddressBuffer pe_materialBytes;
 [[vk::binding(5, 1)]] SamplerState pe_envSampler;
-[[vk::binding(6, 1)]] SamplerState pe_samplers[18];
+[[vk::binding(15, 1)]] SamplerState pe_samplers[18];
 
 // OpenPBR's environment: lat-long radiance pyramid and irradiance (Skybox::BuildOpenPBREnvironment).
 [[vk::binding(7, 1)]] Texture2D<float4> pe_envRadiance;

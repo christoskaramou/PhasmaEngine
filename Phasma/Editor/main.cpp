@@ -250,6 +250,7 @@ int main(int argc, char *argv[])
         windowDesc.title = "Phasma Editor";
         windowDesc.api = api;
         windowDesc.displayIndex = displayIndex;
+        windowDesc.noActivate = pe::RuntimeNoActivateRequested(argc, argv);
         windowDesc.flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
 #if !defined(PE_WIN32)
         // Sizes the surface/swapchain to the maximized extent at creation time so

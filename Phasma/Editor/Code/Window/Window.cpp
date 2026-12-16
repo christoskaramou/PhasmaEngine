@@ -11,6 +11,7 @@
 #include "Scene/Scene.h"
 #include "Scene/SelectionManager.h"
 #include "Runtime/RenderDocCaptureShortcut.h"
+#include "Runtime/RuntimeHost.h"
 #include "Script/Bindings/Input/InputState.h"
 #include "Systems/RendererSystem.h"
 #include "UI/RuntimeUi.h"
@@ -102,7 +103,7 @@ namespace pe
         int x, y;
         static bool skipNextRotation = false;
 
-        if (GUIState::s_sceneViewFocused && IsButtonDown(&x, &y, triggerButton))
+        if (GUIState::s_sceneViewFocused && IsButtonDown(&x, &y, triggerButton) && !IsNoActivateWindow(m_apiHandle))
         {
             if (!IsRelativeMouseModeOn())
             {

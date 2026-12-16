@@ -348,15 +348,17 @@ namespace pe
         if (m_descriptorFrame == UINT32_MAX)
             m_staleDescriptorFrames = ~0u;
 
+        // A released pass can receive scene refreshes after its borrowed viewport has been replaced.
+        if (m_uniforms.empty())
+            return;
+
         Scene *scenePtr = GetActiveScene();
-        // Scene loads and pipeline edits refresh this pass even while it is released (no uniforms).
         if (!scenePtr ||
             !scenePtr->GetTLAS() ||
             !m_passInfo ||
             !m_display ||
             !m_display->GetUAV(0) ||
-            !m_display->GetSampler() ||
-            m_uniforms.empty())
+            !m_display->GetSampler())
         {
             return;
         }
@@ -444,7 +446,7 @@ namespace pe
                 if (set1->HasBinding(4) && !materialBytes)
                     continue;
 
-                if (set1->HasBinding(6) && openpbrSamplers.empty())
+                if (set1->HasBinding(15) && openpbrSamplers.empty())
                     continue;
 
                 if (set1->HasBinding(9) && !m_shapeSlots)
@@ -536,8 +538,8 @@ namespace pe
                 if (set1->HasBinding(4))
                     set1->SetBuffer(4, m_boundMaterialBytes);
 
-                if (set1->HasBinding(6))
-                    set1->SetSamplers(6, openpbrSamplers);
+                if (set1->HasBinding(15))
+                    set1->SetSamplers(15, openpbrSamplers);
 
                 if (set1->HasBinding(9))
                     set1->SetBuffer(9, m_shapeSlots);

@@ -12,6 +12,7 @@
 #include "Project/ProjectSelection.h"
 #include "Project/WebProjectStorage.h"
 #include "Runtime/RuntimeStartup.h"
+#include "Runtime/RuntimeHost.h"
 #include "Runtime/RuntimePlaySession.h"
 #include "Scene/SelectionManager.h"
 #include "Scene/SceneAccess.h"
@@ -391,7 +392,8 @@ namespace pe
 // The browser page shows its own loading line, and a second SDL window there is the same canvas, whose WebGPU context
 // leaves no 2D context for the splash renderer.
 #if defined(NDEBUG) && !defined(PE_WEB)
-        if (!isHotReload && !usesDx12StartupOrchestration && !usesWslDozenVulkan)
+        const bool allowSplash = !isHotReload && !usesDx12StartupOrchestration && !usesWslDozenVulkan;
+        if (allowSplash && !IsNoActivateWindow(RHII.GetWindow()))
             m_splashScreen = SplashScreen::Create(SDL_WINDOW_SHOWN | SDL_WINDOW_BORDERLESS, GetMainWindowDisplayIndex());
 #endif
 

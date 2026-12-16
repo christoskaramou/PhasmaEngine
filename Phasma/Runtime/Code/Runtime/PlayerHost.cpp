@@ -936,6 +936,7 @@ namespace pe
             windowDesc.title = "Phasma Player";
             windowDesc.api = api;
             windowDesc.displayIndex = displayIndex;
+            windowDesc.noActivate = RuntimeNoActivateRequested(argc, argv);
 #if !defined(PE_WIN32)
             windowDesc.flags |= SDL_WINDOW_MAXIMIZED;
 #endif

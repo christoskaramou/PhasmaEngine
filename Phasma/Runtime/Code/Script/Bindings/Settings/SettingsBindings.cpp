@@ -7,6 +7,7 @@
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRenderTargets.h"
 #include "RenderPasses/ShadowPass.h"
+#include "Runtime/RuntimeHost.h"
 #include "UI/RuntimeUi.h"
 
 #include <limits>
@@ -415,7 +416,7 @@ namespace pe
         if (IsEditorHost())
             return false;
         SDL_Window *window = RHII.GetWindow();
-        if (!window)
+        if (!window || IsNoActivateWindow(window))
             return false;
         SDL_SetWindowFullscreen(window, flags);
         if (flags == 0)

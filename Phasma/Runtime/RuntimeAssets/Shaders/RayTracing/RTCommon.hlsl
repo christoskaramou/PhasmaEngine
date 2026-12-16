@@ -612,7 +612,7 @@ float3 RT_DirectLight(DirectionalLight light, float3 worldPos, float3 materialNo
     float NoL_sat = saturate(NoL_raw);
 
     float3 specRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
         specRef = light.color.rgb * intensity * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
     else
         specRef = light.color.rgb * intensity * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
@@ -620,7 +620,7 @@ float3 RT_DirectLight(DirectionalLight light, float3 worldPos, float3 materialNo
     specRef *= energyCompensation;
 
     float3 diffRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
     {
         float LoH = clamp(dot(L, H), 0.001, 1.0);
         float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
@@ -669,7 +669,7 @@ float3 RT_ComputePointLight(int index, float3 worldPos, float3 shadowOrigin, flo
     float NoL_sat = saturate(NoL_raw);
 
     float3 specRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
         specRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
     else
         specRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
@@ -677,7 +677,7 @@ float3 RT_ComputePointLight(int index, float3 worldPos, float3 shadowOrigin, flo
     specRef *= energyCompensation;
 
     float3 diffRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
     {
         float LoH = clamp(dot(L, H), 0.001, 1.0);
         float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
@@ -736,7 +736,7 @@ float3 RT_ComputeSpotLight(int index, float3 worldPos, float3 shadowOrigin, floa
     float NoL_sat = saturate(NoL_raw);
 
     float3 specRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
         specRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
     else
         specRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
@@ -744,7 +744,7 @@ float3 RT_ComputeSpotLight(int index, float3 worldPos, float3 shadowOrigin, floa
     specRef *= energyCompensation;
 
     float3 diffRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
     {
         float LoH = clamp(dot(L, H), 0.001, 1.0);
         float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
@@ -853,14 +853,14 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
     float3 specularFresnel  = Fresnel(F0, HoV);
 
     float3 specRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
         specRef = NoL * shadow * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
     else
         specRef = NoL * shadow * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
     specRef *= energyCompensation;
 
     float3 diffRef;
-    if (cb_use_Disney_PBR)
+    if (cb_use_Disney_PBR != 0u)
     {
         float LoH = clamp(dot(L, H), 0.001, 1.0);
         float3 disneyDiffuse = DisneyDiffuse(albedo, NoV, NoL, LoH, roughness);

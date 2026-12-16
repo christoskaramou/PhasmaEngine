@@ -8,7 +8,6 @@
 #include "API/RHI.h"
 #include "API/Shader.h"
 #include "API/Vertex.h"
-#include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
 #include "RenderPasses/ShadowPass.h"
 #include "Scene/Scene.h"
@@ -16,6 +15,9 @@
 
 namespace pe
 {
+    // D3D12 raw SRVs require a 16-byte base, but packed scene indices only guarantee four.
+    static constexpr size_t RawViewAlignment = 16;
+
     void AabbsPass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
@@ -41,7 +43,10 @@ namespace pe
         m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsVS.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
         m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_LINE_WIDTH, PE_DYNAMIC_STATE_DEPTH_TEST_ENABLE, PE_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
-        m_passInfo->topology = PE_TOPOLOGY_LINE_LIST;
+        const bool expandEdges = RHII.GetApi() == PE_GRAPHICS_API_DX12;
+        m_passInfo->topology = expandEdges ? PE_TOPOLOGY_TRIANGLE_STRIP : PE_TOPOLOGY_LINE_LIST;
+        if (expandEdges)
+            m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->colorBlendAttachments = {BlendState::Default};
         m_passInfo->colorFormats = {m_viewportRT->GetFormat()};
         m_passInfo->depthFormat = m_depthRT->GetFormat();
@@ -66,6 +71,17 @@ namespace pe
 
         Descriptor *setUniforms = m_passInfo->GetDescriptors(frame)[0];
         setUniforms->SetBuffer(0, storage);
+        if (RHII.GetApi() == PE_GRAPHICS_API_DX12)
+        {
+            Buffer *geometry = scene.GetBuffer();
+            const size_t offset = scene.GetAabbVerticesOffset();
+            if (!geometry || offset >= geometry->Size())
+                return;
+
+            const size_t base = offset - offset % RawViewAlignment;
+            setUniforms->SetBuffer(1, geometry, base, geometry->Size() - base);
+        }
+
         setUniforms->Update();
     }
 
@@ -88,27 +104,54 @@ namespace pe
 
         const size_t lastMatrix = storage->Size() - sizeof(mat4);
         auto &gSettings = Settings::Get<SceneSettings>();
-        Camera &camera = *GetActiveScene()->GetActiveCamera();
+        const bool expandEdges = RHII.GetApi() == PE_GRAPHICS_API_DX12;
+        const float width = 1.f + gSettings.render_scale * gSettings.render_scale;
 
         struct PushConstants_AABB
         {
-            vec2 projJitter;
+            vec2 extent;
             uint32_t meshDataOffset;
             uint32_t color;
+            float width;
+            uint32_t cornerByteOffset;
         } constants{};
-        constants.projJitter = camera.GetProjJitter();
+        constants.extent = vec2(m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
+        constants.width = width;
+
+        // Backends without dynamic depth testing bake this toggle into the pipeline.
+        const bool depthAware = gSettings.aabbs_depth_aware;
+        if (m_passInfo->depthTestEnable != depthAware && !RHII.GetCaps().extendedDynamicState)
+        {
+            CommandBuffer::RetirePipelines(*m_passInfo);
+            m_passInfo->depthTestEnable = depthAware;
+            static_cast<Hashable &>(*m_passInfo).UpdateHash();
+        }
 
         cmd->BeginDebugRegion("Aabbs");
+
+        if (expandEdges)
+        {
+            // Uploaded as vertex attributes, but the strip shader reads both endpoints through an SRV.
+            cmd->BufferBarrier({.buffer = geometry,
+                                .stageMask = PE_STAGE_VERTEX_SHADER,
+                                .accessMask = PE_ACCESS_SHADER_STORAGE_READ,
+                                .offset = verticesOffset,
+                                .size = vertexCount * sizeof(AabbVertex)});
+        }
 
         cmd->BeginPass(2, m_attachments.data(), "AabbsPass");
         cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
         cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
-        cmd->SetLineWidth(1.f + gSettings.render_scale * gSettings.render_scale);
-        cmd->SetDepthTestEnable(gSettings.aabbs_depth_aware);
+        if (!expandEdges)
+            cmd->SetLineWidth(width);
+        cmd->SetDepthTestEnable(depthAware);
         cmd->SetDepthWriteEnable(false);
         cmd->BindPipeline(*m_passInfo);
-        cmd->BindIndexBuffer(geometry, m_scene->GetAabbIndicesOffset());
-        cmd->BindVertexBuffer(geometry, verticesOffset);
+        if (!expandEdges)
+        {
+            cmd->BindIndexBuffer(geometry, m_scene->GetAabbIndicesOffset());
+            cmd->BindVertexBuffer(geometry, verticesOffset);
+        }
 
         for (uint32_t i = 0; i < m_scene->GetNodeCount(); i++)
         {
@@ -134,10 +177,22 @@ namespace pe
                     continue;
 
                 constants.color = SceneColorPacked(mesh.aabbColor);
+                if (expandEdges)
+                {
+                    const size_t offset = verticesOffset % RawViewAlignment + mesh.aabbVertexOffset * sizeof(AabbVertex);
+                    if (offset > UINT32_MAX - (8 * sizeof(AabbVertex) - 1))
+                        continue;
+
+                    constants.cornerByteOffset = static_cast<uint32_t>(offset);
+                }
 
                 cmd->SetConstants(constants);
                 cmd->PushConstants();
-                cmd->DrawIndexed(24, 1, 0, static_cast<int>(mesh.aabbVertexOffset), 0);
+
+                if (expandEdges)
+                    cmd->Draw(4, 12, 0, 0);
+                else
+                    cmd->DrawIndexed(24, 1, 0, static_cast<int>(mesh.aabbVertexOffset), 0);
             }
         }
 

@@ -2,6 +2,9 @@
 #include "API/RHI.h"
 #include "Base/WindowIcon.h"
 #include "Script/Bindings/Input/InputState.h"
+#if defined(PE_WIN32)
+#include "SDL_syswm.h"
+#endif
 
 namespace pe
 {
@@ -85,6 +88,55 @@ namespace pe
         }
     }
 
+    bool RuntimeNoActivateRequested(int argc, char *argv[])
+    {
+#if defined(PE_WIN32)
+        for (int i = 1; i < argc; ++i)
+        {
+            if (std::strcmp(argv[i], "--no-activate") == 0)
+                return true;
+        }
+#endif
+        return false;
+    }
+
+    static constexpr char NoActivateKey[] = "Phasma.NoActivate";
+
+    bool IsNoActivateWindow(SDL_Window *window)
+    {
+        return window && SDL_GetWindowData(window, NoActivateKey);
+    }
+
+#if defined(PE_WIN32)
+    static void ShowWithoutActivation(SDL_Window *window, int displayIndex)
+    {
+        if (SDL_GetWindowDisplayIndex(window) != displayIndex)
+            PE_ERROR("[SDL] Preview is not on requested display %d", displayIndex);
+
+        SDL_SysWMinfo info{};
+        SDL_VERSION(&info.version);
+        if (!SDL_GetWindowWMInfo(window, &info) || info.subsystem != SDL_SYSWM_WINDOWS)
+            PE_ERROR("[SDL] --no-activate requires a Windows HWND: %s", SDL_GetError());
+
+        // A disabled preview also rejects input and focus requests from the window manager.
+        HWND hwnd = info.info.win.window;
+        EnableWindow(hwnd, FALSE);
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE);
+        if (IsWindowEnabled(hwnd) || !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE))
+            PE_ERROR("[SDL] Cannot make preview non-activating");
+
+        SDL_SetWindowData(window, NoActivateKey, window);
+        if (!IsNoActivateWindow(window) ||
+            !SDL_SetHintWithPriority(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1", SDL_HINT_OVERRIDE))
+        {
+            PE_ERROR("[SDL] Cannot configure --no-activate: %s", SDL_GetError());
+        }
+
+        SDL_ShowWindow(window);
+    }
+#endif
+
     RuntimeWindow::RuntimeWindow(const RuntimeWindowDesc &desc)
     {
         const int displayCount = SDL_GetNumVideoDisplays();
@@ -122,6 +174,23 @@ namespace pe
             windowY = displayBounds.y + 48;
         }
 
+#if defined(PE_WIN32)
+        if (desc.noActivate)
+        {
+            // Fill the selected work area without an activating maximize or non-client DPI offsets.
+            SDL_Rect work{};
+            if (SDL_GetDisplayUsableBounds(desc.displayIndex, &work) != 0)
+                PE_ERROR("[SDL] Cannot get display work area: %s", SDL_GetError());
+
+            windowFlags &= ~(SDL_WINDOW_SHOWN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_RESIZABLE);
+            windowFlags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_BORDERLESS;
+            windowX = work.x;
+            windowY = work.y;
+            windowWidth = work.w;
+            windowHeight = work.h;
+        }
+#endif
+
         if (desc.logDisplaySelection)
         {
             PE_INFO("Creating window on display %d/%d at (%d, %d) size %dx%d",
@@ -144,12 +213,20 @@ namespace pe
 
         SetPhasmaWindowIcon(m_window);
 
-        if (desc.showAfterCreate)
-            SDL_ShowWindow(m_window);
-        if (desc.maximizeAfterCreate && !wsl)
-            SDL_MaximizeWindow(m_window);
-        if (wsl && desc.showAfterCreate)
-            SDL_RaiseWindow(m_window);
+#if defined(PE_WIN32)
+        if (desc.noActivate)
+            ShowWithoutActivation(m_window, desc.displayIndex);
+        else
+#endif
+        {
+            if (desc.showAfterCreate)
+                SDL_ShowWindow(m_window);
+            if (desc.maximizeAfterCreate && !wsl)
+                SDL_MaximizeWindow(m_window);
+            if (wsl && desc.showAfterCreate)
+                SDL_RaiseWindow(m_window);
+        }
+
         if (desc.pumpEventsAfterCreate)
             SDL_PumpEvents();
 

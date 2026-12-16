@@ -14,9 +14,12 @@ namespace pe
         bool maximizeAfterCreate = true;
         bool pumpEventsAfterCreate = true;
         bool logDisplaySelection = false;
+        bool noActivate = false;
     };
 
     [[nodiscard]] bool IsWslEnvironment();
+    [[nodiscard]] bool RuntimeNoActivateRequested(int argc, char *argv[]);
+    [[nodiscard]] bool IsNoActivateWindow(SDL_Window *window);
     void ApplyWslSdlVideoHints();
 
     [[nodiscard]] bool TryParseRuntimeDisplayIndex(const char *value, int &displayIndex);

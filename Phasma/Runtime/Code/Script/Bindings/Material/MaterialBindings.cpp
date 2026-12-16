@@ -4,6 +4,7 @@
 #include "API/Image.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
+#include "Render/SceneRendererHost.h"
 #include "Scene/Material.h"
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/ModelAsset.h"
@@ -459,6 +460,11 @@ namespace pe
             ScriptSystem::AddBindings([](sol::state &lua)
                                       {
                 sol::table mat = lua.create_named_table("material");
+
+                mat.set_function("openpbr_building", []
+                                 {
+                    const SceneRendererHost *host = GetActiveSceneRendererHost();
+                    return host && host->GetOpenPBRBuildProgress().Busy(); });
 
                 auto buildMaterialTable = [](Scene *s, int meshIdx, sol::state_view &lua) -> sol::object {
                     if (meshIdx < 0) return sol::make_object(lua, sol::nil);

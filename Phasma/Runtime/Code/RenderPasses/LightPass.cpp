@@ -244,6 +244,13 @@ namespace pe
             set->Update();
         }
 
+        void ReadAmbientOcclusion(RGBuilder &builder)
+        {
+            // Graph compilation can precede Update, so the descriptor cache may still name the previous scene's AO.
+            if (Image *ao = ActiveAmbientOcclusionTarget(RequireActiveSceneRendererHost(), ActivePostProcessProfile()))
+                builder.Read(ao);
+        }
+
         void ReadProbeLighting(RGBuilder &builder)
         {
             // Graph compilation can precede Update. Resolve probe availability from live resources.
@@ -1398,11 +1405,17 @@ namespace pe
 
     Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
     {
+#if defined(PE_ANDROID)
+        // SceneRenderGraph schedules neither AO producer on Android.
+        (void)renderer;
+        (void)pp;
+#else
         if (pp.gtao)
             return renderer.GetRenderTarget("gtao");
 
         if (pp.ssao)
             return renderer.GetRenderTarget("ssao");
+#endif
 
         return nullptr;
     }
@@ -2629,8 +2642,8 @@ namespace pe
             if (Scene *scene = GetActiveScene())
                 builder.ReadBuffer(scene->GetOpenPBRSkinningBuffer(RHII.GetFrameIndex()));
         }
-        if (m_ssaoRT)
-            builder.Read(m_ssaoRT);
+
+        ReadAmbientOcclusion(builder);
         builder.Read(m_transparencyRT);
         ReadProbeLighting(builder);
         if (Image *screen = ActiveScreenIrradiance(RHII.GetFrameIndex()))
@@ -3536,8 +3549,8 @@ namespace pe
         builder.Read(m_albedoRT);
         builder.Read(m_srmRT);
         builder.Read(m_emissiveRT);
-        if (m_ssaoRT)
-            builder.Read(m_ssaoRT);
+
+        ReadAmbientOcclusion(builder);
         builder.Read(m_transparencyRT);
         ReadProbeLighting(builder);
         ReadForwardPlusTiles(builder);
