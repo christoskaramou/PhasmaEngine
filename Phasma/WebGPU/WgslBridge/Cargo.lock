@@ -182,6 +182,7 @@ name = "naga-bridge"
 version = "0.1.0"
 dependencies = [
  "naga",
+ "unicode-ident",
 ]
 
 [[package]]

@@ -639,8 +639,14 @@ extern "C"
         wgpuRenderPipelineAddRef(pipeline);
         rbe->retainedPipelines.push_back(pipeline);
 
-        rbe->commands.push_back([pipeline](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *cache)
-                                { pwgpu::BindWebGPURenderPipeline(cmd, pipeline, cache); });
+        rbe->commands.push_back(
+            [pipeline](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::BindWebGPURenderPipeline(cmd, pipeline, cache);
+            });
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::SetPipeline;
         op.pipeline = pipeline;
@@ -652,7 +658,7 @@ extern "C"
             for (size_t i = 0; i < rbe->currentBindGroups.size() && i < bgls.size(); ++i)
             {
                 auto *bg = rbe->currentBindGroups[i];
-                if (!bg || !bg->descriptor || !bgls[i])
+                if (!HasBindGroupDescriptor(bg) || !bgls[i])
                     continue;
                 if (!BglGroupEquivalent(bg->layout, bgls[i]))
                     continue;
@@ -663,14 +669,20 @@ extern "C"
                         ? rbe->currentDynamicOffsets[i]
                         : std::vector<uint32_t>{};
                 auto *layout = pipeline->layout;
-                rbe->commands.push_back([layout, groupIndex, bg, dynOffsets](pe::CommandBuffer *cmd,
-                                                                             pwgpu::WebGPUBindingCache *cache)
-                                        { pwgpu::BindWebGPUBindGroup(
-                                              cmd, pwgpu::PipelineBindingPoint::Render,
-                                              layout, groupIndex, bg,
-                                              dynOffsets.size(),
-                                              dynOffsets.empty() ? nullptr : dynOffsets.data(),
-                                              cache); });
+                rbe->commands.push_back(
+                    [layout, groupIndex, bg, dynOffsets](pe::CommandBuffer *cmd,
+                                                         pwgpu::WebGPUBindingCache *cache)
+                    {
+                        if (cache && cache->allocationFailed)
+                            return;
+
+                        pwgpu::BindWebGPUBindGroup(
+                            cmd, pwgpu::PipelineBindingPoint::Render,
+                            layout, groupIndex, bg,
+                            dynOffsets.size(),
+                            dynOffsets.empty() ? nullptr : dynOffsets.data(),
+                            cache);
+                    });
                 WGPURenderBundleOp op{};
                 op.kind = WGPURenderBundleOpKind::SetBindGroup;
                 op.layout = layout;
@@ -679,6 +691,40 @@ extern "C"
                 op.dynamicOffsets = dynOffsets;
                 rbe->nativeOps.push_back(std::move(op));
             }
+        }
+
+        for (uint32_t slot = 0; slot < rbe->boundVertexBuffers.size(); ++slot)
+        {
+            if (slot >= pipeline->vertexBufferLayouts.size() ||
+                !pipeline->vertexBufferLayouts[slot].used)
+                continue;
+
+            const VertexBufferBinding &binding = rbe->boundVertexBuffers[slot];
+            if (!binding.bound || !binding.buffer || !binding.buffer->peBuffer)
+                continue;
+
+            WGPUBufferImpl *vb = binding.buffer;
+            const uint64_t vbOffset = binding.offset;
+            const uint64_t vbSize = binding.size;
+            const uint32_t stride =
+                static_cast<uint32_t>(pipeline->vertexBufferLayouts[slot].arrayStride);
+            rbe->commands.push_back(
+                [vb, slot, vbOffset, stride, vbSize](pe::CommandBuffer *cmd,
+                                                     pwgpu::WebGPUBindingCache *cache)
+                {
+                    if (cache && cache->allocationFailed)
+                        return;
+
+                    pwgpu::BindWebGPUVertexBuffer(
+                        cmd,
+                        vb->peBuffer,
+                        static_cast<size_t>(vbOffset),
+                        slot,
+                        1,
+                        cache,
+                        stride,
+                        vbSize);
+                });
         }
     }
 
@@ -841,7 +887,7 @@ extern "C"
         if (!rbe->pipeline || !rbe->pipeline->layout)
             return;
 
-        if (!group || !group->descriptor)
+        if (!HasBindGroupDescriptor(group))
             return;
 
         auto &bgls = rbe->pipeline->layout->bindGroupLayouts;
@@ -855,14 +901,20 @@ extern "C"
             dynOffsets.assign(dynamicOffsets, dynamicOffsets + dynamicOffsetCount);
 
         auto *layout = rbe->pipeline->layout;
-        rbe->commands.push_back([layout, groupIndex, group, dynOffsets](pe::CommandBuffer *cmd,
-                                                                        pwgpu::WebGPUBindingCache *cache)
-                                { pwgpu::BindWebGPUBindGroup(
-                                      cmd, pwgpu::PipelineBindingPoint::Render,
-                                      layout, groupIndex, group,
-                                      dynOffsets.size(),
-                                      dynOffsets.empty() ? nullptr : dynOffsets.data(),
-                                      cache); });
+        rbe->commands.push_back(
+            [layout, groupIndex, group, dynOffsets](pe::CommandBuffer *cmd,
+                                                    pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::BindWebGPUBindGroup(
+                    cmd, pwgpu::PipelineBindingPoint::Render,
+                    layout, groupIndex, group,
+                    dynOffsets.size(),
+                    dynOffsets.empty() ? nullptr : dynOffsets.data(),
+                    cache);
+            });
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::SetBindGroup;
         op.layout = layout;
@@ -952,8 +1004,31 @@ extern "C"
         if (!buffer->peBuffer)
             return;
 
-        rbe->commands.push_back([buffer, slot, offset](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *cache)
-                                { pwgpu::BindWebGPUVertexBuffer(cmd, buffer->peBuffer, static_cast<size_t>(offset), slot, 1, cache); });
+        if (rbe->pipeline &&
+            slot < rbe->pipeline->vertexBufferLayouts.size() &&
+            rbe->pipeline->vertexBufferLayouts[slot].used)
+        {
+            const uint32_t stride =
+                static_cast<uint32_t>(rbe->pipeline->vertexBufferLayouts[slot].arrayStride);
+            rbe->commands.push_back(
+                [buffer, slot, offset, stride, size](pe::CommandBuffer *cmd,
+                                                     pwgpu::WebGPUBindingCache *cache)
+                {
+                    if (cache && cache->allocationFailed)
+                        return;
+
+                    pwgpu::BindWebGPUVertexBuffer(
+                        cmd,
+                        buffer->peBuffer,
+                        static_cast<size_t>(offset),
+                        slot,
+                        1,
+                        cache,
+                        stride,
+                        size);
+                });
+        }
+
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::SetVertexBuffer;
         op.buffer = buffer->peBuffer;
@@ -1038,8 +1113,14 @@ extern "C"
 
         pe::Buffer *peBuffer = buffer->peBuffer;
         PeIndexType indexType = pwgpu::ToPeIndexType(format);
-        rbe->commands.push_back([peBuffer, offset, indexType](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *cache)
-                                { pwgpu::BindWebGPUIndexBuffer(cmd, peBuffer, static_cast<size_t>(offset), indexType, cache); });
+        rbe->commands.push_back(
+            [peBuffer, offset, indexType](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::BindWebGPUIndexBuffer(cmd, peBuffer, static_cast<size_t>(offset), indexType, cache);
+            });
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::SetIndexBuffer;
         op.buffer = peBuffer;
@@ -1078,8 +1159,15 @@ extern "C"
         // ponytail: bundles with immediate data replay inline; add a native op carrying the bytes if their
         // secondary command buffers are ever wanted. The retained pipeline keeps the layout alive.
         rbe->vulkanNativeEligible = false;
-        rbe->commands.push_back([layout, immediates = rbe->immediates](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *)
-                                { pwgpu::PushWebGPUImmediates(cmd, layout, immediates, false); });
+        rbe->commands.push_back(
+            [layout, immediates = rbe->immediates](pe::CommandBuffer *cmd,
+                                                   pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::PushWebGPUImmediates(cmd, layout, immediates, false, cache);
+            });
         return true;
     }
 
@@ -1103,9 +1191,15 @@ extern "C"
         }
 
         rbe->drawCount++;
-        rbe->commands.push_back([vertexCount, instanceCount, firstVertex, firstInstance](pe::CommandBuffer *cmd,
-                                                                                         pwgpu::WebGPUBindingCache *)
-                                { pwgpu::DrawWebGPU(cmd, vertexCount, instanceCount, firstVertex, firstInstance); });
+        rbe->commands.push_back(
+            [vertexCount, instanceCount, firstVertex, firstInstance](pe::CommandBuffer *cmd,
+                                                                     pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::DrawWebGPU(cmd, vertexCount, instanceCount, firstVertex, firstInstance);
+            });
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::Draw;
         op.first = vertexCount;
@@ -1155,9 +1249,15 @@ extern "C"
         }
 
         rbe->drawCount++;
-        rbe->commands.push_back([indexCount, instanceCount, firstIndex, baseVertex, firstInstance](pe::CommandBuffer *cmd,
-                                                                                                   pwgpu::WebGPUBindingCache *)
-                                { pwgpu::DrawIndexedWebGPU(cmd, indexCount, instanceCount, firstIndex, baseVertex, firstInstance); });
+        rbe->commands.push_back(
+            [indexCount, instanceCount, firstIndex, baseVertex, firstInstance](pe::CommandBuffer *cmd,
+                                                                               pwgpu::WebGPUBindingCache *cache)
+            {
+                if (cache && cache->allocationFailed)
+                    return;
+
+                pwgpu::DrawIndexedWebGPU(cmd, indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
+            });
         WGPURenderBundleOp op{};
         op.kind = WGPURenderBundleOpKind::DrawIndexed;
         op.first = indexCount;
@@ -1243,8 +1343,23 @@ extern "C"
 
         rbe->drawCount++;
         rbe->vulkanNativeEligible = false;
-        rbe->commands.push_back([buffer, offset](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *)
-                                { cmd->DrawIndirect(buffer->peBuffer, offset, 1, PE_DRAW_INDIRECT_COMMAND_SIZE); });
+        WGPUDeviceImpl *device = rbe->device;
+        rbe->commands.push_back(
+            [device, buffer, offset](pe::CommandBuffer *cmd,
+                                     pwgpu::WebGPUBindingCache *cache)
+            {
+                if (!buffer->peBuffer || (cache && cache->allocationFailed))
+                    return;
+
+                if (!pwgpu::DrawIndirectWebGPU(
+                        device, cmd, buffer->peBuffer, offset,
+                        cache ? cache->retainedNativeBuffers : nullptr,
+                        cache))
+                {
+                    if (cache)
+                        cache->allocationFailed = true;
+                }
+            });
     }
 
     void wgpuRenderBundleEncoderDrawIndexedIndirect(WGPURenderBundleEncoder rbe, WGPUBuffer buffer, uint64_t offset)
@@ -1332,8 +1447,23 @@ extern "C"
 
         rbe->drawCount++;
         rbe->vulkanNativeEligible = false;
-        rbe->commands.push_back([buffer, offset](pe::CommandBuffer *cmd, pwgpu::WebGPUBindingCache *)
-                                { cmd->DrawIndexedIndirect(buffer->peBuffer, offset, 1, PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE); });
+        WGPUDeviceImpl *device = rbe->device;
+        rbe->commands.push_back(
+            [device, buffer, offset](pe::CommandBuffer *cmd,
+                                     pwgpu::WebGPUBindingCache *cache)
+            {
+                if (!buffer->peBuffer || (cache && cache->allocationFailed))
+                    return;
+
+                if (!pwgpu::DrawIndexedIndirectWebGPU(
+                        device, cmd, buffer->peBuffer, offset,
+                        cache ? cache->retainedNativeBuffers : nullptr,
+                        cache))
+                {
+                    if (cache)
+                        cache->allocationFailed = true;
+                }
+            });
     }
 
     WGPURenderBundle wgpuRenderBundleEncoderFinish(WGPURenderBundleEncoder rbe,

@@ -1,9 +1,14 @@
 #include "BindGroup.h"
+#include "Buffer.h"
 #include "DescriptorBuffer.h"
 #include "Device.h"
+#include "ExternalTexture.h"
+#include "Sampler.h"
 #include "Texture.h"
 #include "Utils.h"
 #include "API/Image.h"
+#include "API/Queue.h"
+#include "API/RHI.h"
 
 namespace
 {
@@ -29,7 +34,274 @@ namespace
         bg->descriptorBufferOffset = 0;
         bg->descriptorBufferSize = 0;
     }
+
+    // Keep materialized DX12 descriptors well below PhasmaCore's 1M-slot CBV/SRV/UAV
+    // heap ceiling (~975 simultaneous UAV tables at 1,028 slots each).
+    constexpr size_t kDx12MaxLiveBindGroupDescriptors = 256;
+
+    size_t DetachIdleDx12Descriptors(WGPUDeviceImpl *device,
+                                     const WGPUBindGroupImpl *keep,
+                                     std::vector<pe::Descriptor *> &outDescriptors,
+                                     bool &hasInFlightSubmitted)
+    {
+        hasInFlightSubmitted = false;
+        if (!device)
+            return 0;
+
+        std::lock_guard<std::mutex> lock(device->dx12BindGroupsMutex);
+        const size_t initialOutCount = outDescriptors.size();
+        auto it = device->dx12MaterializedBindGroups.begin();
+        while (it != device->dx12MaterializedBindGroups.end())
+        {
+            WGPUBindGroupImpl *other = *it;
+            if (!other || other == keep)
+            {
+                ++it;
+                continue;
+            }
+
+            const uint32_t recorded = other->activeRecordedCount.load(std::memory_order_acquire);
+            const uint64_t serial = other->lastUsageSerial.load(std::memory_order_acquire);
+            const bool serialPending = pwgpu::IsQueueSerialPending(device, serial);
+            if (recorded == 0 && !serialPending)
+            {
+                if (other->descriptor)
+                {
+                    outDescriptors.push_back(other->descriptor);
+                    other->descriptor = nullptr;
+                }
+                it = device->dx12MaterializedBindGroups.erase(it);
+            }
+            else
+            {
+                if (serialPending)
+                    hasInFlightSubmitted = true;
+                ++it;
+            }
+        }
+
+        if (outDescriptors.size() > initialOutCount)
+            device->dx12LastFailedEvictionEpoch = 0;
+
+        return device->dx12MaterializedBindGroups.size();
+    }
 } // namespace
+
+bool HasBindGroupDescriptor(const WGPUBindGroupImpl *bg)
+{
+    if (!bg)
+        return false;
+
+    if (!bg->dx12Entries.empty())
+        return true;
+
+    return bg->descriptor != nullptr;
+}
+
+void EvictIdleDx12BindGroupDescriptors(WGPUDeviceImpl *device, const WGPUBindGroupImpl *keep)
+{
+    if (!device || pe::GetRHI().GetApi() != PE_GRAPHICS_API_DX12)
+        return;
+
+    if (device->queue)
+        device->queue->RecyclePendingSubmits();
+
+    std::vector<pe::Descriptor *> toDestroy;
+    bool hasInFlightSubmitted = false;
+    DetachIdleDx12Descriptors(device, keep, toDestroy, hasInFlightSubmitted);
+
+    for (pe::Descriptor *desc : toDestroy)
+        pe::Descriptor::Destroy(desc);
+}
+
+pe::Descriptor *EnsureWebGPUBindGroupDescriptor(WGPUBindGroupImpl *bg,
+                                                bool *outAllocationFailed)
+{
+    if (outAllocationFailed)
+        *outAllocationFailed = false;
+
+    if (!bg)
+        return nullptr;
+
+    if (pe::GetRHI().GetApi() != PE_GRAPHICS_API_DX12)
+        return bg->descriptor;
+
+    WGPUDeviceImpl *device = bg->device;
+    if (!device || !bg->layout || !bg->layout->layout || bg->layout->bindingInfos.empty())
+        return nullptr;
+
+    size_t liveCount = 0;
+    uint64_t currentEpoch = 0;
+    bool shouldAttemptEvict = false;
+    {
+        std::lock_guard<std::mutex> lock(device->dx12BindGroupsMutex);
+        if (bg->descriptor)
+            return bg->descriptor;
+
+        liveCount = device->dx12MaterializedBindGroups.size();
+        currentEpoch = device->dx12EvictionEpoch.load(std::memory_order_acquire);
+        shouldAttemptEvict = (liveCount >= kDx12MaxLiveBindGroupDescriptors) &&
+                             (device->dx12LastFailedEvictionEpoch != currentEpoch);
+    }
+
+    // Skip GPU descriptor materialization when a bound resource has already been
+    // destroyed; §3.3 rejects the submission at queue.submit().
+    for (const auto &entry : bg->dx12Entries)
+    {
+        if (entry.kind == WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::Buffer)
+        {
+            if (!entry.buffer)
+                return nullptr;
+
+            std::lock_guard<std::mutex> lock(entry.buffer->stateMutex);
+            if (entry.buffer->internalState == BufferInternalState::Destroyed ||
+                !entry.buffer->peBuffer)
+            {
+                return nullptr;
+            }
+        }
+        else if (entry.kind == WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::SampledTextureView ||
+                 entry.kind == WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::StorageTextureView)
+        {
+            if (!entry.textureView || !entry.textureView->texture ||
+                entry.textureView->texture->destroyed)
+            {
+                return nullptr;
+            }
+        }
+    }
+
+    if (shouldAttemptEvict)
+    {
+        if (device->queue)
+            device->queue->RecyclePendingSubmits();
+
+        std::vector<pe::Descriptor *> toDestroy;
+        bool hasInFlightSubmitted = false;
+        liveCount = DetachIdleDx12Descriptors(device, bg, toDestroy, hasInFlightSubmitted);
+        for (pe::Descriptor *desc : toDestroy)
+            pe::Descriptor::Destroy(desc);
+
+        // Only stall the queue when submitted work can actually release descriptors;
+        // descriptors pinned solely by unsubmitted encoders cannot be reclaimed by WaitIdle.
+        if (liveCount >= kDx12MaxLiveBindGroupDescriptors &&
+            hasInFlightSubmitted &&
+            device->queue && device->queue->peQueue)
+        {
+            device->queue->peQueue->WaitIdle();
+            device->queue->RecyclePendingSubmits();
+
+            toDestroy.clear();
+            liveCount = DetachIdleDx12Descriptors(device, bg, toDestroy, hasInFlightSubmitted);
+            for (pe::Descriptor *desc : toDestroy)
+                pe::Descriptor::Destroy(desc);
+        }
+
+        if (liveCount >= kDx12MaxLiveBindGroupDescriptors && !hasInFlightSubmitted)
+        {
+            std::lock_guard<std::mutex> lock(device->dx12BindGroupsMutex);
+            if (device->dx12EvictionEpoch.load(std::memory_order_acquire) == currentEpoch)
+                device->dx12LastFailedEvictionEpoch = currentEpoch;
+        }
+    }
+
+    pe::Descriptor *descriptor = nullptr;
+    try
+    {
+        descriptor = pe::Descriptor::Create(
+            bg->layout->bindingInfos,
+            bg->layout->stage,
+            false,
+            bg->label.empty() ? "wgpu_bg" : bg->label);
+    }
+    catch (...)
+    {
+        if (outAllocationFailed)
+            *outAllocationFailed = true;
+        return nullptr;
+    }
+
+    if (!descriptor)
+    {
+        if (outAllocationFailed)
+            *outAllocationFailed = true;
+        return nullptr;
+    }
+
+    for (const auto &entry : bg->dx12Entries)
+    {
+        switch (entry.kind)
+        {
+        case WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::Buffer:
+        {
+            pe::Buffer *nativeBuf = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(entry.buffer->stateMutex);
+                nativeBuf = entry.buffer->peBuffer;
+            }
+            if (nativeBuf)
+                descriptor->SetBuffer(entry.binding, nativeBuf, entry.offset, entry.size);
+            break;
+        }
+        case WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::Sampler:
+            if (entry.sampler && entry.sampler->sampler)
+                descriptor->SetSampler(entry.binding, entry.sampler->sampler);
+            break;
+        case WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::SampledTextureView:
+            if (pe::ImageView *nativeView = pwgpu::TextureBindingImageView(entry.textureView))
+                descriptor->SetImageView(entry.binding, nativeView);
+            break;
+        case WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::StorageTextureView:
+            if (pe::ImageView *nativeView = pwgpu::StorageBindingImageView(entry.textureView))
+                descriptor->SetImageView(entry.binding, nativeView);
+            break;
+        }
+    }
+
+    descriptor->Update();
+
+    pe::Descriptor *result = nullptr;
+    pe::Descriptor *discard = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(device->dx12BindGroupsMutex);
+        if (bg->descriptor)
+        {
+            result = bg->descriptor;
+            discard = descriptor;
+        }
+        else
+        {
+            bg->descriptor = descriptor;
+            device->dx12MaterializedBindGroups.insert(bg);
+            result = descriptor;
+        }
+    }
+
+    if (discard)
+        pe::Descriptor::Destroy(discard);
+
+    return result;
+}
+
+void RetainRecordedBindGroup(WGPUBindGroupImpl *bg)
+{
+    if (!bg)
+        return;
+
+    wgpuBindGroupAddRef(bg);
+    bg->activeRecordedCount.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void ReleaseRecordedBindGroup(WGPUBindGroupImpl *bg)
+{
+    if (!bg)
+        return;
+
+    if (bg->activeRecordedCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && bg->device)
+        bg->device->dx12EvictionEpoch.fetch_add(1, std::memory_order_release);
+
+    wgpuBindGroupRelease(bg);
+}
 
 bool BglGroupEquivalent(const WGPUBindGroupLayoutImpl *a, const WGPUBindGroupLayoutImpl *b)
 {
@@ -158,6 +430,44 @@ void LazyInitBindGroupTextures(pe::CommandBuffer *cmd, const WGPUBindGroupImpl *
     }
 }
 
+bool BindGroupHasDx12SliceShadows(const WGPUBindGroupImpl *bg)
+{
+    if (!bg || bg->invalid)
+        return false;
+
+    for (const auto &use : bg->textureUses)
+    {
+        if (use.kind != pwgpu::SubresourceUsageKind::Sampled)
+            continue;
+
+        if (!use.view || !use.view->texture || use.view->texture->destroyed)
+            continue;
+
+        if (pwgpu::TextureViewNeedsDx12SliceShadowSync(use.view))
+            return true;
+    }
+
+    return false;
+}
+
+void SyncBindGroupDx12SliceShadows(pe::CommandBuffer *cmd, const WGPUBindGroupImpl *bg)
+{
+    if (!cmd || !bg || bg->invalid)
+        return;
+
+    for (const auto &use : bg->textureUses)
+    {
+        if (use.kind != pwgpu::SubresourceUsageKind::Sampled)
+            continue;
+
+        if (!use.view || !use.view->texture || use.view->texture->destroyed)
+            continue;
+
+        if (pwgpu::TextureViewNeedsDx12SliceShadowSync(use.view))
+            pwgpu::SyncDx12TextureViewSliceShadow(cmd, use.view);
+    }
+}
+
 extern "C"
 {
 
@@ -204,11 +514,30 @@ extern "C"
             ReleaseDescriptorBufferSlice(bg);
             if (bg->layout)
                 wgpuBindGroupLayoutRelease(bg->layout);
+            if (bg->device)
             {
-                pe::Descriptor *descriptor = bg->descriptor;
+                std::lock_guard<std::mutex> lock(bg->device->dx12BindGroupsMutex);
+                bg->device->dx12MaterializedBindGroups.erase(bg);
+            }
+            if (pe::Descriptor *descriptor = bg->descriptor)
+            {
                 bg->descriptor = nullptr;
-                pwgpu::DeferDestroy(bg->device, [descriptor]() mutable
-                                    { pe::Descriptor::Destroy(descriptor); });
+                const uint64_t serial = bg->lastUsageSerial.load(std::memory_order_acquire);
+                if (!pwgpu::IsQueueSerialPending(bg->device, serial))
+                {
+                    pe::Descriptor::Destroy(descriptor);
+                }
+                else if (bg->device)
+                {
+                    std::lock_guard<std::mutex> lock(bg->device->pendingResourceDeletionsMutex);
+                    bg->device->pendingDeleters.push_back(
+                        {serial, [descriptor]() mutable
+                         { pe::Descriptor::Destroy(descriptor); }});
+                }
+                else
+                {
+                    pe::Descriptor::Destroy(descriptor);
+                }
             }
             for (auto &use : bg->bufferUses)
                 wgpuBufferRelease(use.buffer);
@@ -216,6 +545,8 @@ extern "C"
                 wgpuTextureViewRelease(use.view);
             for (auto *sampler : bg->retainedSamplers)
                 wgpuSamplerRelease(sampler);
+            for (auto *et : bg->retainedExternalTextures)
+                wgpuExternalTextureRelease(et);
             WGPUDeviceImpl *dev = bg->device;
             delete bg;
             if (dev)

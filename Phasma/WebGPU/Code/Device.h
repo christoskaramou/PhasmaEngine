@@ -115,12 +115,24 @@ struct WGPUDeviceImpl
     bool supportsDepthClipEnable = false;
     WGPUDescriptorBufferState descriptorBuffer;
 
-    // dispatchWorkgroupsIndirect validation (ComputePass.cpp) and DX12 null RTV (RenderPass.cpp).
+    // dispatchWorkgroupsIndirect / drawIndirect validation, Vulkan query accumulation, and DX12 null RTV.
     PeBackendHandle indirectValidationLayout = 0;
     PeBackendHandle indirectValidationPipeline = 0;
+    pe::Buffer *indirectDrawScratch = nullptr;
+    vk::DescriptorPool indirectDrawPool{};
+    vk::DescriptorSet indirectDrawSet{};
+    PeBackendHandle indirectDrawValidationLayout = 0;
+    PeBackendHandle indirectDrawValidationPipeline = 0;
+    PeBackendHandle queryAccumulateSetLayout = 0;
+    PeBackendHandle queryAccumulateLayout = 0;
+    PeBackendHandle queryAccumulatePipeline = 0;
     PeBackendHandle dx12DispatchIndirectSignature = 0;
+    PeBackendHandle dx12DrawIndirectSignature = 0;
+    PeBackendHandle dx12DrawIndexedIndirectSignature = 0;
     PeBackendHandle dx12IndirectValidationRootSig = 0;
     PeBackendHandle dx12IndirectValidationPso = 0;
+    PeBackendHandle dx12IndirectDrawValidationRootSig = 0;
+    PeBackendHandle dx12IndirectDrawValidationPso = 0;
     PeBackendHandle dx12NullRtvHeap = 0;
     uint64_t dx12NullRtvHandle = 0;
     std::mutex indirectValidationMutex;
@@ -135,6 +147,7 @@ struct WGPUDeviceImpl
     uint32_t adapterDeviceID = 0;
     uint32_t adapterSubgroupMinSize = 4;
     uint32_t adapterSubgroupMaxSize = 128;
+    uint32_t adapterMaxComputeWorkgroupSubgroups = 0;
 
     std::vector<pwgpu::ErrorScope> errorScopeStack;
     std::mutex errorScopeMutex;
@@ -178,6 +191,11 @@ struct WGPUDeviceImpl
     std::vector<PendingVulkanCommandPoolDeletion> pendingVulkanCommandPoolDeletions;
     std::vector<PendingDeleter> pendingDeleters;
     std::mutex pendingResourceDeletionsMutex;
+
+    std::mutex dx12BindGroupsMutex;
+    std::unordered_set<WGPUBindGroupImpl *> dx12MaterializedBindGroups;
+    std::atomic<uint64_t> dx12EvictionEpoch{1};
+    uint64_t dx12LastFailedEvictionEpoch = 0;
 
     WGPUDeviceImpl() : lostFuture(lostPromise.get_future().share()) {}
 

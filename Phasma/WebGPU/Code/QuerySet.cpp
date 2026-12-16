@@ -4,6 +4,36 @@
 #include "Utils.h"
 #include "API/QueryPool.h"
 
+namespace
+{
+    void ReleaseVulkanContinuationPools(WGPUQuerySetImpl *qs)
+    {
+        if (!qs || qs->vulkanContinuationPools.empty())
+            return;
+
+        std::vector<pe::QueryPool *> pools;
+        for (auto &[idx, list] : qs->vulkanContinuationPools)
+        {
+            (void)idx;
+            for (pe::QueryPool *pool : list)
+            {
+                if (pool)
+                    pools.push_back(pool);
+            }
+        }
+
+        qs->vulkanContinuationPools.clear();
+
+        if (pools.empty() || !qs->device || !qs->device->rhi)
+            return;
+
+        pwgpu::DeferDestroy(qs->device, [pools = std::move(pools)]() mutable
+                            {
+                                for (pe::QueryPool *&pool : pools)
+                                    pe::QueryPool::Destroy(pool); });
+    }
+} // namespace
+
 extern "C"
 {
 
@@ -19,6 +49,7 @@ extern "C"
             return;
         if (qs->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
+            ReleaseVulkanContinuationPools(qs);
             if (qs->backendQueryPool != 0 && qs->device && qs->device->rhi)
             {
                 pe::QueryPool *pool = qs->backendQueryPool;
@@ -37,6 +68,7 @@ extern "C"
         if (!qs || qs->destroyed)
             return;
         qs->destroyed = true;
+        ReleaseVulkanContinuationPools(qs);
     }
 
     uint32_t wgpuQuerySetGetCount(WGPUQuerySet qs)

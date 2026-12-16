@@ -101,6 +101,9 @@ struct WGPURenderPassEncoderImpl
     WGPUQuerySetImpl *occlusionQuerySet = nullptr;
     bool occlusionQueryActive = false;
     uint32_t activeOcclusionIndex = UINT32_MAX;
+    pe::QueryPool *activeOcclusionPool = nullptr;
+    uint32_t activeOcclusionPoolSlot = UINT32_MAX;
+    bool occlusionQueryPaused = false;
     std::unordered_set<uint32_t> usedOcclusionIndices;
 
     std::vector<WGPUTextureViewImpl *> retainedViews;

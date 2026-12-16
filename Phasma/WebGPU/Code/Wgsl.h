@@ -17,10 +17,13 @@ namespace pwgpu::Wgsl
     PWGPU_API std::vector<uint32_t> BakeWithConstants(const std::string &source,
                                                       size_t constantCount,
                                                       const WGPUConstantEntry *constants,
-                                                      const std::string &entryPoint);
+                                                      const std::string &entryPoint,
+                                                      uint32_t *outRequiredSubgroupSize = nullptr);
     PWGPU_API std::string SpirvToHlsl(const std::vector<uint32_t> &spirv,
                                       const std::string &entryPoint,
-                                      const char *stage);
+                                      const char *stage,
+                                      uint32_t requiredSubgroupSize = 0,
+                                      uint32_t snorm10VertexLocMask = 0);
     PWGPU_API std::string LastSpirvToHlslError();
 
     PWGPU_API void PopulateReflectionMeta(WGPUShaderModuleImpl *module,

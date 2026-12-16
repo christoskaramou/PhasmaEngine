@@ -19,6 +19,7 @@ namespace pe
 {
     class Buffer;
     class ImageView;
+    class QueryPool;
 } // namespace pe
 
 struct RetainedResources
@@ -54,12 +55,14 @@ struct WGPUQueryOp
     {
         Reset,
         Write,
+        AppendContinuation,
     };
 
     Kind kind = Kind::Write;
     WGPUQuerySetImpl *querySet = nullptr;
-    uint32_t firstQuery = 0; // queryIndex for Write
-    uint32_t queryCount = 1; // 1 for Write
+    uint32_t firstQuery = 0; // queryIndex for Write / AppendContinuation
+    uint32_t queryCount = 1; // 1 for Write / AppendContinuation
+    std::vector<pe::QueryPool *> continuationPools;
 };
 
 struct WGPUCommandSegment
@@ -94,17 +97,7 @@ struct WGPUCommandBufferImpl
 
     RetainedResources retained;
 
-    void ReturnUnsubmittedCommandBuffers()
-    {
-        for (auto &seg : segments)
-        {
-            if (seg.kind == WGPUCommandSegment::Kind::CommandBuffer && seg.cmd)
-            {
-                seg.cmd->Return();
-                seg.cmd = nullptr;
-            }
-        }
-    }
+    void ReturnUnsubmittedCommandBuffers();
 };
 
 struct WGPUCommandEncoderImpl
@@ -149,6 +142,34 @@ struct WGPUCommandEncoderImpl
         op.firstQuery = queryIndex;
         op.queryCount = 1;
         activeQueryOps.push_back(op);
+    }
+
+    void RecordQueryContinuation(WGPUQuerySetImpl *querySet, uint32_t queryIndex, pe::QueryPool *pool)
+    {
+        if (!querySet || !pool)
+            return;
+
+        if (!activeQueryOps.empty())
+        {
+            WGPUQueryOp &last = activeQueryOps.back();
+            const bool sameTarget =
+                last.kind == WGPUQueryOp::Kind::AppendContinuation &&
+                last.querySet == querySet &&
+                last.firstQuery == queryIndex;
+            if (sameTarget)
+            {
+                last.continuationPools.push_back(pool);
+                return;
+            }
+        }
+
+        WGPUQueryOp op{};
+        op.kind = WGPUQueryOp::Kind::AppendContinuation;
+        op.querySet = querySet;
+        op.firstQuery = queryIndex;
+        op.queryCount = 1;
+        op.continuationPools.push_back(pool);
+        activeQueryOps.push_back(std::move(op));
     }
 };
 

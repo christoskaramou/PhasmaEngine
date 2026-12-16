@@ -24,4 +24,5 @@ struct WGPUQuerySetImpl
     // Waiting on an unavailable slot can stall forever; resolveQuerySet copies only slots
     // written by already-submitted GPU work (updated solely on the queue timeline in wgpuQueueSubmit).
     std::unordered_set<uint32_t> submittedIndices;
+    std::unordered_map<uint32_t, std::vector<pe::QueryPool *>> vulkanContinuationPools;
 };

@@ -14,6 +14,7 @@
 #include "API/Image.h"
 #include "API/ImageView.h"
 #include "API/Buffer.h"
+#include "API/QueryPool.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
 #include "API/Vulkan/RHI_Vulkan.h"
@@ -66,7 +67,7 @@ void RetainedResources::ReleaseAll()
     for (auto *p : computePipelines)
         wgpuComputePipelineRelease(p);
     for (auto *bg : bindGroups)
-        wgpuBindGroupRelease(bg);
+        ReleaseRecordedBindGroup(bg);
     for (auto *qs : querySets)
         wgpuQuerySetRelease(qs);
     for (auto *tv : textureViews)
@@ -91,6 +92,37 @@ void RetainedResources::ReleaseAll()
     usedTextures.clear();
     nativeImageViews.clear();
     nativeBuffers.clear();
+}
+
+namespace
+{
+    void DestroyQueryOpContinuations(std::vector<WGPUQueryOp> &ops)
+    {
+        for (WGPUQueryOp &op : ops)
+        {
+            for (pe::QueryPool *pool : op.continuationPools)
+            {
+                if (pool)
+                    pe::QueryPool::Destroy(pool);
+            }
+
+            op.continuationPools.clear();
+        }
+    }
+} // namespace
+
+void WGPUCommandBufferImpl::ReturnUnsubmittedCommandBuffers()
+{
+    for (auto &seg : segments)
+    {
+        if (seg.kind == WGPUCommandSegment::Kind::CommandBuffer && seg.cmd)
+        {
+            seg.cmd->Return();
+            seg.cmd = nullptr;
+        }
+
+        DestroyQueryOpContinuations(seg.queryOps);
+    }
 }
 
 namespace
@@ -1516,8 +1548,12 @@ extern "C"
                     seg.cmd->Return();
                     seg.cmd = nullptr;
                 }
+
+                DestroyQueryOpContinuations(seg.queryOps);
             }
+
             enc->segments.clear();
+            DestroyQueryOpContinuations(enc->activeQueryOps);
             enc->activeQueryOps.clear();
             delete enc;
         }
@@ -3867,7 +3903,15 @@ extern "C"
         {
             cb->retained.ReleaseAll();
             if (!cb->submitted)
+            {
                 cb->ReturnUnsubmittedCommandBuffers();
+            }
+            else
+            {
+                for (auto &seg : cb->segments)
+                    DestroyQueryOpContinuations(seg.queryOps);
+            }
+
             delete cb;
         }
     }

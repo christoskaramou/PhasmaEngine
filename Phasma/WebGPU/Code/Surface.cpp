@@ -46,15 +46,6 @@ namespace
         }
     }
 
-    // RebuildSwapchain()/RecreateSurface() destroy and recreate the pe objects.
-    void RefreshNativeSurface(WGPUSurfaceImpl *surface)
-    {
-        if (!surface->rhi)
-            return;
-        surface->surface = surface->rhi->GetSurface();
-        surface->swapchain = surface->rhi->GetSwapchain();
-    }
-
     void ExpireCurrentTexture(WGPUSurfaceImpl *surface)
     {
         if (surface->currentTexture)
@@ -66,25 +57,111 @@ namespace
         surface->currentImageIndex = UINT32_MAX;
     }
 
+    // RebuildSwapchain()/RecreateSurface() destroy and recreate the pe objects.
+    void RefreshNativeSurface(WGPUSurfaceImpl *surface)
+    {
+        if (!surface || surface->ownsNativeSurface || !surface->rhi)
+            return;
+
+        surface->surface = surface->rhi->GetSurface();
+        if (surface->swapchain != surface->rhi->GetSwapchain())
+        {
+            ExpireCurrentTexture(surface);
+            surface->needsSwapchainRebuild = false;
+            surface->swapchain = surface->rhi->GetSwapchain();
+        }
+    }
+
+    void ReclaimAndReleaseDevice(WGPUSurfaceImpl *surface)
+    {
+        if (!surface || !surface->device)
+            return;
+
+        if (surface->rhi)
+            surface->rhi->WaitDeviceIdle();
+
+        surface->device->ReclaimCompletedDeferredResources();
+        pwgpu::ReleaseDevice(surface->device);
+        surface->device = nullptr;
+    }
+
+    void RebuildOwnedSwapchain(WGPUSurfaceImpl *surface,
+                               const WGPUSurfaceConfiguration *config,
+                               bool isVulkan)
+    {
+        if (!surface->surface || !surface->surface->IsPresentable())
+            return;
+
+        surface->rhi->WaitDeviceIdle();
+        if (surface->device)
+            surface->device->ReclaimCompletedDeferredResources();
+
+        pe::Swapchain::Destroy(surface->swapchain);
+        delete surface->acquireSemaphore;
+        surface->acquireSemaphore = isVulkan ? new pe::Semaphore(false, "wgpu_acquire") : nullptr;
+
+        surface->surface->SetActualExtent({0, 0, config->width, config->height});
+        surface->surface->SetPresentMode(WGPUPresentModeToPe(config->presentMode));
+
+        pe::SwapchainDesc scDesc{};
+        scDesc.window = surface->foreignWindow;
+        scDesc.surface = surface->surface;
+        scDesc.width = config->width;
+        scDesc.height = config->height;
+        scDesc.presentMode = surface->surface->GetPresentMode();
+        scDesc.backbufferCount = 2;
+        scDesc.name = surface->label.empty() ? "wgpu_hwnd_swapchain" : surface->label;
+
+        try
+        {
+            surface->swapchain = pe::Swapchain::Create(scDesc);
+            surface->needsSwapchainRebuild = !surface->swapchain;
+        }
+        catch (const std::exception &e)
+        {
+            PE_WARN("[WebGPU] RebuildSwapchain: pe::Swapchain::Create failed: %s", e.what());
+            surface->swapchain = nullptr;
+        }
+        catch (...)
+        {
+            PE_WARN("[WebGPU] RebuildSwapchain: pe::Swapchain::Create failed with unknown exception");
+            surface->swapchain = nullptr;
+        }
+    }
+
     // The RHI creates no swapchain for a WebGPU-owned window and a live one never follows the
     // window size or present mode; mirrors RuntimeSceneRenderer::Resize.
     void RebuildSwapchain(WGPUSurfaceImpl *surface, const WGPUSurfaceConfiguration *config)
     {
         pe::RHI *rhi = surface->rhi;
+        if (!rhi)
+            return;
+
+        const bool isVulkan = rhi->GetApi() == PE_GRAPHICS_API_VULKAN;
+        if (surface->ownsNativeSurface)
+        {
+            RebuildOwnedSwapchain(surface, config, isVulkan);
+            return;
+        }
+
         pe::Surface *native = rhi->GetSurface();
-        if (!native->IsPresentable())
+        if (!native || !native->IsPresentable())
             return;
 
         rhi->WaitDeviceIdle();
+        if (surface->device)
+            surface->device->ReclaimCompletedDeferredResources();
+
         pe::Swapchain *old = rhi->GetSwapchain();
         pe::Swapchain::Destroy(old);
         delete surface->acquireSemaphore;
-        surface->acquireSemaphore = new pe::Semaphore(false, "wgpu_acquire");
+        surface->acquireSemaphore = isVulkan ? new pe::Semaphore(false, "wgpu_acquire") : nullptr;
 
         native->SetActualExtent({0, 0, config->width, config->height});
         native->SetPresentMode(WGPUPresentModeToPe(config->presentMode));
         rhi->CreateSwapchain(native);
         RefreshNativeSurface(surface);
+        surface->needsSwapchainRebuild = !surface->swapchain;
     }
 } // namespace
 
@@ -101,12 +178,42 @@ extern "C"
     {
         if (!surface)
             return;
+
         if (surface->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
+            if (surface->ownsSwapchain && surface->swapchain && surface->rhi)
+                surface->rhi->WaitDeviceIdle();
+
             ExpireCurrentTexture(surface);
+
+            if (!surface->ownsSwapchain && surface->needsSwapchainRebuild)
+            {
+                RefreshNativeSurface(surface);
+                if (surface->needsSwapchainRebuild)
+                    RebuildSwapchain(surface, &surface->configuration);
+            }
+
+            if (surface->device)
+                surface->device->ReclaimCompletedDeferredResources();
+
+            if (surface->ownsSwapchain && surface->swapchain)
+                pe::Swapchain::Destroy(surface->swapchain);
+
             delete surface->acquireSemaphore;
+
+            if (surface->ownsNativeSurface)
+            {
+                pe::Surface::Destroy(surface->surface);
+                if (surface->foreignWindow)
+                {
+                    SDL_DestroyWindow(surface->foreignWindow);
+                    surface->foreignWindow = nullptr;
+                }
+            }
+
             if (surface->device)
                 pwgpu::ReleaseDevice(surface->device);
+
             delete surface;
         }
     }
@@ -153,23 +260,24 @@ extern "C"
 
         ExpireCurrentTexture(surface);
 
-        if (surface->surface && surface->rhi)
-        {
-            const WGPUSurfaceConfiguration &prev = surface->configuration;
-            if (!surface->swapchain || prev.presentMode != config->presentMode ||
-                prev.width != config->width || prev.height != config->height)
-                RebuildSwapchain(surface, config);
-        }
-
         if (surface->device != config->device)
         {
-            if (surface->device)
-                pwgpu::ReleaseDevice(surface->device);
+            ReclaimAndReleaseDevice(surface);
             surface->device = config->device;
             pwgpu::RetainDevice(config->device);
         }
 
-        if (surface->swapchain && !surface->acquireSemaphore)
+        if (surface->surface && surface->rhi)
+        {
+            const WGPUSurfaceConfiguration &prev = surface->configuration;
+            const bool resized = prev.width != config->width || prev.height != config->height;
+            const bool rebuild = surface->needsSwapchainRebuild || !surface->swapchain || resized;
+            if (rebuild || prev.presentMode != config->presentMode)
+                RebuildSwapchain(surface, config);
+        }
+
+        const bool isVulkan = surface->rhi && surface->rhi->GetApi() == PE_GRAPHICS_API_VULKAN;
+        if (isVulkan && surface->swapchain && !surface->acquireSemaphore)
             surface->acquireSemaphore = new pe::Semaphore(false, "wgpu_acquire");
 
         surface->configuration = *config;
@@ -182,13 +290,7 @@ extern "C"
             return;
 
         ExpireCurrentTexture(surface);
-
-        if (surface->device)
-        {
-            pwgpu::ReleaseDevice(surface->device);
-            surface->device = nullptr;
-        }
-
+        ReclaimAndReleaseDevice(surface);
         surface->configured = false;
     }
 
@@ -280,9 +382,10 @@ extern "C"
         }
 
         RefreshNativeSurface(surface);
-        if (surface->swapchain && !surface->acquireSemaphore)
+        const bool isVulkan = surface->rhi && surface->rhi->GetApi() == PE_GRAPHICS_API_VULKAN;
+        if (isVulkan && surface->swapchain && !surface->acquireSemaphore)
             surface->acquireSemaphore = new pe::Semaphore(false, "wgpu_acquire");
-        if (!surface->swapchain || !surface->acquireSemaphore)
+        if (!surface->swapchain || (isVulkan && !surface->acquireSemaphore))
         {
             surfaceTexture->texture = nullptr;
             surfaceTexture->status = WGPUSurfaceGetCurrentTextureStatus_Error;
@@ -297,6 +400,12 @@ extern "C"
             return;
         }
 
+        if (surface->needsSwapchainRebuild)
+        {
+            surfaceTexture->status = WGPUSurfaceGetCurrentTextureStatus_Outdated;
+            return;
+        }
+
         uint32_t imageIndex = 0;
         try
         {
@@ -305,7 +414,9 @@ extern "C"
                 surfaceTexture->status = WGPUSurfaceGetCurrentTextureStatus_Timeout;
                 return;
             }
-            imageIndex = surface->swapchain->AquireNextImage(surface->acquireSemaphore);
+            imageIndex = surface->swapchain->AquireNextImage(isVulkan ? surface->acquireSemaphore : nullptr);
+            // Expiring the WebGPU texture cannot return an acquired Vulkan image.
+            surface->needsSwapchainRebuild = isVulkan;
         }
         catch (const pe::PresentWaitTimeoutError &)
         {
@@ -314,6 +425,7 @@ extern "C"
         }
         catch (const pe::SwapchainOutOfDateError &)
         {
+            surface->needsSwapchainRebuild = true;
             surfaceTexture->status = WGPUSurfaceGetCurrentTextureStatus_Outdated;
             return;
         }
@@ -342,13 +454,29 @@ extern "C"
             syncCmd->ImageBarrier(barrier);
 
             syncCmd->End();
-            surface->acquireSemaphore->SetStageFlags(PE_STAGE_COLOR_ATTACHMENT_OUTPUT);
-            surface->device->peQueue->Submit(1, &syncCmd, surface->acquireSemaphore, nullptr);
+
+            pe::Semaphore *waitSemaphore = nullptr;
+            if (isVulkan && surface->acquireSemaphore)
+            {
+                surface->acquireSemaphore->SetStageFlags(PE_STAGE_COLOR_ATTACHMENT_OUTPUT);
+                waitSemaphore = surface->acquireSemaphore;
+            }
+
+            surface->device->peQueue->Submit(1, &syncCmd, waitSemaphore, nullptr);
             syncCmd->Wait();
             syncCmd->Return();
         }
 
-        pe::Rect2Du extent = surface->surface->GetActualExtent();
+        uint32_t texWidth = surface->swapchain->GetWidth();
+        uint32_t texHeight = surface->swapchain->GetHeight();
+        if ((texWidth == 0 || texHeight == 0) && surface->surface)
+        {
+            pe::Rect2Du extent = surface->surface->GetActualExtent();
+            if (texWidth == 0)
+                texWidth = extent.width;
+            if (texHeight == 0)
+                texHeight = extent.height;
+        }
 
         auto *tex = new WGPUTextureImpl();
         tex->isSwapchain = true;
@@ -359,7 +487,7 @@ extern "C"
         tex->format = surface->configuration.format;
         tex->usage = static_cast<WGPUTextureUsage>(surface->configuration.usage);
         tex->dimension = WGPUTextureDimension_2D;
-        tex->size = {extent.width, extent.height, 1};
+        tex->size = {texWidth, texHeight, 1};
         tex->mipLevelCount = 1;
         tex->sampleCount = 1;
 
@@ -383,13 +511,13 @@ extern "C"
             return WGPUStatus_Error;
         }
 
+        RefreshNativeSurface(surface);
         if (!surface->currentTexture || surface->currentImageIndex == UINT32_MAX)
         {
             PE_WARN("[WebGPU] wgpuSurfacePresent: no current texture (call getCurrentTexture first)");
             return WGPUStatus_Error;
         }
 
-        RefreshNativeSurface(surface);
         if (surface->device && surface->device->peQueue && surface->swapchain)
         {
             pe::Image *swapImage =
@@ -420,10 +548,13 @@ extern "C"
             {
                 surface->device->peQueue->Present(
                     surface->swapchain, surface->currentImageIndex, nullptr);
+                surface->needsSwapchainRebuild = false;
             }
             catch (const pe::SwapchainOutOfDateError &)
             {
-                // The next configure rebuilds the swapchain; the frame is dropped.
+                surface->needsSwapchainRebuild = true;
+                ExpireCurrentTexture(surface);
+                return WGPUStatus_Error;
             }
         }
 

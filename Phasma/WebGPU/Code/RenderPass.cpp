@@ -12,6 +12,7 @@
 #include "Device.h"
 #include "FormatInfo.h"
 #include "Utils.h"
+#include "API/QueryPool.h"
 #include "API/RHI.h"
 #include "API/Vulkan/RHI_Vulkan.h"
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
@@ -45,21 +46,70 @@ namespace
             rpe->deferredErrorMessage = msg ? msg : "";
     }
 
+    void FailPassWithError(WGPURenderPassEncoder rpe,
+                           WGPUErrorType type,
+                           const char *message)
+    {
+        if (!rpe)
+            return;
+
+        const WGPUErrorType resolvedType =
+            type != WGPUErrorType_NoError ? type : WGPUErrorType_OutOfMemory;
+        const char *resolvedMessage =
+            message ? message : "RenderPassEncoder: backend resource allocation failed";
+
+        rpe->invalid = true;
+        if (!rpe->parent)
+        {
+            if (rpe->device)
+                rpe->device->reportError(resolvedType, pwgpu::ToStringView(resolvedMessage));
+
+            return;
+        }
+
+        rpe->parent->invalid = true;
+        if (rpe->parent->deferredErrorMessage.empty())
+        {
+            rpe->parent->deferredErrorType = resolvedType;
+            rpe->parent->deferredErrorMessage = resolvedMessage;
+        }
+    }
+
+    void FailPassFromBindingCache(WGPURenderPassEncoder rpe,
+                                  const pwgpu::WebGPUBindingCache &cache)
+    {
+        if (!rpe || rpe->invalid)
+            return;
+
+        FailPassWithError(rpe, cache.failureErrorType, cache.failureErrorMessage);
+    }
+
     void BindStoredVertexBuffers(WGPURenderPassEncoder rpe)
     {
         if (!rpe || !rpe->cmd || !rpe->pipeline)
             return;
+
         for (uint32_t slot = 0; slot < rpe->boundVertexBuffers.size(); ++slot)
         {
             if (slot >= rpe->pipeline->vertexBufferLayouts.size() ||
                 !rpe->pipeline->vertexBufferLayouts[slot].used)
                 continue;
+
             const VertexBufferBinding &binding = rpe->boundVertexBuffers[slot];
             if (!binding.bound || !binding.buffer || !binding.buffer->peBuffer)
                 continue;
+
+            const uint32_t stride =
+                static_cast<uint32_t>(rpe->pipeline->vertexBufferLayouts[slot].arrayStride);
             pwgpu::BindWebGPUVertexBuffer(
-                rpe->cmd, binding.buffer->peBuffer, static_cast<size_t>(binding.offset), slot, 1,
-                &rpe->bindingCache);
+                rpe->cmd,
+                binding.buffer->peBuffer,
+                static_cast<size_t>(binding.offset),
+                slot,
+                1,
+                &rpe->bindingCache,
+                stride,
+                binding.size);
         }
     }
 
@@ -554,6 +604,92 @@ namespace
 #endif
     }
 
+#if defined(PE_WIN32)
+    // Dx12CommandBufferImpl tracks resource states whole-resource. Mid-pass
+    // lazy-init or slice-shadow sync on a sibling layer of an active attachment
+    // transitions the parent resource away from RENDER_TARGET/DEPTH_WRITE, so
+    // restore active RTV/DSV states before subsequent draws.
+    void RestoreDx12ActiveAttachmentStates(WGPURenderPassEncoder rpe)
+    {
+        if (!rpe ||
+            !rpe->cmd ||
+            !rpe->renderingActive ||
+            pe::GetRHI().GetApi() != PE_GRAPHICS_API_DX12)
+        {
+            return;
+        }
+
+        std::vector<pe::ImageBarrierInfo> attachmentBarriers;
+        attachmentBarriers.reserve(rpe->deferredColorAttachments.size() + 1);
+
+        const size_t colorCount = std::min<size_t>(rpe->deferredColorAttachments.size(),
+                                                   D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+        for (size_t i = 0; i < colorCount; ++i)
+        {
+            const auto &info = rpe->deferredColorAttachments[i];
+            if (!info.textureView ||
+                !info.textureView->texture ||
+                !info.textureView->texture->image)
+            {
+                continue;
+            }
+
+            pe::ImageView *view = info.attachmentView
+                                      ? info.attachmentView
+                                      : pwgpu::RenderAttachmentImageView(info.textureView);
+            if (!view)
+                continue;
+
+            pe::ImageBarrierInfo barrier{};
+            barrier.image = info.textureView->texture->image;
+            barrier.layout = PE_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            barrier.stageFlags = PE_STAGE_COLOR_ATTACHMENT_OUTPUT;
+            barrier.accessMask =
+                PE_ACCESS_COLOR_ATTACHMENT_READ | PE_ACCESS_COLOR_ATTACHMENT_WRITE;
+            barrier.baseMipLevel = info.textureView->baseMipLevel;
+            barrier.mipLevels = 1;
+            barrier.baseArrayLayer =
+                info.textureView->dimension == WGPUTextureViewDimension_3D
+                    ? 0u
+                    : info.textureView->baseArrayLayer;
+            barrier.arrayLayers = 1;
+            attachmentBarriers.push_back(barrier);
+        }
+
+        const WGPURenderPassAttachmentInfo *dsInfo = nullptr;
+        if (rpe->deferredHasDepth)
+            dsInfo = &rpe->deferredDepthAtt;
+        else if (rpe->deferredHasStencil)
+            dsInfo = &rpe->deferredStencilAtt;
+
+        if (dsInfo &&
+            dsInfo->textureView &&
+            dsInfo->textureView->texture &&
+            dsInfo->textureView->texture->image &&
+            pwgpu::RenderAttachmentImageView(dsInfo->textureView))
+        {
+            pe::ImageBarrierInfo barrier{};
+            barrier.image = dsInfo->textureView->texture->image;
+            barrier.layout = PE_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            barrier.stageFlags = PE_STAGE_EARLY_FRAGMENT_TESTS | PE_STAGE_LATE_FRAGMENT_TESTS;
+            barrier.accessMask =
+                PE_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ |
+                PE_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE;
+            barrier.baseMipLevel = dsInfo->textureView->baseMipLevel;
+            barrier.mipLevels = 1;
+            barrier.baseArrayLayer = dsInfo->textureView->baseArrayLayer;
+            barrier.arrayLayers = dsInfo->textureView->arrayLayerCount;
+            attachmentBarriers.push_back(barrier);
+        }
+
+        if (attachmentBarriers.empty())
+            return;
+
+        rpe->cmd->ImageBarriers(attachmentBarriers);
+        pe::Dx12CommandBufferImpl::From(rpe->cmd)->FlushBarriers();
+    }
+#endif
+
     // DX12 binds no resolve attachments, so each resolveTarget is filled after the pass ends.
     void ResolveDx12Attachments(WGPURenderPassEncoder rpe)
     {
@@ -664,10 +800,114 @@ namespace
             renderingInfo.pStencilAttachment = &stencilAttachment;
 
         pwgpu::FlushPendingBarriers(rpe->cmd);
+
+        if (rpe->renderingScopeWasOpened)
+        {
+            vk::MemoryBarrier2 attachDep{};
+            attachDep.srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                     vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                     vk::PipelineStageFlagBits2::eLateFragmentTests;
+            attachDep.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+            attachDep.dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                     vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                                     vk::PipelineStageFlagBits2::eLateFragmentTests;
+            attachDep.dstAccessMask = vk::AccessFlagBits2::eColorAttachmentRead |
+                                      vk::AccessFlagBits2::eColorAttachmentWrite |
+                                      vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+
+            vk::DependencyInfo dep{};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &attachDep;
+            pe::GetVulkanCommandBuffer(rpe->cmd).pipelineBarrier2(dep);
+        }
+
         pe::GetVulkanCommandBuffer(rpe->cmd).beginRendering(renderingInfo);
         rpe->renderingActive = true;
         rpe->renderingActiveUsesSecondaryContents = secondaryContents;
         rpe->renderingScopeWasOpened = true;
+    }
+
+    void SuspendRenderPassCallback(void *userData)
+    {
+        auto *rpe = static_cast<WGPURenderPassEncoder>(userData);
+        if (rpe &&
+            rpe->occlusionQueryActive &&
+            !rpe->occlusionQueryPaused &&
+            rpe->activeOcclusionPool &&
+            rpe->activeOcclusionPoolSlot != UINT32_MAX)
+        {
+            rpe->cmd->EndQuery(rpe->activeOcclusionPool, rpe->activeOcclusionPoolSlot);
+            rpe->occlusionQueryPaused = true;
+        }
+
+        SuspendRendering(rpe);
+    }
+
+    bool ResumeRenderPassCallback(void *userData)
+    {
+        auto *rpe = static_cast<WGPURenderPassEncoder>(userData);
+        if (!rpe)
+            return false;
+
+        if (rpe->occlusionQueryActive && rpe->occlusionQueryPaused)
+        {
+            pe::QueryPoolDesc desc{};
+            desc.type = PE_QUERY_TYPE_OCCLUSION;
+            desc.count = 1;
+            desc.name = "WebGPUOcclusionContinuation";
+
+            pe::QueryPool *contPool = nullptr;
+            try
+            {
+                contPool = pe::QueryPool::Create(desc);
+            }
+            catch (...)
+            {
+                contPool = nullptr;
+            }
+
+            if (!contPool)
+            {
+                FailPassWithError(rpe,
+                                  WGPUErrorType_OutOfMemory,
+                                  "Vulkan occlusion query continuation pool allocation failed");
+                return false;
+            }
+
+            if (!rpe->parent || !rpe->occlusionQuerySet)
+            {
+                pe::QueryPool::Destroy(contPool);
+                FailPassWithError(rpe,
+                                  WGPUErrorType_Internal,
+                                  "Vulkan render pass missing parent or occlusion query set");
+                return false;
+            }
+
+            rpe->cmd->ResetQueryPool(contPool, 0, 1);
+            rpe->parent->RecordQueryContinuation(rpe->occlusionQuerySet,
+                                                 rpe->activeOcclusionIndex,
+                                                 contPool);
+
+            OpenRenderingIfNeeded(rpe, false);
+            rpe->cmd->BeginQuery(contPool, 0);
+            rpe->activeOcclusionPool = contPool;
+            rpe->activeOcclusionPoolSlot = 0;
+            rpe->occlusionQueryPaused = false;
+            return true;
+        }
+
+        OpenRenderingIfNeeded(rpe, false);
+        return true;
+    }
+
+    void ConfigureRenderPassIndirectCallbacks(WGPURenderPassEncoder rpe,
+                                              pwgpu::WebGPUBindingCache &cache)
+    {
+        cache.suspendRenderPass = &SuspendRenderPassCallback;
+        cache.resumeRenderPass = &ResumeRenderPassCallback;
+        cache.renderPassUserData = rpe;
     }
 
     bool RenderingActive(WGPURenderPassEncoder rpe, const char *apiName)
@@ -823,6 +1063,9 @@ namespace
         {
             if (!use.view || !use.view->texture || !use.view->texture->image)
                 continue;
+            if (use.kind == pwgpu::SubresourceUsageKind::Sampled &&
+                pwgpu::TextureViewNeedsDx12SliceShadowSync(use.view))
+                continue;
 
             pe::ImageBarrierInfo barrier{};
             barrier.image = use.view->texture->image;
@@ -858,6 +1101,9 @@ namespace
         {
             if (!use.view || !use.view->texture || !use.view->texture->image)
                 continue;
+            if (use.kind == pwgpu::SubresourceUsageKind::Sampled &&
+                pwgpu::TextureViewNeedsDx12SliceShadowSync(use.view))
+                continue;
             pe::Image *image = use.view->texture->image;
             const PeImageLayout layout = TextureLayoutForUsage(use.kind);
             const PeAccessFlags access = TextureAccessForUsage(use.kind);
@@ -892,52 +1138,229 @@ namespace
         return false;
     }
 
+    bool UsageScopeNeedsBarriers(const pwgpu::UsageScope &scope)
+    {
+        for (const auto &entry : scope.map)
+        {
+            const auto &key = entry.first;
+            auto *texture = key.texture;
+            if (!texture || !texture->image)
+                continue;
+
+            const PeBarrierAccess access = TextureAccessForUsage(entry.second);
+            if (!access)
+                continue;
+
+            const PeImageLayout layout = TextureLayoutForUsage(entry.second);
+            const uint32_t layer =
+                (texture->dimension == WGPUTextureDimension_3D) ? 0u : key.layer;
+            const pe::ImageTrackInfo &cur = texture->image->GetCurrentInfo(layer, key.mip);
+            const bool sameState = cur.layout == layout &&
+                                   cur.stageFlags == PE_STAGE_ALL_GRAPHICS &&
+                                   cur.accessMask == access;
+            if (!(sameState && IsReadOnlyAccess(access)))
+                return true;
+        }
+
+        std::vector<pe::BufferBarrierInfo> barriers;
+        for (const auto &entry : scope.bufferMap)
+        {
+            barriers.clear();
+            AppendBufferUsageBarrier(entry.first, entry.second, barriers);
+            for (const auto &barrier : barriers)
+            {
+                const pe::BufferTrackInfo &cur = barrier.buffer->GetTrackInfo();
+                const bool sameState = cur.stageMask == barrier.stageMask &&
+                                       cur.accessMask == barrier.accessMask;
+                if (!(sameState && IsReadOnlyAccess(barrier.accessMask)))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     // Vertex, index and indirect buffers are read outside bind groups, so each use
     // records its own barrier: pending until the scope opens, or by suspending it.
-    void EmitInputBufferBarrier(WGPURenderPassEncoder rpe, WGPUBuffer buffer)
+    bool EmitInputBufferBarrier(WGPURenderPassEncoder rpe, WGPUBuffer buffer)
     {
+        if (!rpe || !rpe->cmd)
+            return true;
+
         std::vector<pe::BufferBarrierInfo> barriers;
         AppendBufferUsageBarrier(buffer, static_cast<uint8_t>(pwgpu::BufferUsageKind::Input), barriers);
         if (barriers.empty())
-            return;
+            return true;
 
         // Input access is read-only, so an unchanged state needs no barrier.
         const pe::BufferTrackInfo &cur = buffer->peBuffer->GetTrackInfo();
         const bool sameState = cur.stageMask == barriers[0].stageMask &&
                                cur.accessMask == barriers[0].accessMask;
         if (sameState)
-            return;
+            return true;
 
-        // ponytail: as in setBindGroup, an active occlusion query pins the scope.
+#if defined(PE_WIN32)
+        if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
+        {
+            rpe->cmd->BufferBarriers(barriers);
+            pe::Dx12CommandBufferImpl::From(rpe->cmd)->FlushBarriers();
+            return true;
+        }
+#endif
+
         if (rpe->occlusionQueryActive)
-            return;
+        {
+            SuspendRenderPassCallback(rpe);
+            rpe->cmd->BufferBarriers(barriers);
+            if (!ResumeRenderPassCallback(rpe))
+                return false;
+
+            return true;
+        }
 
         SuspendRendering(rpe);
         rpe->cmd->BufferBarriers(barriers);
+        return true;
     }
 
     void CollectBindGroupBarriers(WGPURenderPassEncoder rpe,
                                   std::vector<pe::ImageBarrierInfo> &imageBarriers,
                                   std::vector<pe::BufferBarrierInfo> &bufferBarriers)
     {
-        if (!rpe || !rpe->pipeline || !rpe->pipeline->layout)
+        if (!rpe)
             return;
 
-        auto &bgls = rpe->pipeline->layout->bindGroupLayouts;
-        for (size_t i = 0; i < rpe->currentBindGroups.size() && i < bgls.size(); ++i)
+        for (size_t i = 0; i < rpe->currentBindGroups.size(); ++i)
         {
-            if (!bgls[i])
-                continue;
-
             WGPUBindGroupImpl *bg = rpe->currentBindGroups[i];
             if (!bg || bg->invalid)
                 continue;
 
             // Still outside the rendering scope: zero what the pass would read uninitialized.
             LazyInitBindGroupTextures(rpe->cmd, bg);
+            SyncBindGroupDx12SliceShadows(rpe->cmd, bg);
             AppendBindGroupBarriers(bg, imageBarriers, bufferBarriers);
         }
     }
+
+    bool EmitBindGroupBarriersIfNeeded(pe::CommandBuffer *cmd, WGPUBindGroupImpl *bg)
+    {
+        if (!BindGroupNeedsBarriers(bg))
+            return false;
+
+        std::vector<pe::ImageBarrierInfo> imageBarriers;
+        std::vector<pe::BufferBarrierInfo> bufferBarriers;
+        AppendBindGroupBarriers(bg, imageBarriers, bufferBarriers);
+
+        if (!bufferBarriers.empty())
+            cmd->BufferBarriers(bufferBarriers);
+
+        if (!imageBarriers.empty())
+            cmd->ImageBarriers(imageBarriers);
+
+        return !bufferBarriers.empty() || !imageBarriers.empty();
+    }
+
+    // Groups bound (or becoming active on a pipeline switch) after the rendering
+    // scope opened missed the deferred barrier batch; lazy-init and emit their
+    // barriers now. On Vulkan, active occlusion queries are paused across the
+    // scope break and resumed via continuation pools.
+    bool PrepareMidPassBindGroup(WGPURenderPassEncoder rpe, WGPUBindGroupImpl *bg)
+    {
+        if (!rpe || !rpe->bindGroupBarriersEmitted || !bg || bg->invalid)
+            return true;
+
+        const bool hasSliceShadows = BindGroupHasDx12SliceShadows(bg);
+        const bool groupNeedsWork = BindGroupNeedsBarriers(bg) ||
+                                    BindGroupHasUninitializedTextures(bg) ||
+                                    hasSliceShadows;
+        if (!groupNeedsWork)
+            return true;
+
+#if defined(PE_WIN32)
+        if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
+        {
+            LazyInitBindGroupTextures(rpe->cmd, bg);
+
+            if (hasSliceShadows)
+                SyncBindGroupDx12SliceShadows(rpe->cmd, bg);
+
+            if (EmitBindGroupBarriersIfNeeded(rpe->cmd, bg))
+                pe::Dx12CommandBufferImpl::From(rpe->cmd)->FlushBarriers();
+
+            if (rpe->renderingActive)
+                RestoreDx12ActiveAttachmentStates(rpe);
+
+            return true;
+        }
+#endif
+
+        if (rpe->occlusionQueryActive)
+            SuspendRenderPassCallback(rpe);
+        else
+            SuspendRendering(rpe);
+
+        LazyInitBindGroupTextures(rpe->cmd, bg);
+        EmitBindGroupBarriersIfNeeded(rpe->cmd, bg);
+
+        if (rpe->occlusionQueryActive && !ResumeRenderPassCallback(rpe))
+            return false;
+
+        return true;
+    }
+
+#if defined(PE_WIN32)
+    void PrepareDx12BundleResources(WGPURenderPassEncoder rpe, WGPURenderBundleImpl *bundle)
+    {
+        if (!rpe || !rpe->cmd || !bundle)
+            return;
+
+        std::vector<pe::ImageBarrierInfo> dx12ImageBarriers;
+        std::vector<pe::BufferBarrierInfo> dx12BufferBarriers;
+        bool touchedTextureState = false;
+
+        for (auto *bg : bundle->retainedBindGroups)
+        {
+            if (!bg || bg->invalid)
+                continue;
+
+            if (BindGroupHasUninitializedTextures(bg))
+                touchedTextureState = true;
+
+            LazyInitBindGroupTextures(rpe->cmd, bg);
+
+            if (BindGroupHasDx12SliceShadows(bg))
+            {
+                SyncBindGroupDx12SliceShadows(rpe->cmd, bg);
+                touchedTextureState = true;
+            }
+
+            if (BindGroupNeedsBarriers(bg))
+                AppendBindGroupBarriers(bg, dx12ImageBarriers, dx12BufferBarriers);
+        }
+
+        if (!dx12BufferBarriers.empty() || UsageScopeNeedsBarriers(bundle->usageScope))
+        {
+            for (const auto &entry : bundle->usageScope.bufferMap)
+            {
+                if (entry.second & static_cast<uint8_t>(pwgpu::BufferUsageKind::Input))
+                    AppendBufferUsageBarrier(entry.first, entry.second, dx12BufferBarriers);
+            }
+        }
+
+        if (!dx12BufferBarriers.empty())
+            rpe->cmd->BufferBarriers(dx12BufferBarriers);
+
+        if (!dx12ImageBarriers.empty())
+            rpe->cmd->ImageBarriers(dx12ImageBarriers);
+
+        if (!dx12BufferBarriers.empty() || !dx12ImageBarriers.empty())
+            pe::Dx12CommandBufferImpl::From(rpe->cmd)->FlushBarriers();
+
+        if (rpe->renderingActive && (touchedTextureState || !dx12ImageBarriers.empty()))
+            RestoreDx12ActiveAttachmentStates(rpe);
+    }
+#endif
 } // namespace
 
 extern "C"
@@ -958,7 +1381,7 @@ extern "C"
             for (auto *p : rpe->retainedPipelines)
                 wgpuRenderPipelineRelease(p);
             for (auto *bg : rpe->retainedBindGroups)
-                wgpuBindGroupRelease(bg);
+                ReleaseRecordedBindGroup(bg);
             for (auto *rb : rpe->retainedBundles)
                 wgpuRenderBundleRelease(rb);
             for (auto *v : rpe->retainedViews)
@@ -1036,11 +1459,32 @@ extern "C"
             return;
         }
 
-        if (pipeline->layout)
-            pwgpu::RebindWebGPUCompatibleBindGroups(
+        if (rpe->bindGroupBarriersEmitted && pipeline->layout)
+        {
+            const auto &bgls = pipeline->layout->bindGroupLayouts;
+            for (size_t i = 0; i < rpe->currentBindGroups.size() && i < bgls.size(); ++i)
+            {
+                if (!bgls[i])
+                    continue;
+
+                WGPUBindGroupImpl *bg = rpe->currentBindGroups[i];
+                if (!bg || bg->invalid)
+                    continue;
+
+                if (BglGroupEquivalent(bg->layout, bgls[i]) && !PrepareMidPassBindGroup(rpe, bg))
+                    return;
+            }
+        }
+
+        if (pipeline->layout &&
+            !pwgpu::RebindWebGPUCompatibleBindGroups(
                 rpe->cmd, pwgpu::PipelineBindingPoint::Render,
                 pipeline->layout, rpe->currentBindGroups, &rpe->currentDynamicOffsets,
-                &rpe->bindingCache);
+                &rpe->bindingCache))
+        {
+            FailPassFromBindingCache(rpe, rpe->bindingCache);
+            return;
+        }
 
         BindStoredVertexBuffers(rpe);
     }
@@ -1107,7 +1551,7 @@ extern "C"
                 if (!rpe->usageScope.AddBuffer(use.buffer, use.kind, err))
                     rpe->usageScopeValid = false;
             }
-            wgpuBindGroupAddRef(group);
+            RetainRecordedBindGroup(group);
             rpe->retainedBindGroups.push_back(group);
         }
 
@@ -1202,30 +1646,13 @@ extern "C"
             }
         }
 
-        // Groups bound after the rendering scope opened missed the deferred barrier
-        // batch; emit theirs now, outside the scope.
-        // ponytail: a query begun in this scope must end in it, so a bind while an
-        // occlusion query is active keeps the scope and skips the barrier.
-        const bool groupNeedsWork = group &&
-                                    (BindGroupNeedsBarriers(group) ||
-                                     BindGroupHasUninitializedTextures(group));
-        if (groupNeedsWork && rpe->bindGroupBarriersEmitted && !rpe->occlusionQueryActive)
-        {
-            std::vector<pe::ImageBarrierInfo> imageBarriers;
-            std::vector<pe::BufferBarrierInfo> bufferBarriers;
-            AppendBindGroupBarriers(group, imageBarriers, bufferBarriers);
-            SuspendRendering(rpe);
-            LazyInitBindGroupTextures(rpe->cmd, group);
-            if (!bufferBarriers.empty())
-                rpe->cmd->BufferBarriers(bufferBarriers);
-            if (!imageBarriers.empty())
-                rpe->cmd->ImageBarriers(imageBarriers);
-        }
+        if (!PrepareMidPassBindGroup(rpe, group))
+            return;
 
         if (!rpe->pipeline || !rpe->pipeline->layout)
             return;
 
-        if (!group || !group->descriptor)
+        if (!HasBindGroupDescriptor(group))
             return;
 
         auto &bgls = rpe->pipeline->layout->bindGroupLayouts;
@@ -1237,6 +1664,8 @@ extern "C"
         pwgpu::BindWebGPUBindGroup(rpe->cmd, pwgpu::PipelineBindingPoint::Render,
                                    rpe->pipeline->layout, groupIndex, group,
                                    dynamicOffsetCount, dynamicOffsets, &rpe->bindingCache);
+        if (rpe->bindingCache.allocationFailed)
+            FailPassFromBindingCache(rpe, rpe->bindingCache);
     }
 
     void wgpuRenderPassEncoderSetVertexBuffer(WGPURenderPassEncoder rpe, uint32_t slot,
@@ -1321,13 +1750,25 @@ extern "C"
             return;
         }
 
-        EmitInputBufferBarrier(rpe, buffer);
+        if (!EmitInputBufferBarrier(rpe, buffer))
+            return;
+
         if (rpe->pipeline &&
             slot < rpe->pipeline->vertexBufferLayouts.size() &&
             rpe->pipeline->vertexBufferLayouts[slot].used)
+        {
+            const uint32_t stride =
+                static_cast<uint32_t>(rpe->pipeline->vertexBufferLayouts[slot].arrayStride);
             pwgpu::BindWebGPUVertexBuffer(
-                rpe->cmd, buffer->peBuffer, static_cast<size_t>(offset), slot, 1,
-                &rpe->bindingCache);
+                rpe->cmd,
+                buffer->peBuffer,
+                static_cast<size_t>(offset),
+                slot,
+                1,
+                &rpe->bindingCache,
+                stride,
+                size);
+        }
         wgpuBufferAddRef(buffer);
         rpe->usedBuffers.push_back(buffer);
     }
@@ -1407,7 +1848,9 @@ extern "C"
             return;
         }
 
-        EmitInputBufferBarrier(rpe, buffer);
+        if (!EmitInputBufferBarrier(rpe, buffer))
+            return;
+
         pwgpu::BindWebGPUIndexBuffer(
             rpe->cmd, buffer->peBuffer, static_cast<size_t>(offset), pwgpu::ToPeIndexType(format),
             &rpe->bindingCache);
@@ -1438,7 +1881,8 @@ extern "C"
             return false;
         }
 
-        pwgpu::PushWebGPUImmediates(rpe->cmd, rpe->pipeline->layout, rpe->immediates, false);
+        pwgpu::PushWebGPUImmediates(
+            rpe->cmd, rpe->pipeline->layout, rpe->immediates, false, &rpe->bindingCache);
         return true;
     }
 
@@ -1597,9 +2041,19 @@ extern "C"
         }
 
         rpe->drawCount++;
-        EmitInputBufferBarrier(rpe, buffer);
+        if (!EmitInputBufferBarrier(rpe, buffer))
+            return;
+
         OpenRenderingIfNeeded(rpe);
-        rpe->cmd->DrawIndirect(buffer->peBuffer, static_cast<size_t>(offset), 1, PE_DRAW_INDIRECT_COMMAND_SIZE);
+        ConfigureRenderPassIndirectCallbacks(rpe, rpe->bindingCache);
+        if (!pwgpu::DrawIndirectWebGPU(
+                rpe->device, rpe->cmd, buffer->peBuffer, offset,
+                rpe->parent ? &rpe->parent->retained.nativeBuffers : nullptr,
+                &rpe->bindingCache))
+        {
+            FailPassFromBindingCache(rpe, rpe->bindingCache);
+            return;
+        }
         wgpuBufferAddRef(buffer);
         rpe->usedBuffers.push_back(buffer);
     }
@@ -1701,10 +2155,19 @@ extern "C"
         }
 
         rpe->drawCount++;
-        EmitInputBufferBarrier(rpe, buffer);
+        if (!EmitInputBufferBarrier(rpe, buffer))
+            return;
+
         OpenRenderingIfNeeded(rpe);
-        rpe->cmd->DrawIndexedIndirect(buffer->peBuffer, static_cast<size_t>(offset), 1,
-                                      PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE);
+        ConfigureRenderPassIndirectCallbacks(rpe, rpe->bindingCache);
+        if (!pwgpu::DrawIndexedIndirectWebGPU(
+                rpe->device, rpe->cmd, buffer->peBuffer, offset,
+                rpe->parent ? &rpe->parent->retained.nativeBuffers : nullptr,
+                &rpe->bindingCache))
+        {
+            FailPassFromBindingCache(rpe, rpe->bindingCache);
+            return;
+        }
         wgpuBufferAddRef(buffer);
         rpe->usedBuffers.push_back(buffer);
     }
@@ -1801,6 +2264,9 @@ extern "C"
 
         rpe->occlusionQueryActive = true;
         rpe->activeOcclusionIndex = queryIndex;
+        rpe->activeOcclusionPool = nullptr;
+        rpe->activeOcclusionPoolSlot = UINT32_MAX;
+        rpe->occlusionQueryPaused = false;
         rpe->usedOcclusionIndices.insert(queryIndex);
 
         // Reset only this query slot before reuse so slots written by earlier passes or
@@ -1818,9 +2284,15 @@ extern "C"
 
         OpenRenderingIfNeeded(rpe);
         if (rpe->occlusionQuerySet->backendQueryPool != 0 &&
-            pwgpu::BeginWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, queryIndex) &&
-            rpe->parent)
-            rpe->parent->RecordQueryWrite(rpe->occlusionQuerySet, queryIndex);
+            pwgpu::BeginWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, queryIndex))
+        {
+            rpe->activeOcclusionPool = rpe->occlusionQuerySet->backendQueryPool;
+            rpe->activeOcclusionPoolSlot = queryIndex;
+            rpe->occlusionQueryPaused = false;
+
+            if (rpe->parent)
+                rpe->parent->RecordQueryWrite(rpe->occlusionQuerySet, queryIndex);
+        }
     }
 
     void wgpuRenderPassEncoderEndOcclusionQuery(WGPURenderPassEncoder rpe)
@@ -1834,12 +2306,18 @@ extern "C"
             return;
         }
 
-        rpe->occlusionQueryActive = false;
+        pe::QueryPool *activePool = rpe->activeOcclusionPool;
+        const uint32_t activeSlot = rpe->activeOcclusionPoolSlot;
+        const bool wasPaused = rpe->occlusionQueryPaused;
 
-        uint32_t lastIndex = rpe->activeOcclusionIndex;
+        rpe->occlusionQueryActive = false;
         rpe->activeOcclusionIndex = UINT32_MAX;
-        if (rpe->occlusionQuerySet && rpe->occlusionQuerySet->backendQueryPool != 0)
-            pwgpu::EndWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, lastIndex);
+        rpe->activeOcclusionPool = nullptr;
+        rpe->activeOcclusionPoolSlot = UINT32_MAX;
+        rpe->occlusionQueryPaused = false;
+
+        if (!wasPaused && activePool && activeSlot != UINT32_MAX)
+            rpe->cmd->EndQuery(activePool, activeSlot);
     }
 
     void wgpuRenderPassEncoderExecuteBundles(WGPURenderPassEncoder rpe,
@@ -1941,25 +2419,88 @@ extern "C"
             }
         }
 
-        if (!rpe->renderingActive)
+        bool vulkanBundleNeedsPrep = false;
+        if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_VULKAN && rpe->renderingActive)
         {
-            std::vector<pe::ImageBarrierInfo> bundleImageBarriers;
-            std::vector<pe::BufferBarrierInfo> bundleBufferBarriers;
-            for (size_t i = 0; i < bundleCount; i++)
+            for (size_t i = 0; i < bundleCount && !vulkanBundleNeedsPrep; ++i)
             {
                 auto *bundle = bundles[i];
                 if (!bundle)
                     continue;
-                AppendUsageScopeBarriers(bundle->usageScope, bundleImageBarriers,
-                                         bundleBufferBarriers);
+
+                if (UsageScopeNeedsBarriers(bundle->usageScope))
+                {
+                    vulkanBundleNeedsPrep = true;
+                    break;
+                }
+
+                for (auto *bg : bundle->retainedBindGroups)
+                {
+                    if (!bg || bg->invalid)
+                        continue;
+
+                    if (BindGroupHasUninitializedTextures(bg) || BindGroupNeedsBarriers(bg))
+                    {
+                        vulkanBundleNeedsPrep = true;
+                        break;
+                    }
+                }
             }
-            if (!bundleBufferBarriers.empty())
-                rpe->cmd->BufferBarriers(bundleBufferBarriers);
-            if (!bundleImageBarriers.empty())
-                rpe->cmd->ImageBarriers(bundleImageBarriers);
         }
 
-        OpenRenderingIfNeeded(rpe, canUseVulkanNativeBundles);
+        if (vulkanBundleNeedsPrep)
+            SuspendRenderPassCallback(rpe);
+
+#if defined(PE_WIN32)
+        const bool isDx12 = pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
+        bool dx12PreppedBeforeOpen = false;
+#endif
+        if (!rpe->renderingActive)
+        {
+#if defined(PE_WIN32)
+            if (isDx12)
+            {
+                for (size_t i = 0; i < bundleCount; ++i)
+                    PrepareDx12BundleResources(rpe, bundles[i]);
+
+                dx12PreppedBeforeOpen = true;
+            }
+            else
+#endif
+            {
+                std::vector<pe::ImageBarrierInfo> bundleImageBarriers;
+                std::vector<pe::BufferBarrierInfo> bundleBufferBarriers;
+                for (size_t i = 0; i < bundleCount; i++)
+                {
+                    auto *bundle = bundles[i];
+                    if (!bundle)
+                        continue;
+
+                    for (auto *bg : bundle->retainedBindGroups)
+                    {
+                        if (bg && !bg->invalid)
+                            LazyInitBindGroupTextures(rpe->cmd, bg);
+                    }
+
+                    AppendUsageScopeBarriers(bundle->usageScope, bundleImageBarriers,
+                                             bundleBufferBarriers);
+                }
+                if (!bundleBufferBarriers.empty())
+                    rpe->cmd->BufferBarriers(bundleBufferBarriers);
+                if (!bundleImageBarriers.empty())
+                    rpe->cmd->ImageBarriers(bundleImageBarriers);
+            }
+        }
+
+        if (vulkanBundleNeedsPrep)
+        {
+            if (!ResumeRenderPassCallback(rpe))
+                return;
+        }
+        else
+        {
+            OpenRenderingIfNeeded(rpe, canUseVulkanNativeBundles);
+        }
         std::vector<vk::CommandBuffer> nativeBundles;
         if (canUseVulkanNativeBundles)
             nativeBundles.reserve(bundleCount);
@@ -1989,9 +2530,33 @@ extern "C"
             }
             else
             {
+                for (auto *bg : bundle->retainedBindGroups)
+                {
+                    RetainRecordedBindGroup(bg);
+                    rpe->retainedBindGroups.push_back(bg);
+                }
+
+#if defined(PE_WIN32)
+                if (isDx12 && !dx12PreppedBeforeOpen)
+                    PrepareDx12BundleResources(rpe, bundle);
+#endif
+
                 pwgpu::WebGPUBindingCache bundleBindingCache;
+                bundleBindingCache.retainedNativeBuffers =
+                    rpe->parent ? &rpe->parent->retained.nativeBuffers : nullptr;
+                ConfigureRenderPassIndirectCallbacks(rpe, bundleBindingCache);
                 for (auto &command : bundle->commands)
+                {
                     command(rpe->cmd, &bundleBindingCache);
+                    if (bundleBindingCache.allocationFailed || rpe->invalid)
+                        break;
+                }
+
+                if (bundleBindingCache.allocationFailed || rpe->invalid)
+                {
+                    FailPassFromBindingCache(rpe, bundleBindingCache);
+                    break;
+                }
             }
         }
 
@@ -2085,10 +2650,19 @@ extern "C"
         if (rpe->occlusionQueryActive)
         {
             PE_WARN("[WebGPU] wgpuRenderPassEncoderEnd: auto-closing active occlusion query");
-            uint32_t lastIndex = rpe->activeOcclusionIndex;
-            pwgpu::EndWebGPUOcclusionQuery(rpe->cmd, rpe->occlusionQuerySet, lastIndex);
+            if (rpe->cmd &&
+                !rpe->occlusionQueryPaused &&
+                rpe->activeOcclusionPool &&
+                rpe->activeOcclusionPoolSlot != UINT32_MAX)
+            {
+                rpe->cmd->EndQuery(rpe->activeOcclusionPool, rpe->activeOcclusionPoolSlot);
+            }
+
             rpe->occlusionQueryActive = false;
             rpe->activeOcclusionIndex = UINT32_MAX;
+            rpe->activeOcclusionPool = nullptr;
+            rpe->activeOcclusionPoolSlot = UINT32_MAX;
+            rpe->occlusionQueryPaused = false;
         }
 
         // Empty/valid passes still need begin/endRendering so loadOp/storeOp fire.
@@ -2197,6 +2771,22 @@ void pwgpu::DestroyDx12RenderPassResources(WGPUDeviceImpl *device)
         return;
 
 #if defined(PE_WIN32)
+    if (device->dx12IndirectDrawValidationPso)
+    {
+        auto *pso =
+            PeFromBackendHandle<ID3D12PipelineState *>(device->dx12IndirectDrawValidationPso);
+        pso->Release();
+        device->dx12IndirectDrawValidationPso = 0;
+    }
+
+    if (device->dx12IndirectDrawValidationRootSig)
+    {
+        auto *rootSig =
+            PeFromBackendHandle<ID3D12RootSignature *>(device->dx12IndirectDrawValidationRootSig);
+        rootSig->Release();
+        device->dx12IndirectDrawValidationRootSig = 0;
+    }
+
     if (device->dx12NullRtvHeap)
     {
         auto *heap = PeFromBackendHandle<ID3D12DescriptorHeap *>(device->dx12NullRtvHeap);
@@ -2204,5 +2794,59 @@ void pwgpu::DestroyDx12RenderPassResources(WGPUDeviceImpl *device)
         device->dx12NullRtvHeap = 0;
         device->dx12NullRtvHandle = 0;
     }
+
+    if (device->dx12DrawIndirectSignature)
+    {
+        auto *sig = PeFromBackendHandle<ID3D12CommandSignature *>(device->dx12DrawIndirectSignature);
+        sig->Release();
+        device->dx12DrawIndirectSignature = 0;
+    }
+
+    if (device->dx12DrawIndexedIndirectSignature)
+    {
+        auto *sig =
+            PeFromBackendHandle<ID3D12CommandSignature *>(device->dx12DrawIndexedIndirectSignature);
+        sig->Release();
+        device->dx12DrawIndexedIndirectSignature = 0;
+    }
 #endif
+
+    if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_VULKAN)
+    {
+        vk::Device vkDevice = pe::VulkanRhi::Device();
+        if (device->indirectDrawValidationPipeline)
+        {
+            vkDevice.destroyPipeline(vk::Pipeline{
+                PeFromBackendHandle<VkPipeline>(device->indirectDrawValidationPipeline)});
+            device->indirectDrawValidationPipeline = 0;
+        }
+
+        if (device->indirectDrawValidationLayout)
+        {
+            vkDevice.destroyPipelineLayout(vk::PipelineLayout{
+                PeFromBackendHandle<VkPipelineLayout>(device->indirectDrawValidationLayout)});
+            device->indirectDrawValidationLayout = 0;
+        }
+
+        if (device->queryAccumulatePipeline)
+        {
+            vkDevice.destroyPipeline(vk::Pipeline{
+                PeFromBackendHandle<VkPipeline>(device->queryAccumulatePipeline)});
+            device->queryAccumulatePipeline = 0;
+        }
+
+        if (device->queryAccumulateLayout)
+        {
+            vkDevice.destroyPipelineLayout(vk::PipelineLayout{
+                PeFromBackendHandle<VkPipelineLayout>(device->queryAccumulateLayout)});
+            device->queryAccumulateLayout = 0;
+        }
+
+        if (device->queryAccumulateSetLayout)
+        {
+            vkDevice.destroyDescriptorSetLayout(vk::DescriptorSetLayout{
+                PeFromBackendHandle<VkDescriptorSetLayout>(device->queryAccumulateSetLayout)});
+            device->queryAccumulateSetLayout = 0;
+        }
+    }
 }

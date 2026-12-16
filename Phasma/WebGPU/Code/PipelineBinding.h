@@ -6,6 +6,8 @@
 #include <cstring>
 #include <vector>
 
+#include <webgpu/webgpu.h>
+
 #include "API/RHITypes.h"
 
 namespace pe
@@ -16,6 +18,7 @@ namespace pe
 
 struct WGPUBindGroupImpl;
 struct WGPUComputePipelineImpl;
+struct WGPUDeviceImpl;
 struct WGPUPipelineLayoutImpl;
 struct WGPURenderPipelineImpl;
 
@@ -61,6 +64,15 @@ namespace pwgpu
         pe::Buffer *indexBuffer = nullptr;
         size_t indexBufferOffset = 0;
         PeIndexType indexBufferType = PE_INDEX_TYPE_UINT32;
+        std::vector<pe::Buffer *> *retainedNativeBuffers = nullptr;
+        void (*suspendRenderPass)(void *userData) = nullptr;
+        bool (*resumeRenderPass)(void *userData) = nullptr;
+        void *renderPassUserData = nullptr;
+        std::array<uint8_t, 64> lastRenderImmediates{};
+        uint32_t lastRenderImmediatesSize = 0;
+        bool allocationFailed = false;
+        WGPUErrorType failureErrorType = WGPUErrorType_NoError;
+        const char *failureErrorMessage = nullptr;
     };
 
     // GPUBindingCommandsMixin's [[immediate_data]] and [[immediate_slots_set]].
@@ -103,6 +115,12 @@ namespace pwgpu
                               const WebGPUImmediates &immediates,
                               bool isCompute);
 
+    void PushWebGPUImmediates(pe::CommandBuffer *cmd,
+                              const WGPUPipelineLayoutImpl *layout,
+                              const WebGPUImmediates &immediates,
+                              bool isCompute,
+                              WebGPUBindingCache *cache);
+
     bool BindWebGPURenderPipeline(pe::CommandBuffer *cmd,
                                   WGPURenderPipelineImpl *pipeline,
                                   WebGPUBindingCache *cache = nullptr);
@@ -123,7 +141,9 @@ namespace pwgpu
                                 size_t offset,
                                 uint32_t firstBinding,
                                 uint32_t bindingCount,
-                                WebGPUBindingCache *cache = nullptr);
+                                WebGPUBindingCache *cache = nullptr,
+                                uint32_t stride = 0,
+                                uint64_t size = UINT64_MAX);
     bool BindWebGPUIndexBuffer(pe::CommandBuffer *cmd,
                                pe::Buffer *buffer,
                                size_t offset,
@@ -140,7 +160,19 @@ namespace pwgpu
                            uint32_t firstIndex,
                            int32_t vertexOffset,
                            uint32_t firstInstance);
-    void RebindWebGPUCompatibleBindGroups(
+    bool DrawIndirectWebGPU(WGPUDeviceImpl *device,
+                            pe::CommandBuffer *cmd,
+                            pe::Buffer *indirectBuffer,
+                            uint64_t offset,
+                            std::vector<pe::Buffer *> *retainedNativeBuffers,
+                            WebGPUBindingCache *cache = nullptr);
+    bool DrawIndexedIndirectWebGPU(WGPUDeviceImpl *device,
+                                   pe::CommandBuffer *cmd,
+                                   pe::Buffer *indirectBuffer,
+                                   uint64_t offset,
+                                   std::vector<pe::Buffer *> *retainedNativeBuffers,
+                                   WebGPUBindingCache *cache = nullptr);
+    bool RebindWebGPUCompatibleBindGroups(
         pe::CommandBuffer *cmd,
         PipelineBindingPoint point,
         WGPUPipelineLayoutImpl *layout,

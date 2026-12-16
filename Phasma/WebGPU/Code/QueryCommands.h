@@ -1,10 +1,12 @@
 #pragma once
 
+#include <vector>
 #include <webgpu/webgpu.h>
 #include "API/RHITypes.h"
 
 namespace pe
 {
+    class Buffer;
     class CommandBuffer;
     class QueryPool;
 } // namespace pe
@@ -42,7 +44,11 @@ namespace pwgpu
                               uint32_t queryIndex);
     void MarkWebGPUQueryRangeReset(WGPUQuerySetImpl *querySet,
                                    uint32_t firstQuery,
-                                   uint32_t queryCount);
+                                   uint32_t queryCount,
+                                   std::vector<pe::QueryPool *> *outRetiredPools = nullptr);
+    void AppendWebGPUQueryContinuations(WGPUQuerySetImpl *querySet,
+                                        uint32_t queryIndex,
+                                        std::vector<pe::QueryPool *> &pools);
     void MarkWebGPUQueryWritten(WGPUQuerySetImpl *querySet,
                                 uint32_t queryIndex);
     bool ResolveWebGPUQuerySet(pe::CommandBuffer *cmd,
@@ -50,5 +56,8 @@ namespace pwgpu
                                uint32_t firstQuery,
                                uint32_t queryCount,
                                WGPUBufferImpl *dst,
-                               uint64_t dstOffset);
+                               uint64_t dstOffset,
+                               std::vector<pe::Buffer *> *outScratchBuffers = nullptr,
+                               std::vector<PeBackendHandle> *outDescriptorPools = nullptr,
+                               bool *outErrorReported = nullptr);
 } // namespace pwgpu

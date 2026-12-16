@@ -5,8 +5,8 @@ use std::ptr;
 use std::slice;
 
 use crate::{
-    bake_wgsl_with_constants, compile_with_meta, install_panic_suppression,
-    spirv_to_hlsl_with_error, BindingRef, EntryPointMeta, OverrideInfo, WgslCompileResult,
+    bake_wgsl_with_constants_ex, compile_with_meta, install_panic_suppression,
+    spirv_to_hlsl_with_options, BindingRef, EntryPointMeta, OverrideInfo, WgslCompileResult,
     WgslMessage,
 };
 
@@ -39,6 +39,8 @@ pub struct NagaEntryPointView {
     pub immediate_slots: u64,
     pub uses_workgroup_index: bool,
     pub uses_global_invocation_index: bool,
+    pub required_subgroup_size: u32,
+    pub has_subgroup_size_attr: bool,
 }
 
 #[repr(C)]
@@ -90,6 +92,8 @@ struct EntryPointOwned {
     immediate_slots: u64,
     uses_workgroup_index: bool,
     uses_global_invocation_index: bool,
+    required_subgroup_size: u32,
+    has_subgroup_size_attr: bool,
 }
 
 struct OverrideOwned {
@@ -147,8 +151,14 @@ fn make_optional_cstring(value: Option<String>) -> Option<CString> {
 
 fn set_spirv_to_hlsl_error(message: impl Into<String>) {
     LAST_SPIRV_TO_HLSL_ERROR.with(|last| {
-        *last.borrow_mut() = make_cstring(message.into());
+        if let Ok(mut slot) = last.try_borrow_mut() {
+            *slot = make_cstring(message.into());
+        }
     });
+}
+
+fn ffi_catch<T>(fallback: impl FnOnce() -> T, body: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or_else(|_| fallback())
 }
 
 fn opt_ptr(value: &Option<CString>) -> *const c_char {
@@ -198,6 +208,8 @@ impl EntryPointOwned {
             immediate_slots: entry_point.immediate_slots,
             uses_workgroup_index: entry_point.uses_workgroup_index,
             uses_global_invocation_index: entry_point.uses_global_invocation_index,
+            required_subgroup_size: entry_point.required_subgroup_size,
+            has_subgroup_size_attr: entry_point.has_subgroup_size_attr,
         }
     }
 
@@ -215,6 +227,8 @@ impl EntryPointOwned {
             immediate_slots: self.immediate_slots,
             uses_workgroup_index: self.uses_workgroup_index,
             uses_global_invocation_index: self.uses_global_invocation_index,
+            required_subgroup_size: self.required_subgroup_size,
+            has_subgroup_size_attr: self.has_subgroup_size_attr,
         }
     }
 }
@@ -360,7 +374,7 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> Option<String> {
 
 #[no_mangle]
 pub extern "C" fn naga_install_panic_suppression() {
-    install_panic_suppression();
+    ffi_catch(|| (), install_panic_suppression);
 }
 
 #[no_mangle]
@@ -370,28 +384,43 @@ pub unsafe extern "C" fn naga_compile_wgsl(
     source: *const c_char,
     source_len: usize,
 ) -> *mut NagaCompileResult {
-    install_panic_suppression();
-    let source = match source_from_raw(source, source_len) {
-        Ok(source) => source,
-        Err(result) => return Box::into_raw(Box::new(result)),
-    };
-    let result = match compile_with_meta(source) {
-        Ok(result) => NagaCompileResult::from_compile_result(result),
-        Err(messages) => NagaCompileResult::from_messages(messages),
-    };
-    Box::into_raw(Box::new(result))
+    ffi_catch(
+        || {
+            Box::into_raw(Box::new(NagaCompileResult::from_error(
+                "internal WgslBridge panic during WGSL compilation",
+            )))
+        },
+        || {
+            install_panic_suppression();
+            // nosec
+            let source = match unsafe { source_from_raw(source, source_len) } {
+                Ok(source) => source,
+                Err(result) => return Box::into_raw(Box::new(result)),
+            };
+            let result = match compile_with_meta(source) {
+                Ok(result) => NagaCompileResult::from_compile_result(result),
+                Err(messages) => NagaCompileResult::from_messages(messages),
+            };
+            Box::into_raw(Box::new(result))
+        },
+    )
 }
 
 #[no_mangle]
 /// # Safety
 /// `result` must be null or an allocation returned by `naga_compile_wgsl` that has not been freed.
 pub unsafe extern "C" fn naga_result_free(result: *mut NagaCompileResult) {
-    if !result.is_null() {
-        unsafe {
-            // nosec
-            drop(Box::from_raw(result));
-        }
-    }
+    ffi_catch(
+        || (),
+        || {
+            if !result.is_null() {
+                unsafe {
+                    // nosec
+                    drop(Box::from_raw(result));
+                }
+            }
+        },
+    );
 }
 
 #[no_mangle]
@@ -401,32 +430,37 @@ pub unsafe extern "C" fn naga_result_spirv(
     result: *const NagaCompileResult,
     out_word_count: *mut usize,
 ) -> *const u32 {
-    if !out_word_count.is_null() {
-        unsafe {
-            *out_word_count = 0;
+    ffi_catch(ptr::null, || {
+        if !out_word_count.is_null() {
+            unsafe {
+                *out_word_count = 0;
+            }
         }
-    }
-    let result = unsafe { result.as_ref() };
-    let Some(result) = result else {
-        return ptr::null();
-    };
-    if result.spirv.is_empty() {
-        return ptr::null();
-    }
-    if !out_word_count.is_null() {
-        unsafe {
-            // nosec
-            *out_word_count = result.spirv.len();
+        let result = unsafe { result.as_ref() };
+        let Some(result) = result else {
+            return ptr::null();
+        };
+        if result.spirv.is_empty() {
+            return ptr::null();
         }
-    }
-    result.spirv.as_ptr()
+        if !out_word_count.is_null() {
+            unsafe {
+                // nosec
+                *out_word_count = result.spirv.len();
+            }
+        }
+        result.spirv.as_ptr()
+    })
 }
 
 #[no_mangle]
 /// # Safety
 /// `result` must be null or point to a live result returned by `naga_compile_wgsl`.
 pub unsafe extern "C" fn naga_result_entry_point_count(result: *const NagaCompileResult) -> usize {
-    unsafe { result.as_ref() }.map_or(0, |r| r.entry_points.len())
+    ffi_catch(
+        || 0,
+        || unsafe { result.as_ref() }.map_or(0, |r| r.entry_points.len()),
+    )
 }
 
 #[no_mangle]
@@ -437,25 +471,32 @@ pub unsafe extern "C" fn naga_result_entry_point(
     i: usize,
     out: *mut NagaEntryPointView,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let view = unsafe { result.as_ref() }
-        .and_then(|r| r.entry_points.get(i))
-        .map(EntryPointOwned::view)
-        .unwrap_or(NagaEntryPointView {
-            name: ptr::null(),
-            stage: ptr::null(),
-            statically_used: ptr::null(),
-            statically_used_count: 0,
-            immediate_size: 0,
-            immediate_slots: 0,
-            uses_workgroup_index: false,
-            uses_global_invocation_index: false,
-        });
-    unsafe {
-        *out = view;
-    }
+    ffi_catch(
+        || (),
+        || {
+            if out.is_null() {
+                return;
+            }
+            let view = unsafe { result.as_ref() }
+                .and_then(|r| r.entry_points.get(i))
+                .map(EntryPointOwned::view)
+                .unwrap_or(NagaEntryPointView {
+                    name: ptr::null(),
+                    stage: ptr::null(),
+                    statically_used: ptr::null(),
+                    statically_used_count: 0,
+                    immediate_size: 0,
+                    immediate_slots: 0,
+                    uses_workgroup_index: false,
+                    uses_global_invocation_index: false,
+                    required_subgroup_size: 0,
+                    has_subgroup_size_attr: false,
+                });
+            unsafe {
+                *out = view;
+            }
+        },
+    );
 }
 
 #[no_mangle]
@@ -464,7 +505,10 @@ pub unsafe extern "C" fn naga_result_entry_point(
 pub unsafe extern "C" fn naga_result_comparison_sampler_count(
     result: *const NagaCompileResult,
 ) -> usize {
-    unsafe { result.as_ref() }.map_or(0, |r| r.comparison_sampler_views.len())
+    ffi_catch(
+        || 0,
+        || unsafe { result.as_ref() }.map_or(0, |r| r.comparison_sampler_views.len()),
+    )
 }
 
 #[no_mangle]
@@ -475,31 +519,39 @@ pub unsafe extern "C" fn naga_result_comparison_sampler(
     i: usize,
     out: *mut NagaBindingView,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let view = unsafe { result.as_ref() }
-        .and_then(|r| r.comparison_sampler_views.get(i))
-        .copied()
-        .unwrap_or(NagaBindingView {
-            group: 0,
-            binding: 0,
-            name: ptr::null(),
-            kind: ptr::null(),
-            format: ptr::null(),
-            access: ptr::null(),
-            min_binding_size: 0,
-        });
-    unsafe {
-        *out = view;
-    }
+    ffi_catch(
+        || (),
+        || {
+            if out.is_null() {
+                return;
+            }
+            let view = unsafe { result.as_ref() }
+                .and_then(|r| r.comparison_sampler_views.get(i))
+                .copied()
+                .unwrap_or(NagaBindingView {
+                    group: 0,
+                    binding: 0,
+                    name: ptr::null(),
+                    kind: ptr::null(),
+                    format: ptr::null(),
+                    access: ptr::null(),
+                    min_binding_size: 0,
+                });
+            unsafe {
+                *out = view;
+            }
+        },
+    );
 }
 
 #[no_mangle]
 /// # Safety
 /// `result` must be null or point to a live result returned by `naga_compile_wgsl`.
 pub unsafe extern "C" fn naga_result_override_count(result: *const NagaCompileResult) -> usize {
-    unsafe { result.as_ref() }.map_or(0, |r| r.overrides.len())
+    ffi_catch(
+        || 0,
+        || unsafe { result.as_ref() }.map_or(0, |r| r.overrides.len()),
+    )
 }
 
 #[no_mangle]
@@ -510,31 +562,39 @@ pub unsafe extern "C" fn naga_result_override(
     i: usize,
     out: *mut NagaOverrideView,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let view = unsafe { result.as_ref() }
-        .and_then(|r| r.overrides.get(i))
-        .map(OverrideOwned::view)
-        .unwrap_or(NagaOverrideView {
-            identifier: ptr::null(),
-            name: ptr::null(),
-            type_name: ptr::null(),
-            has_default: false,
-            statically_used: false,
-            statically_used_by: ptr::null(),
-            statically_used_by_count: 0,
-        });
-    unsafe {
-        *out = view;
-    }
+    ffi_catch(
+        || (),
+        || {
+            if out.is_null() {
+                return;
+            }
+            let view = unsafe { result.as_ref() }
+                .and_then(|r| r.overrides.get(i))
+                .map(OverrideOwned::view)
+                .unwrap_or(NagaOverrideView {
+                    identifier: ptr::null(),
+                    name: ptr::null(),
+                    type_name: ptr::null(),
+                    has_default: false,
+                    statically_used: false,
+                    statically_used_by: ptr::null(),
+                    statically_used_by_count: 0,
+                });
+            unsafe {
+                *out = view;
+            }
+        },
+    );
 }
 
 #[no_mangle]
 /// # Safety
 /// `result` must be null or point to a live result returned by `naga_compile_wgsl`.
 pub unsafe extern "C" fn naga_result_message_count(result: *const NagaCompileResult) -> usize {
-    unsafe { result.as_ref() }.map_or(0, |r| r.messages.len())
+    ffi_catch(
+        || 0,
+        || unsafe { result.as_ref() }.map_or(0, |r| r.messages.len()),
+    )
 }
 
 #[no_mangle]
@@ -545,23 +605,99 @@ pub unsafe extern "C" fn naga_result_message(
     i: usize,
     out: *mut NagaMessageView,
 ) {
-    if out.is_null() {
-        return;
-    }
-    let view = unsafe { result.as_ref() }
-        .and_then(|r| r.messages.get(i))
-        .map(MessageOwned::view)
-        .unwrap_or(NagaMessageView {
-            r#type: ptr::null(),
-            message: ptr::null(),
-            line_num: 0,
-            line_pos: 0,
-            offset: 0,
-            length: 0,
-        });
-    unsafe {
-        *out = view;
-    }
+    ffi_catch(
+        || (),
+        || {
+            if out.is_null() {
+                return;
+            }
+            let view = unsafe { result.as_ref() }
+                .and_then(|r| r.messages.get(i))
+                .map(MessageOwned::view)
+                .unwrap_or(NagaMessageView {
+                    r#type: ptr::null(),
+                    message: ptr::null(),
+                    line_num: 0,
+                    line_pos: 0,
+                    offset: 0,
+                    length: 0,
+                });
+            unsafe {
+                *out = view;
+            }
+        },
+    );
+}
+
+#[no_mangle]
+/// # Safety
+/// Pointer/count pairs must reference readable data, C strings must be terminated, and outputs must be writable.
+pub unsafe extern "C" fn naga_bake_with_constants_ex(
+    source: *const c_char,
+    source_len: usize,
+    kvs: *const NagaConstantKv,
+    kv_count: usize,
+    entry_point: *const c_char,
+    out_word_count: *mut usize,
+    out_required_subgroup_size: *mut u32,
+) -> *const u32 {
+    ffi_catch(ptr::null, || {
+        install_panic_suppression();
+        if !out_word_count.is_null() {
+            unsafe {
+                // nosec
+                *out_word_count = 0;
+            }
+        }
+        if !out_required_subgroup_size.is_null() {
+            unsafe {
+                // nosec
+                *out_required_subgroup_size = 0;
+            }
+        }
+        // nosec
+        let source = match unsafe { source_from_raw(source, source_len) } {
+            Ok(source) => source,
+            Err(_) => return ptr::null(),
+        };
+        let constants_slice = if kvs.is_null() || kv_count == 0 {
+            &[]
+        } else {
+            // nosec
+            unsafe { slice::from_raw_parts(kvs, kv_count) }
+        };
+        let mut constants = HashMap::new();
+        for kv in constants_slice {
+            let Some(key) = (unsafe { cstr_to_string(kv.key) }) else {
+                continue;
+            };
+            constants.insert(key, kv.value);
+        }
+        let entry_point = unsafe { cstr_to_string(entry_point) };
+        let Some(baked) = bake_wgsl_with_constants_ex(source, constants, entry_point.as_deref())
+        else {
+            return ptr::null();
+        };
+        if baked.spirv.is_empty() {
+            return ptr::null();
+        }
+
+        let byte_count = baked.spirv.len() * std::mem::size_of::<u32>();
+        let dst = unsafe { malloc(byte_count).cast::<u32>() };
+        if dst.is_null() {
+            return ptr::null();
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(baked.spirv.as_ptr(), dst, baked.spirv.len());
+            if !out_word_count.is_null() {
+                *out_word_count = baked.spirv.len();
+            }
+            if !out_required_subgroup_size.is_null() {
+                *out_required_subgroup_size = baked.required_subgroup_size;
+            }
+        }
+        dst
+    })
 }
 
 #[no_mangle]
@@ -575,61 +711,102 @@ pub unsafe extern "C" fn naga_bake_with_constants(
     entry_point: *const c_char,
     out_word_count: *mut usize,
 ) -> *const u32 {
-    install_panic_suppression();
-    if !out_word_count.is_null() {
-        unsafe {
-            // nosec
-            *out_word_count = 0;
-        }
-    }
-    let source = match source_from_raw(source, source_len) {
-        Ok(source) => source,
-        Err(_) => return ptr::null(),
-    };
-    let constants_slice = if kvs.is_null() || kv_count == 0 {
-        &[]
-    } else {
-        // nosec
-        unsafe { slice::from_raw_parts(kvs, kv_count) }
-    };
-    let mut constants = HashMap::new();
-    for kv in constants_slice {
-        let Some(key) = (unsafe { cstr_to_string(kv.key) }) else {
-            continue;
-        };
-        constants.insert(key, kv.value);
-    }
-    let entry_point = unsafe { cstr_to_string(entry_point) };
-    let Some(words) = bake_wgsl_with_constants(source, constants, entry_point.as_deref()) else {
-        return ptr::null();
-    };
-    if words.is_empty() {
-        return ptr::null();
-    }
-
-    let byte_count = words.len() * std::mem::size_of::<u32>();
-    let dst = unsafe { malloc(byte_count).cast::<u32>() };
-    if dst.is_null() {
-        return ptr::null();
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(words.as_ptr(), dst, words.len());
-        if !out_word_count.is_null() {
-            *out_word_count = words.len();
-        }
-    }
-    dst
+    ffi_catch(ptr::null, || unsafe {
+        naga_bake_with_constants_ex(
+            source,
+            source_len,
+            kvs,
+            kv_count,
+            entry_point,
+            out_word_count,
+            ptr::null_mut(),
+        )
+    })
 }
 
 #[no_mangle]
 /// # Safety
 /// `spirv` must be null or an allocation returned by `naga_bake_with_constants` that has not been freed.
 pub unsafe extern "C" fn naga_bake_free(spirv: *const u32) {
-    if !spirv.is_null() {
-        unsafe {
-            free(spirv.cast_mut().cast::<c_void>());
-        }
-    }
+    ffi_catch(
+        || (),
+        || {
+            if !spirv.is_null() {
+                unsafe {
+                    free(spirv.cast_mut().cast::<c_void>());
+                }
+            }
+        },
+    );
+}
+
+#[no_mangle]
+/// # Safety
+/// Pointer/count pairs must reference readable data, C strings must be terminated, and `out_len` must be writable.
+pub unsafe extern "C" fn naga_spirv_to_hlsl_ex(
+    words: *const u32,
+    word_count: usize,
+    entry_point: *const c_char,
+    stage: *const c_char,
+    required_subgroup_size: u32,
+    snorm10_vertex_loc_mask: u32,
+    out_len: *mut usize,
+) -> *const c_char {
+    ffi_catch(
+        || {
+            set_spirv_to_hlsl_error("internal WgslBridge panic during SPIR-V to HLSL conversion");
+            ptr::null()
+        },
+        || {
+            install_panic_suppression();
+            if !out_len.is_null() {
+                unsafe {
+                    // nosec
+                    *out_len = 0;
+                }
+            }
+            if words.is_null() || word_count == 0 {
+                return ptr::null();
+            }
+
+            // nosec
+            let words_slice = unsafe { slice::from_raw_parts(words, word_count) };
+            // nosec
+            let entry_point = unsafe { cstr_to_string(entry_point) };
+            // nosec
+            let stage = unsafe { cstr_to_string(stage) };
+            let hlsl = match spirv_to_hlsl_with_options(
+                words_slice,
+                entry_point.as_deref(),
+                stage.as_deref(),
+                required_subgroup_size,
+                snorm10_vertex_loc_mask,
+            ) {
+                Ok(hlsl) => {
+                    set_spirv_to_hlsl_error("");
+                    hlsl
+                }
+                Err(err) => {
+                    set_spirv_to_hlsl_error(err);
+                    return ptr::null();
+                }
+            };
+
+            let bytes = hlsl.as_bytes();
+            let dst = unsafe { malloc(bytes.len() + 1).cast::<c_char>() };
+            if dst.is_null() {
+                return ptr::null();
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
+                *dst.add(bytes.len()) = 0;
+                if !out_len.is_null() {
+                    *out_len = bytes.len();
+                }
+            }
+            dst
+        },
+    )
 }
 
 #[no_mangle]
@@ -642,62 +819,31 @@ pub unsafe extern "C" fn naga_spirv_to_hlsl(
     stage: *const c_char,
     out_len: *mut usize,
 ) -> *const c_char {
-    install_panic_suppression();
-    if !out_len.is_null() {
-        unsafe {
-            // nosec
-            *out_len = 0;
-        }
-    }
-    if words.is_null() || word_count == 0 {
-        return ptr::null();
-    }
-
-    // nosec
-    let words_slice = unsafe { slice::from_raw_parts(words, word_count) };
-    // nosec
-    let entry_point = unsafe { cstr_to_string(entry_point) };
-    // nosec
-    let stage = unsafe { cstr_to_string(stage) };
-    let hlsl = match spirv_to_hlsl_with_error(words_slice, entry_point.as_deref(), stage.as_deref())
-    {
-        Ok(hlsl) => {
-            set_spirv_to_hlsl_error("");
-            hlsl
-        }
-        Err(err) => {
-            set_spirv_to_hlsl_error(err);
-            return ptr::null();
-        }
-    };
-
-    let bytes = hlsl.as_bytes();
-    let dst = unsafe { malloc(bytes.len() + 1).cast::<c_char>() };
-    if dst.is_null() {
-        return ptr::null();
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
-        *dst.add(bytes.len()) = 0;
-        if !out_len.is_null() {
-            *out_len = bytes.len();
-        }
-    }
-    dst
+    ffi_catch(ptr::null, || unsafe {
+        naga_spirv_to_hlsl_ex(words, word_count, entry_point, stage, 0, 0, out_len)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn naga_spirv_to_hlsl_error() -> *const c_char {
-    LAST_SPIRV_TO_HLSL_ERROR.with(|last| last.borrow().as_ptr())
+    ffi_catch(ptr::null, || {
+        LAST_SPIRV_TO_HLSL_ERROR
+            .with(|last| last.try_borrow().map_or(ptr::null(), |slot| slot.as_ptr()))
+    })
 }
 
 #[no_mangle]
 /// # Safety
 /// `text` must be null or an allocation returned by this bridge that has not been freed.
 pub unsafe extern "C" fn naga_string_free(text: *const c_char) {
-    if !text.is_null() {
-        unsafe {
-            free(text.cast_mut().cast::<c_void>());
-        }
-    }
+    ffi_catch(
+        || (),
+        || {
+            if !text.is_null() {
+                unsafe {
+                    free(text.cast_mut().cast::<c_void>());
+                }
+            }
+        },
+    );
 }

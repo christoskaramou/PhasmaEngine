@@ -267,12 +267,14 @@ namespace pwgpu
                                                 const char *entryPoint,
                                                 const char *stage,
                                                 const wchar_t *profile,
-                                                const std::string &dxcVersion)
+                                                const std::string &dxcVersion,
+                                                uint32_t requiredSubgroupSize = 0,
+                                                uint32_t snorm10VertexLocMask = 0)
         {
             static constexpr uint32_t kDx12WebGPUDxilCacheVersion = 2;
             static constexpr uint32_t kDx12WebGPUCbvRegisterShiftVersion = 2;
             static constexpr std::string_view kDx12WebGPUNagaBridgeVersion =
-                "naga-29.0.1-spv-to-hlsl-semantic-cbv-shift-sampler-cap64-vector-select2-demote-kill-y-up-immediates-f16";
+                "naga-29.0.1-spv-to-hlsl-semantic-cbv-shift-sampler-cap64-vector-select2-demote-kill-y-up-immediates-f16-wavesize-snorm10-a64-numwg-umin-hlsl-fix7";
 
             DxilCacheSha256 hash;
             HashDxilCacheString(hash, "PhasmaWebGPU.DX12.DXIL");
@@ -283,6 +285,8 @@ namespace pwgpu
             HashDxilCacheString(hash, stage ? stage : "");
             HashDxilCacheString(hash, entryPoint ? entryPoint : "");
             HashDxilCacheWideString(hash, profile ? std::wstring_view(profile) : std::wstring_view());
+            hash.UpdateUint32(requiredSubgroupSize);
+            hash.UpdateUint32(snorm10VertexLocMask);
 
             std::vector<std::wstring> ownedArgs;
             std::vector<LPCWSTR> args;
@@ -324,9 +328,23 @@ namespace pwgpu
             sourceBuffer.Size = source->GetBufferSize();
             sourceBuffer.Encoding = 0;
 
+            std::string effectiveEntryPoint = entryPoint ? entryPoint : "";
+            static constexpr std::string_view kEntryHeader = "// PE_DX12_ENTRY: ";
+            if (hlsl.size() > kEntryHeader.size() &&
+                hlsl.compare(0, kEntryHeader.size(), kEntryHeader) == 0)
+            {
+                const size_t nl = hlsl.find('\n', kEntryHeader.size());
+                const size_t end = (nl == std::string::npos) ? hlsl.size() : nl;
+                size_t trimmedEnd = end;
+                if (trimmedEnd > kEntryHeader.size() && hlsl[trimmedEnd - 1] == '\r')
+                    --trimmedEnd;
+                if (trimmedEnd > kEntryHeader.size())
+                    effectiveEntryPoint = hlsl.substr(kEntryHeader.size(), trimmedEnd - kEntryHeader.size());
+            }
+
             std::vector<std::wstring> ownedArgs;
             std::vector<LPCWSTR> args;
-            BuildGeneratedHlslDxcArgs(entryPoint, profile, ownedArgs, args);
+            BuildGeneratedHlslDxcArgs(effectiveEntryPoint.c_str(), profile, ownedArgs, args);
 
             Microsoft::WRL::ComPtr<IDxcResult> result;
             hr = compiler->Compile(&sourceBuffer,
@@ -370,7 +388,9 @@ namespace pwgpu
                                const char *stage,
                                const wchar_t *profile,
                                std::vector<uint8_t> &outDxil,
-                               std::string &error)
+                               std::string &error,
+                               uint32_t requiredSubgroupSize = 0,
+                               uint32_t snorm10VertexLocMask = 0)
         {
             auto &cache = GeneratedShaderCache();
 
@@ -380,12 +400,13 @@ namespace pwgpu
             if (!cache.GetDxcObjects(utils, compiler, dxcVersion, error))
                 return false;
 
-            const std::string key =
-                BuildDx12WebGPUDxilCacheKey(spirv, entryPoint, stage, profile, dxcVersion);
+            const std::string key = BuildDx12WebGPUDxilCacheKey(
+                spirv, entryPoint, stage, profile, dxcVersion, requiredSubgroupSize, snorm10VertexLocMask);
             if (cache.TryLoad(key, outDxil))
                 return true;
 
-            const std::string hlsl = pwgpu::Wgsl::SpirvToHlsl(spirv, entryPoint ? entryPoint : "", stage);
+            const std::string hlsl = pwgpu::Wgsl::SpirvToHlsl(
+                spirv, entryPoint ? entryPoint : "", stage, requiredSubgroupSize, snorm10VertexLocMask);
             if (hlsl.empty())
             {
                 error = "failed to translate SPIR-V to HLSL for DX12";
@@ -630,8 +651,7 @@ namespace pwgpu
             case WGPUVertexFormat_Unorm8x4BGRA:
                 return DXGI_FORMAT_B8G8R8A8_UNORM;
             case WGPUVertexFormat_Snorm10_10_10_2:
-                // ponytail: DXGI has no native R10G10B10A2_SNORM format; upgrade path is vertex-pulling / shader unpack.
-                return DXGI_FORMAT_UNKNOWN;
+                return DXGI_FORMAT_R32_UINT;
             default:
                 return DXGI_FORMAT_UNKNOWN;
             }
@@ -903,6 +923,14 @@ namespace pwgpu
             cpci.stage.stage = vk::ShaderStageFlagBits::eCompute;
             cpci.stage.module = shaderModule;
             cpci.stage.pName = desc.entryPoint;
+
+            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupSizeInfo{};
+            if (desc.requiredSubgroupSize > 0)
+            {
+                subgroupSizeInfo.requiredSubgroupSize = desc.requiredSubgroupSize;
+                cpci.stage.pNext = &subgroupSizeInfo;
+            }
+
             cpci.layout =
                 vk::PipelineLayout{PeFromBackendHandle<VkPipelineLayout>(desc.layout->backendLayout)};
 
@@ -938,7 +966,13 @@ namespace pwgpu
 
             std::vector<uint8_t> dxil;
             std::string shaderError;
-            if (!GetDx12WebGPUDxil(*desc.spirv, desc.entryPoint, "compute", L"cs_6_6", dxil, shaderError))
+            if (!GetDx12WebGPUDxil(*desc.spirv,
+                                   desc.entryPoint,
+                                   "compute",
+                                   L"cs_6_6",
+                                   dxil,
+                                   shaderError,
+                                   desc.requiredSubgroupSize))
             {
                 std::string message = "createComputePipeline: failed to prepare DX12 DXIL";
                 if (!shaderError.empty())
@@ -1318,6 +1352,23 @@ namespace pwgpu
             if (!rhi || !rhi->GetDevice() || !rhi->GetSharedRootSig())
                 return InternalError("createRenderPipeline: DX12 RHI device/root signature is unavailable");
 
+            const WGPURenderPipelineDescriptor &descriptor = *desc.descriptor;
+
+            uint32_t snorm10LocMask = 0;
+            for (uint32_t slot = 0; slot < descriptor.vertex.bufferCount; ++slot)
+            {
+                const WGPUVertexBufferLayout &vbuf = descriptor.vertex.buffers[slot];
+                if (IsNullVertexBufferLayout(vbuf))
+                    continue;
+
+                for (size_t a = 0; a < vbuf.attributeCount; ++a)
+                {
+                    const WGPUVertexAttribute &attr = vbuf.attributes[a];
+                    if (attr.format == WGPUVertexFormat_Snorm10_10_10_2 && attr.shaderLocation < 32)
+                        snorm10LocMask |= (1u << attr.shaderLocation);
+                }
+            }
+
             std::vector<uint8_t> vertexDxil;
             std::string shaderError;
             if (!GetDx12WebGPUDxil(*desc.vertexSpirv,
@@ -1325,7 +1376,9 @@ namespace pwgpu
                                    "vertex",
                                    L"vs_6_6",
                                    vertexDxil,
-                                   shaderError))
+                                   shaderError,
+                                   0,
+                                   snorm10LocMask))
             {
                 std::string message = "createRenderPipeline: failed to prepare vertex DX12 DXIL";
                 if (!shaderError.empty())
@@ -1350,8 +1403,6 @@ namespace pwgpu
                     return InternalError(std::move(message));
                 }
             }
-
-            const WGPURenderPipelineDescriptor &descriptor = *desc.descriptor;
 
             std::vector<std::string> semanticNames;
             std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;

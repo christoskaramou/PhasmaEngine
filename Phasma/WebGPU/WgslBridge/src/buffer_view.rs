@@ -170,6 +170,7 @@ struct BufferBinding {
     space: AddrSpace,
     access: AccessMode,
     spec: BufferSpec,
+    declared_spec: BufferSpec,
 }
 
 #[derive(Clone, Debug)]
@@ -4023,6 +4024,7 @@ impl<'a> Lowerer<'a> {
                                     space: *space,
                                     access: *access,
                                     spec: spec.clone(),
+                                    declared_spec: spec.clone(),
                                 }),
                             );
                         } else if matches!(
@@ -4161,6 +4163,7 @@ impl<'a> Lowerer<'a> {
                         space: bv.space,
                         access: bv.access,
                         spec: bv.spec.clone(),
+                        declared_spec: bv.spec.clone(),
                     });
                 }
             }
@@ -4735,17 +4738,19 @@ impl<'a> Lowerer<'a> {
             (lhs, None)
         };
 
-        let declared_ty = match declared_ty_str {
+        let (declared_ty, declared_ty_err) = match declared_ty_str {
             Some(ty_s) => match self.env.resolve_type(ty_s, 0) {
-                Ok(t) => Some(t),
+                Ok(t) => (Some(t), None),
                 Err(msg) => {
                     if ty_s.contains("buffer") {
                         self.err(offset, stmt.len(), msg);
+                        (None, None)
+                    } else {
+                        (None, Some(msg))
                     }
-                    None
                 }
             },
-            None => None,
+            None => (None, None),
         };
 
         if let Some(ResolvedType::Buffer(_)) = &declared_ty {
@@ -4787,8 +4792,10 @@ impl<'a> Lowerer<'a> {
 
         // Case 1: `let p [: ptr<AS, buffer[<N>][, AM]>] = &b;` (buffer pointer binding).
         if let Some(bb) = self.resolve_buffer_ptr_arg(rhs, scopes) {
-            let mut effective = bb;
-            if let Some(decl) = &declared_ty {
+            let effective = bb;
+            if let Some(msg) = declared_ty_err {
+                self.err(offset, stmt.len(), msg);
+            } else if let Some(decl) = &declared_ty {
                 match decl {
                     ResolvedType::Ptr {
                         space,
@@ -4805,15 +4812,13 @@ impl<'a> Lowerer<'a> {
                             );
                             if *space != effective.space
                                 || *access != effective.access
-                                || !buffer_arg_matches_param(&effective.spec, param_spec)
+                                || !buffer_specs_equal(&effective.declared_spec, param_spec)
                             {
                                 self.err(
                                     offset,
                                     stmt.len(),
                                     "buffer pointer `let` type does not match initializer",
                                 );
-                            } else {
-                                effective.spec = effective_buffer_spec(&effective.spec, param_spec);
                             }
                         } else {
                             self.err(
@@ -4848,7 +4853,9 @@ impl<'a> Lowerer<'a> {
         if let Some(view) =
             self.try_parse_view_expr(rhs, offset, cur_fn, scopes, validate_only)
         {
-            if let Some(decl) = &declared_ty {
+            if let Some(msg) = declared_ty_err {
+                self.err(offset, stmt.len(), msg);
+            } else if let Some(decl) = &declared_ty {
                 match decl {
                     ResolvedType::Ptr {
                         space,
@@ -6337,7 +6344,7 @@ impl<'a> Lowerer<'a> {
                             if let ResolvedType::Buffer(param_spec) = pointee.as_ref() {
                                 if *space != bb.space
                                     || *access != bb.access
-                                    || !buffer_arg_matches_param(&bb.spec, param_spec)
+                                    || !buffer_arg_matches_param(&bb.declared_spec, param_spec)
                                 {
                                     self.err(
                                         offset,
@@ -6353,6 +6360,7 @@ impl<'a> Lowerer<'a> {
                                     space: bb.space,
                                     access: bb.access,
                                     spec: effective_buffer_spec(&bb.spec, param_spec),
+                                    declared_spec: param_spec.clone(),
                                 };
                                 self.record_buf_ref(cur_fn, &eff.root_var);
                                 spec_args.push(Some(SpecParamArg::Buffer(eff)));
@@ -9599,5 +9607,95 @@ fn main() {
   let q = bufferView<S>(&b, 0u);
 }";
         assert_spv_and_hlsl(enabled_f16, "unused_f16_views_with_enable_f16_valid");
+    }
+
+    #[test]
+    fn let_buffer_ptr_type_exact_match() {
+        // Exact matches: sized, const-expr sized, signed/unsigned equal, unsized, override, storage read/read_write.
+        assert_compiles(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, buffer<128>> = &b; }",
+            "let_uniform_buffer_same_size",
+        );
+        assert_compiles(
+            "@group(0) @binding(0) var<uniform> b : buffer<128u>; fn foo() { let x : ptr<uniform, buffer<64i + 64i>> = &b; }",
+            "let_uniform_buffer_const_expr_size",
+        );
+        assert_compiles(
+            "@group(0) @binding(0) var<storage> b : buffer; fn foo() { let x : ptr<storage, buffer> = &b; }",
+            "let_storage_buffer_unsized",
+        );
+        assert_compiles(
+            "@group(0) @binding(0) var<storage> b : buffer<128>; fn foo() { let x : ptr<storage, buffer<128>, read> = &b; }",
+            "let_storage_buffer_explicit_read",
+        );
+        assert_compiles(
+            "@group(0) @binding(0) var<storage, read_write> b : buffer<128>; fn foo() { let x : ptr<storage, buffer<128>, read_write> = &b; }",
+            "let_storage_buffer_read_write",
+        );
+        assert_compiles(
+            "override o = 16u; var<workgroup> b : buffer<o>; fn foo() { let x : ptr<workgroup, buffer<o>> = &b; }",
+            "let_workgroup_buffer_same_override",
+        );
+        // Re-binding an unsized buffer parameter inside a specialized function keeps its declared unsized type.
+        assert_compiles(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>;\nfn bar(p : ptr<uniform, buffer>) -> u32 { let x : ptr<uniform, buffer> = p; return bufferLength(x); }\n@compute @workgroup_size(1) fn main() { _ = bar(&b); }",
+            "let_from_unsized_buffer_param_in_specialized_fn",
+        );
+
+        // CTS decl,let:initializer failures: no implicit buffer pointer conversion on `let`.
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, buffer> = &b; }",
+            "let_buffer_mismatch_sized_to_unsized",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, buffer<64>> = &b; }",
+            "let_buffer_smaller_size",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, buffer<256>> = &b; }",
+            "let_buffer_larger_size",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<storage> b : buffer; fn foo() { let x : ptr<storage, buffer<128>> = &b; }",
+            "let_buffer_unsized_to_sized",
+        );
+        assert_fails(
+            "override o1 : u32; override o2 : u32; var<workgroup> b : buffer<o2>; fn foo() { let p : ptr<workgroup, buffer<o1>> = &b; }",
+            "let_buffer_mismatched_overrides",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>;\nfn bar(p : ptr<uniform, buffer>) { let x : ptr<uniform, buffer<128>> = p; }\n@compute @workgroup_size(1) fn main() { bar(&b); }",
+            "let_from_unsized_param_to_sized_rejected",
+        );
+
+        // Address space, access mode, non-pointer, and invalid alias mismatches.
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<storage, buffer<128>> = &b; }",
+            "let_buffer_addrspace_mismatch",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<storage, read_write> b : buffer<128>; fn foo() { let x : ptr<storage, buffer<128>, read> = &b; }",
+            "let_buffer_access_mismatch_explicit",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<storage, read_write> b : buffer<128>; fn foo() { let x : ptr<storage, buffer<128>> = &b; }",
+            "let_buffer_access_mismatch_default",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : u32 = &b; }",
+            "let_buffer_non_ptr_type",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, u32> = &b; }",
+            "let_buffer_non_buffer_ptr_type",
+        );
+        assert_fails(
+            "alias BadPtr = ptr<uniform, buffer<128>, read>;\n@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : BadPtr = &b; }",
+            "let_buffer_invalid_alias_access_mode",
+        );
+        assert_fails(
+            "@group(0) @binding(0) var<uniform> b : buffer<128>; fn foo() { let x : ptr<uniform, u32, read> = &b; }",
+            "let_buffer_invalid_non_buffer_ptr_access_mode",
+        );
     }
 }

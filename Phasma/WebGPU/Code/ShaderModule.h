@@ -40,6 +40,8 @@ struct WGPUShaderReflectionMeta
         uint64_t immediateSlots = 0;
         bool usesWorkgroupIndex = false;
         bool usesGlobalInvocationIndex = false;
+        uint32_t requiredSubgroupSize = 0;
+        bool hasSubgroupSizeAttr = false;
     };
     // identifier = decimal(@id) if present, else name (§10.3.2.3).
     struct Override

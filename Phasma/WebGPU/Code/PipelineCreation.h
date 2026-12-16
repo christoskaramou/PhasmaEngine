@@ -23,6 +23,7 @@ namespace pwgpu
         WGPUPipelineLayoutImpl *layout = nullptr;
         const std::vector<uint32_t> *spirv = nullptr;
         const char *entryPoint = nullptr;
+        uint32_t requiredSubgroupSize = 0;
     };
 
     struct RenderPipelineBackendDesc

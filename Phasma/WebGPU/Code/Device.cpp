@@ -10,6 +10,7 @@
 #include "FormatMap.h"
 #include "Sampler.h"
 #include "BindGroup.h"
+#include "ExternalTexture.h"
 #include "PipelineLayout.h"
 #include "PipelineCreation.h"
 #include "Reflect.h"
@@ -355,7 +356,9 @@ namespace
                                      const std::string &entryPoint,
                                      size_t constantCount,
                                      const WGPUConstantEntry *constants,
-                                     std::vector<uint32_t> &out)
+                                     std::vector<uint32_t> &out,
+                                     bool forceRebake = false,
+                                     uint32_t *outRequiredSubgroupSize = nullptr)
     {
         if (!module || module->wgslSource.empty())
             return true;
@@ -367,18 +370,15 @@ namespace
             return false;
         }
 
-        // Rebake only when needed: user provided constants, OR module-level
-        // emit failed (sm->spirv empty) and we need EP-scoped substitution to
-        // skip divergent overrides outside the targeted EP's call closure
-        // per W3C §10.3.2.3. When sm->spirv is non-empty and no user constants,
-        // the cached SPIR-V is byte-identical to what a fresh bake would emit,
-        // so skipping the bake avoids per-pipeline WGSL compile overhead.
-        const bool needsRebake = constantCount > 0 || module->spirv.empty();
+        // Rebake only when needed: user provided constants, module-level
+        // emit failed (sm->spirv empty), or an override-driven @subgroup_size
+        // needs evaluation for the targeted EP per W3C §10.3.2.3.
+        const bool needsRebake = forceRebake || constantCount > 0 || module->spirv.empty();
         if (!needsRebake)
             return true;
 
         out = pwgpu::Wgsl::BakeWithConstants(
-            module->wgslSource, constantCount, constants, entryPoint);
+            module->wgslSource, constantCount, constants, entryPoint, outRequiredSubgroupSize);
         if (!out.empty())
             return true;
 
@@ -428,6 +428,139 @@ namespace
         return false;
     }
 
+    size_t MatchWgslLineBreakLen(std::string_view s, size_t i)
+    {
+        if (i >= s.size())
+            return 0;
+
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 >= 0x0Au && b0 <= 0x0Du)
+            return 1;
+
+        if (b0 == 0xC2u && i + 1 < s.size())
+        {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if (b1 == 0x85u)
+                return 2;
+        }
+
+        if (b0 == 0xE2u && i + 2 < s.size())
+        {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if (b1 == 0x80u && (b2 == 0xA8u || b2 == 0xA9u))
+                return 3;
+        }
+
+        return 0;
+    }
+
+    size_t MatchWgslBlankspaceLen(std::string_view s, size_t i)
+    {
+        const size_t lbLen = MatchWgslLineBreakLen(s, i);
+        if (lbLen > 0)
+            return lbLen;
+
+        if (i >= s.size())
+            return 0;
+
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 == 0x20u || b0 == 0x09u)
+            return 1;
+
+        if (b0 == 0xE2u && i + 2 < s.size())
+        {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if (b1 == 0x80u && (b2 == 0x8Eu || b2 == 0x8Fu))
+                return 3;
+        }
+
+        return 0;
+    }
+
+    std::string MaskWgslCommentsForScan(const std::string &source)
+    {
+        std::string masked = source;
+        size_t i = 0;
+
+        while (i < masked.size())
+        {
+            if (i + 1 < masked.size() && masked[i] == '/' && masked[i + 1] == '/')
+            {
+                masked[i] = ' ';
+                masked[i + 1] = ' ';
+                i += 2;
+
+                while (i < masked.size())
+                {
+                    const size_t lbLen = MatchWgslLineBreakLen(masked, i);
+                    if (lbLen > 0)
+                    {
+                        for (size_t k = 0; k < lbLen; ++k)
+                            masked[i + k] = ' ';
+
+                        i += lbLen;
+                        break;
+                    }
+
+                    masked[i] = ' ';
+                    ++i;
+                }
+
+                continue;
+            }
+
+            if (i + 1 < masked.size() && masked[i] == '/' && masked[i + 1] == '*')
+            {
+                masked[i] = ' ';
+                masked[i + 1] = ' ';
+                i += 2;
+                int depth = 1;
+
+                while (i < masked.size() && depth > 0)
+                {
+                    if (i + 1 < masked.size() && masked[i] == '/' && masked[i + 1] == '*')
+                    {
+                        masked[i] = ' ';
+                        masked[i + 1] = ' ';
+                        ++depth;
+                        i += 2;
+                        continue;
+                    }
+
+                    if (i + 1 < masked.size() && masked[i] == '*' && masked[i + 1] == '/')
+                    {
+                        masked[i] = ' ';
+                        masked[i + 1] = ' ';
+                        --depth;
+                        i += 2;
+                        continue;
+                    }
+
+                    masked[i] = ' ';
+                    ++i;
+                }
+
+                continue;
+            }
+
+            const size_t bsLen = MatchWgslBlankspaceLen(masked, i);
+            if (bsLen > 0)
+            {
+                for (size_t k = 0; k < bsLen; ++k)
+                    masked[i + k] = ' ';
+
+                i += bsLen;
+                continue;
+            }
+
+            ++i;
+        }
+
+        return masked;
+    }
+
     // First WGSL `enable` extension whose device feature is missing, or nullptr.
     // naga accepts every extension it knows, whatever the device supports.
     const char *MissingWgslExtensionFeature(WGPUDeviceImpl *device, const std::string &source)
@@ -437,43 +570,48 @@ namespace
             {"clip_distances", WGPUFeatureName_ClipDistances},
             {"dual_source_blending", WGPUFeatureName_DualSourceBlending},
             {"subgroups", WGPUFeatureName_Subgroups},
+            {"subgroup_size_control", WGPUFeatureName_SubgroupSizeControl},
             {"primitive_index", WGPUFeatureName_PrimitiveIndex},
             {"atomic_vec2u_min_max", WGPUFeatureName_AtomicVec2uMinMax},
         };
 
+        const std::string masked = MaskWgslCommentsForScan(source);
+
         auto isIdentChar = [](char c)
         {
-            return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+            const unsigned char uc = static_cast<unsigned char>(c);
+            return std::isalnum(uc) || uc == '_' || uc >= 0x80u;
         };
 
-        for (size_t pos = source.find("enable"); pos != std::string::npos; pos = source.find("enable", pos))
+        for (size_t pos = masked.find("enable"); pos != std::string::npos; pos = masked.find("enable", pos))
         {
             const size_t start = pos;
             pos += 6;
 
             // A directive starts the module or follows another directive's `;`.
-            const size_t before = start == 0 ? std::string::npos : source.find_last_not_of(" \t\r\n", start - 1);
-            const bool startsStatement = before == std::string::npos || source[before] == ';' || source[before] == '/';
-            const bool wordBoundary = (start == 0 || !isIdentChar(source[start - 1])) &&
-                                      (pos >= source.size() || !isIdentChar(source[pos]));
+            const size_t before = start == 0 ? std::string::npos : masked.find_last_not_of(' ', start - 1);
+            const bool startsStatement = before == std::string::npos || masked[before] == ';';
+            const bool wordBoundary = (start == 0 || !isIdentChar(masked[start - 1])) &&
+                                      (pos >= masked.size() || !isIdentChar(masked[pos]));
             if (!startsStatement || !wordBoundary)
                 continue;
 
-            const size_t end = source.find(';', pos);
+            const size_t end = masked.find(';', pos);
             if (end == std::string::npos)
                 break;
 
-            std::string_view list(source.data() + pos, end - pos);
+            std::string_view list(masked.data() + pos, end - pos);
             while (!list.empty())
             {
                 const size_t comma = list.find(',');
                 std::string_view name = list.substr(0, comma);
                 list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
 
-                const size_t first = name.find_first_not_of(" \t\r\n");
+                const size_t first = name.find_first_not_of(' ');
                 if (first == std::string_view::npos)
                     continue;
-                name = name.substr(first, name.find_last_not_of(" \t\r\n") - first + 1);
+
+                name = name.substr(first, name.find_last_not_of(' ') - first + 1);
 
                 for (const auto &[extension, feature] : kExtensions)
                 {
@@ -482,6 +620,7 @@ namespace
                 }
             }
         }
+
         return nullptr;
     }
 
@@ -497,26 +636,21 @@ namespace
         return sampler && !sampler->invalid && sampler->device == device;
     }
 
-    bool TextureUsableOnDevice(const WGPUTextureImpl *texture,
-                               const WGPUDeviceImpl *device)
-    {
-        return texture &&
-               !texture->invalid &&
-               !texture->destroyed &&
-               texture->device == device;
-    }
-
-    bool TextureViewUsableOnDevice(const WGPUTextureViewImpl *view,
-                                   const WGPUDeviceImpl *device)
-    {
-        return view && TextureUsableOnDevice(view->texture, device);
-    }
-
     const WGPUExternalTextureBindingEntry *
     GetExternalTextureBindingEntry(const WGPUBindGroupEntry &entry)
     {
         return pwgpu::FindChained<WGPUExternalTextureBindingEntry>(
             entry.nextInChain, WGPUSType_ExternalTextureBindingEntry);
+    }
+
+    WGPUTextureViewImpl *ResolveExternalTextureView(const WGPUBindGroupEntry &entry)
+    {
+        const WGPUExternalTextureBindingEntry *externalEntry =
+            GetExternalTextureBindingEntry(entry);
+        if (externalEntry && externalEntry->externalTexture)
+            return externalEntry->externalTexture->view;
+
+        return entry.textureView;
     }
 
     bool IsBindableExternalTextureFormat(WGPUTextureFormat format)
@@ -529,30 +663,53 @@ namespace
     const char *ValidateExternalTextureBindingResource(
         WGPUDeviceImpl *device,
         const WGPUBindGroupEntry &entry,
-        WGPUTextureViewImpl *&resolvedView)
+        WGPUTextureViewImpl *&resolvedView,
+        bool &usedDestroyedResource)
     {
-        resolvedView = entry.textureView;
+        resolvedView = nullptr;
 
         const WGPUExternalTextureBindingEntry *externalEntry =
             GetExternalTextureBindingEntry(entry);
         if (externalEntry && externalEntry->externalTexture)
-            return "externalTexture resource objects are not yet implemented";
-
-        if (!resolvedView)
-            return "layout expects externalTexture but entry has no textureView";
-        if (!TextureViewUsableOnDevice(resolvedView, device))
         {
-            if (!resolvedView->texture)
-                return "externalTexture view has no backing texture";
-            if (resolvedView->texture->device != device)
+            if (entry.textureView != nullptr)
+                return "bind group entry cannot set both textureView and externalTexture";
+
+            WGPUExternalTextureImpl *et = externalEntry->externalTexture;
+            if (et->device != device)
                 return "externalTexture resource device mismatch";
-            if (resolvedView->texture->destroyed)
-                return "externalTexture resource is destroyed";
-            return "externalTexture resource is invalid";
+            if (et->invalid)
+                return "externalTexture resource is invalid";
+            if (et->expired)
+                return "externalTexture is expired";
+
+            resolvedView = et->view;
+            if (!resolvedView || !resolvedView->texture)
+                return "externalTexture view has no backing texture";
         }
+        else
+        {
+            resolvedView = entry.textureView;
+            if (!resolvedView)
+                return "layout expects externalTexture but entry has no textureView";
+        }
+
+        if (!resolvedView->texture)
+            return "externalTexture view has no backing texture";
+        if (resolvedView->texture->invalid)
+            return "externalTexture resource is invalid";
+        if (resolvedView->texture->device != device)
+            return "externalTexture resource device mismatch";
+
+        // A destroyed texture's native views are released, so only its recorded state is checked.
+        const bool destroyed = resolvedView->texture->destroyed;
+        if (destroyed)
+            usedDestroyedResource = true;
 
         if (!(resolvedView->usage & WGPUTextureUsage_TextureBinding))
             return "externalTexture view missing TEXTURE_BINDING usage";
+        if (!destroyed && !pwgpu::TextureBindingImageView(resolvedView))
+            return "externalTexture view native TEXTURE_BINDING view is invalid";
         if (resolvedView->dimension != WGPUTextureViewDimension_2D)
             return "externalTexture view dimension must be 2d";
         if (resolvedView->mipLevelCount != 1)
@@ -682,11 +839,16 @@ namespace
             return WriteDescriptorBufferBytes(bg, le.binding, bindingInfo->type, getInfo);
         }
 
-        if ((le.texture.sampleType != WGPUTextureSampleType_BindingNotUsed ||
-             le.hasExternalTexture) &&
-            entry.textureView)
+        if (le.texture.sampleType != WGPUTextureSampleType_BindingNotUsed ||
+            le.hasExternalTexture)
         {
-            pe::ImageView *nativeView = pwgpu::TextureBindingImageView(entry.textureView);
+            WGPUTextureViewImpl *tv = le.hasExternalTexture
+                                          ? ResolveExternalTextureView(entry)
+                                          : entry.textureView;
+            if (!tv)
+                return false;
+
+            pe::ImageView *nativeView = pwgpu::TextureBindingImageView(tv);
             if (!nativeView)
                 return false;
             VkDescriptorImageInfo imageInfo{};
@@ -934,6 +1096,11 @@ void pwgpu::ReleaseDevice(WGPUDeviceImpl *device)
 
         pwgpu::DestroyIndirectDispatchValidation(device);
         pwgpu::DestroyDx12RenderPassResources(device);
+        if (device->indirectDrawPool)
+            pe::VulkanRhi::Device().destroyDescriptorPool(device->indirectDrawPool);
+        if (device->indirectDrawScratch)
+            pe::Buffer::Destroy(device->indirectDrawScratch);
+
         WGPUInstance inst = device->instance;
         delete device;
         if (inst)
@@ -972,11 +1139,17 @@ extern "C"
             return;
         device->destroyed = true;
 
+        {
+            std::lock_guard<std::mutex> lock(device->errorScopeMutex);
+            device->errorScopeStack.clear();
+        }
+
         if (device->queue && device->queue->peQueue)
         {
             device->queue->peQueue->WaitIdle();
             device->queue->RecyclePendingSubmits();
         }
+        EvictIdleDx12BindGroupDescriptors(device);
 
         // §7.3: unmap() all GPUBuffers from this device; mark them destroyed.
         // Snapshot under the lock, then operate outside — wgpuBufferUnmap takes
@@ -1119,9 +1292,14 @@ extern "C"
     {
         if (!device)
             return;
+
         pwgpu::ErrorScope scope;
         scope.filter = filter;
+
         std::lock_guard<std::mutex> lock(device->errorScopeMutex);
+        if (device->destroyed)
+            return;
+
         device->errorScopeStack.push_back(scope);
     }
 
@@ -1130,17 +1308,46 @@ extern "C"
         WGPUInstanceImpl *inst = device ? device->instance : nullptr;
 
         pwgpu::ErrorScope scope;
+        bool deviceLost = false;
         bool haveScope = false;
         if (device)
         {
             std::lock_guard<std::mutex> lock(device->errorScopeMutex);
-            if (!device->errorScopeStack.empty())
+            if (device->destroyed)
+            {
+                deviceLost = true;
+            }
+            else if (!device->errorScopeStack.empty())
             {
                 scope = device->errorScopeStack.back();
                 device->errorScopeStack.pop_back();
                 haveScope = true;
             }
         }
+
+        // Per W3C WebGPU §15.2 (GPUDevice.popErrorScope step 1): once a device
+        // is lost/destroyed, popErrorScope() resolves with null (NoError),
+        // suppressing any pre-destroy captured errors and empty-stack rejections.
+        if (deviceLost)
+        {
+            if (!inst || !callbackInfo.callback)
+                return inst ? inst->futures.NextId() : WGPUFuture{0};
+
+            auto cb = callbackInfo.callback;
+            auto u1 = callbackInfo.userdata1;
+            auto u2 = callbackInfo.userdata2;
+            return inst->futures.TrackEvent(
+                callbackInfo.mode,
+                [cb, u1, u2]()
+                {
+                    cb(WGPUPopErrorScopeStatus_Success,
+                       WGPUErrorType_NoError,
+                       pwgpu::ToStringView(""),
+                       u1,
+                       u2);
+                });
+        }
+
         if (!haveScope)
         {
             if (!inst || !callbackInfo.callback)
@@ -1317,11 +1524,13 @@ extern "C"
         if (usage & WGPUBufferUsage_Indirect)
             peUsage |= PE_BUFFER_USAGE_INDIRECT_BUFFER;
 
-        // The dispatchWorkgroupsIndirect validation shader reads the counts through a device address (Vulkan).
-        const bool vulkanAddresses = device->rhi && device->rhi->GetApi() == PE_GRAPHICS_API_VULKAN &&
-                                     device->rhi->GetCaps().bufferDeviceAddress;
-        if ((usage & WGPUBufferUsage_Indirect) && vulkanAddresses)
-            peUsage |= PE_BUFFER_USAGE_SHADER_DEVICE_ADDRESS;
+        if ((usage & WGPUBufferUsage_Indirect) && device->rhi && device->rhi->GetApi() == PE_GRAPHICS_API_VULKAN)
+        {
+            // Without device addresses, copy just the draw record into a storage descriptor.
+            peUsage |= device->rhi->GetCaps().bufferDeviceAddress
+                           ? PE_BUFFER_USAGE_SHADER_DEVICE_ADDRESS
+                           : PE_BUFFER_USAGE_TRANSFER_SRC;
+        }
 
         if (usage & WGPUBufferUsage_QueryResolve)
             peUsage |= PE_BUFFER_USAGE_TRANSFER_DST;
@@ -2882,7 +3091,7 @@ extern "C"
             {
                 WGPUTextureViewImpl *tv = nullptr;
                 const char *validationError =
-                    ValidateExternalTextureBindingResource(device, entry, tv);
+                    ValidateExternalTextureBindingResource(device, entry, tv, destroyedResource);
                 if (validationError)
                     return makeInvalid(validationError);
             }
@@ -2895,7 +3104,7 @@ extern "C"
             for (size_t i = 0; i < descriptor->entryCount; ++i)
             {
                 const WGPUBindGroupEntry &entry = descriptor->entries[i];
-                WGPUTextureViewImpl *tv = entry.textureView;
+                WGPUTextureViewImpl *tv = ResolveExternalTextureView(entry);
                 if (!tv || !tv->texture)
                     continue;
                 if (tv->baseArrayLayer != 0)
@@ -2937,14 +3146,27 @@ extern "C"
 
         // Keep the classic descriptor set even when a descriptor-buffer slice is
         // materialized; the same bind group may be rebound through a classic
-        // pipeline layout later in its lifetime.
+        // pipeline layout later in its lifetime. On DX12, defer pe::Descriptor
+        // allocation until bind time so idle bind groups do not pin 1,028-slot
+        // shader-visible tables across long sessions.
         if (descriptor->layout->layout && !descriptor->layout->bindingInfos.empty())
         {
-            bg->descriptor = pe::Descriptor::Create(
-                descriptor->layout->bindingInfos,
-                descriptor->layout->stage,
-                false,
-                bg->label.empty() ? "wgpu_bg" : bg->label);
+            const bool deferDx12Descriptor =
+                pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
+            if (!deferDx12Descriptor)
+            {
+                if (device->queue)
+                {
+                    device->queue->RecyclePendingSubmits();
+                    device->ReclaimCompletedDeferredResources();
+                }
+
+                bg->descriptor = pe::Descriptor::Create(
+                    descriptor->layout->bindingInfos,
+                    descriptor->layout->stage,
+                    false,
+                    bg->label.empty() ? "wgpu_bg" : bg->label);
+            }
 
             for (size_t i = 0; i < descriptor->entryCount; ++i)
             {
@@ -2960,8 +3182,18 @@ extern "C"
                     uint64_t size = entry.size;
                     if (size == WGPU_WHOLE_SIZE)
                         size = entry.buffer->size - offset;
-                    if (entry.buffer->peBuffer)
+                    if (bg->descriptor && entry.buffer->peBuffer)
                         bg->descriptor->SetBuffer(entry.binding, entry.buffer->peBuffer, offset, size);
+                    if (deferDx12Descriptor)
+                    {
+                        WGPUBindGroupImpl::Dx12DescriptorEntry de{};
+                        de.kind = WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::Buffer;
+                        de.binding = entry.binding;
+                        de.buffer = entry.buffer;
+                        de.offset = offset;
+                        de.size = size;
+                        bg->dx12Entries.push_back(de);
+                    }
                     if (bg->descriptorBufferValid)
                         descriptorBufferWritesOk &=
                             WriteDescriptorBufferBinding(bg, le, entry);
@@ -2989,28 +3221,72 @@ extern "C"
                 {
                     wgpuSamplerAddRef(entry.sampler);
                     bg->retainedSamplers.push_back(entry.sampler);
-                    if (entry.sampler->sampler)
+                    if (bg->descriptor && entry.sampler->sampler)
                         bg->descriptor->SetSampler(entry.binding, entry.sampler->sampler);
+                    if (deferDx12Descriptor)
+                    {
+                        WGPUBindGroupImpl::Dx12DescriptorEntry de{};
+                        de.kind = WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::Sampler;
+                        de.binding = entry.binding;
+                        de.sampler = entry.sampler;
+                        bg->dx12Entries.push_back(de);
+                    }
                     if (bg->descriptorBufferValid)
                         descriptorBufferWritesOk &=
                             WriteDescriptorBufferBinding(bg, le, entry);
                 }
-                else if ((le.texture.sampleType != WGPUTextureSampleType_BindingNotUsed ||
-                          le.hasExternalTexture) &&
-                         entry.textureView)
+                else if (le.texture.sampleType != WGPUTextureSampleType_BindingNotUsed ||
+                         le.hasExternalTexture)
                 {
-                    if (pe::ImageView *nativeView = pwgpu::TextureBindingImageView(entry.textureView))
-                        bg->descriptor->SetImageView(entry.binding, nativeView);
-                    if (bg->descriptorBufferValid)
-                        descriptorBufferWritesOk &=
-                            WriteDescriptorBufferBinding(bg, le, entry);
-                    wgpuTextureViewAddRef(entry.textureView);
-                    bg->textureUses.push_back({entry.textureView, pwgpu::SubresourceUsageKind::Sampled});
+                    const WGPUExternalTextureBindingEntry *extEntry =
+                        le.hasExternalTexture ? GetExternalTextureBindingEntry(entry) : nullptr;
+                    WGPUExternalTextureImpl *et =
+                        extEntry ? extEntry->externalTexture : nullptr;
+                    WGPUTextureViewImpl *tv = et ? et->view : entry.textureView;
+
+                    if (tv)
+                    {
+                        if (bg->descriptor)
+                        {
+                            if (pe::ImageView *nativeView = pwgpu::TextureBindingImageView(tv))
+                                bg->descriptor->SetImageView(entry.binding, nativeView);
+                        }
+                        if (deferDx12Descriptor)
+                        {
+                            WGPUBindGroupImpl::Dx12DescriptorEntry de{};
+                            de.kind = WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::SampledTextureView;
+                            de.binding = entry.binding;
+                            de.textureView = tv;
+                            bg->dx12Entries.push_back(de);
+                        }
+                        if (bg->descriptorBufferValid)
+                            descriptorBufferWritesOk &=
+                                WriteDescriptorBufferBinding(bg, le, entry);
+                        wgpuTextureViewAddRef(tv);
+                        bg->textureUses.push_back({tv, pwgpu::SubresourceUsageKind::Sampled});
+                    }
+
+                    if (et)
+                    {
+                        wgpuExternalTextureAddRef(et);
+                        bg->retainedExternalTextures.push_back(et);
+                    }
                 }
                 else if (le.storageTexture.access != WGPUStorageTextureAccess_BindingNotUsed && entry.textureView)
                 {
-                    if (pe::ImageView *nativeView = pwgpu::StorageBindingImageView(entry.textureView))
-                        bg->descriptor->SetImageView(entry.binding, nativeView);
+                    if (bg->descriptor)
+                    {
+                        if (pe::ImageView *nativeView = pwgpu::StorageBindingImageView(entry.textureView))
+                            bg->descriptor->SetImageView(entry.binding, nativeView);
+                    }
+                    if (deferDx12Descriptor)
+                    {
+                        WGPUBindGroupImpl::Dx12DescriptorEntry de{};
+                        de.kind = WGPUBindGroupImpl::Dx12DescriptorEntry::Kind::StorageTextureView;
+                        de.binding = entry.binding;
+                        de.textureView = entry.textureView;
+                        bg->dx12Entries.push_back(de);
+                    }
                     if (bg->descriptorBufferValid)
                         descriptorBufferWritesOk &=
                             WriteDescriptorBufferBinding(bg, le, entry);
@@ -3024,7 +3300,8 @@ extern "C"
                 }
             }
 
-            bg->descriptor->Update();
+            if (bg->descriptor)
+                bg->descriptor->Update();
         }
 
         if (bg->descriptorBufferValid)
@@ -3831,16 +4108,68 @@ extern "C"
             }
         }
 
+        bool hasSubgroupSizeAttr = false;
+        uint32_t requiredSubgroupSize = 0;
+        if (shaderModule->reflection.present)
+        {
+            for (const auto &ep : shaderModule->reflection.entryPoints)
+            {
+                if (ep.name == entryPointName && ep.stage == "compute")
+                {
+                    hasSubgroupSizeAttr = ep.hasSubgroupSizeAttr;
+                    requiredSubgroupSize = ep.requiredSubgroupSize;
+                    break;
+                }
+            }
+        }
+
+        const bool forceSubgroupBake = hasSubgroupSizeAttr && requiredSubgroupSize == 0;
+        uint32_t bakedSubgroupSize = 0;
+
         std::vector<uint32_t> computeBakedSpirv;
         const std::vector<uint32_t> *computeSpirv = &shaderModule->spirv;
         if (!BakeStageSpirvWithConstants(device, "createComputePipeline", "compute",
                                          shaderModule, entryPointName,
                                          descriptor->compute.constantCount,
                                          descriptor->compute.constants,
-                                         computeBakedSpirv))
+                                         computeBakedSpirv,
+                                         forceSubgroupBake,
+                                         hasSubgroupSizeAttr ? &bakedSubgroupSize : nullptr))
             return MakeInvalidComputePipeline(device, labelStr);
         if (!computeBakedSpirv.empty())
+        {
             computeSpirv = &computeBakedSpirv;
+            if (hasSubgroupSizeAttr)
+                requiredSubgroupSize = bakedSubgroupSize;
+        }
+
+        if (hasSubgroupSizeAttr || requiredSubgroupSize > 0)
+        {
+            if (!DeviceHasFeature(device, WGPUFeatureName_SubgroupSizeControl))
+            {
+                device->reportError(
+                    WGPUErrorType_Validation,
+                    pwgpu::ToStringView(
+                        "createComputePipeline: @subgroup_size requires subgroup-size-control feature"));
+                return MakeInvalidComputePipeline(device, labelStr);
+            }
+
+            const bool isPowerOfTwo =
+                requiredSubgroupSize != 0 &&
+                (requiredSubgroupSize & (requiredSubgroupSize - 1u)) == 0;
+            const bool inRange =
+                requiredSubgroupSize >= device->adapterSubgroupMinSize &&
+                requiredSubgroupSize <= device->adapterSubgroupMaxSize;
+            if (!isPowerOfTwo || !inRange)
+            {
+                device->reportError(
+                    WGPUErrorType_Validation,
+                    pwgpu::ToStringView(
+                        "createComputePipeline: @subgroup_size must be a power of two within "
+                        "[subgroupMinSize, subgroupMaxSize]"));
+                return MakeInvalidComputePipeline(device, labelStr);
+            }
+        }
 
         PipelineImmediates immediates;
         immediates.Add(shaderModule, entryPointName);
@@ -3941,6 +4270,11 @@ extern "C"
                     wgFail = true;
                     wgFailMsg = "createComputePipeline: workgroup storage exceeds maxComputeWorkgroupStorageSize";
                 }
+                else if (requiredSubgroupSize > 0 && (wgInfo.sizeX % requiredSubgroupSize) != 0)
+                {
+                    wgFail = true;
+                    wgFailMsg = "createComputePipeline: workgroup_size X must be a multiple of @subgroup_size";
+                }
                 if (wgFail)
                 {
                     if (autoLayout)
@@ -3948,8 +4282,26 @@ extern "C"
                     device->reportError(WGPUErrorType_Validation, pwgpu::ToStringView(wgFailMsg));
                     return MakeInvalidComputePipeline(device, labelStr);
                 }
+
                 pipelineWorkgroupInvocations =
                     (uint64_t)wgInfo.sizeX * (uint64_t)wgInfo.sizeY * (uint64_t)wgInfo.sizeZ;
+                if (requiredSubgroupSize > 0 && device->adapterMaxComputeWorkgroupSubgroups > 0)
+                {
+                    const uint64_t maxSubgroupInvocations =
+                        static_cast<uint64_t>(requiredSubgroupSize) *
+                        static_cast<uint64_t>(device->adapterMaxComputeWorkgroupSubgroups);
+                    if (pipelineWorkgroupInvocations > maxSubgroupInvocations)
+                    {
+                        if (autoLayout)
+                            wgpuPipelineLayoutRelease(pipeLayout);
+                        device->reportError(
+                            WGPUErrorType_Internal,
+                            pwgpu::ToStringView(
+                                "createComputePipeline: workgroup invocation count exceeds "
+                                "requiredSubgroupSize * maxComputeWorkgroupSubgroups"));
+                        return MakeInvalidComputePipeline(device, labelStr, true);
+                    }
+                }
                 if (pipelineWorkgroupInvocations == 0)
                     pipelineWorkgroupInvocations = 1;
             }
@@ -3960,6 +4312,7 @@ extern "C"
         backendDesc.layout = pipeLayout;
         backendDesc.spirv = computeSpirv;
         backendDesc.entryPoint = entryPointName.c_str();
+        backendDesc.requiredSubgroupSize = requiredSubgroupSize;
         pwgpu::PipelineCreationResult backendPipeline =
             pwgpu::CreateWebGPUComputePipelineBackend(backendDesc);
         if (!backendPipeline.Succeeded())

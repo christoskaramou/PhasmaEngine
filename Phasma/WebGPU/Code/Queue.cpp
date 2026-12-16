@@ -1,6 +1,7 @@
 #include "Device.h"
 #include "Buffer.h"
 #include "Texture.h"
+#include "ExternalTexture.h"
 #include "BindGroup.h"
 #include "RenderBundle.h"
 #include "CommandEncoder.h"
@@ -10,6 +11,7 @@
 #include "QueryCommands.h"
 #include "Utils.h"
 #include "API/Command.h"
+#include "API/QueryPool.h"
 #include "API/Queue.h"
 #include "API/Semaphore.h"
 #include "API/Image.h"
@@ -19,6 +21,10 @@
 #include "API/Vulkan/VulkanCommandBufferImpl.h"
 #include "API/RHI.h"
 #include "API/StagingManager.h"
+#if defined(PE_WIN32)
+#include "API/DX12/Dx12CommandBufferImpl.h"
+#include "API/DX12/Dx12ImageImpl.h"
+#endif
 
 #undef MemoryBarrier
 
@@ -34,6 +40,7 @@ void WGPUQueueImpl::RecyclePendingSubmits()
         return;
     const uint64_t completedSerial = sem->GetValue();
 
+    bool recycledAny = false;
     {
         std::lock_guard<std::mutex> lock(pendingMutex);
         auto it = pendingSubmits.begin();
@@ -48,6 +55,7 @@ void WGPUQueueImpl::RecyclePendingSubmits()
                 for (auto *native : it->nativeBuffers)
                     pe::Buffer::Destroy(native);
                 it = pendingSubmits.erase(it);
+                recycledAny = true;
             }
             else
             {
@@ -55,11 +63,101 @@ void WGPUQueueImpl::RecyclePendingSubmits()
             }
         }
     }
+
     if (auto *sm = pe::GetRHI().GetStagingManager())
         sm->RemoveUnused();
     if (device)
+    {
         device->ReclaimCompletedDeferredResources();
+        if (recycledAny)
+            device->dx12EvictionEpoch.fetch_add(1, std::memory_order_release);
+    }
 }
+
+namespace
+{
+    void DestroyVulkanDescriptorPools(std::vector<PeBackendHandle> &pools)
+    {
+        if (pools.empty())
+            return;
+
+        if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_VULKAN)
+        {
+            vk::Device vkDevice = pe::VulkanRhi::Device();
+            for (PeBackendHandle pool : pools)
+            {
+                if (pool)
+                {
+                    vkDevice.destroyDescriptorPool(vk::DescriptorPool{
+                        PeFromBackendHandle<VkDescriptorPool>(pool)});
+                }
+            }
+        }
+
+        pools.clear();
+    }
+} // namespace
+
+#if defined(PE_WIN32)
+namespace
+{
+    UINT CalcDx12Subresource(UINT mipSlice, UINT arraySlice, UINT planeSlice, UINT mipLevels, UINT arraySize)
+    {
+        return mipSlice + arraySlice * mipLevels + planeSlice * mipLevels * arraySize;
+    }
+
+    uint64_t AlignUpU64(uint64_t value, uint64_t alignment)
+    {
+        return (value + alignment - 1) & ~(alignment - 1);
+    }
+
+    bool Dx12WriteTexturePlaneAndFormat(WGPUTextureImpl *tex,
+                                        WGPUTextureAspect aspect,
+                                        UINT &outPlaneSlice,
+                                        DXGI_FORMAT &outFootprintFormat)
+    {
+        if (!tex || !tex->image)
+            return false;
+
+        const DXGI_FORMAT viewFmt = pe::Dx12ImageImpl::From(tex->image)->GetViewFormat();
+        if (aspect == WGPUTextureAspect_StencilOnly || tex->format == WGPUTextureFormat_Stencil8)
+        {
+            if (viewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+                outPlaneSlice = 1;
+                outFootprintFormat = DXGI_FORMAT_R8_UINT;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (aspect == WGPUTextureAspect_DepthOnly || pwgpu::HasDepthAspect(tex->format))
+        {
+            outPlaneSlice = 0;
+            if (viewFmt == DXGI_FORMAT_D16_UNORM)
+            {
+                outFootprintFormat = DXGI_FORMAT_R16_UNORM;
+                return true;
+            }
+
+            if (viewFmt == DXGI_FORMAT_D32_FLOAT ||
+                viewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+                outFootprintFormat = DXGI_FORMAT_R32_FLOAT;
+                return true;
+            }
+
+            return false;
+        }
+
+        outPlaneSlice = 0;
+        outFootprintFormat = viewFmt;
+        return viewFmt != DXGI_FORMAT_UNKNOWN;
+    }
+} // namespace
+#endif
 
 extern "C"
 {
@@ -96,6 +194,7 @@ extern "C"
                 if (!commands[i])
                     continue;
                 commands[i]->ReturnUnsubmittedCommandBuffers();
+                commands[i]->retained.ReleaseAll();
                 commands[i]->submitted = true;
             }
             return;
@@ -238,6 +337,17 @@ extern "C"
                         return true;
                     }
                 }
+                for (auto *et : bg->retainedExternalTextures)
+                {
+                    if (!et)
+                        continue;
+
+                    if (et->expired || et->invalid)
+                    {
+                        failSubmit("Submit: bind group references an expired external texture");
+                        return true;
+                    }
+                }
                 return false;
             };
 
@@ -310,6 +420,7 @@ extern "C"
                 if (!commands[i])
                     continue;
                 commands[i]->ReturnUnsubmittedCommandBuffers();
+                commands[i]->retained.ReleaseAll();
                 commands[i]->submitted = true;
             }
             return;
@@ -318,10 +429,38 @@ extern "C"
         for (auto *cb : validCBs)
             cb->submitted = true;
 
+        struct QuerySetSnapshot
+        {
+            std::unordered_set<uint32_t> submittedIndices;
+            std::unordered_map<uint32_t, std::vector<pe::QueryPool *>> vulkanContinuationPools;
+        };
+
         std::vector<pe::CommandBuffer *> submitCmds;
         std::vector<WGPUCommandBuffer> submitCmdOwners;
         submitCmds.reserve(validCBs.size());
         submitCmdOwners.reserve(validCBs.size());
+        std::vector<pe::QueryPool *> retiredQueryPools;
+        std::unordered_map<WGPUQuerySetImpl *, QuerySetSnapshot> querySnapshots;
+        std::vector<pe::QueryPool *> addedContinuationPools;
+        std::vector<pe::Buffer *> resolveScratchBuffers;
+        std::vector<PeBackendHandle> resolveDescriptorPools;
+        bool resolveFailed = false;
+        bool resolveErrorReported = false;
+
+        auto snapshotQuerySet = [&](WGPUQuerySetImpl *qs)
+        {
+            if (!qs)
+                return;
+
+            if (querySnapshots.find(qs) != querySnapshots.end())
+                return;
+
+            querySnapshots.emplace(qs,
+                                   QuerySetSnapshot{
+                                       qs->submittedIndices,
+                                       qs->vulkanContinuationPools,
+                                   });
+        };
 
         // Replay segments in exact submission order: apply recorded query ops to the
         // queue-timeline submittedIndices before recording any DeferredResolve segment.
@@ -340,32 +479,159 @@ extern "C"
                         seg.cmd = nullptr;
                     }
 
-                    for (const WGPUQueryOp &op : seg.queryOps)
+                    for (WGPUQueryOp &op : seg.queryOps)
                     {
-                        if (op.kind == WGPUQueryOp::Kind::Reset)
-                            pwgpu::MarkWebGPUQueryRangeReset(op.querySet, op.firstQuery, op.queryCount);
-                        else
+                        switch (op.kind)
+                        {
+                        case WGPUQueryOp::Kind::Reset:
+                            snapshotQuerySet(op.querySet);
+                            pwgpu::MarkWebGPUQueryRangeReset(op.querySet,
+                                                             op.firstQuery,
+                                                             op.queryCount,
+                                                             &retiredQueryPools);
+                            break;
+                        case WGPUQueryOp::Kind::AppendContinuation:
+                            snapshotQuerySet(op.querySet);
+                            if (op.querySet && !op.querySet->destroyed)
+                            {
+                                for (pe::QueryPool *pool : op.continuationPools)
+                                {
+                                    if (pool)
+                                        addedContinuationPools.push_back(pool);
+                                }
+                            }
+
+                            pwgpu::AppendWebGPUQueryContinuations(op.querySet,
+                                                                  op.firstQuery,
+                                                                  op.continuationPools);
+                            break;
+                        case WGPUQueryOp::Kind::Write:
+                            snapshotQuerySet(op.querySet);
                             pwgpu::MarkWebGPUQueryWritten(op.querySet, op.firstQuery);
+                            break;
+                        }
                     }
                 }
                 else if (seg.kind == WGPUCommandSegment::Kind::DeferredResolve)
                 {
                     pe::CommandBuffer *resolveCmd = queue->peQueue->AcquireCommandBuffer();
                     resolveCmd->Begin();
-                    pwgpu::ResolveWebGPUQuerySet(resolveCmd, seg.querySet,
-                                                 seg.firstQuery, seg.queryCount,
-                                                 seg.dst, seg.dstOffset);
+                    const bool resolveOk = pwgpu::ResolveWebGPUQuerySet(resolveCmd,
+                                                                        seg.querySet,
+                                                                        seg.firstQuery,
+                                                                        seg.queryCount,
+                                                                        seg.dst,
+                                                                        seg.dstOffset,
+                                                                        &resolveScratchBuffers,
+                                                                        &resolveDescriptorPools,
+                                                                        &resolveErrorReported);
                     resolveCmd->End();
+                    if (!resolveOk)
+                    {
+                        resolveCmd->Return();
+                        resolveFailed = true;
+                        break;
+                    }
 
                     submitCmds.push_back(resolveCmd);
                     submitCmdOwners.push_back(attachedNative ? nullptr : cb);
                     attachedNative = true;
                 }
             }
+
+            if (resolveFailed)
+                break;
         }
 
-        if (submitCmds.empty())
+        if (resolveFailed)
+        {
+            for (auto &[qs, snap] : querySnapshots)
+            {
+                qs->submittedIndices = std::move(snap.submittedIndices);
+                qs->vulkanContinuationPools = std::move(snap.vulkanContinuationPools);
+            }
+
+            for (pe::QueryPool *&pool : addedContinuationPools)
+            {
+                if (pool)
+                    pe::QueryPool::Destroy(pool);
+            }
+
+            for (pe::Buffer *&buf : resolveScratchBuffers)
+            {
+                if (buf)
+                    pe::Buffer::Destroy(buf);
+            }
+
+            DestroyVulkanDescriptorPools(resolveDescriptorPools);
+
+            for (pe::CommandBuffer *cmd : submitCmds)
+            {
+                if (cmd)
+                    cmd->Return();
+            }
+
+            for (auto *cb : validCBs)
+            {
+                cb->ReturnUnsubmittedCommandBuffers();
+                cb->retained.ReleaseAll();
+            }
+
+            if (!resolveErrorReported && queue->device)
+            {
+                queue->device->reportError(
+                    WGPUErrorType_Internal,
+                    pwgpu::ToStringView("wgpuQueueSubmit: failed to resolve query set"));
+            }
+
             return;
+        }
+
+        auto deferRetiredQueryPools = [&]()
+        {
+            if (retiredQueryPools.empty())
+                return;
+
+            pwgpu::DeferDestroy(queue->device,
+                                [pools = std::move(retiredQueryPools)]() mutable
+                                {
+                                    for (pe::QueryPool *pool : pools)
+                                    {
+                                        if (pool)
+                                            pe::QueryPool::Destroy(pool);
+                                    }
+                                });
+            retiredQueryPools.clear();
+        };
+
+        auto deferResolveDescriptorPools = [&]()
+        {
+            if (resolveDescriptorPools.empty())
+                return;
+
+            pwgpu::DeferDestroy(queue->device,
+                                [pools = std::move(resolveDescriptorPools)]() mutable
+                                {
+                                    DestroyVulkanDescriptorPools(pools);
+                                });
+            resolveDescriptorPools.clear();
+        };
+
+        if (submitCmds.empty())
+        {
+            for (pe::Buffer *&buf : resolveScratchBuffers)
+            {
+                if (buf)
+                    pe::Buffer::Destroy(buf);
+            }
+
+            deferResolveDescriptorPools();
+            deferRetiredQueryPools();
+            for (auto *cb : validCBs)
+                cb->retained.ReleaseAll();
+
+            return;
+        }
 
         queue->peQueue->Submit(static_cast<uint32_t>(submitCmds.size()), submitCmds.data(), nullptr, nullptr);
         const uint64_t serial = queue->peQueue->GetSubmissionCount();
@@ -382,11 +648,24 @@ extern "C"
                     pending.nativeImageViews = std::move(submitCmdOwners[i]->retained.nativeImageViews);
                     pending.nativeBuffers = std::move(submitCmdOwners[i]->retained.nativeBuffers);
                 }
+
+                if (i + 1 == submitCmds.size() && !resolveScratchBuffers.empty())
+                {
+                    pending.nativeBuffers.insert(pending.nativeBuffers.end(),
+                                                 resolveScratchBuffers.begin(),
+                                                 resolveScratchBuffers.end());
+                    resolveScratchBuffers.clear();
+                }
+
                 queue->pendingSubmits.push_back(std::move(pending));
             }
         }
 
         queue->lastSubmissionSerial.store(serial, std::memory_order_release);
+        deferResolveDescriptorPools();
+        deferRetiredQueryPools();
+        if (queue->device)
+            queue->device->dx12EvictionEpoch.fetch_add(1, std::memory_order_release);
 
         for (auto *cb : validCBs)
         {
@@ -436,6 +715,36 @@ extern "C"
             {
                 if (tex)
                     tex->lastUsageSerial.store(serial, std::memory_order_release);
+            }
+        }
+
+        // Consumed command buffers can never be resubmitted (§19.1). Transfer
+        // their retained references to the queue timeline so resources (notably
+        // DX12 bind-group descriptors) can be reclaimed as soon as this submit
+        // completes rather than staying pinned until the JS/C++ wrapper dies.
+        if (queue->device)
+        {
+            auto movedRetained = std::make_shared<RetainedResources>();
+            for (auto *cb : validCBs)
+                movedRetained->MergeFrom(cb->retained);
+
+            const bool hasRetained =
+                !movedRetained->renderPipelines.empty() ||
+                !movedRetained->computePipelines.empty() ||
+                !movedRetained->bindGroups.empty() ||
+                !movedRetained->querySets.empty() ||
+                !movedRetained->textureViews.empty() ||
+                !movedRetained->renderBundles.empty() ||
+                !movedRetained->usedBuffers.empty() ||
+                !movedRetained->usedTextures.empty() ||
+                !movedRetained->nativeImageViews.empty() ||
+                !movedRetained->nativeBuffers.empty();
+            if (hasRetained)
+            {
+                std::lock_guard<std::mutex> lock(queue->device->pendingResourceDeletionsMutex);
+                queue->device->pendingDeleters.push_back(
+                    {serial, [movedRetained]() mutable
+                     { movedRetained->ReleaseAll(); }});
             }
         }
     }
@@ -825,20 +1134,20 @@ extern "C"
         const uint32_t dstBaseLayer = is3D ? 0u : destination->origin.z;
         const uint32_t dstLayerCount = is3D ? 1u : writeSize->depthOrArrayLayers;
         auto dstAspects = pwgpu::AspectsForView(fmt, aspect);
+#if defined(PE_WIN32)
         const bool useDx12Upload = pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12;
-        if (useDx12Upload)
+        UINT dx12PlaneSlice = 0;
+        DXGI_FORMAT dx12FootprintFormat = DXGI_FORMAT_UNKNOWN;
+        if (useDx12Upload &&
+            !Dx12WriteTexturePlaneAndFormat(destination->texture,
+                                            aspect,
+                                            dx12PlaneSlice,
+                                            dx12FootprintFormat))
         {
-            if (pwgpu::HasDepthAspect(fmt) || pwgpu::HasStencilAspect(fmt))
-            {
-                fail("DX12 writeTexture depth/stencil uploads are not implemented");
-                return;
-            }
-            if (!dstFullCoverage)
-            {
-                fail("DX12 writeTexture partial subresource uploads are not implemented");
-                return;
-            }
+            fail("unsupported DX12 writeTexture format or aspect");
+            return;
         }
+#endif
 
         pe::CommandBuffer *cmd = queue->peQueue->AcquireCommandBuffer();
         cmd->Begin();
@@ -895,7 +1204,7 @@ extern "C"
         const uint64_t tightRowsPerImage = heightInBlocks;
         const uint64_t tightBytesPerImage = tightBytesPerRow * tightRowsPerImage;
         const uint64_t stagingBytes = tightBytesPerImage * copyDepth;
-        auto copyTightRows = [&](uint8_t *dstBase)
+        auto copyRowsToStaging = [&](uint8_t *dstBase, uint64_t dstRowPitch, uint64_t dstSliceStride)
         {
             const bool bprProvided = (dataLayout->bytesPerRow != WGPU_COPY_STRIDE_UNDEFINED);
             const bool rpiProvided = (dataLayout->rowsPerImage != WGPU_COPY_STRIDE_UNDEFINED);
@@ -909,26 +1218,92 @@ extern "C"
                 for (uint32_t y = 0; y < heightInBlocks; ++y)
                 {
                     const uint8_t *srcRow = srcBase + z * srcBytesPerImage + y * srcBytesPerRow;
-                    uint8_t *dstRow = dstBase + z * tightBytesPerImage + y * tightBytesPerRow;
+                    uint8_t *dstRow = dstBase + z * dstSliceStride + y * dstRowPitch;
                     std::memcpy(dstRow, srcRow, static_cast<size_t>(tightBytesPerRow));
                 }
             }
         };
 
+#if defined(PE_WIN32)
         if (useDx12Upload)
         {
-            std::vector<uint8_t> tightData(static_cast<size_t>(stagingBytes));
-            if (stagingBytes > 0 && data)
-                copyTightRows(tightData.data());
+            auto *dxCmd = pe::Dx12CommandBufferImpl::From(cmd);
+            auto *dxImg = pe::Dx12ImageImpl::From(image);
+            ID3D12GraphicsCommandList *cmdList = dxCmd ? dxCmd->Get() : nullptr;
 
-            if (stagingBytes > 0)
+            if (stagingBytes > 0 && dxCmd && cmdList && dxImg && dxImg->GetResource())
             {
-                cmd->CopyDataToImageStaged(image,
-                                           tightData.data(),
-                                           tightData.size(),
-                                           dstBaseLayer,
-                                           dstLayerCount,
-                                           destination->mipLevel);
+                const bool isDepthStencil = pwgpu::IsDepthStencilFormat(fmt);
+                const uint32_t physCopyW = widthInBlocks * blockW;
+                const uint32_t physCopyH = heightInBlocks * blockH;
+                const uint64_t alignedRowPitch =
+                    AlignUpU64(tightBytesPerRow, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+                const uint64_t sliceBytes = alignedRowPitch * heightInBlocks;
+                const uint64_t sliceStride =
+                    is3D ? sliceBytes : AlignUpU64(sliceBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                const uint64_t totalStagingBytes = sliceStride * copyDepth;
+
+                pe::StagingAllocation alloc =
+                    pe::GetRHI().GetStagingManager()->Allocate(static_cast<size_t>(totalStagingBytes));
+                if (data)
+                    copyRowsToStaging(static_cast<uint8_t *>(alloc.data), alignedRowPitch, sliceStride);
+
+                alloc.buffer->Flush(static_cast<size_t>(totalStagingBytes), 0);
+                dxCmd->FlushBarriers();
+
+                ID3D12Resource *stagingRes = pe::GetDx12BufferResource(alloc.buffer);
+                const UINT mipLevels = image->GetMipLevels();
+                const UINT arrayLayers = image->GetArrayLayers();
+                const uint32_t layerCount = is3D ? 1u : copyDepth;
+                const uint32_t footprintDepth = is3D ? copyDepth : 1u;
+
+                for (uint32_t layer = 0; layer < layerCount; ++layer)
+                {
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = stagingRes;
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    srcLoc.PlacedFootprint.Offset = static_cast<uint64_t>(layer) * sliceStride;
+                    srcLoc.PlacedFootprint.Footprint.Format = dx12FootprintFormat;
+                    srcLoc.PlacedFootprint.Footprint.Width = physCopyW;
+                    srcLoc.PlacedFootprint.Footprint.Height = physCopyH;
+                    srcLoc.PlacedFootprint.Footprint.Depth = footprintDepth;
+                    srcLoc.PlacedFootprint.Footprint.RowPitch = static_cast<UINT>(alignedRowPitch);
+
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = dxImg->GetResource();
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dstLoc.SubresourceIndex = CalcDx12Subresource(
+                        destination->mipLevel,
+                        is3D ? 0u : (destination->origin.z + layer),
+                        dx12PlaneSlice,
+                        mipLevels,
+                        arrayLayers);
+
+                    if (isDepthStencil)
+                    {
+                        cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                    }
+                    else
+                    {
+                        D3D12_BOX srcBox{};
+                        srcBox.left = 0;
+                        srcBox.top = 0;
+                        srcBox.front = 0;
+                        srcBox.right = physCopyW;
+                        srcBox.bottom = physCopyH;
+                        srcBox.back = footprintDepth;
+
+                        cmdList->CopyTextureRegion(&dstLoc,
+                                                   destination->origin.x,
+                                                   destination->origin.y,
+                                                   is3D ? destination->origin.z : 0u,
+                                                   &srcLoc,
+                                                   &srcBox);
+                    }
+                }
+
+                cmd->AddAfterWaitCallback([alloc = std::move(alloc)]() mutable
+                                          { pe::GetRHI().GetStagingManager()->SetUnused(alloc); });
             }
 
             pwgpu::MarkRangeInitialized(destination->texture,
@@ -950,10 +1325,11 @@ extern "C"
             destination->texture->lastUsageSerial.store(serial, std::memory_order_release);
             return;
         }
+#endif
 
         pe::StagingAllocation alloc = pe::GetRHI().GetStagingManager()->Allocate(stagingBytes);
         if (stagingBytes > 0 && data)
-            copyTightRows(static_cast<uint8_t *>(alloc.data));
+            copyRowsToStaging(static_cast<uint8_t *>(alloc.data), tightBytesPerRow, tightBytesPerImage);
         if (stagingBytes > 0)
             alloc.buffer->Flush(stagingBytes, 0);
 

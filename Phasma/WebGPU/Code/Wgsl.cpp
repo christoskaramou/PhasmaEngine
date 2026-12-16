@@ -116,8 +116,12 @@ namespace pwgpu::Wgsl
     std::vector<uint32_t> BakeWithConstants(const std::string &source,
                                             size_t constantCount,
                                             const WGPUConstantEntry *constants,
-                                            const std::string &entryPoint)
+                                            const std::string &entryPoint,
+                                            uint32_t *outRequiredSubgroupSize)
     {
+        if (outRequiredSubgroupSize)
+            *outRequiredSubgroupSize = 0;
+
 #if defined(PE_WEBGPU_WGSL) && PE_WEBGPU_WGSL
         std::vector<std::string> keyStorage;
         std::vector<NagaConstantKv> kvs;
@@ -130,11 +134,14 @@ namespace pwgpu::Wgsl
         }
 
         size_t wordCount = 0;
-        const uint32_t *words = naga_bake_with_constants(
-            source.data(), source.size(),
-            kvs.empty() ? nullptr : kvs.data(), kvs.size(),
+        const uint32_t *words = naga_bake_with_constants_ex(
+            source.data(),
+            source.size(),
+            kvs.empty() ? nullptr : kvs.data(),
+            kvs.size(),
             entryPoint.empty() ? nullptr : entryPoint.c_str(),
-            &wordCount);
+            &wordCount,
+            outRequiredSubgroupSize);
         if (!words || wordCount == 0)
             return {};
 
@@ -142,23 +149,32 @@ namespace pwgpu::Wgsl
         naga_bake_free(words);
         return out;
 #else
+        (void)source;
+        (void)constantCount;
+        (void)constants;
+        (void)entryPoint;
         return {};
 #endif
     }
 
     std::string SpirvToHlsl(const std::vector<uint32_t> &spirv,
                             const std::string &entryPoint,
-                            const char *stage)
+                            const char *stage,
+                            uint32_t requiredSubgroupSize,
+                            uint32_t snorm10VertexLocMask)
     {
 #if defined(PE_WEBGPU_WGSL) && PE_WEBGPU_WGSL
         if (spirv.empty())
             return {};
 
         size_t byteCount = 0;
-        const char *hlsl = naga_spirv_to_hlsl(
-            spirv.data(), spirv.size(),
+        const char *hlsl = naga_spirv_to_hlsl_ex(
+            spirv.data(),
+            spirv.size(),
             entryPoint.empty() ? nullptr : entryPoint.c_str(),
             stage,
+            requiredSubgroupSize,
+            snorm10VertexLocMask,
             &byteCount);
         if (!hlsl)
             return {};
@@ -170,6 +186,8 @@ namespace pwgpu::Wgsl
         (void)spirv;
         (void)entryPoint;
         (void)stage;
+        (void)requiredSubgroupSize;
+        (void)snorm10VertexLocMask;
         return {};
 #endif
     }
@@ -225,6 +243,8 @@ namespace pwgpu::Wgsl
             entryPoint.immediateSlots = view.immediate_slots;
             entryPoint.usesWorkgroupIndex = view.uses_workgroup_index;
             entryPoint.usesGlobalInvocationIndex = view.uses_global_invocation_index;
+            entryPoint.requiredSubgroupSize = view.required_subgroup_size;
+            entryPoint.hasSubgroupSizeAttr = view.has_subgroup_size_attr;
 
             WGPUShaderModuleImpl::EntryPoint moduleEntryPoint{};
             moduleEntryPoint.name = entryPoint.name;

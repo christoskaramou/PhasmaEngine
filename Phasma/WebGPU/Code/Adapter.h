@@ -12,8 +12,10 @@ struct WGPUAdapterChainedCaps
     bool storageBuffer16 = false;
     bool depthClipEnable = false;
     bool subgroups = false;
+    bool subgroupSizeControl = false;
     uint32_t subgroupMinSize = 4;
     uint32_t subgroupMaxSize = 128;
+    uint32_t maxComputeWorkgroupSubgroups = 0;
 };
 
 struct WGPUInstanceImpl;

@@ -82,6 +82,9 @@ namespace pwgpu
     pe::ImageView *StorageBindingImageView(WGPUTextureViewImpl *view);
     pe::ImageView *RenderAttachmentImageView(WGPUTextureViewImpl *view);
     bool HasNativeImageView(WGPUTextureViewImpl *view);
+
+    bool TextureViewNeedsDx12SliceShadowSync(const WGPUTextureViewImpl *view);
+    void SyncDx12TextureViewSliceShadow(pe::CommandBuffer *cmd, const WGPUTextureViewImpl *view);
 } // namespace pwgpu
 
 struct WGPUTextureViewImpl
@@ -93,6 +96,7 @@ struct WGPUTextureViewImpl
     pe::ImageView *textureBindingView = nullptr;
     pe::ImageView *storageBindingView = nullptr;
     pe::ImageView *renderAttachmentView = nullptr;
+    pe::Image *dx12SliceShadowImage = nullptr;
     WGPUTextureImpl *texture = nullptr;
     WGPUTextureFormat format = WGPUTextureFormat_Undefined;
     WGPUTextureViewDimension dimension = WGPUTextureViewDimension_2D;

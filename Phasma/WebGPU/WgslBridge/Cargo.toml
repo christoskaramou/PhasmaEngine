@@ -8,6 +8,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 naga = { version = "29", features = ["wgsl-in", "spv-in", "spv-out", "hlsl-out"] }
+unicode-ident = "1"
 
 [profile.release]
 lto = true

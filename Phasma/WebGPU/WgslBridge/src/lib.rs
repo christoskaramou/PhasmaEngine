@@ -37,6 +37,7 @@ fn robust_access_policies() -> BoundsCheckPolicies {
 mod atomic_vec2u;
 mod buffer_view;
 mod ffi;
+mod subgroup_size_control;
 mod uniformity;
 
 // naga 29's spv writer has `unimplemented!()` paths (ImageClass::External,
@@ -88,25 +89,82 @@ fn split_top_level_type_args(args: &str) -> Vec<String> {
     out
 }
 
+fn skip_wgsl_blankspace_and_comments(source: &str, mut pos: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        pos = skip_wgsl_blankspace(source, pos);
+
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
+            pos += 2;
+            while pos < bytes.len() {
+                let Some(ch) = source[pos..].chars().next() else {
+                    break;
+                };
+                pos += ch.len_utf8();
+                if is_wgsl_line_break(ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if pos + 1 < bytes.len() && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+            pos += 2;
+            let mut depth = 1usize;
+            while pos + 1 < bytes.len() && depth > 0 {
+                if bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                    depth += 1;
+                    pos += 2;
+                } else if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += source[pos..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            if depth > 0 {
+                pos = bytes.len();
+            }
+            continue;
+        }
+
+        return pos;
+    }
+}
+
+fn read_wgsl_ident(source: &str, pos: usize) -> Option<(&str, usize)> {
+    let rest = source.get(pos..)?;
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !is_unicode_ident_start_char(first) {
+        return None;
+    }
+
+    let mut end = pos + first.len_utf8();
+    for (rel_idx, ch) in chars {
+        if !is_unicode_ident_char(ch) {
+            break;
+        }
+        end = pos + rel_idx + ch.len_utf8();
+    }
+
+    Some((&source[pos..end], end))
+}
+
 fn declaration_name_after_source_keyword(
     source: &str,
     keyword_start: usize,
     keyword_len: usize,
 ) -> Option<String> {
     let bytes = source.as_bytes();
-    let mut pos = skip_ws_and_comments(bytes, keyword_start + keyword_len);
+    let mut pos = skip_wgsl_blankspace_and_comments(source, keyword_start + keyword_len);
     if pos < bytes.len() && bytes[pos] == b'<' {
         pos = find_matching_delimiter(source, pos, b'<', b'>')? + 1;
-        pos = skip_ws_and_comments(bytes, pos);
+        pos = skip_wgsl_blankspace_and_comments(source, pos);
     }
-    if pos >= bytes.len() || !is_ident_char(bytes[pos]) {
-        return None;
-    }
-    let mut end = pos;
-    while end < bytes.len() && is_ident_char(bytes[end]) {
-        end += 1;
-    }
-    Some(source[pos..end].to_string())
+
+    let (ident, _) = read_wgsl_ident(source, pos)?;
+    Some(ident.to_string())
 }
 
 fn range_declares_name(source: &str, range_start: usize, range_end: usize, name: &str) -> bool {
@@ -115,18 +173,24 @@ fn range_declares_name(source: &str, range_start: usize, range_end: usize, name:
     while pos < range_end {
         let mut matched = false;
         for keyword in ["let", "var", "const"] {
-            if pos + keyword.len() <= range_end
-                && &source[pos..pos + keyword.len()] == keyword
-                && (pos == 0 || !is_ident_char(bytes[pos - 1]))
-                && (pos + keyword.len() == bytes.len()
-                    || !is_ident_char(bytes[pos + keyword.len()]))
+            let end = pos + keyword.len();
+            if end <= range_end
+                && bytes.get(pos..end) == Some(keyword.as_bytes())
+                && source[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
+                && source[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
             {
                 if declaration_name_after_source_keyword(source, pos, keyword.len()).as_deref()
                     == Some(name)
                 {
                     return true;
                 }
-                pos += keyword.len();
+                pos = end;
                 matched = true;
                 break;
             }
@@ -173,11 +237,17 @@ fn module_declares_name_before(source: &str, name: &str, before: usize) -> bool 
         }
         if depth == 0 {
             for keyword in ["var", "const", "override"] {
-                if pos + keyword.len() <= before
-                    && &source[pos..pos + keyword.len()] == keyword
-                    && (pos == 0 || !is_ident_char(bytes[pos - 1]))
-                    && (pos + keyword.len() == bytes.len()
-                        || !is_ident_char(bytes[pos + keyword.len()]))
+                let end = pos + keyword.len();
+                if end <= before
+                    && bytes.get(pos..end) == Some(keyword.as_bytes())
+                    && source[..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| !is_unicode_ident_char(ch))
+                    && source[end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !is_unicode_ident_char(ch))
                 {
                     if declaration_name_after_source_keyword(source, pos, keyword.len()).as_deref()
                         == Some(name)
@@ -310,14 +380,176 @@ fn wgsl_error_at(source: &str, offset: usize, length: usize, message: &str) -> W
     }
 }
 
+pub(crate) fn is_wgsl_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0085}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+pub(crate) fn is_wgsl_blankspace(ch: char) -> bool {
+    is_wgsl_line_break(ch) || matches!(ch, '\u{0020}' | '\u{0009}' | '\u{200E}' | '\u{200F}')
+}
+
+pub(crate) fn trim_wgsl_blankspace(s: &str) -> &str {
+    s.trim_matches(is_wgsl_blankspace)
+}
+
+pub(crate) fn skip_wgsl_blankspace(source: &str, pos: usize) -> usize {
+    if pos >= source.len() {
+        return source.len();
+    }
+
+    let mut cur = pos;
+    for ch in source[pos..].chars() {
+        if !is_wgsl_blankspace(ch) {
+            break;
+        }
+
+        cur += ch.len_utf8();
+    }
+
+    cur
+}
+
+pub(crate) fn rskip_wgsl_blankspace(source: &str, end: usize) -> usize {
+    let mut cur = end.min(source.len());
+    for ch in source[..cur].chars().rev() {
+        if !is_wgsl_blankspace(ch) {
+            break;
+        }
+
+        cur -= ch.len_utf8();
+    }
+
+    cur
+}
+
+pub(crate) fn mask_wgsl_comments(source: &str) -> String {
+    if !source.contains("//") && !source.contains("/*") {
+        return source.to_string();
+    }
+
+    let bytes = source.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+
+            while i < bytes.len() {
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
+                let len = ch.len_utf8();
+                if is_wgsl_line_break(ch) {
+                    i += len;
+                    break;
+                }
+
+                out[i..i + len].fill(b' ');
+                i += len;
+            }
+            continue;
+        }
+
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            let mut depth = 1usize;
+
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    depth += 1;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    depth -= 1;
+                } else {
+                    let Some(ch) = source[i..].chars().next() else {
+                        break;
+                    };
+                    let len = ch.len_utf8();
+                    if !is_wgsl_line_break(ch) {
+                        out[i..i + len].fill(b' ');
+                    }
+                    i += len;
+                }
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+pub(crate) fn blank_preserving_line_breaks(
+    source: &str,
+    out: &mut [u8],
+    start: usize,
+    end: usize,
+) {
+    if end > out.len() {
+        return;
+    }
+
+    let Some(slice) = source.get(start..end) else {
+        return;
+    };
+
+    for (rel, ch) in slice.char_indices() {
+        if !is_wgsl_line_break(ch) {
+            let abs = start + rel;
+            out[abs..abs + ch.len_utf8()].fill(b' ');
+        }
+    }
+}
+
+fn blank_preserving_newlines(out: &mut [u8], start: usize, end: usize) {
+    for byte in &mut out[start..end] {
+        if *byte != b'\n' && *byte != b'\r' {
+            *byte = b' ';
+        }
+    }
+}
+
+fn is_unicode_ident_start_char(ch: char) -> bool {
+    ch == '_' || unicode_ident::is_xid_start(ch)
+}
+
+fn is_unicode_ident_char(ch: char) -> bool {
+    ch == '_' || unicode_ident::is_xid_continue(ch)
+}
+
 fn find_unterminated_block_comment(source: &str) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     while i + 1 < bytes.len() {
         if bytes[i] == b'/' && bytes[i + 1] == b'/' {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+            while i < bytes.len() {
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
+                i += ch.len_utf8();
+                if is_wgsl_line_break(ch) {
+                    break;
+                }
             }
             continue;
         }
@@ -491,44 +723,139 @@ const SUBGROUP_BUILTIN_CALLS: &[&str] = &[
     "subgroupShuffleXor",
 ];
 
-fn enable_directive_lists_extension(source: &str, ext: &str) -> bool {
-    // WGSL §4.1.2: enable_directive := 'enable' identifier (',' identifier)* ';'.
-    // Walk every `enable` keyword and scan its comma-separated extension list
-    // until ';' or EOF, matching `ext` against each identifier.
-    let bytes = source.as_bytes();
-    let mut pos = 0usize;
-    while let Some(enable_pos) = find_keyword_from(source, "enable", pos) {
-        let mut p = skip_ws_and_comments(bytes, enable_pos + "enable".len());
-        loop {
-            let ident_start = p;
-            while p < bytes.len() && is_ident_char(bytes[p]) {
-                p += 1;
-            }
-            if p > ident_start && &source[ident_start..p] == ext {
-                return true;
-            }
-            p = skip_ws_and_comments(bytes, p);
-            if p >= bytes.len() || bytes[p] != b',' {
+struct PrologueDirective<'a> {
+    keyword: &'a str,
+    start: usize,
+    kw_end: usize,
+    semi: usize,
+    idents: Vec<(usize, usize)>,
+}
+
+fn parse_directive_ident_list(
+    scan: &str,
+    start: usize,
+    end: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let bytes = scan.as_bytes();
+    let mut idents = Vec::new();
+    let mut p = skip_wgsl_blankspace(scan, start);
+
+    let (_, first_end) = read_wgsl_ident(scan, p)?;
+    if first_end > end {
+        return None;
+    }
+    idents.push((p, first_end));
+    p = skip_wgsl_blankspace(scan, first_end);
+
+    while p < end {
+        if bytes[p] != b',' {
+            return None;
+        }
+        p = skip_wgsl_blankspace(scan, p + 1);
+        if p >= end {
+            break;
+        }
+
+        let (_, next_end) = read_wgsl_ident(scan, p)?;
+        if next_end > end {
+            return None;
+        }
+        idents.push((p, next_end));
+        p = skip_wgsl_blankspace(scan, next_end);
+    }
+
+    Some(idents)
+}
+
+// WGSL §4.1.2: global directives (`diagnostic`, `enable`, `requires`) are only valid
+// in the module directive prologue before the first global declaration (including `;`).
+fn collect_prologue_directives<'a>(scan: &'a str) -> Vec<PrologueDirective<'a>> {
+    let bytes = scan.as_bytes();
+    let mut directives = Vec::new();
+    let mut pos = skip_wgsl_blankspace(scan, 0);
+
+    while pos < bytes.len() {
+        let Some((keyword, kw_end)) = read_wgsl_ident(scan, pos) else {
+            break;
+        };
+
+        if keyword == "diagnostic" {
+            let open = skip_wgsl_blankspace(scan, kw_end);
+            if bytes.get(open) != Some(&b'(') {
                 break;
             }
-            p = skip_ws_and_comments(bytes, p + 1);
+            let Some(close) = find_matching_paren(scan, open) else {
+                break;
+            };
+            let semi = skip_wgsl_blankspace(scan, close + 1);
+            if bytes.get(semi) != Some(&b';') {
+                break;
+            }
+            pos = skip_wgsl_blankspace(scan, semi + 1);
+            continue;
         }
-        pos = enable_pos + "enable".len();
+
+        if keyword != "enable" && keyword != "requires" {
+            break;
+        }
+
+        let Some(rel_semi) = scan[kw_end..].find(';') else {
+            break;
+        };
+        let semi = kw_end + rel_semi;
+        let Some(idents) = parse_directive_ident_list(scan, kw_end, semi) else {
+            break;
+        };
+
+        directives.push(PrologueDirective {
+            keyword,
+            start: pos,
+            kw_end,
+            semi,
+            idents,
+        });
+        pos = skip_wgsl_blankspace(scan, semi + 1);
     }
-    false
+
+    directives
+}
+
+fn enable_directive_lists_extension(source: &str, ext: &str) -> bool {
+    if !source.contains("enable") || !source.contains(ext) {
+        return false;
+    }
+
+    let scan = mask_wgsl_comments(source);
+    collect_prologue_directives(&scan).iter().any(|dir| {
+        dir.keyword == "enable"
+            && dir
+                .idents
+                .iter()
+                .any(|&(start, end)| &scan[start..end] == ext)
+    })
 }
 
 fn source_enables_subgroups(source: &str) -> bool {
     enable_directive_lists_extension(source, "subgroups")
+        || enable_directive_lists_extension(source, subgroup_size_control::EXTENSION_NAME)
 }
 
 fn is_function_declaration_name(source: &str, name_start: usize) -> bool {
-    let bytes = source.as_bytes();
-    let mut pos = name_start;
-    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
-        pos -= 1;
+    if !source.is_char_boundary(name_start) {
+        return false;
     }
-    pos >= 2 && &source[pos - 2..pos] == "fn" && (pos == 2 || !is_ident_char(bytes[pos - 3]))
+
+    let pos = rskip_wgsl_blankspace(source, name_start);
+    if pos < 2 {
+        return false;
+    }
+
+    let bytes = source.as_bytes();
+    bytes.get(pos - 2..pos) == Some(b"fn")
+        && source[..pos - 2]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_unicode_ident_char(ch))
 }
 
 fn validate_subgroup_enable_source(source: &str) -> Vec<WgslMessage> {
@@ -563,14 +890,6 @@ fn validate_subgroup_enable_source(source: &str) -> Vec<WgslMessage> {
     errors
 }
 
-fn blank_preserving_newlines(out: &mut [u8], start: usize, end: usize) {
-    for byte in &mut out[start..end] {
-        if *byte != b'\n' && *byte != b'\r' {
-            *byte = b' ';
-        }
-    }
-}
-
 // naga 29 lists `enable subgroups;` as unimplemented and rejects it, but parses every subgroup builtin under
 // Capabilities::SUBGROUP. validate_subgroup_enable_source has already required the directive and the device
 // has checked the "subgroups" feature, so `subgroups` is blanked out of each enable list before naga parses.
@@ -579,69 +898,46 @@ fn strip_subgroups_enable_source(source: &str) -> String {
     strip_directive_name_source(source, "enable", "subgroups")
 }
 
-// Blanks `name` out of every `directive` list (`enable a, name;`, `requires name;`), dropping a directive
-// left empty.
+// Blanks `name` out of every prologue `directive` list (`enable a, name;`, `requires name;`),
+// dropping a directive left empty and leaving misplaced directives after declarations untouched.
 fn strip_directive_name_source(source: &str, directive: &str, name: &str) -> String {
-    if !source.contains(name) {
+    if !source.contains(directive) || !source.contains(name) {
         return source.to_string();
     }
 
-    let scan = mask_comments_preserve_len(source);
+    let scan = mask_wgsl_comments(source);
     let bytes = scan.as_bytes();
     let mut out = source.as_bytes().to_vec();
-    let mut pos = 0usize;
-    while let Some(enable_pos) = find_keyword_from(&scan, directive, pos) {
-        pos = enable_pos + directive.len();
-        let Some(rel_end) = scan[pos..].find(';') else {
-            break;
-        };
-        let end = pos + rel_end;
 
-        // Only a real directive: identifiers, commas and whitespace up to the `;`.
-        let list = &bytes[pos..end];
-        let is_list = list
-            .iter()
-            .all(|&c| is_ident_char(c) || c == b',' || c.is_ascii_whitespace());
-        if !is_list {
+    for dir in collect_prologue_directives(&scan) {
+        if dir.keyword != directive {
             continue;
         }
 
-        let mut idents: Vec<(usize, usize)> = Vec::new();
-        let mut p = pos;
-        while p < end {
-            if !is_ident_char(bytes[p]) {
-                p += 1;
-                continue;
-            }
-
-            let start = p;
-            while p < end && is_ident_char(bytes[p]) {
-                p += 1;
-            }
-            idents.push((start, p));
-        }
-
-        let is_subgroups = |&(start, stop): &(usize, usize)| &scan[start..stop] == name;
-        if !idents.iter().any(is_subgroups) {
+        let is_target = |&(start, stop): &(usize, usize)| &scan[start..stop] == name;
+        if !dir.idents.iter().any(is_target) {
             continue;
         }
 
-        if idents.iter().all(is_subgroups) {
-            blank_preserving_newlines(&mut out, enable_pos, end + 1);
-            pos = end + 1;
+        if dir.idents.iter().all(is_target) {
+            blank_preserving_line_breaks(source, &mut out, dir.start, dir.semi + 1);
             continue;
         }
 
-        // Blank `subgroups` with the comma after it, or with the comma before it when it is last.
-        for &(start, stop) in idents.iter().filter(|span| is_subgroups(span)) {
-            let after = skip_ws_and_comments(bytes, stop);
-            if after < end && bytes[after] == b',' {
-                blank_preserving_newlines(&mut out, start, after + 1);
-            } else if let Some(comma) = scan[pos..start].rfind(',') {
-                blank_preserving_newlines(&mut out, pos + comma, stop);
+        // Blank `name` with the comma after it, or with the comma before it when it is last.
+        for &(start, stop) in dir.idents.iter().filter(|span| is_target(span)) {
+            let after = skip_wgsl_blankspace(&scan, stop);
+            if after < dir.semi && bytes[after] == b',' {
+                blank_preserving_line_breaks(source, &mut out, start, after + 1);
+            } else {
+                let comma_before = rskip_wgsl_blankspace(&scan, start).max(dir.kw_end);
+                if comma_before > dir.kw_end && bytes[comma_before - 1] == b',' {
+                    blank_preserving_line_breaks(source, &mut out, comma_before - 1, stop);
+                } else {
+                    blank_preserving_line_breaks(source, &mut out, start, stop);
+                }
             }
         }
-        pos = end + 1;
     }
 
     String::from_utf8(out).unwrap_or_else(|_| source.to_string())
@@ -3204,7 +3500,7 @@ fn lower_pointer_parameters_source(source: &str) -> (String, Vec<WgslMessage>) {
     let mut bytes = text.clone().into_bytes();
     for function in parse_pointer_fns(&scan) {
         if function.params.iter().any(PointerParam::is_shared) {
-            blank_preserving_newlines(&mut bytes, function.decl_start, function.body_close + 1);
+            blank_preserving_line_breaks(&text, &mut bytes, function.decl_start, function.body_close + 1);
         }
     }
     (String::from_utf8(bytes).unwrap_or(text), errors)
@@ -3370,9 +3666,26 @@ fn validate_parse_frontend_source(source: &str) -> Vec<WgslMessage> {
     errors
 }
 
+fn is_valid_wgsl_decimal_float_body(body: &str, allow_integer_form: bool) -> bool {
+    if body.is_empty() || body.starts_with('+') || body.starts_with('-') {
+        return false;
+    }
+
+    if body.contains(['.', 'e', 'E']) {
+        return body
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.');
+    }
+
+    allow_integer_form
+        && body.bytes().all(|b| b.is_ascii_digit())
+        && !(body.len() > 1 && body.starts_with('0'))
+}
+
 fn parse_numeric_literal(expr: &str) -> Option<f64> {
     let mut s = trim_outer_parens(expr).trim();
-    if s.is_empty() {
+    if s.is_empty() || s.starts_with('+') {
         return None;
     }
     if s.ends_with('i') || s.ends_with('u') {
@@ -3381,6 +3694,12 @@ fn parse_numeric_literal(expr: &str) -> Option<f64> {
     if s.ends_with('f') || s.ends_with('h') {
         s = &s[..s.len() - 1];
     }
+
+    let body = s.strip_prefix('-').unwrap_or(s);
+    if !is_valid_wgsl_decimal_float_body(body, true) {
+        return None;
+    }
+
     s.parse::<f64>().ok()
 }
 
@@ -3408,45 +3727,519 @@ fn constructor_is_float_scalar(name: &str) -> bool {
     matches!(n.as_str(), "f32" | "f16" | "abstractfloat" | "f32_alias")
 }
 
-fn resolve_smoothstep_values(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SimpleConstScalar {
+    AbstractInt,
+    AbstractFloat,
+    F32,
+    F16,
+    I32,
+    U32,
+    Bool,
+}
+
+#[derive(Clone, Debug)]
+struct SimpleConstValues {
+    scalar: SimpleConstScalar,
+    values: Vec<f64>,
+    used_f16: bool,
+}
+
+fn parse_builtin_simple_const_scalar(ty: &str) -> Option<SimpleConstScalar> {
+    match ty {
+        "f32" => Some(SimpleConstScalar::F32),
+        "f16" => Some(SimpleConstScalar::F16),
+        "i32" => Some(SimpleConstScalar::I32),
+        "u32" => Some(SimpleConstScalar::U32),
+        "bool" => Some(SimpleConstScalar::Bool),
+        _ => None,
+    }
+}
+
+fn resolve_simple_const_type_name(
+    name: &str,
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<(String, bool)> {
+    let mut ty: String = name.chars().filter(|c| !is_wgsl_blankspace(*c)).collect();
+    if ty.is_empty() {
+        return None;
+    }
+
+    let Some(aliases) = aliases else {
+        return Some((ty, false));
+    };
+
+    let mut was_aliased = false;
+    for _ in 0..8 {
+        match aliases.get(&ty) {
+            Some(target) => {
+                if target.is_empty() {
+                    return None;
+                }
+                ty = target.clone();
+                was_aliased = true;
+            }
+            None => return Some((ty, was_aliased)),
+        }
+    }
+
+    if aliases.contains_key(&ty) {
+        return None;
+    }
+
+    Some((ty, was_aliased))
+}
+
+fn parse_simple_const_scalar_ctor(
+    name: &str,
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<SimpleConstScalar> {
+    let (ty, _) = resolve_simple_const_type_name(name, aliases)?;
+    parse_builtin_simple_const_scalar(&ty)
+}
+
+fn parse_simple_const_vector_ctor(
+    name: &str,
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<(usize, Option<SimpleConstScalar>)> {
+    let (ty, was_aliased) = resolve_simple_const_type_name(name, aliases)?;
+    let (width, rest) = if let Some(rest) = ty.strip_prefix("vec2") {
+        (2, rest)
+    } else if let Some(rest) = ty.strip_prefix("vec3") {
+        (3, rest)
+    } else if let Some(rest) = ty.strip_prefix("vec4") {
+        (4, rest)
+    } else {
+        return None;
+    };
+
+    match rest {
+        "" => Some((width, None)),
+        "f" => Some((width, Some(SimpleConstScalar::F32))),
+        "h" => Some((width, Some(SimpleConstScalar::F16))),
+        "i" => Some((width, Some(SimpleConstScalar::I32))),
+        "u" => Some((width, Some(SimpleConstScalar::U32))),
+        _ => {
+            let inner = rest.strip_prefix('<')?.strip_suffix('>')?;
+            let inner = inner.strip_suffix(',').unwrap_or(inner);
+            let scalar = if was_aliased {
+                parse_builtin_simple_const_scalar(inner)?
+            } else {
+                parse_simple_const_scalar_ctor(inner, aliases)?
+            };
+            Some((width, Some(scalar)))
+        }
+    }
+}
+
+fn can_implicitly_convert_simple_const(
+    from: SimpleConstScalar,
+    to: SimpleConstScalar,
+) -> bool {
+    use SimpleConstScalar::*;
+    if from == to {
+        return true;
+    }
+
+    matches!(
+        (from, to),
+        (AbstractInt, AbstractFloat | F32 | F16 | I32 | U32) | (AbstractFloat, F32 | F16)
+    )
+}
+
+fn combine_simple_const_scalar(
+    a: SimpleConstScalar,
+    b: SimpleConstScalar,
+) -> Option<SimpleConstScalar> {
+    use SimpleConstScalar::*;
+    if a == b {
+        return Some(a);
+    }
+
+    match (a, b) {
+        (AbstractInt, AbstractFloat | F32 | F16 | I32 | U32) => Some(b),
+        (AbstractFloat | F32 | F16 | I32 | U32, AbstractInt) => Some(a),
+        (AbstractFloat, F32 | F16) => Some(b),
+        (F32 | F16, AbstractFloat) => Some(a),
+        _ => None,
+    }
+}
+
+fn convert_simple_const_value(
+    from: SimpleConstScalar,
+    to: SimpleConstScalar,
+    value: f64,
+) -> Option<f64> {
+    use SimpleConstScalar::*;
+    if !value.is_finite() {
+        return None;
+    }
+
+    match to {
+        AbstractInt => (from == AbstractInt).then_some(value),
+        AbstractFloat => matches!(from, AbstractInt | AbstractFloat).then_some(value),
+        F32 => {
+            let v = value as f32;
+            v.is_finite().then_some(v as f64)
+        }
+        F16 => quantize_to_f16_f32(value).map(|v| v as f64),
+        I32 => match from {
+            Bool => Some(if value != 0.0 { 1.0 } else { 0.0 }),
+            I32 => Some(value),
+            U32 => Some((value as u32 as i32) as f64),
+            AbstractInt | AbstractFloat | F32 | F16 => {
+                let trunc = value.trunc();
+                let max = if from == F32 {
+                    2_147_483_520.0
+                } else {
+                    i32::MAX as f64
+                };
+                if trunc < i32::MIN as f64 || trunc > max {
+                    return None;
+                }
+                Some((trunc as i32) as f64)
+            }
+        },
+        U32 => match from {
+            Bool => Some(if value != 0.0 { 1.0 } else { 0.0 }),
+            U32 => Some(value),
+            I32 => Some((value as i32 as u32) as f64),
+            AbstractInt => {
+                if value < 0.0 || value > u32::MAX as f64 {
+                    return None;
+                }
+                Some((value as u32) as f64)
+            }
+            AbstractFloat | F32 | F16 => {
+                let trunc = value.trunc();
+                let max = if from == F32 {
+                    4_294_967_040.0
+                } else {
+                    u32::MAX as f64
+                };
+                if trunc < 0.0 || trunc > max {
+                    return None;
+                }
+                Some((trunc as u32) as f64)
+            }
+        },
+        Bool => Some(if value != 0.0 { 1.0 } else { 0.0 }),
+    }
+}
+
+fn parse_signed_int_literal(s: &str) -> Option<i64> {
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let mag = parse_wgsl_uint_magnitude(body)?;
+    if neg {
+        if mag == (i64::MAX as u128) + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(mag).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(mag).ok()
+    }
+}
+
+fn parse_unsigned_u32_literal(s: &str) -> Option<u32> {
+    let mag = parse_wgsl_uint_magnitude(s)?;
+    u32::try_from(mag).ok()
+}
+
+// WGSL §6.2.1.1: unary `-` is an operator, not part of an `i32` literal token,
+// so `2147483648i` and `0x80000000i` overflow `i32::MAX` even when negated.
+fn parse_wgsl_i32_literal(s: &str) -> Option<i32> {
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+
+    let (neg, mag_str) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let mag = parse_wgsl_uint_magnitude(mag_str)?;
+    let value = i32::try_from(mag).ok()?;
+    Some(if neg { -value } else { value })
+}
+
+fn parse_simple_const_literal(expr: &str) -> Option<SimpleConstValues> {
+    let s = trim_outer_parens(expr).trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+
+    if s == "true" || s == "false" {
+        return Some(SimpleConstValues {
+            scalar: SimpleConstScalar::Bool,
+            values: vec![if s == "true" { 1.0 } else { 0.0 }],
+            used_f16: false,
+        });
+    }
+
+    if let Some(body) = s.strip_suffix('i') {
+        let v = parse_wgsl_i32_literal(body)?;
+        return Some(SimpleConstValues {
+            scalar: SimpleConstScalar::I32,
+            values: vec![v as f64],
+            used_f16: false,
+        });
+    }
+
+    if let Some(body) = s.strip_suffix('u') {
+        let v = parse_unsigned_u32_literal(body)?;
+        return Some(SimpleConstValues {
+            scalar: SimpleConstScalar::U32,
+            values: vec![v as f64],
+            used_f16: false,
+        });
+    }
+
+    if let Some(body) = s.strip_suffix('h') {
+        let unsigned = body.strip_prefix('-').unwrap_or(body);
+        if !is_valid_wgsl_decimal_float_body(unsigned, true) {
+            return None;
+        }
+        let v = body.parse::<f64>().ok()?;
+        let q = quantize_to_f16_f32(v)?;
+        return Some(SimpleConstValues {
+            scalar: SimpleConstScalar::F16,
+            values: vec![q as f64],
+            used_f16: true,
+        });
+    }
+
+    let is_hex = s.starts_with("0x")
+        || s.starts_with("0X")
+        || s.starts_with("-0x")
+        || s.starts_with("-0X");
+    if !is_hex {
+        if let Some(body) = s.strip_suffix('f') {
+            let unsigned = body.strip_prefix('-').unwrap_or(body);
+            if !is_valid_wgsl_decimal_float_body(unsigned, true) {
+                return None;
+            }
+            let v = body.parse::<f64>().ok()?;
+            let f = v as f32;
+            return f.is_finite().then(|| SimpleConstValues {
+                scalar: SimpleConstScalar::F32,
+                values: vec![f as f64],
+                used_f16: false,
+            });
+        }
+    }
+
+    if let Some(v) = parse_signed_int_literal(s) {
+        let f = v as f64;
+        return (f as i64 == v).then(|| SimpleConstValues {
+            scalar: SimpleConstScalar::AbstractInt,
+            values: vec![f],
+            used_f16: false,
+        });
+    }
+
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if !is_valid_wgsl_decimal_float_body(unsigned, false) {
+        return None;
+    }
+
+    let v = s.parse::<f64>().ok()?;
+    v.is_finite().then(|| SimpleConstValues {
+        scalar: SimpleConstScalar::AbstractFloat,
+        values: vec![v],
+        used_f16: false,
+    })
+}
+
+fn resolve_simple_const_vector_ctor(
+    width: usize,
+    explicit_scalar: Option<SimpleConstScalar>,
+    args: &[String],
+    constants: Option<&HashMap<String, f64>>,
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<SimpleConstValues> {
+    if args.is_empty() || (args.len() == 1 && args[0].is_empty()) {
+        let scalar = explicit_scalar?;
+        return Some(SimpleConstValues {
+            scalar,
+            values: vec![0.0; width],
+            used_f16: scalar == SimpleConstScalar::F16,
+        });
+    }
+
+    if args.len() == 1 {
+        let inner = resolve_simple_const_values(&args[0], constants, aliases)?;
+        let target = explicit_scalar.unwrap_or(inner.scalar);
+        let used_f16 = inner.used_f16 || target == SimpleConstScalar::F16;
+        if inner.values.len() == width {
+            let values = if explicit_scalar.is_some() {
+                inner
+                    .values
+                    .iter()
+                    .map(|&v| convert_simple_const_value(inner.scalar, target, v))
+                    .collect::<Option<Vec<_>>>()?
+            } else {
+                inner.values
+            };
+            return Some(SimpleConstValues {
+                scalar: target,
+                values,
+                used_f16,
+            });
+        }
+        if inner.values.len() == 1
+            && can_implicitly_convert_simple_const(inner.scalar, target)
+        {
+            let v = convert_simple_const_value(inner.scalar, target, inner.values[0])?;
+            return Some(SimpleConstValues {
+                scalar: target,
+                values: vec![v; width],
+                used_f16,
+            });
+        }
+        return None;
+    }
+
+    let mut parts = Vec::with_capacity(args.len());
+    let mut used_f16 = explicit_scalar == Some(SimpleConstScalar::F16);
+    for arg in args {
+        let part = resolve_simple_const_values(arg, constants, aliases)?;
+        used_f16 |= part.used_f16;
+        parts.push(part);
+    }
+
+    let target = match explicit_scalar {
+        Some(scalar) => {
+            if !parts
+                .iter()
+                .all(|p| can_implicitly_convert_simple_const(p.scalar, scalar))
+            {
+                return None;
+            }
+            scalar
+        }
+        None => {
+            let mut inferred = parts[0].scalar;
+            for part in &parts[1..] {
+                inferred = combine_simple_const_scalar(inferred, part.scalar)?;
+            }
+            inferred
+        }
+    };
+
+    let mut values = Vec::with_capacity(width);
+    for part in parts {
+        for v in part.values {
+            values.push(convert_simple_const_value(part.scalar, target, v)?);
+        }
+    }
+
+    (values.len() == width).then_some(SimpleConstValues {
+        scalar: target,
+        values,
+        used_f16,
+    })
+}
+
+fn resolve_simple_const_values(
     expr: &str,
     constants: Option<&HashMap<String, f64>>,
-) -> Option<Vec<f64>> {
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<SimpleConstValues> {
     let s = trim_outer_parens(expr).trim();
-    if let Some(v) = parse_numeric_literal(s) {
-        return Some(vec![v]);
+    if let Some(lit) = parse_simple_const_literal(s) {
+        return Some(lit);
     }
+
     if let Some(constants) = constants {
-        if s.bytes().all(is_ident_char) {
-            if let Some(v) = constants.get(s) {
-                return Some(vec![*v]);
+        if !s.is_empty() && s.bytes().all(is_ident_char) {
+            if let Some(&v) = constants.get(s) {
+                return v.is_finite().then(|| SimpleConstValues {
+                    scalar: SimpleConstScalar::AbstractFloat,
+                    values: vec![v],
+                    used_f16: false,
+                });
             }
         }
     }
 
-    let (callee, args) = parse_full_call(s)?;
-    if let Some(width) = constructor_vector_width(&callee) {
+    if let Some(rest) = s.strip_prefix('-') {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        let mut inner = resolve_simple_const_values(rest, constants, aliases)?;
+        if matches!(
+            inner.scalar,
+            SimpleConstScalar::Bool | SimpleConstScalar::U32
+        ) {
+            return None;
+        }
+        if inner.scalar == SimpleConstScalar::I32
+            && inner.values.iter().any(|&v| v == i32::MIN as f64)
+        {
+            return None;
+        }
+        for v in &mut inner.values {
+            *v = -*v;
+        }
+        return Some(inner);
+    }
+
+    let (callee, mut args) = parse_full_call(s)?;
+    if args.len() > 1 && args.last().is_some_and(|a| a.is_empty()) {
+        args.pop();
+    }
+
+    if let Some((width, explicit_scalar)) = parse_simple_const_vector_ctor(&callee, aliases) {
+        return resolve_simple_const_vector_ctor(width, explicit_scalar, &args, constants, aliases);
+    }
+
+    if let Some(target) = parse_simple_const_scalar_ctor(&callee, aliases) {
+        if args.is_empty() || (args.len() == 1 && args[0].is_empty()) {
+            return Some(SimpleConstValues {
+                scalar: target,
+                values: vec![0.0],
+                used_f16: target == SimpleConstScalar::F16,
+            });
+        }
         if args.len() == 1 {
-            let values = resolve_smoothstep_values(&args[0], constants)?;
-            if values.len() == 1 {
-                return Some(vec![values[0]; width]);
+            let inner = resolve_simple_const_values(&args[0], constants, aliases)?;
+            if inner.values.len() != 1 {
+                return None;
             }
-            return (values.len() == width).then_some(values);
+            let v = convert_simple_const_value(inner.scalar, target, inner.values[0])?;
+            return Some(SimpleConstValues {
+                scalar: target,
+                values: vec![v],
+                used_f16: inner.used_f16 || target == SimpleConstScalar::F16,
+            });
         }
-        let mut values = Vec::new();
-        for arg in args {
-            let mut resolved = resolve_smoothstep_values(&arg, constants)?;
-            values.append(&mut resolved);
-        }
-        return (values.len() == width).then_some(values);
     }
-    if constructor_is_float_scalar(&callee) && args.len() == 1 {
-        return resolve_smoothstep_values(&args[0], constants).map(|mut v| {
-            v.truncate(1);
-            v
-        });
-    }
+
     None
+}
+
+fn resolve_smoothstep_values(
+    expr: &str,
+    constants: Option<&HashMap<String, f64>>,
+    aliases: Option<&HashMap<String, String>>,
+) -> Option<Vec<f64>> {
+    let resolved = resolve_simple_const_values(expr, constants, aliases)?;
+    matches!(
+        resolved.scalar,
+        SimpleConstScalar::AbstractInt
+            | SimpleConstScalar::AbstractFloat
+            | SimpleConstScalar::F32
+            | SimpleConstScalar::F16
+    )
+    .then_some(resolved.values)
 }
 
 fn smoothstep_pairs_equal(low: &[f64], high: &[f64]) -> bool {
@@ -3484,8 +4277,11 @@ fn source_without_fn_bodies(source: &str) -> String {
     while i + 2 < bytes.len() {
         if bytes[i] == b'f'
             && bytes[i + 1] == b'n'
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && bytes[i + 2].is_ascii_whitespace()
+            && source[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !is_unicode_ident_char(ch))
+            && source[i + 2..].chars().next().is_some_and(is_wgsl_blankspace)
         {
             let mut open = i + 2;
             while open < bytes.len() && bytes[open] != b'{' {
@@ -3508,12 +4304,14 @@ fn source_without_fn_bodies(source: &str) -> String {
                 break;
             }
             out.push_str(&source[last..i]);
-            for b in &bytes[i..close] {
-                out.push(if *b == b'\n' || *b == b'\r' {
-                    *b as char
+            for ch in source[i..close].chars() {
+                if is_wgsl_line_break(ch) {
+                    out.push(ch);
                 } else {
-                    ' '
-                });
+                    for _ in 0..ch.len_utf8() {
+                        out.push(' ');
+                    }
+                }
             }
             i = close;
             last = close;
@@ -3544,6 +4342,8 @@ fn validate_smoothstep_source(
     if !source.contains("smoothstep") {
         return Vec::new();
     }
+    let comment_masked = mask_wgsl_comments(source);
+    let aliases = module_type_aliases(&source_without_fn_bodies(&comment_masked));
     let scan = smoothstep_validation_source(source, entry_point);
     let bytes = scan.as_bytes();
     let mut errors = Vec::new();
@@ -3560,8 +4360,8 @@ fn validate_smoothstep_source(
         if let Some((args, close)) = find_call_args(&scan, start, "smoothstep".len()) {
             if args.len() == 3 {
                 if let (Some(low), Some(high)) = (
-                    resolve_smoothstep_values(&args[0], constants),
-                    resolve_smoothstep_values(&args[1], constants),
+                    resolve_smoothstep_values(&args[0], constants, Some(&aliases)),
+                    resolve_smoothstep_values(&args[1], constants, Some(&aliases)),
                 ) {
                     if smoothstep_pairs_equal(&low, &high) {
                         errors.push(WgslMessage {
@@ -3855,9 +4655,15 @@ fn lower_shadow_builtin_abstract_args_source(
         for name in NAMES {
             let end = i + name.len();
             if end <= source.len()
-                && &source[i..end] == *name
-                && (i == 0 || !is_ident_char(bytes[i - 1]))
-                && (end == source.len() || !is_ident_char(bytes[end]))
+                && bytes.get(i..end) == Some(name.as_bytes())
+                && source[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
+                && source[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
             {
                 if let Some((args, close)) = find_call_args(source, i, name.len()) {
                     let preserve_must_use = matches!(
@@ -3880,7 +4686,7 @@ fn lower_shadow_builtin_abstract_args_source(
             }
         }
         if !matched {
-            i += 1;
+            i += source[i..].chars().next().map_or(1, char::len_utf8);
         }
     }
 
@@ -3934,7 +4740,7 @@ fn source_after_contains_index_ident(source: &str, from: usize, ident: &str) -> 
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if source[i..].starts_with(ident) {
+        if bytes[i..].starts_with(ident.as_bytes()) {
             let end = i + ident.len();
             if end <= bytes.len()
                 && (end == bytes.len() || !is_ident_char(bytes[end]))
@@ -4077,17 +4883,18 @@ fn wgsl_error(message: impl Into<String>) -> WgslMessage {
 }
 
 fn parse_wgsl_i64_like(expr: &str) -> Option<i64> {
-    let mut s = trim_outer_parens(expr).trim();
+    let s = trim_outer_parens(expr).trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
     if s == "-9223372036854775807 - 1" {
         return Some(i64::MIN);
     }
-    if s.ends_with('i') {
-        s = &s[..s.len() - 1];
+    if let Some(body) = s.strip_suffix('i') {
+        return parse_wgsl_i32_literal(body).map(i64::from);
     }
-    if s.ends_with('u') || s.contains('.') || s.contains('e') || s.contains('E') {
-        return None;
-    }
-    s.parse::<i64>().ok()
+
+    parse_signed_int_literal(s)
 }
 
 fn parse_wgsl_i32_expr(expr: &str, constants: Option<&HashMap<String, f64>>) -> Option<i32> {
@@ -4170,6 +4977,9 @@ fn parse_wgsl_float_leaf(
     constants: Option<&HashMap<String, f64>>,
 ) -> Option<(f64, LdexpFloatKind)> {
     let mut s = trim_outer_parens(expr).trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
     if let Some(constants) = constants {
         if s.bytes().all(is_ident_char) {
             return constants
@@ -4186,20 +4996,32 @@ fn parse_wgsl_float_leaf(
             }
         }
     }
-    let kind = if s.ends_with('f') {
+    let is_hex = s.starts_with("0x")
+        || s.starts_with("0X")
+        || s.starts_with("-0x")
+        || s.starts_with("-0X");
+    let (kind, has_float_suffix) = if !is_hex && s.ends_with('f') {
         s = &s[..s.len() - 1];
-        LdexpFloatKind::F32
-    } else if s.ends_with('h') {
+        (LdexpFloatKind::F32, true)
+    } else if !is_hex && s.ends_with('h') {
         s = &s[..s.len() - 1];
-        LdexpFloatKind::F16
+        (LdexpFloatKind::F16, true)
     } else if s.ends_with('i') || s.ends_with('u') {
         return None;
     } else {
-        LdexpFloatKind::Abstract
+        (LdexpFloatKind::Abstract, false)
     };
-    if let Some(v) = parse_wgsl_i64_like(s) {
-        return Some((v as f64, kind));
+    if !has_float_suffix {
+        if let Some(v) = parse_wgsl_i64_like(s) {
+            return Some((v as f64, kind));
+        }
     }
+
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if !is_valid_wgsl_decimal_float_body(unsigned, has_float_suffix) {
+        return None;
+    }
+
     s.parse::<f64>().ok().map(|v| (v, kind))
 }
 
@@ -5366,50 +6188,7 @@ impl BinaryPrecedenceOp {
 }
 
 fn mask_comments_preserve_len(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                if bytes[i] != b'\r' {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                    depth += 1;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    out[i] = b' ';
-                    out[i + 1] = b' ';
-                    i += 2;
-                    depth -= 1;
-                } else {
-                    if bytes[i] != b'\n' && bytes[i] != b'\r' {
-                        out[i] = b' ';
-                    }
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+    mask_wgsl_comments(source)
 }
 
 fn prev_non_ws(bytes: &[u8], mut i: usize) -> Option<u8> {
@@ -5624,19 +6403,19 @@ fn parse_attribute_name_at<'a>(source: &'a str, attr_start: usize) -> Option<(&'
     if attr_start >= bytes.len() || bytes[attr_start] != b'@' {
         return None;
     }
-    let mut name_start = attr_start + 1;
-    while name_start < bytes.len() && bytes[name_start].is_ascii_whitespace() {
-        name_start += 1;
-    }
+
+    let name_start = skip_wgsl_blankspace(source, attr_start + 1);
     if name_start >= bytes.len()
         || !(bytes[name_start] == b'_' || bytes[name_start].is_ascii_alphabetic())
     {
         return None;
     }
+
     let mut name_end = name_start + 1;
     while name_end < bytes.len() && is_ident_char(bytes[name_end]) {
         name_end += 1;
     }
+
     Some((&source[name_start..name_end], name_end))
 }
 
@@ -5654,27 +6433,24 @@ fn attr_slice_contains(slice: &str, name: &str) -> bool {
 
 fn skip_attribute_after_name(source: &str, name_end: usize) -> usize {
     let bytes = source.as_bytes();
-    let mut i = name_end;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
+    let i = skip_wgsl_blankspace(source, name_end);
     if i < bytes.len() && bytes[i] == b'(' {
         if let Some(close) = find_matching_delimiter(source, i, b'(', b')') {
             return close + 1;
         }
     }
+
     i
 }
 
 fn skip_attribute_chain(source: &str, mut pos: usize) -> usize {
     let bytes = source.as_bytes();
     loop {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = skip_wgsl_blankspace(source, pos);
         if pos >= bytes.len() || bytes[pos] != b'@' {
             return pos;
         }
+
         let Some((_name, name_end)) = parse_attribute_name_at(source, pos) else {
             return pos + 1;
         };
@@ -5755,7 +6531,10 @@ fn integer_literal_suffix(arg: &str) -> Option<u8> {
     if !matches!(suffix, b'i' | b'u') {
         return None;
     }
-    parse_size_literal_arg(&s[..s.len() - 1]).map(|_| suffix)
+
+    parse_wgsl_uint_magnitude(&s[..s.len() - 1])
+        .and_then(|v| u64::try_from(v).ok())
+        .map(|_| suffix)
 }
 
 fn workgroup_size_mixes_signed_unsigned(args: &[String]) -> bool {
@@ -5893,7 +6672,7 @@ fn parse_wgsl_struct_member(source: &str, start: usize, end: usize) -> Option<Wg
     let name_start = start + head.trim_end().len() - name.len();
     let explicit_align = head.find("@align(").and_then(|p| {
         let args = &head[p + 7..];
-        args[..args.find(')')?].trim().parse::<u32>().ok()
+        parse_unsigned_u32_literal(args[..args.find(')')?].trim())
     });
     Some(WgslStructMember {
         explicit_align,
@@ -6434,20 +7213,14 @@ fn find_attribute_call_from(
     let bytes = source.as_bytes();
     while let Some(rel) = source[pos..].find('@') {
         let attr_start = pos + rel;
-        let mut name_start = attr_start + 1;
-        while name_start < bytes.len() && bytes[name_start].is_ascii_whitespace() {
-            name_start += 1;
-        }
+        let name_start = skip_wgsl_blankspace(source, attr_start + 1);
         let name_end = name_start + attr.len();
         if name_end <= bytes.len()
             && source[name_start..].starts_with(attr)
             && (name_end == bytes.len() || !is_ident_char(bytes[name_end]))
         {
             if let Some((args, close)) = find_call_args(source, name_start, attr.len()) {
-                let mut open = name_end;
-                while open < bytes.len() && bytes[open].is_ascii_whitespace() {
-                    open += 1;
-                }
+                let open = skip_wgsl_blankspace(source, name_end);
                 return Some((attr_start, open, close, name_start, args));
             }
         }
@@ -6458,6 +7231,7 @@ fn find_attribute_call_from(
 
 fn find_top_level_keyword(source: &str, keyword: &str) -> Option<usize> {
     let bytes = source.as_bytes();
+    let kw_bytes = keyword.as_bytes();
     let mut depth = 0i32;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -6466,10 +7240,18 @@ fn find_top_level_keyword(source: &str, keyword: &str) -> Option<usize> {
             b')' | b']' | b'}' => depth -= 1,
             _ => {}
         }
-        if depth == 0 && source[i..].starts_with(keyword) {
-            let end = i + keyword.len();
-            if (i == 0 || !is_ident_char(bytes[i - 1]))
-                && (end == bytes.len() || !is_ident_char(bytes[end]))
+        if depth == 0 && bytes[i..].starts_with(kw_bytes) {
+            let end = i + kw_bytes.len();
+            if source.is_char_boundary(i)
+                && source.is_char_boundary(end)
+                && source[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
+                && source[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !is_unicode_ident_char(ch))
             {
                 return Some(i);
             }
@@ -6479,11 +7261,9 @@ fn find_top_level_keyword(source: &str, keyword: &str) -> Option<usize> {
     None
 }
 
-fn next_keyword_after<'a>(source: &'a str, mut pos: usize, keyword: &str) -> Option<usize> {
+fn next_keyword_after<'a>(source: &'a str, pos: usize, keyword: &str) -> Option<usize> {
     let bytes = source.as_bytes();
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
+    let pos = skip_wgsl_blankspace(source, pos);
     let end = pos + keyword.len();
     (end <= bytes.len()
         && source[pos..].starts_with(keyword)
@@ -7119,17 +7899,14 @@ fn validate_loop_behavior_source(source: &str) -> Vec<WgslMessage> {
 
 fn parse_size_literal_arg(arg: &str) -> Option<u64> {
     let s = arg.trim();
-    if s.is_empty() || s.starts_with('-') {
-        return None;
+    if let Some(body) = s.strip_suffix('u') {
+        return parse_unsigned_u32_literal(body).map(u64::from);
     }
-    let s = s
-        .strip_suffix('u')
-        .or_else(|| s.strip_suffix('i'))
-        .unwrap_or(s);
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok();
+    if let Some(body) = s.strip_suffix('i') {
+        return parse_wgsl_i32_literal(body).and_then(|v| u64::try_from(v).ok());
     }
-    s.parse::<u64>().ok()
+    let mag = parse_wgsl_uint_magnitude(s)?;
+    u64::try_from(mag).ok()
 }
 
 fn lower_large_size_attribute_source(source: &str) -> String {
@@ -7265,7 +8042,7 @@ fn parse_type_application_args(
     let bytes = source.as_bytes();
     let end = start + keyword.len();
     if end > bytes.len()
-        || !source[start..].starts_with(keyword)
+        || bytes.get(start..end) != Some(keyword.as_bytes())
         || (start > 0 && is_ident_char(bytes[start - 1]))
         || (end < bytes.len() && is_ident_char(bytes[end]))
     {
@@ -7928,11 +8705,8 @@ fn parse_abstract_int_components(expr: &str) -> Option<Vec<i64>> {
 fn parse_u32_literal_components(expr: &str) -> Option<Vec<u32>> {
     let s = trim_outer_parens(expr).trim();
     let scalar = |text: &str| {
-        trim_outer_parens(text)
-            .trim()
-            .strip_suffix('u')?
-            .parse::<u32>()
-            .ok()
+        let body = trim_outer_parens(text).trim().strip_suffix('u')?;
+        parse_unsigned_u32_literal(body)
     };
     if let Some(v) = scalar(s) {
         return Some(vec![v]);
@@ -8376,6 +9150,8 @@ pub struct EntryPointMeta {
     pub immediate_slots: u64,
     pub uses_workgroup_index: bool,
     pub uses_global_invocation_index: bool,
+    pub required_subgroup_size: u32,
+    pub has_subgroup_size_attr: bool,
 }
 
 fn mark_immediate_slots(
@@ -8471,7 +9247,7 @@ fn is_ident_char(c: u8) -> bool {
 
 fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() {
-        if (bytes[pos] as char).is_whitespace() {
+        if bytes[pos].is_ascii_whitespace() {
             pos += 1;
             continue;
         }
@@ -10641,6 +11417,142 @@ fn wrap_sample_mask_in_array(words: &mut Vec<u32>) {
         }
 
         rewritten.extend_from_slice(&instruction);
+        i += word_count;
+    }
+
+    rewritten[3] = next_id;
+    *words = rewritten;
+}
+
+// naga 29's `write_coordinate_one` emits `OpConstantComposite %vNuint %int_1 ...` when clamping unsigned
+// textureLoad coordinates under `ImageBoundsCheckPolicy::Restrict`, which spirv-val rejects because the
+// constituent constant type (%int) does not match the vector element type (%uint). Rewrite any
+// OpConstantComposite integer-vector constituent whose OpConstant has matching width but opposite signedness.
+fn fix_constant_composite_int_signedness(words: &mut Vec<u32>) {
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_CONSTANT: u32 = 43;
+    const OP_CONSTANT_COMPOSITE: u32 = 44;
+
+    if words.len() < 5 {
+        return;
+    }
+
+    let mut int_types: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut vec_elem_types: HashMap<u32, u32> = HashMap::new();
+    let mut scalar_consts: HashMap<u32, (u32, Vec<u32>)> = HashMap::new();
+    let mut needs_fix = false;
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word_count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+        if word_count == 0 || i + word_count > words.len() {
+            return;
+        }
+
+        match opcode {
+            OP_TYPE_INT if word_count == 4 => {
+                int_types.insert(words[i + 1], (words[i + 2], words[i + 3]));
+            }
+            OP_TYPE_VECTOR if word_count == 4 => {
+                vec_elem_types.insert(words[i + 1], words[i + 2]);
+            }
+            OP_CONSTANT if word_count >= 4 => {
+                scalar_consts.insert(
+                    words[i + 2],
+                    (words[i + 1], words[i + 3..i + word_count].to_vec()),
+                );
+            }
+            OP_CONSTANT_COMPOSITE if word_count >= 4 => {
+                if let Some(&elem_ty) = vec_elem_types.get(&words[i + 1]) {
+                    if let Some(&(elem_width, elem_signed)) = int_types.get(&elem_ty) {
+                        for &constituent in &words[i + 3..i + word_count] {
+                            if let Some((c_ty, _)) = scalar_consts.get(&constituent) {
+                                if *c_ty != elem_ty
+                                    && int_types
+                                        .get(c_ty)
+                                        .is_some_and(|&(w, s)| w == elem_width && s != elem_signed)
+                                {
+                                    needs_fix = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += word_count;
+    }
+
+    if !needs_fix {
+        return;
+    }
+
+    let mut next_id = words[3];
+    let mut emitted_consts: HashMap<(u32, Vec<u32>), u32> = HashMap::new();
+    let mut rewritten = Vec::with_capacity(words.len() + 16);
+    rewritten.extend_from_slice(&words[..5]);
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let word_count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+
+        if opcode == OP_CONSTANT && word_count >= 4 {
+            emitted_consts
+                .entry((words[i + 1], words[i + 3..i + word_count].to_vec()))
+                .or_insert(words[i + 2]);
+            rewritten.extend_from_slice(&words[i..i + word_count]);
+            i += word_count;
+            continue;
+        }
+
+        if opcode == OP_CONSTANT_COMPOSITE && word_count >= 4 {
+            let elem_info = vec_elem_types
+                .get(&words[i + 1])
+                .and_then(|&elem_ty| int_types.get(&elem_ty).map(|&info| (elem_ty, info)));
+
+            if let Some((elem_ty, (elem_width, elem_signed))) = elem_info {
+                let mut inst = words[i..i + word_count].to_vec();
+                for slot in &mut inst[3..] {
+                    let Some((c_ty, c_vals)) = scalar_consts.get(&*slot) else {
+                        continue;
+                    };
+                    if *c_ty == elem_ty {
+                        continue;
+                    }
+                    let same_width_diff_sign = int_types
+                        .get(c_ty)
+                        .is_some_and(|&(w, s)| w == elem_width && s != elem_signed);
+                    if !same_width_diff_sign {
+                        continue;
+                    }
+
+                    let key = (elem_ty, c_vals.clone());
+                    let replacement_id = if let Some(&existing_id) = emitted_consts.get(&key) {
+                        existing_id
+                    } else {
+                        let new_id = next_id;
+                        next_id += 1;
+                        let wc = (3 + c_vals.len()) as u32;
+                        rewritten.push((wc << 16) | OP_CONSTANT);
+                        rewritten.push(elem_ty);
+                        rewritten.push(new_id);
+                        rewritten.extend_from_slice(c_vals);
+                        emitted_consts.insert(key, new_id);
+                        new_id
+                    };
+                    *slot = replacement_id;
+                }
+                rewritten.extend_from_slice(&inst);
+                i += word_count;
+                continue;
+            }
+        }
+
+        rewritten.extend_from_slice(&words[i..i + word_count]);
         i += word_count;
     }
 
@@ -13385,10 +14297,8 @@ fn split_trailing_const_index(s: &str) -> Option<(&str, usize)> {
             b'[' => {
                 depth -= 1;
                 if depth == 0 {
-                    let index = trimmed[i + 1..trimmed.len() - 1]
-                        .trim()
-                        .parse::<usize>()
-                        .ok()?;
+                    let index_text = trimmed[i + 1..trimmed.len() - 1].trim();
+                    let index = usize::try_from(parse_wgsl_uint_magnitude(index_text)?).ok()?;
                     return Some((&trimmed[..i], index));
                 }
             }
@@ -14116,9 +15026,6 @@ fn resolve_math_float_values(
             });
         }
     }
-    if let Some(rest) = s.strip_prefix('+') {
-        return resolve_math_float_values(rest, constants);
-    }
     if let Some(rest) = s.strip_prefix('-') {
         if !rest.trim_start().is_empty() {
             let values = resolve_math_float_values(rest, constants)?;
@@ -14441,14 +15348,17 @@ fn parse_source_u32_value(expr: &str, constants: Option<&HashMap<String, f64>>) 
     if unsigned || signed {
         s = &s[..s.len() - 1];
     }
-    if s.starts_with('-') {
+
+    let value = parse_unsigned_u32_literal(s)?;
+    if signed && value > i32::MAX as u32 {
         return None;
     }
-    s.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok())
+
+    Some(value)
 }
 
 fn parse_source_bit_u32_value(expr: &str, constants: Option<&HashMap<String, f64>>) -> Option<u32> {
-    let mut s = trim_outer_parens(expr).trim();
+    let s = trim_outer_parens(expr).trim();
     if let Some((callee, args)) = parse_full_call(s) {
         let n = normalize_type_name(&callee).to_ascii_lowercase();
         if args.len() == 1 {
@@ -14464,14 +15374,17 @@ fn parse_source_bit_u32_value(expr: &str, constants: Option<&HashMap<String, f64
         return parse_source_constant_u32(s, constants)
             .or_else(|| parse_source_constant_i32(s, constants).map(|v| v as u32));
     }
-    if s.ends_with('u') {
-        s = &s[..s.len() - 1];
-        return s.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok());
+
+    if let Some(body) = s.strip_suffix('u') {
+        return parse_unsigned_u32_literal(body);
     }
-    if s.ends_with('i') {
-        s = &s[..s.len() - 1];
+    if let Some(body) = s.strip_suffix('i') {
+        return parse_wgsl_i32_literal(body).map(|v| v as u32);
     }
-    i32::try_from(s.parse::<i64>().ok()?).ok().map(|v| v as u32)
+
+    parse_signed_int_literal(s)
+        .and_then(|v| i32::try_from(v).ok())
+        .map(|v| v as u32)
 }
 
 fn parse_source_bit_scalar_as(
@@ -14494,7 +15407,7 @@ fn parse_source_bit_scalar(
     expr: &str,
     constants: Option<&HashMap<String, f64>>,
 ) -> Option<SourceBitValues> {
-    let mut s = trim_outer_parens(expr).trim();
+    let s = trim_outer_parens(expr).trim();
     if let Some((callee, args)) = parse_full_call(s) {
         let n = normalize_type_name(&callee).to_ascii_lowercase();
         if args.len() == 1 && (n == "u32" || n == "i32") {
@@ -14509,23 +15422,22 @@ fn parse_source_bit_scalar(
             });
         }
     }
-    let unsigned = s.ends_with('u');
-    let signed = s.ends_with('i');
-    if !unsigned && !signed {
-        return None;
-    }
-    s = &s[..s.len() - 1];
-    if unsigned {
+
+    if let Some(body) = s.strip_suffix('u') {
         return Some(SourceBitValues {
             signed: false,
-            components: vec![s.parse::<u32>().ok()?],
+            components: vec![parse_unsigned_u32_literal(body)?],
         });
     }
-    let value = i32::try_from(s.parse::<i64>().ok()?).ok()? as u32;
-    Some(SourceBitValues {
-        signed: true,
-        components: vec![value],
-    })
+    if let Some(body) = s.strip_suffix('i') {
+        let value = parse_wgsl_i32_literal(body)? as u32;
+        return Some(SourceBitValues {
+            signed: true,
+            components: vec![value],
+        });
+    }
+
+    None
 }
 
 fn resolve_source_bit_values(
@@ -14637,69 +15549,633 @@ fn lower_bit_builtin_source_call(
     Some(format_source_bit_values(&components, values.signed))
 }
 
-fn f32_bitcast_target_width(target: &str) -> Option<usize> {
-    let n = normalize_type_name(target).to_ascii_lowercase();
-    match n.as_str() {
-        "f32" => Some(1),
-        "vec2f" | "vec2<f32>" => Some(2),
-        "vec3f" | "vec3<f32>" => Some(3),
-        "vec4f" | "vec4<f32>" => Some(4),
-        _ => None,
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstBitcastScalar {
+    I32,
+    U32,
+    F32,
+    F16,
 }
 
-fn u32_bitcast_target_width(target: &str) -> Option<usize> {
-    let n = normalize_type_name(target).to_ascii_lowercase();
-    match n.as_str() {
-        "u32" => Some(1),
-        "vec2u" | "vec2<u32>" => Some(2),
-        "vec3u" | "vec3<u32>" => Some(3),
-        "vec4u" | "vec4<u32>" => Some(4),
-        _ => None,
-    }
+struct ConstBitcast32Values {
+    scalar: ConstBitcastScalar,
+    bits: Vec<u32>,
 }
 
-// Parses an unsuffixed WGSL AbstractInt literal (decimal or 0x hex, optional leading +/-). Returns None for
-// suffixed concrete literals (`1i`, `1u`, `1.0`) or non-literal expressions.
-fn parse_abstract_int_literal(expr: &str) -> Option<i128> {
+fn const_bitcast_target(
+    target: &str,
+    aliases: &HashMap<String, String>,
+) -> Option<(ConstBitcastScalar, usize)> {
+    let resolved = normalize_wgsl_type(target, aliases);
+    let (scalar_str, width) = if let Some(rest) = resolved.strip_prefix("vec") {
+        let width = match rest.as_bytes().first().copied() {
+            Some(b'2') => 2usize,
+            Some(b'3') => 3usize,
+            Some(b'4') => 4usize,
+            _ => return None,
+        };
+        let inner = rest[1..].strip_prefix('<')?.strip_suffix('>')?;
+        (inner, width)
+    } else {
+        (resolved.as_str(), 1usize)
+    };
+
+    let scalar = match scalar_str {
+        "i32" => ConstBitcastScalar::I32,
+        "u32" => ConstBitcastScalar::U32,
+        "f32" => ConstBitcastScalar::F32,
+        "f16" => ConstBitcastScalar::F16,
+        _ => return None,
+    };
+    Some((scalar, width))
+}
+
+fn strip_unary_neg(expr: &str) -> (usize, &str) {
     let mut s = trim_outer_parens(expr).trim();
-    let mut neg = false;
-    loop {
-        if let Some(rest) = s.strip_prefix('-') {
-            neg = !neg;
-            s = trim_outer_parens(rest.trim());
-        } else if let Some(rest) = s.strip_prefix('+') {
-            s = trim_outer_parens(rest.trim());
-        } else {
-            break;
-        }
+    let mut neg_count = 0usize;
+    while let Some(rest) = s.strip_prefix('-') {
+        neg_count += 1;
+        s = trim_outer_parens(rest.trim());
     }
+    (neg_count, s)
+}
 
-    if s.is_empty()
-        || s.ends_with(['i', 'u', 'f', 'h'])
-        || s.contains('.')
-    {
-        return None;
-    }
-
-    let magnitude = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+fn parse_wgsl_uint_magnitude(s: &str) -> Option<u128> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        i128::from_str_radix(hex, 16).ok()?
-    } else {
-        if !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
-            return None;
+        return u128::from_str_radix(hex, 16).ok();
+    }
+
+    if s.is_empty()
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u128>().ok()
+}
+
+fn parse_wgsl_hex_float_exact(
+    s: &str,
+    prec_bits: i64,
+    max_normal_exp: i64,
+    min_subnormal_exp: i64,
+    require_exponent: bool,
+) -> Option<f64> {
+    let body = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    let (mantissa_str, exp_part) = match body.find(['p', 'P']) {
+        Some(p_idx) => {
+            let exp_str = &body[p_idx + 1..];
+            let exp_digits = exp_str
+                .strip_prefix('+')
+                .or_else(|| exp_str.strip_prefix('-'))
+                .unwrap_or(exp_str);
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (&body[..p_idx], Some(exp_str))
         }
-        s.parse::<i128>().ok()?
+        None if require_exponent => return None,
+        None => (body, None),
     };
 
+    let (int_str, frac_str) = match mantissa_str.split_once('.') {
+        Some(parts) => parts,
+        None if exp_part.is_none() => return None,
+        None => (mantissa_str, ""),
+    };
+
+    let has_digits = !int_str.is_empty() || !frac_str.is_empty();
+    let valid_hex = int_str.bytes().all(|b| b.is_ascii_hexdigit())
+        && frac_str.bytes().all(|b| b.is_ascii_hexdigit());
+    if !has_digits || !valid_hex {
+        return None;
+    }
+
+    let int_trimmed = int_str.trim_start_matches('0');
+    let frac_trimmed = frac_str.trim_end_matches('0');
+    if int_trimmed.is_empty() && frac_trimmed.is_empty() {
+        return Some(0.0);
+    }
+
+    let exp: i64 = match exp_part {
+        Some(e) => e.parse::<i64>().ok()?,
+        None => 0,
+    };
+
+    let mut msb_rel: Option<i64> = None;
+    let mut lsb_rel: i64 = 0;
+    let mut sig: u64 = 0;
+
+    let mut push_nibble = |d: u8, base_exp: i64| -> Option<()> {
+        if d == 0 {
+            return Some(());
+        }
+
+        let high_bit = (7 - d.leading_zeros()) as i64;
+        let low_bit = d.trailing_zeros() as i64;
+        let bit_hi = base_exp.checked_add(high_bit)?;
+        let bit_lo = base_exp.checked_add(low_bit)?;
+        let msb = *msb_rel.get_or_insert(bit_hi);
+        if msb.checked_sub(bit_lo)? >= prec_bits {
+            return None;
+        }
+
+        lsb_rel = bit_lo;
+        for bit in 0..4u8 {
+            if (d & (1u8 << bit)) != 0 {
+                let dist = msb.checked_sub(base_exp.checked_add(i64::from(bit))?)?;
+                sig |= 1u64 << ((prec_bits - 1 - dist) as u32);
+            }
+        }
+        Some(())
+    };
+
+    let int_len = int_trimmed.len();
+    for (idx, b) in int_trimmed.bytes().enumerate() {
+        let d = (b as char).to_digit(16)? as u8;
+        let base_exp = i64::try_from(int_len - 1 - idx).ok()?.checked_mul(4)?;
+        push_nibble(d, base_exp)?;
+    }
+
+    for (idx, b) in frac_trimmed.bytes().enumerate() {
+        let d = (b as char).to_digit(16)? as u8;
+        let base_exp = i64::try_from(idx + 1)
+            .ok()?
+            .checked_mul(4)?
+            .checked_neg()?;
+        push_nibble(d, base_exp)?;
+    }
+
+    let msb_exp = msb_rel?.checked_add(exp)?;
+    let lsb_exp = lsb_rel.checked_add(exp)?;
+    if msb_exp > max_normal_exp || lsb_exp < min_subnormal_exp {
+        return None;
+    }
+
+    let sig_trimmed = sig >> sig.trailing_zeros();
+    let pow2 = |e: i64| f64::from_bits(((e + 1023) as u64) << 52);
+    let value = if lsb_exp < -1022 {
+        ((sig_trimmed as f64) * pow2(lsb_exp + 1022)) * pow2(-1022)
+    } else {
+        (sig_trimmed as f64) * pow2(lsb_exp)
+    };
+    Some(value)
+}
+
+fn parse_wgsl_abstract_float_body(s: &str, neg: bool) -> Option<f64> {
+    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+
+    let v = if s.starts_with("0x") || s.starts_with("0X") {
+        parse_wgsl_hex_float_exact(s, 53, 1023, -1074, false)?
+    } else if is_valid_wgsl_decimal_float_body(s, false) {
+        s.parse::<f64>().ok()?
+    } else {
+        return None;
+    };
+
+    let signed = if neg { -v } else { v };
+    signed.is_finite().then_some(signed)
+}
+
+fn parse_wgsl_f32_body(s: &str, neg: bool) -> Option<f32> {
+    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+
+    let v = if s.starts_with("0x") || s.starts_with("0X") {
+        parse_wgsl_hex_float_exact(s, 24, 127, -149, true)? as f32
+    } else if is_valid_wgsl_decimal_float_body(s, true) {
+        s.parse::<f32>().ok()?
+    } else {
+        return None;
+    };
+
+    let signed = if neg { -v } else { v };
+    signed.is_finite().then_some(signed)
+}
+
+fn parse_wgsl_f16_body(s: &str, neg: bool) -> Option<f64> {
+    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+
+    let v = if s.starts_with("0x") || s.starts_with("0X") {
+        parse_wgsl_hex_float_exact(s, 11, 15, -24, true)?
+    } else if is_valid_wgsl_decimal_float_body(s, true) {
+        s.parse::<f64>().ok()?
+    } else {
+        return None;
+    };
+
+    let signed = if neg { -v } else { v };
+    (signed.is_finite() && signed.abs() < 65520.0).then_some(signed)
+}
+
+fn trim_trailing_empty_arg(args: &[String]) -> &[String] {
+    if args.last().is_some_and(|a| a.is_empty()) {
+        &args[..args.len() - 1]
+    } else {
+        args
+    }
+}
+
+fn parse_const_bitcast_abstract_as(
+    expr: &str,
+    scalar: ConstBitcastScalar,
+    constants: Option<&HashMap<String, f64>>,
+) -> Option<u32> {
+    let trimmed = trim_outer_parens(expr).trim();
+    match scalar {
+        ConstBitcastScalar::I32 => {
+            if let Some(v) = parse_abstract_int_literal(trimmed) {
+                return i32::try_from(v).ok().map(|i| i as u32);
+            }
+            if is_plain_identifier(trimmed) {
+                return parse_source_constant_i32(trimmed, constants).map(|i| i as u32);
+            }
+            None
+        }
+        ConstBitcastScalar::U32 => {
+            if let Some(v) = parse_abstract_int_literal(trimmed) {
+                return u32::try_from(v).ok();
+            }
+            if is_plain_identifier(trimmed) {
+                return parse_source_constant_u32(trimmed, constants);
+            }
+            None
+        }
+        ConstBitcastScalar::F32 => {
+            if let Some(v) = parse_abstract_int_literal(trimmed) {
+                let f = v as f32;
+                return f.is_finite().then_some(f.to_bits());
+            }
+            let (neg_count, body) = strip_unary_neg(trimmed);
+            if let Some(f) = parse_wgsl_abstract_float_body(body, neg_count % 2 == 1) {
+                let f32_val = f as f32;
+                return f32_val.is_finite().then_some(f32_val.to_bits());
+            }
+            if is_plain_identifier(trimmed) {
+                let f = (*constants?.get(trimmed)?) as f32;
+                return f.is_finite().then_some(f.to_bits());
+            }
+            None
+        }
+        ConstBitcastScalar::F16 => None,
+    }
+}
+
+fn parse_const_bitcast_32bit_scalar(
+    expr: &str,
+    aliases: &HashMap<String, String>,
+    constants: Option<&HashMap<String, f64>>,
+) -> Option<(ConstBitcastScalar, u32)> {
+    let s = trim_outer_parens(expr).trim();
+
+    if !s.starts_with('-') {
+        if let Some((callee, raw_args)) = parse_full_call(s) {
+            let callee_ty = normalize_wgsl_type(&callee, aliases);
+            let args = trim_trailing_empty_arg(&raw_args);
+            match callee_ty.as_str() {
+                "i32" => {
+                    if args.is_empty() {
+                        return Some((ConstBitcastScalar::I32, 0));
+                    }
+                    if args.len() != 1 || args[0].is_empty() {
+                        return None;
+                    }
+                    if let Some((ConstBitcastScalar::I32 | ConstBitcastScalar::U32, bits)) =
+                        parse_const_bitcast_32bit_scalar(&args[0], aliases, constants)
+                    {
+                        return Some((ConstBitcastScalar::I32, bits));
+                    }
+                    let bits = parse_const_bitcast_abstract_as(
+                        &args[0],
+                        ConstBitcastScalar::I32,
+                        constants,
+                    )?;
+                    return Some((ConstBitcastScalar::I32, bits));
+                }
+                "u32" => {
+                    if args.is_empty() {
+                        return Some((ConstBitcastScalar::U32, 0));
+                    }
+                    if args.len() != 1 || args[0].is_empty() {
+                        return None;
+                    }
+                    if let Some((ConstBitcastScalar::I32 | ConstBitcastScalar::U32, bits)) =
+                        parse_const_bitcast_32bit_scalar(&args[0], aliases, constants)
+                    {
+                        return Some((ConstBitcastScalar::U32, bits));
+                    }
+                    let bits = parse_const_bitcast_abstract_as(
+                        &args[0],
+                        ConstBitcastScalar::U32,
+                        constants,
+                    )?;
+                    return Some((ConstBitcastScalar::U32, bits));
+                }
+                "f32" => {
+                    if args.is_empty() {
+                        return Some((ConstBitcastScalar::F32, 0));
+                    }
+                    if args.len() != 1 || args[0].is_empty() {
+                        return None;
+                    }
+                    if let Some((src_scalar, bits)) =
+                        parse_const_bitcast_32bit_scalar(&args[0], aliases, constants)
+                    {
+                        let out_bits = match src_scalar {
+                            ConstBitcastScalar::F32 => bits,
+                            ConstBitcastScalar::I32 => ((bits as i32) as f32).to_bits(),
+                            ConstBitcastScalar::U32 => (bits as f32).to_bits(),
+                            ConstBitcastScalar::F16 => return None,
+                        };
+                        return Some((ConstBitcastScalar::F32, out_bits));
+                    }
+                    let bits = parse_const_bitcast_abstract_as(
+                        &args[0],
+                        ConstBitcastScalar::F32,
+                        constants,
+                    )?;
+                    return Some((ConstBitcastScalar::F32, bits));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let (neg_count, body) = strip_unary_neg(s);
+    let is_neg = neg_count % 2 == 1;
+    if let Some(num) = body.strip_suffix('u') {
+        if neg_count > 0 {
+            return None;
+        }
+        let mag = parse_wgsl_uint_magnitude(num)?;
+        return Some((ConstBitcastScalar::U32, u32::try_from(mag).ok()?));
+    }
+
+    if let Some(num) = body.strip_suffix('i') {
+        let v = parse_wgsl_i32_literal(num)?;
+        let v = if is_neg { -v } else { v };
+        return Some((ConstBitcastScalar::I32, v as u32));
+    }
+
+    if let Some(num) = body.strip_suffix('f') {
+        let v = parse_wgsl_f32_body(num, is_neg)?;
+        return Some((ConstBitcastScalar::F32, v.to_bits()));
+    }
+
+    if neg_count > 0 && body.len() < s.len() {
+        let (scalar, bits) = parse_const_bitcast_32bit_scalar(body, aliases, constants)?;
+        let result_bits = match scalar {
+            ConstBitcastScalar::I32 if is_neg => (bits as i32).wrapping_neg() as u32,
+            ConstBitcastScalar::F32 if is_neg => bits ^ 0x8000_0000,
+            ConstBitcastScalar::I32 | ConstBitcastScalar::F32 => bits,
+            ConstBitcastScalar::U32 | ConstBitcastScalar::F16 => return None,
+        };
+        return Some((scalar, result_bits));
+    }
+
+    None
+}
+
+fn resolve_const_bitcast_32bit_values(
+    expr: &str,
+    aliases: &HashMap<String, String>,
+    constants: Option<&HashMap<String, f64>>,
+) -> Option<ConstBitcast32Values> {
+    let s = trim_outer_parens(expr).trim();
+
+    if !s.starts_with('-') {
+        if let Some((callee, raw_args)) = parse_full_call(s) {
+            let callee_ty = normalize_wgsl_type(&callee, aliases);
+            let vec_info = match callee_ty.as_str() {
+                "vec2" => Some((2usize, None)),
+                "vec3" => Some((3usize, None)),
+                "vec4" => Some((4usize, None)),
+                "vec2<i32>" => Some((2usize, Some(ConstBitcastScalar::I32))),
+                "vec3<i32>" => Some((3usize, Some(ConstBitcastScalar::I32))),
+                "vec4<i32>" => Some((4usize, Some(ConstBitcastScalar::I32))),
+                "vec2<u32>" => Some((2usize, Some(ConstBitcastScalar::U32))),
+                "vec3<u32>" => Some((3usize, Some(ConstBitcastScalar::U32))),
+                "vec4<u32>" => Some((4usize, Some(ConstBitcastScalar::U32))),
+                "vec2<f32>" => Some((2usize, Some(ConstBitcastScalar::F32))),
+                "vec3<f32>" => Some((3usize, Some(ConstBitcastScalar::F32))),
+                "vec4<f32>" => Some((4usize, Some(ConstBitcastScalar::F32))),
+                _ => None,
+            };
+
+            if let Some((width, explicit_scalar)) = vec_info {
+                let args = trim_trailing_empty_arg(&raw_args);
+                if args.is_empty() {
+                    let scalar = explicit_scalar?;
+                    return Some(ConstBitcast32Values {
+                        scalar,
+                        bits: vec![0; width],
+                    });
+                }
+
+                let mut bits = Vec::with_capacity(width);
+                let mut inferred_scalar = explicit_scalar;
+                for arg in args {
+                    if arg.is_empty() {
+                        return None;
+                    }
+                    if let Some(resolved) =
+                        resolve_const_bitcast_32bit_values(arg, aliases, constants)
+                    {
+                        if let Some(existing) = inferred_scalar {
+                            if existing != resolved.scalar {
+                                return None;
+                            }
+                        } else {
+                            inferred_scalar = Some(resolved.scalar);
+                        }
+                        bits.extend(resolved.bits);
+                    } else if let Some(exp) = explicit_scalar {
+                        bits.push(parse_const_bitcast_abstract_as(arg, exp, constants)?);
+                    } else {
+                        return None;
+                    }
+                }
+
+                let scalar = inferred_scalar?;
+                if bits.len() == 1 {
+                    bits.resize(width, bits[0]);
+                }
+                if bits.len() != width {
+                    return None;
+                }
+                return Some(ConstBitcast32Values { scalar, bits });
+            }
+        }
+    }
+
+    if let Some((scalar, bit)) = parse_const_bitcast_32bit_scalar(s, aliases, constants) {
+        return Some(ConstBitcast32Values {
+            scalar,
+            bits: vec![bit],
+        });
+    }
+
+    let (neg_count, body) = strip_unary_neg(s);
+    if neg_count > 0 && body.len() < s.len() {
+        let mut resolved = resolve_const_bitcast_32bit_values(body, aliases, constants)?;
+        if matches!(
+            resolved.scalar,
+            ConstBitcastScalar::U32 | ConstBitcastScalar::F16
+        ) {
+            return None;
+        }
+        if neg_count % 2 == 1 {
+            for bit in &mut resolved.bits {
+                *bit = match resolved.scalar {
+                    ConstBitcastScalar::I32 => (*bit as i32).wrapping_neg() as u32,
+                    ConstBitcastScalar::F32 => *bit ^ 0x8000_0000,
+                    ConstBitcastScalar::U32 | ConstBitcastScalar::F16 => unreachable!(),
+                };
+            }
+        }
+        return Some(resolved);
+    }
+
+    None
+}
+
+fn parse_const_bitcast_abstract_f16(
+    expr: &str,
+    constants: Option<&HashMap<String, f64>>,
+) -> Option<f64> {
+    let trimmed = trim_outer_parens(expr).trim();
+    if let Some(v) = parse_abstract_int_literal(trimmed) {
+        let f = v as f64;
+        return (f.is_finite() && f.abs() < 65520.0).then_some(f);
+    }
+
+    let (neg_count, body) = strip_unary_neg(trimmed);
+    if let Some(f) = parse_wgsl_abstract_float_body(body, neg_count % 2 == 1) {
+        return (f.is_finite() && f.abs() < 65520.0).then_some(f);
+    }
+
+    if is_plain_identifier(trimmed) {
+        let f = *constants?.get(trimmed)?;
+        return (f.is_finite() && f.abs() < 65520.0).then_some(f);
+    }
+
+    None
+}
+
+fn resolve_const_bitcast_f16_values(
+    expr: &str,
+    aliases: &HashMap<String, String>,
+    constants: Option<&HashMap<String, f64>>,
+) -> Option<Vec<f64>> {
+    let s = trim_outer_parens(expr).trim();
+
+    if !s.starts_with('-') {
+        if let Some((callee, raw_args)) = parse_full_call(s) {
+            let callee_ty = normalize_wgsl_type(&callee, aliases);
+            let args = trim_trailing_empty_arg(&raw_args);
+            if callee_ty == "f16" {
+                if args.is_empty() {
+                    return Some(vec![0.0]);
+                }
+                if args.len() != 1 || args[0].is_empty() {
+                    return None;
+                }
+                if let Some(vals) = resolve_const_bitcast_f16_values(&args[0], aliases, constants) {
+                    return (vals.len() == 1).then_some(vals);
+                }
+                return Some(vec![parse_const_bitcast_abstract_f16(&args[0], constants)?]);
+            }
+
+            let vec_info = match callee_ty.as_str() {
+                "vec2" => Some((2usize, false)),
+                "vec3" => Some((3usize, false)),
+                "vec4" => Some((4usize, false)),
+                "vec2<f16>" => Some((2usize, true)),
+                "vec3<f16>" => Some((3usize, true)),
+                "vec4<f16>" => Some((4usize, true)),
+                _ => None,
+            };
+
+            if let Some((width, explicit_f16)) = vec_info {
+                if args.is_empty() {
+                    return explicit_f16.then(|| vec![0.0; width]);
+                }
+
+                let mut values = Vec::with_capacity(width);
+                for arg in args {
+                    if arg.is_empty() {
+                        return None;
+                    }
+                    if let Some(vals) = resolve_const_bitcast_f16_values(arg, aliases, constants) {
+                        values.extend(vals);
+                    } else if explicit_f16 {
+                        values.push(parse_const_bitcast_abstract_f16(arg, constants)?);
+                    } else {
+                        return None;
+                    }
+                }
+
+                if values.len() == 1 {
+                    values.resize(width, values[0]);
+                }
+                return (values.len() == width).then_some(values);
+            }
+        }
+    }
+
+    let (neg_count, body) = strip_unary_neg(s);
+    let is_neg = neg_count % 2 == 1;
+    if let Some(num) = body.strip_suffix('h') {
+        return Some(vec![parse_wgsl_f16_body(num, is_neg)?]);
+    }
+
+    if neg_count > 0 && body.len() < s.len() {
+        let mut vals = resolve_const_bitcast_f16_values(body, aliases, constants)?;
+        if is_neg {
+            for v in &mut vals {
+                *v = -*v;
+            }
+        }
+        return Some(vals);
+    }
+
+    None
+}
+
+fn format_wgsl_i32_literal(value: i32) -> String {
+    if value == i32::MIN {
+        "i32(-2147483648)".to_string()
+    } else {
+        format!("{value}i")
+    }
+}
+
+// Parses an unsuffixed WGSL AbstractInt literal (decimal or 0x hex, optional leading `-`). Returns None for
+// suffixed concrete literals (`1i`, `1u`, `1.0`) or non-literal expressions.
+fn parse_abstract_int_literal(expr: &str) -> Option<i64> {
+    let mut s = trim_outer_parens(expr).trim();
+    let mut neg = false;
+    while let Some(rest) = s.strip_prefix('-') {
+        neg = !neg;
+        s = trim_outer_parens(rest.trim());
+    }
+
+    // Unary minus applies only after the literal itself fits AbstractInt.
+    let magnitude = i64::try_from(parse_wgsl_uint_magnitude(s)?).ok()?;
     Some(if neg { -magnitude } else { magnitude })
 }
 
 // Parses an AbstractInt scalar or unsuffixed `vecN(...)` of AbstractInt literals for `bitcast<u32>` /
 // `bitcast<vecN<u32>>`. Returns None when the argument is concrete (e.g. `1i`, `vec2i(...)`, `vec2u(...)`).
-fn parse_abstract_int_bitcast_arg(expr: &str, expected_width: usize) -> Option<Vec<i128>> {
+fn parse_abstract_int_bitcast_arg(expr: &str, expected_width: usize) -> Option<Vec<i64>> {
     let s = trim_outer_parens(expr).trim();
     if expected_width == 1 {
         return Some(vec![parse_abstract_int_literal(s)?]);
@@ -14789,18 +16265,30 @@ fn format_wgsl_f32_literal(value: f32) -> Option<String> {
     Some(format!("{value:e}f"))
 }
 
+fn wrap_neg_scalar_literal(lit: String) -> String {
+    if lit.starts_with('-') {
+        format!("({lit})")
+    } else {
+        lit
+    }
+}
+
 fn lower_const_bitcast_call(
     target: &str,
     args: &[String],
+    aliases: &HashMap<String, String>,
     constants: Option<&HashMap<String, f64>>,
 ) -> Option<Result<String, WgslMessage>> {
-    if args.len() != 1 {
+    let args = trim_trailing_empty_arg(args);
+    if args.len() != 1 || args[0].is_empty() {
         return None;
     }
 
+    let (target_scalar, width) = const_bitcast_target(target, aliases)?;
+
     // WGSL §17.4: bitcast<u32>(AbstractInt) / bitcast<vecN<u32>>(vecN<AbstractInt>) is the identity when every
     // component fits in u32 [0, u32::MAX], otherwise a shader-creation error.
-    if let Some(width) = u32_bitcast_target_width(target) {
+    if target_scalar == ConstBitcastScalar::U32 {
         if let Some(values) = parse_abstract_int_bitcast_arg(&args[0], width) {
             let mut components = Vec::with_capacity(values.len());
             for v in values {
@@ -14814,34 +16302,83 @@ fn lower_const_bitcast_call(
             let replacement = if width == 1 {
                 components.remove(0)
             } else {
-                format!("vec{width}u({})", components.join(", "))
+                format!("vec{width}<u32>({})", components.join(", "))
             };
             return Some(Ok(replacement));
         }
+    }
+
+    // WGSL §17.4: bitcast<i32>(AbstractInt) / bitcast<vecN<i32>>(vecN<AbstractInt>) concretizes to i32
+    // when every component fits in [i32::MIN, i32::MAX], otherwise a shader-creation error.
+    if target_scalar == ConstBitcastScalar::I32 {
+        if let Some(values) = parse_abstract_int_bitcast_arg(&args[0], width) {
+            let mut components = Vec::with_capacity(values.len());
+            for v in values {
+                let Ok(i) = i32::try_from(v) else {
+                    return Some(Err(wgsl_error(
+                        "const bitcast from AbstractInt to i32 is out of i32 range",
+                    )));
+                };
+                components.push(format_wgsl_i32_literal(i));
+            }
+            let replacement = if width == 1 {
+                wrap_neg_scalar_literal(components.remove(0))
+            } else {
+                format!("vec{width}<i32>({})", components.join(", "))
+            };
+            return Some(Ok(replacement));
+        }
+    }
+
+    // Identity const bitcast for f16 / vecN<f16>. Width-changing f16 bitcasts are handled by
+    // lower_f16_bitcasts_source so 32-bit <-> f16 packing and NaN/Inf validation stay unified there.
+    if target_scalar == ConstBitcastScalar::F16 {
+        let values = resolve_const_bitcast_f16_values(&args[0], aliases, constants)?;
+        if values.len() != width {
+            return None;
+        }
+        let components: Vec<String> = values.into_iter().map(wgsl_f16_literal).collect();
+        let replacement = if width == 1 {
+            wrap_neg_scalar_literal(components.into_iter().next()?)
+        } else {
+            format!("vec{width}<f16>({})", components.join(", "))
+        };
+        return Some(Ok(replacement));
+    }
+
+    let values = resolve_const_bitcast_32bit_values(&args[0], aliases, constants)?;
+    if values.bits.len() != width {
         return None;
     }
 
-    let width = f32_bitcast_target_width(target)?;
-    let values = resolve_source_bit_values(&args[0], constants)?;
-    if values.components.len() != width {
-        return None;
-    }
-
-    let mut components = Vec::with_capacity(values.components.len());
-    for bits in values.components {
-        let value = f32::from_bits(bits);
-        let Some(component) = format_wgsl_f32_literal(value) else {
-            return Some(Err(wgsl_error(
-                "const bitcast to f32 must not evaluate to NaN or infinity",
-            )));
+    let mut components = Vec::with_capacity(width);
+    for bits in values.bits {
+        let component = match target_scalar {
+            ConstBitcastScalar::I32 => format_wgsl_i32_literal(bits as i32),
+            ConstBitcastScalar::U32 => format!("{bits}u"),
+            ConstBitcastScalar::F32 => {
+                let Some(lit) = format_wgsl_f32_literal(f32::from_bits(bits)) else {
+                    return Some(Err(wgsl_error(
+                        "const bitcast to f32 must not evaluate to NaN or infinity",
+                    )));
+                };
+                lit
+            }
+            ConstBitcastScalar::F16 => unreachable!(),
         };
         components.push(component);
     }
 
     let replacement = if width == 1 {
-        components.remove(0)
+        wrap_neg_scalar_literal(components.remove(0))
     } else {
-        format!("vec{}f({})", width, components.join(", "))
+        let scalar_name = match target_scalar {
+            ConstBitcastScalar::I32 => "i32",
+            ConstBitcastScalar::U32 => "u32",
+            ConstBitcastScalar::F32 => "f32",
+            ConstBitcastScalar::F16 => unreachable!(),
+        };
+        format!("vec{width}<{scalar_name}>({})", components.join(", "))
     };
     Some(Ok(replacement))
 }
@@ -14856,7 +16393,8 @@ fn scan_const_bitcasts_source<F>(
     if !source.contains("bitcast") {
         return;
     }
-    let masked = source_without_fn_bodies(source);
+    let masked = source_without_fn_bodies(&mask_comments_preserve_len(source));
+    let aliases = module_type_aliases(&masked);
     let bytes = masked.as_bytes();
     let mut i = 0usize;
     while let Some(rel) = masked[i..].find("bitcast") {
@@ -14872,12 +16410,14 @@ fn scan_const_bitcasts_source<F>(
             i = end;
             continue;
         };
-        if let Some(replacement) = lower_const_bitcast_call(&target, &args, constants) {
+        if let Some(replacement) = lower_const_bitcast_call(&target, &args, &aliases, constants) {
             if !visitor(start, close + 1, replacement) {
                 break;
             }
+            i = close + 1;
+        } else {
+            i = end;
         }
-        i = close + 1;
     }
 }
 
@@ -15020,12 +16560,20 @@ fn bitcast_call_parts(scan: &str, start: usize) -> Option<(String, usize, usize)
 
 // Type text without whitespace, with vecNh/i/u/f shorthands spelled out and `alias` names resolved.
 fn normalize_wgsl_type(text: &str, aliases: &HashMap<String, String>) -> String {
-    let mut ty: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut ty: String = text.chars().filter(|c| !is_wgsl_blankspace(*c)).collect();
     for _ in 0..8 {
         match aliases.get(&ty) {
-            Some(target) => ty = target.clone(),
+            Some(target) => {
+                if target.is_empty() {
+                    return String::new();
+                }
+                ty = target.clone();
+            }
             None => break,
         }
+    }
+    if aliases.contains_key(&ty) {
+        return String::new();
     }
 
     for size in ['2', '3', '4'] {
@@ -15034,11 +16582,35 @@ fn normalize_wgsl_type(text: &str, aliases: &HashMap<String, String>) -> String 
                 return format!("vec{size}<{scalar}>");
             }
         }
+        let prefix = format!("vec{size}<");
+        if let Some(inner) = ty.strip_prefix(&prefix).and_then(|s| s.strip_suffix('>')) {
+            let inner = inner.strip_suffix(',').unwrap_or(inner);
+            let mut elem = inner.to_string();
+            for _ in 0..8 {
+                match aliases.get(&elem) {
+                    Some(target) => {
+                        if target.is_empty() {
+                            return String::new();
+                        }
+                        elem = target.clone();
+                    }
+                    None => break,
+                }
+            }
+            if aliases.contains_key(&elem) {
+                return String::new();
+            }
+            return format!("vec{size}<{elem}>");
+        }
     }
     ty
 }
 
 fn module_type_aliases(scan: &str) -> HashMap<String, String> {
+    if !scan.contains("alias") {
+        return HashMap::new();
+    }
+
     let mut aliases: HashMap<String, String> = HashMap::new();
     let mut pos = 0usize;
     while let Some(start) = find_keyword_from(scan, "alias", pos) {
@@ -15048,11 +16620,10 @@ fn module_type_aliases(scan: &str) -> HashMap<String, String> {
         };
         if let Some((name, target)) = scan[pos..pos + end].split_once('=') {
             aliases.insert(
-                name.trim().to_string(),
+                trim_wgsl_blankspace(name).to_string(),
                 target
-                    .trim()
                     .chars()
-                    .filter(|c| !c.is_whitespace())
+                    .filter(|c| !is_wgsl_blankspace(*c))
                     .collect(),
             );
         }
@@ -15189,6 +16760,9 @@ fn fold_f16_bitcast(
     let mut probe = String::with_capacity(source.len() + 64);
     let mut copied = 0usize;
     for (start, _, end, call_target) in calls {
+        if *start < copied {
+            continue;
+        }
         probe.push_str(&source[copied..*start]);
         probe.push_str(&format!("{call_target}()"));
         copied = end + 1;
@@ -15323,20 +16897,25 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
         }
     }
 
+    let is_nested: Vec<bool> = (0..calls.len())
+        .map(|k| {
+            let (start, _, close, _) = calls[k];
+            calls
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != k && other.0 < close && start < other.2)
+        })
+        .collect();
+
     let mut errors = Vec::new();
     let mut plans: Vec<Option<(&str, F16BitcastPlan)>> = vec![None; calls.len()];
     for k in 0..calls.len() {
-        let (start, args_start, close, ref target) = calls[k];
-
         // Nested calls are left to naga.
-        let nested = calls
-            .iter()
-            .enumerate()
-            .any(|(j, other)| j != k && other.0 < close && start < other.2);
-        if nested {
+        if is_nested[k] {
             continue;
         }
 
+        let (start, args_start, close, ref target) = calls[k];
         let others = if target.contains("f16") {
             ALL_SOURCES
         } else {
@@ -15348,6 +16927,9 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
             let mut probe = String::with_capacity(source.len() + 128);
             let mut copied = 0usize;
             for (j, (other_start, _, other_close, other_target)) in calls.iter().enumerate() {
+                if *other_start < copied {
+                    continue;
+                }
                 probe.push_str(&source[copied..*other_start]);
                 match j == k {
                     true => probe.push_str(&format!(
@@ -15384,7 +16966,7 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
     // Constant-expression bitcasts cannot call a helper, so the width-changing ones are folded to literals.
     let mut literals: Vec<Option<String>> = vec![None; calls.len()];
     for k in 0..calls.len() {
-        if plans[k].is_some() {
+        if is_nested[k] || plans[k].is_some() {
             continue;
         }
         let (start, _, close, _) = calls[k];
@@ -15401,6 +16983,9 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
     let mut helpers: BTreeSet<String> = BTreeSet::new();
     let mut copied = 0usize;
     for (k, (start, args_start, close, target)) in calls.iter().enumerate() {
+        if is_nested[k] || *start < copied {
+            continue;
+        }
         let replacement = match (plans[k], &literals[k]) {
             (Some((candidate, F16BitcastPlan::Helper)), _) => {
                 helpers.insert(f16_bitcast_helper(candidate, target));
@@ -15421,9 +17006,9 @@ fn lower_f16_bitcasts_source(source: &str) -> (String, Vec<WgslMessage>) {
     (out, errors)
 }
 
-// naga 29 rejects valid hexadecimal f16 literals such as `0xep2h` ("not representable by target type"), so each one
-// is rewritten as the decimal f16 literal of the same value. The value is exact in f64, and naga rounds the decimal
-// to f16 through f64 as it would the hex form.
+// naga 29 rejects valid hexadecimal f16 literals such as `0xep2h` ("not representable by target type"), so each
+// exact f16 hex literal is rewritten as the decimal f16 literal of the same value. Inexact or out-of-range hex f16
+// literals are left untouched so naga rejects them per WGSL §6.1.3.
 fn lower_hex_f16_literals_source(source: &str) -> String {
     if !source.contains("0x") && !source.contains("0X") {
         return source.to_string();
@@ -15444,20 +17029,14 @@ fn lower_hex_f16_literals_source(source: &str) -> String {
 
         let start = i;
         let mut p = i + 2;
-        let mut mantissa = 0f64;
-        let mut scale = 0i32;
         let mut digits = 0usize;
         let mut seen_point = false;
         while p < bytes.len() {
             let c = bytes[p];
             if c == b'.' && !seen_point {
                 seen_point = true;
-            } else if let Some(d) = (c as char).to_digit(16) {
-                mantissa = mantissa * 16.0 + f64::from(d);
+            } else if c.is_ascii_hexdigit() {
                 digits += 1;
-                if seen_point {
-                    scale -= 4;
-                }
             } else {
                 break;
             }
@@ -15469,8 +17048,8 @@ fn lower_hex_f16_literals_source(source: &str) -> String {
             i = p.max(i + 1);
             continue;
         }
-        let exponent_start = p + 1;
-        let mut q = exponent_start;
+
+        let mut q = p + 1;
         if q < bytes.len() && (bytes[q] == b'+' || bytes[q] == b'-') {
             q += 1;
         }
@@ -15485,12 +17064,7 @@ fn lower_hex_f16_literals_source(source: &str) -> String {
             continue;
         }
 
-        let Ok(exponent) = scan[exponent_start..q].parse::<i32>() else {
-            i = q + 1;
-            continue;
-        };
-        let value = mantissa * 2f64.powi(exponent.saturating_add(scale));
-        if value.is_finite() {
+        if let Some(value) = parse_wgsl_hex_float_exact(&scan[start..q], 11, 15, -24, true) {
             replacements.push((start, q + 1, wgsl_f16_literal(value)));
         }
         i = q + 1;
@@ -15698,25 +17272,28 @@ fn lower_bit_builtins_source(source: &str, constants: Option<&HashMap<String, f6
 fn parse_source_unpack_u32_arg(
     expr: &str,
     constants: Option<&HashMap<String, f64>>,
+    aliases: Option<&HashMap<String, String>>,
 ) -> Option<u32> {
     let mut s = trim_outer_parens(expr).trim();
     if let Some((callee, args)) = parse_full_call(s) {
-        let n = normalize_type_name(&callee).to_ascii_lowercase();
-        if args.len() == 1 && n == "u32" {
-            return parse_source_unpack_u32_arg(&args[0], constants);
+        if args.len() == 1
+            && parse_simple_const_scalar_ctor(&callee, aliases) == Some(SimpleConstScalar::U32)
+        {
+            return parse_source_unpack_u32_arg(&args[0], constants, aliases);
         }
         return None;
     }
     if is_plain_identifier(s) {
         return parse_source_constant_u32(s, constants);
     }
-    if s.ends_with('i') || s.starts_with('-') {
+    if s.is_empty() || s.ends_with('i') {
         return None;
     }
-    if s.ends_with('u') {
-        s = &s[..s.len() - 1];
+    if let Some(body) = s.strip_suffix('u') {
+        s = body;
     }
-    s.parse::<u64>().ok().and_then(|v| u32::try_from(v).ok())
+
+    parse_unsigned_u32_literal(s)
 }
 
 fn resolve_source_int_vector_values(
@@ -15747,24 +17324,32 @@ fn resolve_source_float_vector_values(
     expr: &str,
     width: usize,
     constants: Option<&HashMap<String, f64>>,
+    aliases: Option<&HashMap<String, String>>,
+    allow_f16: bool,
 ) -> Option<Vec<f64>> {
-    let s = trim_outer_parens(expr).trim();
-    if let Some((callee, args)) = parse_full_call(s) {
-        let n = normalize_type_name(&callee).to_ascii_lowercase();
-        if args.len() == 1
-            && args[0].is_empty()
-            && constructor_vector_width(&n) == Some(width)
-            && (n.contains("f32") || n.ends_with('f'))
-        {
-            return Some(vec![0.0; width]);
-        }
+    let resolved = resolve_simple_const_values(expr, constants, aliases)?;
+    if resolved.values.len() != width {
+        return None;
     }
-    let values = resolve_smoothstep_values(s, constants)?;
-    if values.len() == width {
-        Some(values)
-    } else {
-        None
+
+    if !allow_f16 && resolved.used_f16 {
+        return None;
     }
+
+    if !matches!(
+        resolved.scalar,
+        SimpleConstScalar::AbstractInt
+            | SimpleConstScalar::AbstractFloat
+            | SimpleConstScalar::F32
+    ) {
+        return None;
+    }
+
+    resolved
+        .values
+        .into_iter()
+        .map(|v| convert_simple_const_value(resolved.scalar, SimpleConstScalar::F32, v))
+        .collect()
 }
 
 fn source_floats_are_finite(values: &[f64]) -> bool {
@@ -15846,38 +17431,54 @@ fn pack_bytes(values: impl Iterator<Item = u32>) -> u32 {
     })
 }
 
+#[cfg(test)]
 fn lower_packed_builtin_source_call(
     name: &str,
     args: &[String],
     constants: Option<&HashMap<String, f64>>,
+) -> Option<String> {
+    lower_packed_builtin_source_call_with_f16(name, args, constants, None, true)
+}
+
+fn lower_packed_builtin_source_call_with_f16(
+    name: &str,
+    args: &[String],
+    constants: Option<&HashMap<String, f64>>,
+    aliases: Option<&HashMap<String, String>>,
+    allow_f16: bool,
 ) -> Option<String> {
     if args.len() != 1 {
         return None;
     }
     match name {
         "pack2x16float" => {
-            let values = resolve_source_float_vector_values(&args[0], 2, constants)?;
+            let values =
+                resolve_source_float_vector_values(&args[0], 2, constants, aliases, allow_f16)?;
             let bits = |v: f64| f32_to_f16_bits(v as f32) as u32;
             source_floats_fit_f16(&values)
                 .then(|| format!("{}u", bits(values[0]) | (bits(values[1]) << 16)))
         }
         "pack2x16snorm" => {
-            let values = resolve_source_float_vector_values(&args[0], 2, constants)?;
+            let values =
+                resolve_source_float_vector_values(&args[0], 2, constants, aliases, allow_f16)?;
             source_floats_are_finite(&values)
                 .then(|| format!("{}u", pack_normalized(&values, 16, 32767.0, -1.0)))
         }
         "pack2x16unorm" => {
-            let values = resolve_source_float_vector_values(&args[0], 2, constants)?;
+            let values =
+                resolve_source_float_vector_values(&args[0], 2, constants, aliases, allow_f16)?;
             source_floats_are_finite(&values)
                 .then(|| format!("{}u", pack_normalized(&values, 16, 65535.0, 0.0)))
         }
         "pack4x8snorm" => {
-            let values = resolve_source_float_vector_values(&args[0], 4, constants)?;
+            let values =
+                resolve_source_float_vector_values(&args[0], 4, constants, aliases, allow_f16)?;
             source_floats_are_finite(&values)
                 .then(|| format!("{}u", pack_normalized(&values, 8, 127.0, -1.0)))
         }
         "pack4x8unorm" => {
-            let values = resolve_source_float_vector_values(&args[0], 4, constants)?;
+            let values =
+                resolve_source_float_vector_values(&args[0], 4, constants, aliases, allow_f16)?;
             source_floats_are_finite(&values)
                 .then(|| format!("{}u", pack_normalized(&values, 8, 255.0, 0.0)))
         }
@@ -15903,7 +17504,7 @@ fn lower_packed_builtin_source_call(
             Some(format!("{}u", pack_bytes(clamped)))
         }
         "unpack2x16float" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             let values = [
                 f16_bits_to_f32((packed & 0xffff) as u16),
                 f16_bits_to_f32((packed >> 16) as u16),
@@ -15911,7 +17512,7 @@ fn lower_packed_builtin_source_call(
             format_f32_vector(2, &values)
         }
         "unpack2x16snorm" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             let values = [
                 ((packed & 0xffff) as u16 as i16 as f32 / 32767.0).max(-1.0),
                 ((packed >> 16) as u16 as i16 as f32 / 32767.0).max(-1.0),
@@ -15919,7 +17520,7 @@ fn lower_packed_builtin_source_call(
             format_f32_vector(2, &values)
         }
         "unpack2x16unorm" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             let values = [
                 (packed & 0xffff) as f32 / 65535.0,
                 (packed >> 16) as f32 / 65535.0,
@@ -15927,7 +17528,7 @@ fn lower_packed_builtin_source_call(
             format_f32_vector(2, &values)
         }
         "unpack4x8snorm" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             let values = [
                 ((packed & 0xff) as u8 as i8 as f32 / 127.0).max(-1.0),
                 (((packed >> 8) & 0xff) as u8 as i8 as f32 / 127.0).max(-1.0),
@@ -15937,7 +17538,7 @@ fn lower_packed_builtin_source_call(
             format_f32_vector(4, &values)
         }
         "unpack4x8unorm" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             let values = [
                 (packed & 0xff) as f32 / 255.0,
                 ((packed >> 8) & 0xff) as f32 / 255.0,
@@ -15947,7 +17548,7 @@ fn lower_packed_builtin_source_call(
             format_f32_vector(4, &values)
         }
         "unpack4xU8" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             Some(format_u32_vector(
                 4,
                 &[
@@ -15959,7 +17560,7 @@ fn lower_packed_builtin_source_call(
             ))
         }
         "unpack4xI8" => {
-            let packed = parse_source_unpack_u32_arg(&args[0], constants)?;
+            let packed = parse_source_unpack_u32_arg(&args[0], constants, aliases)?;
             Some(format_i32_vector(
                 4,
                 &[
@@ -15999,7 +17600,10 @@ fn lower_packed_builtins_source_once(
     if !source.contains("pack") && !source.contains("unpack") {
         return None;
     }
-    let masked = source_without_fn_bodies(source);
+    let comment_masked = mask_wgsl_comments(source);
+    let f16_enabled = enable_directive_lists_extension(&comment_masked, "f16");
+    let masked = source_without_fn_bodies(&comment_masked);
+    let aliases = module_type_aliases(&masked);
     let bytes = masked.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut pos = 0usize;
@@ -16024,15 +17628,23 @@ fn lower_packed_builtins_source_once(
             i = end;
             continue;
         };
+        let mut replaced = false;
         if !is_builtin_shadowed_at_call(source, name, start) {
-            if let Some(replacement) = lower_packed_builtin_source_call(name, &args, constants) {
+            if let Some(replacement) = lower_packed_builtin_source_call_with_f16(
+                name,
+                &args,
+                constants,
+                Some(&aliases),
+                f16_enabled,
+            ) {
                 out.push_str(&source[pos..start]);
                 out.push_str(&replacement);
                 pos = close + 1;
                 changed = true;
+                replaced = true;
             }
         }
-        i = close + 1;
+        i = if replaced { close + 1 } else { end };
     }
     if changed {
         out.push_str(&source[pos..]);
@@ -18918,9 +20530,10 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
         return Err(frontend_errors);
     }
     let (atomic_source, atomic_vec2u_ctx) = atomic_vec2u::preprocess_source(source)?;
+    let (ssc_source, ssc_ctx) = subgroup_size_control::preprocess_source(&atomic_source)?;
     let strip = strip_diagnostic_directives(&rename_continuing_shadows_source(
         &split_minus_minus_source(&lower_subgroups_source(
-            &strip_language_feature_directives_source(&atomic_source),
+            &strip_language_feature_directives_source(&ssc_source),
         )),
     ));
     if strip.has_error {
@@ -19075,6 +20688,7 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
         None,
     );
     let parse_source = lower_abstract_float_output_snippets_source(&parse_source, None);
+    let parse_source = lower_hex_f16_literals_source(&parse_source);
     let (parse_source, bitcast_errors) = lower_f16_bitcasts_source(&parse_source);
     if !bitcast_errors.is_empty() {
         let mut msgs = strip.messages;
@@ -19082,7 +20696,6 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
         return Err(msgs);
     }
     let parse_source = lower_f16_frexp_source(&parse_source);
-    let parse_source = lower_hex_f16_literals_source(&parse_source);
     let (parse_source, frag_depth_modes, builtin_ext_errors) =
         lower_builtin_extensions_source(&parse_source);
     if !builtin_ext_errors.is_empty() {
@@ -19145,6 +20758,13 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
     if let Err(errs) = atomic_vec2u::lower_ir(&mut module, &atomic_vec2u_ctx) {
         bridge_errors.extend(errs);
     }
+    let ssc_meta = match subgroup_size_control::validate_ir(&module, &ssc_ctx) {
+        Ok(meta) => meta,
+        Err(errs) => {
+            bridge_errors.extend(errs);
+            subgroup_size_control::SubgroupSizeMeta::default()
+        }
+    };
     if !bridge_errors.is_empty() {
         let mut msgs = strip.messages;
         msgs.extend(bridge_errors);
@@ -19188,7 +20808,7 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
         Some((lowered_module, lowered_info)) => (lowered_module, lowered_info),
         None => (&module, &info),
     };
-    let access_copies = copy_override_access_components(emit_module);
+    let access_copies = copy_override_access_components(emit_module, val_caps);
     let (emit_module, emit_info) = match &access_copies {
         Some((copied_module, copied_info)) => (copied_module, copied_info),
         None => (emit_module, emit_info),
@@ -19198,6 +20818,7 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
     // unimplemented features. Emit failure leaves spirv=None; reflection survives.
     let mut options = spv::Options::default();
     options.lang_version = (1, 3);
+    options.capabilities = Some(allowed_spv_capabilities());
     // naga polyfills f16 stage IO as f32: many GPUs (the RTX 4080 among them) lack storageInputOutput16.
     // ponytail: on every device; keep native f16 IO where it is enabled once the bridge knows the features.
     options.use_storage_input_output_16 = false;
@@ -19224,6 +20845,7 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
             strip_workgroup_explicit_layout(&mut words);
             rewrite_signed_mod_to_remainder(&mut words);
             wrap_sample_mask_in_array(&mut words);
+            fix_constant_composite_int_signedness(&mut words);
             restore_local_sizes(&mut words, &real_local_sizes);
             words
         });
@@ -19326,6 +20948,10 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
             .get(&ep.name)
             .copied()
             .unwrap_or((false, false));
+        let (required_subgroup_size, has_subgroup_size_attr) = match ssc_meta.entry_for(&ep.name) {
+            Some(entry) => (entry.const_value, true),
+            None => (0, false),
+        };
 
         entry_points.push(EntryPointMeta {
             name: ep.name.clone(),
@@ -19335,6 +20961,8 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
             immediate_slots,
             uses_workgroup_index,
             uses_global_invocation_index,
+            required_subgroup_size,
+            has_subgroup_size_attr,
         });
     }
 
@@ -19387,6 +21015,9 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
     let mut overrides: Vec<OverrideInfo> = Vec::with_capacity(module.overrides.len());
     for (_h, ov) in module.overrides.iter() {
         let name = ov.name.clone().unwrap_or_default();
+        if ssc_ctx.is_synthetic_override(&name) {
+            continue;
+        }
         let identifier = match ov.id {
             Some(n) => format!("{}", n),
             None => name.clone(),
@@ -19403,7 +21034,10 @@ pub fn compile_with_meta(source: &str) -> std::result::Result<WgslCompileResult,
         } else {
             ep_scans
                 .iter()
-                .filter(|scan| ep_scan_references_ident(scan, &name))
+                .filter(|scan| {
+                    ep_scan_references_ident(scan, &name)
+                        || ssc_meta.ep_uses_override(&scan.ep_name, &name)
+                })
                 .map(|scan| scan.ep_name.clone())
                 .collect()
         };
@@ -20785,6 +22419,391 @@ fn load(t: texture_external, c: vec2u) -> vec4f { return textureLoad(t, c); }
     }
 
     #[test]
+    fn const_bitcast_folds_scalars_vectors_aliases_and_f16_identity() {
+        let valid_cases = [
+            // i32_to_i32 (including i32::MIN and alias)
+            "alias myalias = i32;\n\
+             const values = array(\n\
+               bitcast<i32>(i32(-2147483648)),\n\
+               bitcast<i32>(i32(-1)),\n\
+               bitcast<myalias>(i32(2147483647)),\n\
+             );",
+            // u32_to_u32
+            "alias myalias = vec2<u32>;\n\
+             const values = array(\n\
+               bitcast<u32>(0u),\n\
+               bitcast<u32>(4294967295u),\n\
+             );\n\
+             const v = bitcast<myalias>(vec2(0u, 4294967295u));",
+            // f32_to_f32 (including subnormals, -0.0, hex float, alias)
+            "alias myalias = vec3<f32>;\n\
+             const values = array(\n\
+               bitcast<f32>(-3.4028234663852886e+38f),\n\
+               bitcast<f32>(-0.0f),\n\
+               bitcast<f32>(1.401298464324817e-45f),\n\
+               bitcast<f32>(0x1p-126f),\n\
+               bitcast<f32>(0x1.fffffep+127f),\n\
+             );\n\
+             const v = bitcast<myalias>(vec3(0.0f, -0.0f, 1.0f));",
+            // i32_to_u32 and u32_to_i32 across vec2/vec3/vec4
+            "const a = array(\n\
+               bitcast<u32>(i32(-2147483648)),\n\
+               bitcast<u32>(i32(-1)),\n\
+             );\n\
+             const b = array(\n\
+               bitcast<i32>(2147483648u),\n\
+               bitcast<i32>(4294967295u),\n\
+             );\n\
+             const c = bitcast<vec4<u32>>(vec4(i32(-2147483648), i32(-1), i32(0), i32(1)));\n\
+             const d = bitcast<vec4<i32>>(vec4(2147483648u, 4294967295u, 0u, 1u));",
+            // Negative scalar bitcasts adjacent to subtraction / unary minus must not merge into `--`
+            "const sub_i32 = 1i-bitcast<i32>(4294967295u);\n\
+             const neg_i32 = -bitcast<i32>(4294967295u);\n\
+             const sub_f32 = 1.0f-bitcast<f32>(0xbf800000u);\n\
+             const neg_f32 = -bitcast<f32>(0xbf800000u);",
+            // f32_to_i32 and f32_to_u32
+            "const a = array(\n\
+               bitcast<i32>(-0.0f),\n\
+               bitcast<i32>(1.0f),\n\
+               bitcast<i32>(-3.4028234663852886e+38f),\n\
+             );\n\
+             const b = array(\n\
+               bitcast<u32>(-0.0f),\n\
+               bitcast<u32>(1.0f),\n\
+             );\n\
+             const c = bitcast<vec2<i32>>(vec2(0.0f, -0.0f));\n\
+             const d = bitcast<vec3<u32>>(vec3(0.0f, 1.0f, -1.0f));",
+            // i32_to_f32 and u32_to_f32 with alias
+            "alias myf32 = f32;\n\
+             alias myvec2 = vec2<myf32>;\n\
+             const a = bitcast<myf32>(i32(-2147483648));\n\
+             const b = bitcast<myvec2>(vec2(0u, 1065353216u));",
+            // f16_to_f16 (scalar, vec2, vec3, vec4, alias)
+            "enable f16;\n\
+             alias myf16 = vec4<f16>;\n\
+             const a = array(\n\
+               bitcast<f16>(-65504.0h),\n\
+               bitcast<f16>(-0.0h),\n\
+               bitcast<f16>(5.960464477539063e-8h),\n\
+             );\n\
+             const b = bitcast<vec2<f16>>(vec2(-65504.0h, 0.0h));\n\
+             const c = bitcast<vec3<f16>>(vec3(0.0h, 1.0h, -1.0h));\n\
+             const d = bitcast<myf16>(vec4(-65504.0h, 0.0h, 1.0h, 65504.0h));",
+        ];
+
+        for valid in valid_cases {
+            assert!(
+                compile_with_meta(valid).is_ok(),
+                "should compile:\n{valid}"
+            );
+        }
+
+        // Full CTS-shaped compute shader with const array of bitcasts must emit SPIR-V.
+        let cts_compute = "\
+            alias myalias = i32;\n\
+            struct Output { value: i32 }\n\
+            @group(0) @binding(0) var<storage, read_write> outputs: array<Output, 3>;\n\
+            const values = array(\n\
+              bitcast<i32>(i32(-2147483648)),\n\
+              bitcast<myalias>(2147483648u),\n\
+              bitcast<i32>(-0.0f),\n\
+            );\n\
+            @compute @workgroup_size(1)\n\
+            fn main() {\n\
+              for (var i = 0u; i < 3u; i++) {\n\
+                outputs[i].value = values[i];\n\
+              }\n\
+            }\n";
+        assert!(
+            compile_with_meta(cts_compute).is_ok_and(|r| r.spirv.is_some()),
+            "CTS compute shader with const bitcast array should emit SPIR-V"
+        );
+
+        // Verify exact bit patterns produced by folding.
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<i32>(i32(-2147483648));", None),
+            "const x = i32(-2147483648);"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(i32(-2147483648));", None),
+            "const x = 2147483648u;"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<i32>(-0.0f);", None),
+            "const x = i32(-2147483648);"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(1.0f);", None),
+            "const x = 1065353216u;"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<i32>(2147483648u);", None),
+            "const x = i32(-2147483648);"
+        );
+
+        // Invalid const bitcasts must still fail validation.
+        for invalid in [
+            "const u = bitcast<u32>(-1);",
+            "const f = bitcast<f32>(0x7f800000u);",
+            "const f = bitcast<f32>(i32(u32(2139095040)));",
+            "const x = bitcast<i32>(true);",
+            "const x = bitcast<i32>(vec2i(1, 2));",
+            "const x = bitcast<i32>(2147483648);",
+        ] {
+            assert!(compile_with_meta(invalid).is_err(), "should fail: {invalid}");
+        }
+    }
+
+    #[test]
+    fn const_bitcast_negative_wrapping_and_unsigned_unary_neg_rejection() {
+        for valid in [
+            "const a = 1i-bitcast<i32>(-1);",
+            "const b = -bitcast<i32>(-1);",
+            "const c = bitcast<i32>(-(-1i));",
+            "const d = bitcast<f32>(-(-1.0f));",
+            "const e = bitcast<i32>(-(-1));",
+            "enable f16;\nconst f = bitcast<f16>(-(-1.0h));",
+            "const g = bitcast<i32>(-(-i32(1)));",
+            "const h = bitcast<vec2<i32>>(-(-vec2<i32>(1i, 2i)));",
+        ] {
+            assert!(
+                wgsl_to_spirv(valid).is_ok(),
+                "should compile via wgsl_to_spirv:\n{valid}"
+            );
+        }
+
+        assert_eq!(
+            lower_const_bitcasts_source("const a = 1i-bitcast<i32>(-1);", None),
+            "const a = 1i-(-1i);"
+        );
+
+        for invalid in [
+            "const x = bitcast<u32>(-(-1u));",
+            "const y = bitcast<i32>(-(-1u));",
+            "const z = bitcast<u32>(-1u);",
+            "const w = bitcast<vec2<u32>>(vec2(-(-1u), 0u));",
+            "const v = bitcast<vec2<u32>>(-(-vec2<u32>(1u, 2u)));",
+            "const p = bitcast<u32>(-(-u32(1)));",
+            "const q = bitcast<i32>(-(-0u));",
+        ] {
+            assert!(
+                wgsl_to_spirv(invalid).is_err(),
+                "should fail validation via wgsl_to_spirv: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn const_bitcast_abstract_int_literal_range() {
+        for invalid in [
+            "const x = bitcast<u32>(f32(18446744073709551616));",
+            "const x = bitcast<u32>(f32(9223372036854775808));",
+            "const x = bitcast<u32>(f32(-9223372036854775808));",
+            "const x = bitcast<u32>(f32(0xffffffffffffffff));",
+            "const x = bitcast<vec2u>(vec2f(1, 0x8000000000000000));",
+        ] {
+            assert_eq!(lower_const_bitcasts_source(invalid, None), invalid);
+            assert!(wgsl_to_spirv(invalid).is_err(), "{invalid}");
+        }
+
+        for valid in [
+            "const x = bitcast<u32>(f32(9223372036854775807));",
+            "const x = bitcast<vec2u>(vec2f(-9223372036854775807, 0x7fffffffffffffff));",
+            "const x = bitcast<vec2u>(vec2f(18446744073709551616.0, 0x1p64));",
+        ] {
+            assert_ne!(lower_const_bitcasts_source(valid, None), valid);
+            assert!(wgsl_to_spirv(valid).is_ok(), "{valid}");
+        }
+    }
+
+    #[test]
+    fn const_bitcast_hex_float_exact_representability() {
+        // Direct parser boundary checks (WGSL §6.1.3 exact IEEE-754 representability).
+        assert_eq!(parse_wgsl_f32_body("0x1.000001p0", false), None);
+        assert_eq!(parse_wgsl_f32_body("0x1p-150", false), None);
+        assert_eq!(parse_wgsl_f32_body("0x1p128", false), None);
+        assert_eq!(parse_wgsl_f32_body("0x0.ffffffp-126", false), None);
+        assert_eq!(
+            parse_wgsl_f32_body("0x0.fffffep-126", false).map(f32::to_bits),
+            Some(0x007f_ffff)
+        );
+        assert_eq!(
+            parse_wgsl_f32_body("0x1.fffffep127", false).map(f32::to_bits),
+            Some(0x7f7f_ffff)
+        );
+        assert_eq!(
+            parse_wgsl_f32_body("0x1p-149", false).map(f32::to_bits),
+            Some(1)
+        );
+        assert_eq!(
+            parse_wgsl_f32_body("0x1.00000000000p0", false).map(f32::to_bits),
+            Some(0x3f80_0000)
+        );
+        assert_eq!(
+            parse_wgsl_f32_body("0x0p999999999", false).map(f32::to_bits),
+            Some(0)
+        );
+        assert_eq!(
+            parse_wgsl_f32_body("0x0p999999999", true).map(f32::to_bits),
+            Some(0x8000_0000)
+        );
+
+        assert_eq!(parse_wgsl_f16_body("0x1.002p0", false), None);
+        assert_eq!(parse_wgsl_f16_body("0x1p-25", false), None);
+        assert_eq!(parse_wgsl_f16_body("0x1p16", false), None);
+        assert_eq!(parse_wgsl_f16_body("0x0.ffep-14", false), None);
+        assert_eq!(
+            parse_wgsl_f16_body("0x0.ffcp-14", false),
+            Some(f16_bits_to_f64(0x03ff))
+        );
+        assert_eq!(
+            parse_wgsl_f16_body("0x1.004p0", false),
+            Some(f16_bits_to_f64(0x3c01))
+        );
+        assert_eq!(
+            parse_wgsl_f16_body("0x1p-24", false),
+            Some(f16_bits_to_f64(0x0001))
+        );
+        assert_eq!(parse_wgsl_f16_body("0x1.ffcp15", false), Some(65504.0));
+        assert_eq!(parse_wgsl_f16_body("0x0p999999999", false), Some(0.0));
+
+        assert_eq!(
+            parse_wgsl_abstract_float_body("0x1.fffffffffffffp1023", false),
+            Some(f64::MAX)
+        );
+        assert_eq!(
+            parse_wgsl_abstract_float_body("0x1p-1074", false),
+            Some(f64::from_bits(1))
+        );
+        assert_eq!(parse_wgsl_abstract_float_body("0x1p-1075", false), None);
+        assert_eq!(
+            parse_wgsl_abstract_float_body("0x1.00000000000008p0", false),
+            None
+        );
+        assert_eq!(
+            parse_wgsl_abstract_float_body("0x1.0f", false),
+            Some(1.0 + 15.0 / 256.0)
+        );
+
+        // Exact folded bit patterns.
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(0x1.fffffep127f);", None),
+            "const x = 2139095039u;"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(0x1p-149f);", None),
+            "const x = 1u;"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(0x1.00000000000p0f);", None),
+            "const x = 1065353216u;"
+        );
+        assert_eq!(
+            lower_const_bitcasts_source("const x = bitcast<u32>(f32(0x1.000001p0));", None),
+            "const x = 1065353216u;"
+        );
+        let f16_pair_src = "enable f16;\nconst x = bitcast<u32>(vec2<f16>(0x1.004p0h, 0x1p-24h));";
+        let f16_pair_lowered =
+            lower_f16_bitcasts_source(&lower_hex_f16_literals_source(f16_pair_src)).0;
+        assert!(
+            f16_pair_lowered.contains("const x = 80897u;"),
+            "expected 0x0001_3c01u (80897u):\n{f16_pair_lowered}"
+        );
+        let f16_max_src = "enable f16;\nconst x = bitcast<u32>(vec2<f16>(0x1.ffcp15h, 0.0h));";
+        let f16_max_lowered =
+            lower_f16_bitcasts_source(&lower_hex_f16_literals_source(f16_max_src)).0;
+        assert!(
+            f16_max_lowered.contains("const x = 31743u;"),
+            "expected 0x0000_7bffu (31743u):\n{f16_max_lowered}"
+        );
+
+        // End-to-end wgsl_to_spirv acceptance for exact hex floats.
+        for valid in [
+            "const x = bitcast<u32>(0x1.fffffep127f);",
+            "const x = bitcast<u32>(0x1p-149f);",
+            "const x = bitcast<u32>(0x1.00000000000p0f);",
+            "const x = bitcast<u32>(0x0p999999999f);",
+            "const x = bitcast<u32>(f32(0x1.000001p0));",
+            "enable f16; const x = bitcast<u32>(vec2<f16>(0x1.004p0h, 0x1p-24h));",
+            "enable f16; const x = bitcast<u32>(vec2<f16>(0x1.ffcp15h, 0.0h));",
+            "enable f16; const x = bitcast<u32>(vec2<f16>(0x0p999999999h, 0.0h));",
+        ] {
+            assert!(
+                wgsl_to_spirv(valid).is_ok(),
+                "should compile via wgsl_to_spirv:\n{valid}"
+            );
+        }
+
+        // End-to-end wgsl_to_spirv rejection for inexact / overflowing / underflowing hex floats.
+        for invalid in [
+            "const x = bitcast<u32>(0x1.000001p0f);",
+            "const x = bitcast<u32>(0x1p-150f);",
+            "const x = bitcast<u32>(0x1p128f);",
+            "const x = bitcast<u32>(f32(0x1.00000000000008p0));",
+            "enable f16; const x = bitcast<u32>(vec2<f16>(0x1.002p0h, 0.0h));",
+            "enable f16; const x = bitcast<u32>(vec2<f16>(0x1p-25h, 0.0h));",
+            "enable f16; const x = bitcast<f16>(0x1.002p0h);",
+            "enable f16; const x = 0x1.002p0h;",
+            "enable f16; const x = 0x1p-25h;",
+        ] {
+            assert!(
+                wgsl_to_spirv(invalid).is_err(),
+                "should fail validation via wgsl_to_spirv: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn spirv_constant_composite_matches_vector_int_signedness() {
+        let source = "\
+            @group(0) @binding(0) var t: texture_2d<f32>;\n\
+            @group(0) @binding(1) var<storage, read_write> out: vec4<f32>;\n\
+            @compute @workgroup_size(1)\n\
+            fn main() {\n\
+                out = textureLoad(t, vec2<u32>(0u, 0u), 0);\n\
+            }\n";
+        let words = compile_with_meta(source)
+            .expect("should compile")
+            .spirv
+            .expect("should emit spirv");
+
+        const OP_TYPE_VECTOR: u32 = 23;
+        const OP_CONSTANT: u32 = 43;
+        const OP_CONSTANT_COMPOSITE: u32 = 44;
+
+        let mut vec_elem: HashMap<u32, u32> = HashMap::new();
+        let mut const_ty: HashMap<u32, u32> = HashMap::new();
+        let mut i = 5usize;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            assert!(wc > 0 && i + wc <= words.len());
+            match op {
+                OP_TYPE_VECTOR if wc == 4 => {
+                    vec_elem.insert(words[i + 1], words[i + 2]);
+                }
+                OP_CONSTANT if wc >= 4 => {
+                    const_ty.insert(words[i + 2], words[i + 1]);
+                }
+                OP_CONSTANT_COMPOSITE if wc >= 4 => {
+                    if let Some(&elem_ty) = vec_elem.get(&words[i + 1]) {
+                        for &constituent in &words[i + 3..i + wc] {
+                            if let Some(&c_ty) = const_ty.get(&constituent) {
+                                assert_eq!(
+                                    c_ty, elem_ty,
+                                    "OpConstantComposite constituent type mismatch"
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+    }
+
+    #[test]
     fn dx12_spirv_to_hlsl_handles_immediates_and_discard() {
         let imm_wgsl = "requires immediate_address_space;\n\
             struct Params { scale: f32, count: u32 }\n\
@@ -21268,6 +23287,342 @@ fn main() {
         );
         // f16(65504) = 0x7BFF, f16(-65504) = 0xFBFF.
         assert!(lowered.contains("var<private> v = 4227824639u;"));
+    }
+
+    fn spirv_u32_constants(spirv: &[u32]) -> Vec<u32> {
+        const OP_CONSTANT: u32 = 43;
+        let mut out = Vec::new();
+        let mut idx = 5usize;
+        while idx < spirv.len() {
+            let word0 = spirv[idx];
+            let count = (word0 >> 16) as usize;
+            let opcode = word0 & 0xffff;
+            if count == 0 || idx + count > spirv.len() {
+                break;
+            }
+            if opcode == OP_CONSTANT && count == 4 {
+                out.push(spirv[idx + 3]);
+            }
+            idx += count;
+        }
+        out
+    }
+
+    #[test]
+    fn const_pack_builtins_respect_integer_and_f16_conversions() {
+        let compile_const = |header: &str, expr: &str, expected: u32| -> Vec<u32> {
+            let shader = format!(
+                "{header}\
+const c = {expr};\n\
+const_assert (c == {expected}u);\n\
+@group(0) @binding(0) var<storage, read_write> out: u32;\n\
+@compute @workgroup_size(1) fn main() {{ out = c; }}\n"
+            );
+            wgsl_to_spirv(&shader).unwrap_or_else(|err| panic!("failed for `{expr}`: {err}"))
+        };
+
+        let unorm_trunc = "pack2x16unorm(vec2f(vec2i(vec2f(0.5))))";
+        let lowered = lower_packed_builtins_source(&format!("const c = {unorm_trunc};"), None);
+        assert_eq!(lowered, "const c = 0u;");
+        assert!(!lowered.contains("2147516416u"));
+        let spirv = compile_const("", unorm_trunc, 0u32);
+        let consts = spirv_u32_constants(&spirv);
+        assert!(consts.contains(&0u32));
+        assert!(!consts.contains(&0x8000_8000u32));
+
+        let snorm_trunc = "pack2x16snorm(vec2f(vec2i(vec2f(-0.5))))";
+        assert_eq!(
+            lower_packed_builtins_source(&format!("const c = {snorm_trunc};"), None),
+            "const c = 0u;"
+        );
+        compile_const("", snorm_trunc, 0u32);
+
+        let unorm4_trunc = "pack4x8unorm(vec4f(vec4u(vec4f(0.5))))";
+        assert_eq!(
+            lower_packed_builtins_source(&format!("const c = {unorm4_trunc};"), None),
+            "const c = 0u;"
+        );
+        compile_const("", unorm4_trunc, 0u32);
+
+        let mixed_lane = "pack2x16unorm(vec2f(f32(i32(0.5)), 0.5))";
+        assert_eq!(
+            lower_packed_builtins_source(&format!("const c = {mixed_lane};"), None),
+            "const c = 2147483648u;"
+        );
+        let mixed_spirv = compile_const("", mixed_lane, 0x8000_0000u32);
+        let mixed_consts = spirv_u32_constants(&mixed_spirv);
+        assert!(mixed_consts.contains(&0x8000_0000u32));
+        assert!(!mixed_consts.contains(&0x8000_8000u32));
+
+        assert_eq!(
+            resolve_source_float_vector_values(
+                "vec2f(vec2h(vec2f(1.00048828125)))",
+                2,
+                None,
+                None,
+                true
+            ),
+            Some(vec![1.0, 1.0])
+        );
+        let f16_float_pack = "pack2x16float(vec2f(vec2h(vec2f(1.00048828125))))";
+        compile_const("enable f16;\n", f16_float_pack, 0x3c00_3c00u32);
+
+        // 0.500244140625 rounds to 0.5 in f16 -> 0x80008000u, whereas unrounded f32 yields 0x800f800fu.
+        let f16_unorm_pack = "pack2x16unorm(vec2f(vec2h(vec2f(0.500244140625))))";
+        let f16_unorm_spirv = compile_const("enable f16;\n", f16_unorm_pack, 0x8000_8000u32);
+        assert!(!spirv_u32_constants(&f16_unorm_spirv).contains(&0x800f_800fu32));
+
+        // Missing `enable f16;` must not fold away the f16 constructor before Naga validates it.
+        let missing_enable = format!("const c = {f16_float_pack};");
+        assert_eq!(
+            lower_packed_builtins_source(&missing_enable, None),
+            missing_enable
+        );
+        assert!(wgsl_to_spirv(&missing_enable).is_err());
+
+        // Commented-out `enable f16;` must not unlock f16 const-folding or pass SPIR-V validation.
+        let line_commented = "// enable f16;\nconst c = pack2x16float(vec2f(vec2h(1.0h)));";
+        assert!(!enable_directive_lists_extension(line_commented, "f16"));
+        assert_eq!(
+            lower_packed_builtins_source(line_commented, None),
+            line_commented
+        );
+        assert!(wgsl_to_spirv(line_commented).is_err());
+
+        let block_commented = "/* enable f16; */\nconst c = pack2x16float(vec2f(vec2h(1.0h)));";
+        assert!(!enable_directive_lists_extension(block_commented, "f16"));
+        assert!(wgsl_to_spirv(block_commented).is_err());
+
+        let nested_commented =
+            "/* outer /* enable f16; */ */\nconst c = pack2x16float(vec2f(vec2h(1.0h)));";
+        assert!(!enable_directive_lists_extension(nested_commented, "f16"));
+        assert!(wgsl_to_spirv(nested_commented).is_err());
+
+        // WGSL §4.2 blankspace (FF) and CR line break terminating `//` comment must enable `f16`.
+        let ff_enable = "enable\x0Cf16;\nconst c = pack2x16float(vec2f(vec2h(1.0h)));";
+        assert!(enable_directive_lists_extension(ff_enable, "f16"));
+        assert!(wgsl_to_spirv(ff_enable).is_ok());
+
+        let cr_after_comment =
+            "// comment\renable f16;\nconst c = pack2x16float(vec2f(vec2h(1.0h)));";
+        assert!(enable_directive_lists_extension(cr_after_comment, "f16"));
+        assert!(wgsl_to_spirv(cr_after_comment).is_ok());
+
+        // Additional WGSL §4.2 blankspace, line-break, trailing-comma, and malformed directive checks.
+        for valid_enable in [
+            "enable\u{000B}f16;",
+            "enable\u{0085}f16;",
+            "enable\u{200E}f16;",
+            "enable\u{200F}f16;",
+            "enable\u{2028}f16;",
+            "enable\u{2029}f16;",
+            "// comment\u{0085}enable f16;",
+            "// comment\u{2028}enable f16;",
+            "enable f16,;",
+        ] {
+            assert!(
+                enable_directive_lists_extension(valid_enable, "f16"),
+                "expected enable f16 to match in: {valid_enable:?}"
+            );
+        }
+
+        for invalid_enable in [
+            "enable f16,,;",
+            "enable ,f16;",
+            "enable f16",
+            "αenable f16;",
+            "enableα f16;",
+            "enable\u{0301} f16;",
+            "enable f16\u{0301};",
+        ] {
+            assert!(
+                !enable_directive_lists_extension(invalid_enable, "f16"),
+                "expected malformed/non-keyword enable to be rejected: {invalid_enable:?}"
+            );
+        }
+
+        let utf8_comments = "// αβγ\u{2028}let x = 1; /* δ\u{0085}/* ε */ ζ */\nconst y = 2;";
+        let masked_utf8 = mask_wgsl_comments(utf8_comments);
+        assert_eq!(masked_utf8.len(), utf8_comments.len());
+        assert!(masked_utf8.contains('\u{2028}'));
+        assert!(masked_utf8.contains('\u{0085}'));
+        assert!(masked_utf8.contains("let x = 1;"));
+        assert!(masked_utf8.contains("const y = 2;"));
+        assert!(!masked_utf8.contains('α'));
+        assert!(!masked_utf8.contains('ε'));
+
+        // Plain f32 vector still folds and compiles to 0x80008000u.
+        let plain = "pack2x16unorm(vec2f(0.5))";
+        assert_eq!(
+            lower_packed_builtins_source(&format!("const c = {plain};"), None),
+            "const c = 2147516416u;"
+        );
+        let plain_spirv = compile_const("", plain, 0x8000_8000u32);
+        assert!(spirv_u32_constants(&plain_spirv).contains(&0x8000_8000u32));
+
+        // Non-f32 top-level arguments must remain un-lowered so Naga rejects invalid WGSL.
+        for bad in [
+            "const c = pack2x16unorm(vec2i(1i, 2i));",
+            "enable f16;\nconst c = pack2x16unorm(vec2h(0.5h));",
+            "const c = pack2x16unorm(vec2<bool>(true));",
+        ] {
+            assert_eq!(lower_packed_builtins_source(bad, None), bad);
+            assert!(wgsl_to_spirv(bad).is_err());
+        }
+
+        // Smoothstep edge validation also respects integer truncation instead of stripping vec2i.
+        assert!(validate_smoothstep_source(
+            "fn f(x: vec2f) -> vec2f { return smoothstep(vec2f(vec2i(vec2f(0.5))), vec2f(0.5), x); }",
+            None,
+            None
+        )
+        .is_empty());
+        assert!(!validate_smoothstep_source(
+            "fn f(x: vec2f) -> vec2f { return smoothstep(vec2f(vec2i(vec2f(0.5))), vec2f(0.0), x); }",
+            None,
+            None
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn const_pack_builtins_case_sensitive_ctors_and_aliases() {
+        let i32_alias_shader = "\
+alias I32 = f32;
+const p = pack2x16float(vec2f(f32(I32(1.75))));
+const_assert p == 0x3f003f00u;
+@group(0) @binding(0) var<storage, read_write> out: u32;
+@compute @workgroup_size(1) fn main() { out = p; }
+";
+        let i32_alias_spirv = wgsl_to_spirv(i32_alias_shader)
+            .unwrap_or_else(|err| panic!("alias I32 = f32 must compile cleanly: {err}"));
+        let i32_alias_consts = spirv_u32_constants(&i32_alias_spirv);
+        assert!(i32_alias_consts.contains(&0x3f00_3f00u32));
+        assert!(!i32_alias_consts.contains(&0x3c00_3c00u32));
+
+        let vec2i_alias_shader = "\
+alias VEC2I = vec2<f32>;
+const p = pack2x16unorm(VEC2I(0.5, 0.5));
+const_assert p == 0x80008000u;
+@group(0) @binding(0) var<storage, read_write> out: u32;
+@compute @workgroup_size(1) fn main() { out = p; }
+";
+        let vec2i_alias_spirv = wgsl_to_spirv(vec2i_alias_shader)
+            .unwrap_or_else(|err| panic!("alias VEC2I = vec2<f32> must compile cleanly: {err}"));
+        assert!(spirv_u32_constants(&vec2i_alias_spirv).contains(&0x8000_8000u32));
+
+        let template_elem_alias_shader = "\
+alias MyF = f32;
+const p = pack2x16unorm(vec2<MyF>(0.5, 0.5));
+const_assert p == 0x80008000u;
+@group(0) @binding(0) var<storage, read_write> out: u32;
+@compute @workgroup_size(1) fn main() { out = p; }
+";
+        assert!(wgsl_to_spirv(template_elem_alias_shader).is_ok());
+
+        let dynamic_f32_alias_shader = "\
+alias f32_alias = f32;
+const p = pack2x16unorm(vec2f(f32_alias(0.5), 0.5));
+const_assert p == 0x80008000u;
+@group(0) @binding(0) var<storage, read_write> out: u32;
+@compute @workgroup_size(1) fn main() { out = p; }
+";
+        assert!(wgsl_to_spirv(dynamic_f32_alias_shader).is_ok());
+
+        for bad in [
+            "const p = pack2x16unorm(vec2f(F32(0.5), 0.5));",
+            "const p = pack2x16unorm(vec2f(f32_alias(0.5), 0.5));",
+            "alias A = B;\nalias B = A;\nconst p = pack2x16unorm(vec2f(A(0.5), 0.5));",
+        ] {
+            assert_eq!(lower_packed_builtins_source(bad, None), bad);
+            assert!(
+                wgsl_to_spirv(bad).is_err(),
+                "unknown or cyclic constructor must fail compilation:\n{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn unary_plus_rejected_in_const_expressions() {
+        for invalid in [
+            "const x = bitcast<i32>(+1);",
+            "const x = bitcast<u32>(+1u);",
+            "const x = bitcast<u32>(+1.0f);",
+            "const x = pack2x16unorm(vec2f(+0.5, 0.5));",
+            "const x = unpack4xU8(+1u);",
+            "const x = pack4xU8(vec4u(+1u));",
+        ] {
+            assert!(
+                wgsl_to_spirv(invalid).is_err(),
+                "invalid unary `+` must fail compilation:\n{invalid}"
+            );
+        }
+
+        for valid in [
+            "const x = bitcast<u32>(1.0e+2f);\nconst_assert x == 0x42c80000u;",
+            "const x = bitcast<u32>(0x1p+2f);\nconst_assert x == 0x40800000u;",
+        ] {
+            assert!(
+                wgsl_to_spirv(valid).is_ok(),
+                "exponent `+` sign must still compile:\n{valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_zero_decimal_int_literals_rejected_in_const_expressions() {
+        for invalid in [
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(01));",
+            "const c = pack2x16unorm(vec2f(f32(01i), 0.0));",
+            "const c = pack2x16unorm(vec2f(f32(01u), 0.0));",
+            "const c = pack2x16unorm(vec2f(f32(-01i), 0.0));",
+            "const c = pack2x16unorm(vec2f(00, 0.0));",
+            "const c = pack2x16unorm(vec2f(01f, 0.0));",
+            "const c = unpack2x16unorm(01u);",
+            "const c = unpack2x16unorm(01);",
+            "const c = pack4xU8(vec4u(01u));",
+            "const c = pack4xI8(vec4i(01i));",
+            "const c = pack4xI8(vec4i(-01i));",
+            "const c = extractBits(1u, 01u, 1u);",
+            "const c = bitcast<u32>(01f);",
+            "const c = (01) >> (64u);",
+            "const c = (1) >> (064u);",
+            "const c = ldexp(01, 1);",
+            "const c = abs(01);",
+            "const c = abs(vec2f(1.0, 2.0)[01]);",
+        ] {
+            assert_eq!(
+                lower_packed_builtins_source(invalid, None),
+                invalid,
+                "malformed leading-zero literal must not be folded by pack lowering:\n{invalid}"
+            );
+            assert!(
+                wgsl_to_spirv(invalid).is_err(),
+                "leading-zero decimal literal must fail compilation:\n{invalid}"
+            );
+        }
+
+        for valid in [
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(0));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(f32(0i)));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(f32(0u)));",
+            "const c = pack2x16unorm(vec2f(f32(0i), 0.0));",
+            "const c = pack2x16unorm(vec2f(f32(0u), 0.0));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(0x01));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(01.0));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(00.5));",
+            "alias V = vec2f;\nconst c = pack2x16unorm(V(00e0));",
+            "const c = pack2x16unorm(vec2f(0f, 01.0f));",
+            "const c = unpack2x16unorm(0u);",
+            "const c = unpack2x16unorm(0x01u);",
+            "const c = pack4xI8(vec4i(0i));",
+            "const c = pack4xU8(vec4u(0u));",
+        ] {
+            assert!(
+                wgsl_to_spirv(valid).is_ok(),
+                "valid zero, hex, or decimal float literal must still compile:\n{valid}"
+            );
+        }
     }
 
     #[test]
@@ -22459,6 +24814,1221 @@ fn main() {
             );
         }
     }
+
+    fn assert_dxc_compiles_if_available(hlsl: &str, entry_point: &str, profile: &str) -> Option<String> {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pe_wgsl_bridge_dxc_{}_{}_{id}.hlsl",
+            std::process::id(),
+            entry_point
+        ));
+        std::fs::write(&path, hlsl).expect("write temp hlsl");
+
+        let result = Command::new("dxc")
+            .args([
+                "-T",
+                profile,
+                "-E",
+                entry_point,
+                "-HV",
+                "2021",
+                "-enable-16bit-types",
+            ])
+            .arg(&path)
+            .output();
+        let _ = std::fs::remove_file(&path);
+
+        let Ok(output) = result else {
+            return None;
+        };
+        assert!(
+            output.status.success(),
+            "dxc ({profile} / {entry_point}) rejected generated HLSL:\n{}\n--- HLSL ---\n{hlsl}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    #[test]
+    fn dx12_hlsl_injects_wave_size_for_compute() {
+        let src = "\
+            enable subgroups;\n\
+            enable subgroup_size_control;\n\
+            @group(0) @binding(0) var<storage, read_write> out : array<u32>;\n\
+            @compute @workgroup_size(32, 1, 1) @subgroup_size(32)\n\
+            fn main(@builtin(subgroup_size) sz : u32, @builtin(local_invocation_index) lid : u32) {\n\
+                out[lid] = sz;\n\
+            }\n";
+
+        let compiled = compile_with_meta(src).expect("subgroup_size compute shader must compile");
+        assert_eq!(compiled.entry_points[0].required_subgroup_size, 32);
+        let spirv = compiled.spirv.expect("spirv must be emitted");
+
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 32, 0)
+            .expect("HLSL generation with WaveSize must succeed");
+        assert!(
+            hlsl.contains("[WaveSize(32)]\n[numthreads(32, 1, 1)]"),
+            "expected [WaveSize(32)] immediately before [numthreads(...)], got:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+
+        let no_wave = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+            .expect("HLSL generation without WaveSize must succeed");
+        assert!(!no_wave.contains("[WaveSize("));
+
+        assert!(
+            spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 3, 0).is_err(),
+            "non-power-of-two required_subgroup_size must be rejected"
+        );
+    }
+
+    #[test]
+    fn dx12_hlsl_unpacks_snorm10_vertex_inputs() {
+        let param_src = "\
+            @vertex\n\
+            fn vs_main(\n\
+                @location(0) a4 : vec4f,\n\
+                @location(1) a3 : vec3f,\n\
+                @location(2) a2 : vec2f,\n\
+                @location(3) a1 : f32,\n\
+                @location(4) untouched : vec4f,\n\
+            ) -> @builtin(position) vec4f {\n\
+                return a4 + vec4f(a3, a1) + vec4f(a2, 0.0, 0.0) + untouched;\n\
+            }\n";
+
+        let compiled = compile_with_meta(param_src).expect("vertex shader must compile");
+        let spirv = compiled.spirv.expect("spirv must be emitted");
+
+        // Mask locations 0, 1, 2, 3 (leave location 4 untouched).
+        let mask = 0b01111u32;
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("vs_main"), Some("vertex"), 0, mask)
+            .expect("HLSL with snorm10 direct-param unpacking must succeed");
+        assert!(
+            hlsl.contains("uint ") && hlsl.contains(": LOC0") && hlsl.contains(": LOC3"),
+            "masked locations must become uint inputs, got:\n{hlsl}"
+        );
+        assert!(
+            hlsl.contains("float4 ") && hlsl.contains(": LOC4"),
+            "unmasked location 4 must remain float4, got:\n{hlsl}"
+        );
+        assert!(
+            hlsl.contains("511.0") && hlsl.contains("asint("),
+            "unpacked HLSL must sign-extend and divide by 511.0, got:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "vs_main", "vs_6_6");
+
+        let struct_src = "\
+            struct VsIn {\n\
+                @location(0) packed : vec4f,\n\
+                @location(1) plain : vec4f,\n\
+            }\n\
+            @vertex\n\
+            fn vs_struct(in : VsIn) -> @builtin(position) vec4f {\n\
+                return in.packed + in.plain;\n\
+            }\n";
+        let compiled_s = compile_with_meta(struct_src).expect("struct vertex shader must compile");
+        let spirv_s = compiled_s.spirv.expect("struct spirv must be emitted");
+        let hlsl_s =
+            spirv_to_hlsl_with_options(&spirv_s, Some("vs_struct"), Some("vertex"), 0, 1u32)
+                .expect("HLSL with snorm10 struct unpacking must succeed");
+        assert!(
+            hlsl_s.contains("uint ") && hlsl_s.contains(": LOC0"),
+            "struct location 0 must become uint, got:\n{hlsl_s}"
+        );
+        assert!(
+            hlsl_s.contains("float4 ") && hlsl_s.contains(": LOC1"),
+            "struct location 1 must remain float4, got:\n{hlsl_s}"
+        );
+        assert!(
+            hlsl_s.contains("511.0") && hlsl_s.contains("asint("),
+            "struct unpacked HLSL must sign-extend and divide by 511.0, got:\n{hlsl_s}"
+        );
+        assert_dxc_compiles_if_available(&hlsl_s, "vs_struct", "vs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_unpacks_snorm10_f16_vertex_inputs() {
+        let param_src = "\
+            enable f16;\n\
+            @vertex\n\
+            fn vs_main(\n\
+                @location(0) a : vec4<f16>,\n\
+                @location(1) b : f16,\n\
+                @location(2) c : vec3<f16>,\n\
+                @location(3) d : vec2<f16>,\n\
+                @location(4) untouched : vec4<f16>,\n\
+            ) -> @builtin(position) vec4f {\n\
+                return vec4f(a) + vec4f(vec4<f16>(c, b)) + vec4f(vec4<f16>(d, 0.0h, 0.0h)) + vec4f(untouched);\n\
+            }\n";
+
+        let struct_src = "\
+            enable f16;\n\
+            struct Vin {\n\
+                @location(0) a : vec4<f16>,\n\
+                @location(1) b : vec2<f16>,\n\
+                @location(2) c : f16,\n\
+                @location(3) d : f16,\n\
+                @location(4) plain : vec4<f16>,\n\
+            }\n\
+            @vertex\n\
+            fn vs_struct(in : Vin) -> @builtin(position) vec4f {\n\
+                return vec4f(in.a) + vec4f(vec4<f16>(in.b, in.c, in.d)) + vec4f(in.plain);\n\
+            }\n";
+
+        let mask = 0b01111u32;
+
+        // 1. Direct Naga IR path with native Scalar::F16 vertex inputs (exercises the F16 unpack
+        //    branch, As { convert: Some(2) }, Emit ranges, and Layouter struct offset recomputation).
+        let emit_native_f16_hlsl = |src: &str, entry: &str| -> String {
+            let mut module = wgsl::parse_str(src).expect("parse f16 WGSL directly");
+            unpack_dx12_snorm10_vertex_inputs(&mut module, Some(entry), mask);
+
+            let info = Validator::new(WGSL_VALIDATION_FLAGS, hlsl::supported_capabilities())
+                .validate(&module)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "naga validation failed for native f16 snorm10 `{entry}`: {}",
+                        error_chain_message(&err)
+                    )
+                });
+
+            let mut options = hlsl::Options::default();
+            options.shader_model = hlsl::ShaderModel::V6_6;
+            options.fake_missing_bindings = false;
+            let pipeline_options = hlsl::PipelineOptions {
+                entry_point: Some((naga::ShaderStage::Vertex, entry.to_string())),
+            };
+
+            let mut hlsl = String::new();
+            let mut writer = hlsl::Writer::new(&mut hlsl, &options, &pipeline_options);
+            writer
+                .write(&module, &info, None)
+                .expect("HLSL writer must accept unpacked native f16 vertex inputs");
+            hlsl
+        };
+
+        for (label, src, entry) in [
+            ("native_direct", param_src, "vs_main"),
+            ("native_struct", struct_src, "vs_struct"),
+        ] {
+            let hlsl = emit_native_f16_hlsl(src, entry);
+
+            for loc in 0..4 {
+                let semantic = format!(": LOC{loc}");
+                assert!(
+                    hlsl.lines()
+                        .any(|line| line.contains("uint ") && line.contains(&semantic)),
+                    "{label}: masked f16 location {loc} must become uint, got:\n{hlsl}"
+                );
+            }
+
+            assert!(
+                hlsl.lines()
+                    .any(|line| line.contains("half4 ") && line.contains(": LOC4")),
+                "{label}: unmasked native f16 location 4 must remain half4, got:\n{hlsl}"
+            );
+            assert!(
+                hlsl.contains("511.0")
+                    && hlsl.contains("asint(")
+                    && hlsl.contains("half4(")
+                    && hlsl.contains("half("),
+                "{label}: unpacked native f16 HLSL must sign-extend, divide by 511.0, and convert to half, got:\n{hlsl}"
+            );
+            assert_dxc_compiles_if_available(&hlsl, entry, "vs_6_6");
+        }
+
+        // 2. End-to-end WGSL -> SPIR-V -> HLSL bridge path (SPIR-V stage IO lowers f16 to f32).
+        for (label, src, entry) in [
+            ("bridge_direct", param_src, "vs_main"),
+            ("bridge_struct", struct_src, "vs_struct"),
+        ] {
+            let compiled = compile_with_meta(src)
+                .unwrap_or_else(|errs| panic!("{label}: vertex shader must compile: {errs:?}"));
+            let spirv = compiled.spirv.expect("f16 spirv must be emitted");
+            let hlsl =
+                spirv_to_hlsl_with_options(&spirv, Some(entry), Some("vertex"), 0, mask)
+                    .unwrap_or_else(|err| {
+                        panic!("{label}: HLSL with snorm10 f16 unpacking must succeed: {err}")
+                    });
+
+            for loc in 0..4 {
+                let semantic = format!(": LOC{loc}");
+                assert!(
+                    hlsl.lines()
+                        .any(|line| line.contains("uint ") && line.contains(&semantic)),
+                    "{label}: masked location {loc} must become uint, got:\n{hlsl}"
+                );
+            }
+
+            assert!(
+                hlsl.contains("511.0") && hlsl.contains("asint(") && hlsl.contains("half"),
+                "{label}: bridge HLSL must sign-extend, divide by 511.0, and keep half ops, got:\n{hlsl}"
+            );
+            assert_dxc_compiles_if_available(&hlsl, entry, "vs_6_6");
+        }
+    }
+
+    #[test]
+    fn dx12_hlsl_supports_atomic_vec2u_min_max() {
+        let src = "\
+            enable atomic_vec2u_min_max;\n\
+            @group(0) @binding(0) var<storage, read_write> out_min : atomic<vec2u>;\n\
+            @group(0) @binding(1) var<storage, read_write> out_max : atomic<vec2u>;\n\
+            @compute @workgroup_size(64)\n\
+            fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\n\
+                let val = vec2u(gid.x * 3163u, gid.y * 41609u);\n\
+                atomicStoreMin(&out_min, val);\n\
+                atomicStoreMax(&out_max, val);\n\
+            }\n";
+
+        let compiled = compile_with_meta(src).expect("atomic_vec2u_min_max shader must compile");
+        let spirv = compiled.spirv.expect("spirv must be emitted");
+        let hlsl = spirv_to_hlsl_with_error(&spirv, Some("main"), Some("compute"))
+            .expect("atomic_vec2u_min_max SPIR-V -> HLSL must succeed");
+        assert!(
+            hlsl.contains("InterlockedMin64") && hlsl.contains("InterlockedMax64"),
+            "expected SM 6.6 64-bit InterlockedMin64/InterlockedMax64, got:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_multi_dim_workgroup_size_with_subgroup_builtins() {
+        let src = "\
+            enable subgroups;\n\
+            requires subgroup_id;\n\
+            @group(0) @binding(0) var<storage, read_write> out : array<u32>;\n\
+            @compute @workgroup_size(4, 2, 1)\n\
+            fn main(\n\
+                @builtin(local_invocation_index) lid : u32,\n\
+                @builtin(subgroup_invocation_id) sg_inv : u32,\n\
+                @builtin(subgroup_id) sg_id : u32,\n\
+            ) {\n\
+                out[lid] = sg_inv + sg_id * 100u;\n\
+            }\n";
+
+        let compiled = compile_with_meta(src).expect("multi-dim subgroup shader must compile");
+        let spirv = compiled.spirv.expect("spirv must be emitted");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+            .expect("multi-dim subgroup SPIR-V -> HLSL must succeed");
+        assert!(
+            hlsl.contains("[numthreads(4, 2, 1)]"),
+            "expected restored [numthreads(4, 2, 1)], got:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_fixes_mixed_signedness_restrict_bounds_min() {
+        let cases = [
+            ("function", "var v : vec4<u32>;", "v", ""),
+            ("private", "", "v", "var<private> v : vec4<u32>;"),
+            ("workgroup", "", "v", "var<workgroup> v : vec4<u32>;"),
+            ("storage", "", "outputs.v", ""),
+        ];
+
+        for (space, local_decl, var_ref, global_decl) in cases {
+            let storage_field = if space == "storage" {
+                "v : vec4<u32>,"
+            } else {
+                ""
+            };
+            for use_ptr in [false, true] {
+                let ptr_req = if use_ptr {
+                    "requires pointer_composite_access;"
+                } else {
+                    ""
+                };
+                let lhs = if use_ptr {
+                    format!("let ptr = &{var_ref}; ptr.w")
+                } else {
+                    format!("{var_ref}.w")
+                };
+                let src = format!(
+                    "\
+                    requires swizzle_assignment;\n\
+                    {ptr_req}\n\
+                    struct Outputs {{\n\
+                        {storage_field}\n\
+                        data : array<u32>,\n\
+                    }};\n\
+                    @group(0) @binding(1) var<storage, read_write> outputs : Outputs;\n\
+                    {global_decl}\n\
+                    @compute @workgroup_size(1)\n\
+                    fn main() {{\n\
+                        {local_decl}\n\
+                        {var_ref} = vec4<u32>(1, 2, 3, 4);\n\
+                        {lhs} = 5;\n\
+                        for (var i = 0; i < 4; i++) {{\n\
+                            outputs.data[i] = {var_ref}[i];\n\
+                        }}\n\
+                    }}\n"
+                );
+
+                let compiled =
+                    compile_with_meta(&src).expect("swizzle_assignment shader must compile");
+                let spirv = compiled.spirv.expect("spirv must be emitted");
+                let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+                    .unwrap_or_else(|e| {
+                        panic!("swizzle_assignment ({space}, ptr={use_ptr}) SPIR-V -> HLSL failed: {e}")
+                    });
+                assert!(
+                    hlsl.contains("asuint(") && hlsl.contains("min("),
+                    "expected bitcast-to-uint Restrict bounds min in HLSL ({space}, ptr={use_ptr}), got:\n{hlsl}"
+                );
+                assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+            }
+        }
+    }
+
+    #[test]
+    fn dx12_hlsl_num_workgroups_at_b0_c4_without_and_with_immediates() {
+        let src_no_imm = "\
+            struct Inputs {\n\
+                @builtin(workgroup_id) group_id : vec3<u32>,\n\
+                @builtin(num_workgroups) num_groups : vec3<u32>,\n\
+            };\n\
+            @group(0) @binding(0) var<storage, read_write> out : array<vec4<u32>>;\n\
+            @compute @workgroup_size(2, 2, 1)\n\
+            fn main(inputs : Inputs, @builtin(local_invocation_index) lid : u32) {\n\
+                let idx = ((inputs.group_id.z * inputs.num_groups.y) + inputs.group_id.y) * inputs.num_groups.x + inputs.group_id.x;\n\
+                out[idx * 4u + lid] = vec4<u32>(inputs.num_groups, idx);\n\
+            }\n";
+
+        let compiled_no_imm =
+            compile_with_meta(src_no_imm).expect("num_workgroups shader must compile");
+        let spirv_no_imm = compiled_no_imm.spirv.expect("spirv must be emitted");
+        let hlsl_no_imm =
+            spirv_to_hlsl_with_options(&spirv_no_imm, Some("main"), Some("compute"), 0, 0)
+                .expect("num_workgroups SPIR-V -> HLSL must succeed");
+        assert!(
+            hlsl_no_imm.contains("register(b0, space0)")
+                && hlsl_no_imm.contains("uint3 _pe_num_workgroups : packoffset(c4);")
+                && hlsl_no_imm.matches("_pe_num_workgroups").count() >= 2
+                && !hlsl_no_imm.contains("_NagaConstants"),
+            "expected _pe_num_workgroups declared and read at b0/space0 packoffset(c4), got:\n{hlsl_no_imm}"
+        );
+        if let Some(dxil) = assert_dxc_compiles_if_available(&hlsl_no_imm, "main", "cs_6_6") {
+            assert!(
+                dxil.contains("cbufferLoadLegacy") && dxil.contains(", i32 4)"),
+                "expected DXIL cbuffer load at c4 (regIndex 4), got:\n{dxil}"
+            );
+        }
+
+        let src_with_imm = "\
+            requires immediate_address_space;\n\
+            struct Imm {\n\
+                bias : vec4<u32>,\n\
+            };\n\
+            var<immediate> imm : Imm;\n\
+            @group(0) @binding(0) var<storage, read_write> out : array<vec4<u32>>;\n\
+            @compute @workgroup_size(1, 1, 1)\n\
+            fn main(\n\
+                @builtin(workgroup_id) gid : vec3<u32>,\n\
+                @builtin(num_workgroups) num_groups : vec3<u32>,\n\
+            ) {\n\
+                out[gid.x] = vec4<u32>(num_groups, 0u) + imm.bias;\n\
+            }\n";
+
+        let compiled_with_imm = compile_with_meta(src_with_imm)
+            .expect("num_workgroups + immediate shader must compile");
+        let spirv_with_imm = compiled_with_imm.spirv.expect("spirv must be emitted");
+        let hlsl_with_imm =
+            spirv_to_hlsl_with_options(&spirv_with_imm, Some("main"), Some("compute"), 0, 0)
+                .expect("num_workgroups + immediate SPIR-V -> HLSL must succeed");
+        assert!(
+            hlsl_with_imm.contains("register(b0, space0)")
+                && hlsl_with_imm.contains(": packoffset(c0);")
+                && hlsl_with_imm.contains("uint3 _pe_num_workgroups : packoffset(c4);")
+                && hlsl_with_imm.matches("_pe_num_workgroups").count() >= 2
+                && !hlsl_with_imm.contains("_NagaConstants")
+                && !hlsl_with_imm.contains("ConstantBuffer<"),
+            "expected merged b0/space0 cbuffer with packoffset(c0) and packoffset(c4), got:\n{hlsl_with_imm}"
+        );
+        if let Some(dxil) = assert_dxc_compiles_if_available(&hlsl_with_imm, "main", "cs_6_6") {
+            assert!(
+                dxil.contains("cbufferLoadLegacy")
+                    && dxil.contains(", i32 0)")
+                    && dxil.contains(", i32 4)"),
+                "expected DXIL cbuffer loads at c0 (regIndex 0) and c4 (regIndex 4), got:\n{dxil}"
+            );
+        }
+    }
+
+    #[test]
+    fn dx12_hlsl_disambiguates_mat_cx2_struct_member_names() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "mat2x2f_u32",
+                "\
+                struct S { m : mat2x2f, y : u32 }\n\
+                @group(0) @binding(0) var<storage, read> src : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = src.y + u32(src.m[1][1]); }\n",
+            ),
+            (
+                "mat3x2f_u32",
+                "\
+                struct S { m : mat3x2f, y : u32 }\n\
+                @group(0) @binding(0) var<storage, read> src : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = src.y + u32(src.m[2][1]); }\n",
+            ),
+            (
+                "mat4x2f_u32",
+                "\
+                struct S { m : mat4x2f, y : u32 }\n\
+                @group(0) @binding(0) var<storage, read> src : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = src.y + u32(src.m[3][1]); }\n",
+            ),
+            (
+                "mat2x2h_f16",
+                "\
+                enable f16;\n\
+                struct S { m : mat2x2h, y : f16 }\n\
+                @group(0) @binding(0) var<storage, read> src : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = u32(src.y) + u32(src.m[1][1]); }\n",
+            ),
+            (
+                "mat4x2h_f16",
+                "\
+                enable f16;\n\
+                struct S { m : mat4x2h, y : f16 }\n\
+                @group(0) @binding(0) var<storage, read> src : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = u32(src.y) + u32(src.m[3][1]); }\n",
+            ),
+            (
+                "user_named_collision_mat2x2f",
+                "\
+                struct S { m : mat2x2f, m_1 : u32, m_ : u32 }\n\
+                @group(0) @binding(0) var<uniform> u : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = u.m_1 + u.m_ + u32(u.m[0][0]); }\n",
+            ),
+            (
+                "user_named_collision_mat4x2f",
+                "\
+                struct S { m : mat4x2f, m_0 : u32, m_1 : u32, m_2 : u32, m_3 : u32 }\n\
+                @group(0) @binding(0) var<uniform> u : S;\n\
+                @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = u.m_0 + u.m_1 + u.m_2 + u.m_3 + u32(u.m[3][0]); }\n",
+            ),
+            (
+                "duplicate_layout_mat2x2f_structs",
+                "\
+                struct A { a : mat2x2f, b : u32 }\n\
+                struct B { x : mat2x2f, y : u32 }\n\
+                @group(0) @binding(0) var<storage, read> sa : A;\n\
+                @group(0) @binding(1) var<storage, read> sb : B;\n\
+                @group(0) @binding(2) var<storage, read_write> out : u32;\n\
+                @compute @workgroup_size(1)\n\
+                fn main() { out = sa.b + sb.y + u32(sa.a[0][0] + sb.x[1][1]); }\n",
+            ),
+        ];
+
+        for (label, src) in cases {
+            let spirv = wgsl_to_spirv(src)
+                .unwrap_or_else(|e| panic!("{label}: wgsl_to_spirv failed: {e}"));
+            let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+                .unwrap_or_else(|e| panic!("{label}: spirv_to_hlsl failed: {e}"));
+            assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+        }
+
+        // Also verify colliding named members when SPIR-V debug names are preserved (OpMemberName)
+        // and when two anonymous structs share identical layout.
+        let mut module = wgsl::parse_str(
+            "\
+            struct A { m : mat2x2f, m_ : u32 }\n\
+            struct B { x : mat2x2f, y : u32 }\n\
+            @group(0) @binding(0) var<uniform> ua : A;\n\
+            @group(0) @binding(1) var<uniform> ub : B;\n\
+            @group(0) @binding(2) var<storage, read_write> out : u32;\n\
+            @compute @workgroup_size(1)\n\
+            fn main() { out = ua.m_ + ub.y + u32(ua.m[1][0] + ub.x[0][1]); }\n",
+        )
+        .expect("parse WGSL");
+        let type_handles: Vec<naga::Handle<naga::Type>> =
+            module.types.iter().map(|(h, _)| h).collect();
+        for ty_h in type_handles {
+            if matches!(module.types[ty_h].inner, naga::TypeInner::Struct { .. }) {
+                let mut anon = module.types[ty_h].clone();
+                anon.name = None;
+                if module.types.get(&anon).is_none() {
+                    module.types.replace(ty_h, anon);
+                }
+            }
+        }
+        disambiguate_hlsl_struct_member_names(&mut module);
+        let info = Validator::new(WGSL_VALIDATION_FLAGS, hlsl::supported_capabilities())
+            .validate(&module)
+            .expect("validate disambiguated module");
+        let mut options = hlsl::Options::default();
+        options.shader_model = hlsl::ShaderModel::V6_6;
+        options.fake_missing_bindings = false;
+        apply_dx12_webgpu_binding_map(&mut options, &module);
+        let pipeline_options = hlsl::PipelineOptions {
+            entry_point: Some((naga::ShaderStage::Compute, "main".to_string())),
+        };
+        let mut hlsl = String::new();
+        hlsl::Writer::new(&mut hlsl, &options, &pipeline_options)
+            .write(&module, &info, None)
+            .expect("write HLSL for colliding named members");
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_buffer_view_mat_cx2_read_and_write_layout() {
+        let layout_cases: &[(&str, bool, &str, &str, &str)] = &[
+            (
+                "mat2x2f_size",
+                false,
+                "struct S_mat2x2f_size { x : mat2x2f, y : u32 }",
+                "S_mat2x2f_size",
+                "u32",
+            ),
+            (
+                "mat3x2f_size",
+                false,
+                "struct S_mat3x2f_size { x : mat3x2f, y : u32 }",
+                "S_mat3x2f_size",
+                "u32",
+            ),
+            (
+                "mat2x2h_size",
+                true,
+                "struct S_mat2x2h_size { x : mat2x2h, y : f16 }",
+                "S_mat2x2h_size",
+                "f16",
+            ),
+            (
+                "mat4x2h_size",
+                true,
+                "struct S_mat4x2h_size { x : mat4x2h, y : f16 }",
+                "S_mat4x2h_size",
+                "f16",
+            ),
+        ];
+
+        for &(label, needs_f16, decl, struct_ty, val_cast) in layout_cases {
+            let enables = if needs_f16 { "enable f16;\n" } else { "" };
+
+            for &(aspace, var_decl, target_var) in &[
+                ("storage", "var<storage, read_write>", "in_buf"),
+                ("uniform", "var<uniform>", "in_buf"),
+                ("workgroup", "var<storage, read_write>", "wg_var"),
+            ] {
+                let read_wgsl = format!(
+                    "\
+                    {enables}\
+                    {decl}\n\
+                    @group(0) @binding(0) {var_decl} in_buf : buffer<256 * 4>;\n\
+                    @group(0) @binding(1) var<storage, read_write> out : u32;\n\
+                    var<workgroup> wg_var : buffer<256 * 4>;\n\
+                    @compute @workgroup_size(1)\n\
+                    fn main() {{\n\
+                        let in_ptr = bufferView<array<vec4u, 256 / 4>>(&in_buf, 0);\n\
+                        let wg_ptr = bufferView<array<vec4u, 256 / 4>>(&wg_var, 0);\n\
+                        for (var i = 0; i < 256 / 4; i++) {{\n\
+                            (*wg_ptr)[i] = (*in_ptr)[i];\n\
+                        }}\n\
+                        workgroupBarrier();\n\
+                        let p = bufferView<{struct_ty}>(&{target_var}, 0);\n\
+                        out = u32((*p).y);\n\
+                    }}\n"
+                );
+
+                let spirv = wgsl_to_spirv(&read_wgsl).unwrap_or_else(|e| {
+                    panic!("{label} read_layout ({aspace}): wgsl_to_spirv failed: {e}")
+                });
+                let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+                    .unwrap_or_else(|e| {
+                        panic!("{label} read_layout ({aspace}): spirv_to_hlsl failed: {e}")
+                    });
+                assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+            }
+
+            for &(aspace, target_var) in &[("storage", "out_buf"), ("workgroup", "wg_var")] {
+                let write_wgsl = format!(
+                    "\
+                    {enables}\
+                    {decl}\n\
+                    @group(0) @binding(0) var<storage> in_val : u32;\n\
+                    @group(0) @binding(1) var<storage, read_write> out_buf : buffer<256 * 4>;\n\
+                    var<workgroup> wg_var : buffer<256 * 4>;\n\
+                    @compute @workgroup_size(1)\n\
+                    fn main() {{\n\
+                        let val = {val_cast}(in_val);\n\
+                        let ptr = bufferView<{struct_ty}>(&{target_var}, 0);\n\
+                        (*ptr).y = val;\n\
+                        workgroupBarrier();\n\
+                        let out_ptr = bufferView<array<u32>>(&out_buf, 0);\n\
+                        let wg_ptr = bufferView<array<u32>>(&wg_var, 0);\n\
+                        for (var i = 0; i < 256; i++) {{\n\
+                            (*out_ptr)[i] = (*wg_ptr)[i];\n\
+                        }}\n\
+                    }}\n"
+                );
+
+                let spirv = wgsl_to_spirv(&write_wgsl).unwrap_or_else(|e| {
+                    panic!("{label} write_layout ({aspace}): wgsl_to_spirv failed: {e}")
+                });
+                let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+                    .unwrap_or_else(|e| {
+                        panic!("{label} write_layout ({aspace}): spirv_to_hlsl failed: {e}")
+                    });
+                assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+            }
+        }
+    }
+
+    #[test]
+    fn dx12_hlsl_sample_mask_fragment_output_validates_and_compiles() {
+        let wgsl = r#"
+struct Varyings {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat, either) uvFlat: vec2<f32>,
+}
+
+@vertex
+fn vmain(@builtin(vertex_index) vi: u32) -> Varyings {
+    var out: Varyings;
+    out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.uvFlat = vec2<f32>(0.5, 0.5);
+    return out;
+}
+
+@group(0) @binding(0) var<uniform> fragMask: u32;
+
+struct FragOut {
+    @builtin(sample_mask) mask: u32,
+    @location(0) color: vec4<f32>,
+}
+
+@fragment
+fn fmain(v: Varyings) -> FragOut {
+    return FragOut(fragMask, vec4<f32>(v.uvFlat, 0.0, 1.0));
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv should succeed");
+        let vs_hlsl = spirv_to_hlsl_with_options(&spirv, Some("vmain"), Some("vertex"), 0, 0)
+            .expect("vertex SPIR-V -> HLSL should succeed despite sibling sample_mask fragment output");
+        assert_dxc_compiles_if_available(&vs_hlsl, "vmain", "vs_6_6");
+
+        let fs_hlsl = spirv_to_hlsl_with_options(&spirv, Some("fmain"), Some("fragment"), 0, 0)
+            .expect("fragment SPIR-V -> HLSL with @builtin(sample_mask) should succeed");
+        assert_dxc_compiles_if_available(&fs_hlsl, "fmain", "ps_6_6");
+        assert!(
+            fs_hlsl.contains("SV_Coverage"),
+            "expected SV_Coverage in fragment HLSL:\n{fs_hlsl}"
+        );
+
+        let wgsl_in_out = r#"
+@vertex
+fn vmain() -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fmain__double_underscore__test(@builtin(sample_mask) in_mask: u32) -> @builtin(sample_mask) u32 {
+    return in_mask & 1u;
+}
+"#;
+        let spirv_io = wgsl_to_spirv(wgsl_in_out).expect("wgsl_to_spirv sample_mask IO");
+        let hlsl_io = spirv_to_hlsl_with_options(
+            &spirv_io,
+            Some("fmain__double_underscore__test"),
+            Some("fragment"),
+            0,
+            0,
+        )
+        .expect("fragment SPIR-V -> HLSL with input+output @builtin(sample_mask)");
+        let effective_entry = hlsl_io
+            .strip_prefix("// PE_DX12_ENTRY: ")
+            .and_then(|rest| rest.lines().next())
+            .expect("expected PE_DX12_ENTRY header for multi-EP double-underscore entry point");
+        assert_dxc_compiles_if_available(&hlsl_io, effective_entry, "ps_6_6");
+        assert!(
+            hlsl_io.contains("SV_Coverage"),
+            "expected SV_Coverage in sample_mask IO HLSL:\n{hlsl_io}"
+        );
+    }
+
+    #[test]
+    fn dx12_hlsl_vertex_first_vertex_and_first_instance_at_b0_c4() {
+        let wgsl_plain = r#"
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vi), f32(ii), 0.0, 1.0);
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl_plain).expect("wgsl_to_spirv plain vertex");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("vs"), Some("vertex"), 0, 0)
+            .expect("vertex SPIR-V -> HLSL with vertex_index + instance_index");
+        assert!(
+            hlsl.contains("packoffset(c4)")
+                && hlsl.contains("asint(_pe_num_workgroups.x)")
+                && hlsl.contains("asint(_pe_num_workgroups.y)"),
+            "expected packoffset(c4) first_vertex/first_instance in HLSL:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "vs", "vs_6_6");
+
+        let wgsl_imm = r#"
+var<immediate> imm: vec4<f32>;
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) vec4<f32> {
+    return imm + vec4<f32>(f32(vi), f32(ii), 0.0, 1.0);
+}
+"#;
+        let spirv_imm = wgsl_to_spirv(wgsl_imm).expect("wgsl_to_spirv immediate vertex");
+        let hlsl_imm = spirv_to_hlsl_with_options(&spirv_imm, Some("vs"), Some("vertex"), 0, 0)
+            .expect("vertex SPIR-V -> HLSL with immediate + vertex_index + instance_index");
+        assert!(
+            hlsl_imm.contains("packoffset(c0)") && hlsl_imm.contains("packoffset(c4)"),
+            "expected merged c0 + c4 root constants in HLSL:\n{hlsl_imm}"
+        );
+        assert_dxc_compiles_if_available(&hlsl_imm, "vs", "vs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_unpack4x_u8_i8_and_pack4x_u8_i8_avoid_int8() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> out: vec4<u32>;
+@compute @workgroup_size(1)
+fn main() {
+    let u = unpack4xU8(0x11223344u);
+    let s = unpack4xI8(0x807f01ffu);
+    let pu = pack4xU8(u);
+    let pi = pack4xI8(s);
+    out = vec4<u32>(u.x + u32(s.x), pu, pi, u.w);
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv pack/unpack4x8");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+            .expect("SPIR-V -> HLSL with unpack4xU8/I8 and pack4xU8/I8 should not emit Int8");
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_preserves_perspective_sample_and_centroid_modifiers() {
+        let wgsl = r#"
+struct Varyings {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(perspective, sample) uvSample: vec2<f32>,
+    @location(1) @interpolate(perspective, centroid) uvCentroid: vec2<f32>,
+    @location(2) @interpolate(flat, either) uvFlat: vec2<f32>,
+}
+
+@vertex
+fn vs() -> Varyings {
+    var out: Varyings;
+    out.pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.uvSample = vec2<f32>(0.25, 0.75);
+    out.uvCentroid = vec2<f32>(0.5, 0.5);
+    out.uvFlat = vec2<f32>(1.0, 0.0);
+    return out;
+}
+
+@fragment
+fn fs(v: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(v.uvSample + v.uvCentroid + v.uvFlat, 0.0, 1.0);
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv perspective sample/centroid");
+        let vs_hlsl = spirv_to_hlsl_with_options(&spirv, Some("vs"), Some("vertex"), 0, 0)
+            .expect("vertex SPIR-V -> HLSL");
+        let fs_hlsl = spirv_to_hlsl_with_options(&spirv, Some("fs"), Some("fragment"), 0, 0)
+            .expect("fragment SPIR-V -> HLSL");
+        assert!(
+            fs_hlsl.contains("sample float2") && fs_hlsl.contains("centroid float2"),
+            "expected 'sample float2' and 'centroid float2' in fragment HLSL:\n{fs_hlsl}"
+        );
+        assert!(
+            vs_hlsl.contains("sample float2") && vs_hlsl.contains("centroid float2"),
+            "expected 'sample float2' and 'centroid float2' in vertex HLSL:\n{vs_hlsl}"
+        );
+        assert_dxc_compiles_if_available(&vs_hlsl, "vs", "vs_6_6");
+        assert_dxc_compiles_if_available(&fs_hlsl, "fs", "ps_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_depth_texture_gather_avoids_invalid_splat() {
+        let wgsl = r#"
+@group(0) @binding(0) var tex0: texture_depth_2d;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var result: texture_storage_2d<rgba32float, write>;
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let g = textureGather(tex0, smp, vec2<f32>(0.5, 0.5));
+    textureStore(result, vec2<u32>(0u, 0u), g);
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv depth textureGather");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("fs"), Some("fragment"), 0, 0)
+            .expect("fragment SPIR-V -> HLSL with textureGather(texture_depth_2d)");
+        assert!(
+            hlsl.contains(".Gather("),
+            "expected .Gather( call in HLSL:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "fs", "ps_6_6");
+    }
+
+    #[test]
+    fn dx12_hlsl_vector_select_with_inline_comparison_condition_compiles() {
+        let wgsl = r#"
+@group(0) @binding(0) var tex0: texture_2d<f32>;
+@group(0) @binding(1) var result: texture_storage_2d<rgba32float, write>;
+
+fn srgb_to_linear(c: vec4<f32>) -> vec4<f32> {
+    let hi = pow((c + vec4<f32>(0.055)) / vec4<f32>(1.055), vec4<f32>(2.4));
+    let lo = c / vec4<f32>(12.92);
+    let rgb = select(lo, hi, c >= vec4<f32>(0.04045)).zyx;
+    return vec4<f32>(rgb, c.w);
+}
+
+@fragment
+fn fs() -> @location(0) vec4<f32> {
+    let loaded = textureLoad(tex0, vec2<u32>(0u, 0u), 0);
+    textureStore(result, vec2<u32>(0u, 0u), srgb_to_linear(loaded));
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv inline vector select");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("fs"), Some("fragment"), 0, 0)
+            .expect("fragment SPIR-V -> HLSL with inline vector comparison select");
+        assert!(
+            hlsl.contains("select(") && !hlsl.contains(" ? "),
+            "expected vector ternary to lower to select() in HLSL:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "fs", "ps_6_6");
+    }
+
+    #[test]
+    fn rev8_utf8_multibyte_and_blankspace_do_not_panic() {
+        let shadow_src = "// 日本語コメント\nconst α = 1.0;\nfn helper() -> f32 {\n    let β = 2.0;\n    return mix(1.0, 2.0, 0.5);\n}\n";
+        let mix_pos = shadow_src.find("mix").unwrap();
+        assert!(!module_declares_name_before(shadow_src, "mix", mix_pos));
+        assert!(!range_declares_name(shadow_src, 0, mix_pos, "mix"));
+        assert!(range_declares_name(shadow_src, 0, mix_pos, "β"));
+        assert!(module_declares_name_before(shadow_src, "α", mix_pos));
+
+        let lowered = lower_shadow_builtin_abstract_args_source(shadow_src, None);
+        assert!(lowered.contains("mix(") || lowered.contains("1.5"));
+
+        let fn_lrm = "fn\u{200E}subgroupAdd() {}";
+        assert!(is_function_declaration_name(
+            fn_lrm,
+            fn_lrm.find("subgroupAdd").unwrap()
+        ));
+        let fn_ls = "fn\u{2028}subgroupAdd() {}";
+        assert!(is_function_declaration_name(
+            fn_ls,
+            fn_ls.find("subgroupAdd").unwrap()
+        ));
+        let non_fn = "αfn subgroupAdd() {}";
+        assert!(!is_function_declaration_name(
+            non_fn,
+            non_fn.find("subgroupAdd").unwrap()
+        ));
+
+        let loop_body = "let α = 1u;\ncontinue;\n";
+        assert_eq!(
+            find_top_level_keyword(loop_body, "continue"),
+            loop_body.find("continue")
+        );
+
+        let full_wgsl = "// コメント αβγ\n\
+            fn\u{200E}helper() -> f32 {\n\
+                let α = mix(1.0, 2.0, 0.5);\n\
+                var i = 0u;\n\
+                loop {\n\
+                    if (i >= 1u) { break; }\n\
+                    i = i + 1u;\n\
+                    continuing { let β = i; _ = β; }\n\
+                }\n\
+                return α;\n\
+            }\n\
+            @compute @workgroup_size(1)\n\
+            fn main() { _ = helper(); }\n";
+        assert!(
+            wgsl_to_spirv(full_wgsl).is_ok(),
+            "UTF-8 WGSL shader should compile without panicking"
+        );
+
+        unsafe {
+            let res = ffi::naga_compile_wgsl(
+                full_wgsl.as_ptr().cast::<std::ffi::c_char>(),
+                full_wgsl.len(),
+            );
+            assert!(!res.is_null());
+            let mut word_count = 0usize;
+            let spirv_ptr = ffi::naga_result_spirv(res, &mut word_count);
+            assert!(!spirv_ptr.is_null() && word_count > 0);
+            ffi::naga_result_free(res);
+        }
+    }
+
+    #[test]
+    fn rev8_nested_bitcast_in_f16_shader_does_not_panic() {
+        let runtime_nested = r#"
+enable f16;
+@compute @workgroup_size(1)
+fn main() {
+    let x = 1.0f;
+    let y = bitcast<u32>(bitcast<f32>(x));
+    let z = bitcast<vec2<f16>>(y);
+    _ = z;
+}
+"#;
+        let (lowered, errors) = lower_f16_bitcasts_source(runtime_nested);
+        assert!(
+            errors.is_empty(),
+            "unexpected f16 bitcast errors: {errors:?}"
+        );
+        assert!(
+            !lowered.is_empty(),
+            "lowered shader should not be empty"
+        );
+        assert!(
+            compile_with_meta(runtime_nested).is_ok(),
+            "nested runtime bitcast in f16 shader should compile"
+        );
+
+        let const_nested = r#"
+enable f16;
+const c = bitcast<vec2<f16>>(bitcast<u32>(1.0f));
+@compute @workgroup_size(1)
+fn main() {
+    let u = 0x3c003c00u;
+    let h = bitcast<vec2<f16>>(u);
+    _ = c;
+    _ = h;
+}
+"#;
+        let _ = lower_f16_bitcasts_source(const_nested);
+        let _ = compile_with_meta(const_nested);
+    }
+
+    #[test]
+    fn rev8_rejects_overflowing_negated_i32_literals() {
+        assert_eq!(parse_wgsl_i32_literal("-2147483648"), None);
+        assert_eq!(parse_wgsl_i32_literal("-0x80000000"), None);
+        assert_eq!(parse_wgsl_i32_literal("2147483648"), None);
+        assert_eq!(parse_wgsl_i32_literal("-2147483647"), Some(-2147483647));
+        assert_eq!(parse_wgsl_i32_literal("-0x7fffffff"), Some(-2147483647));
+
+        let invalid_cases = [
+            "const c = pack4xI8(vec4<i32>(-2147483648i, 0i, 0i, 0i));\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = pack4xI8(vec4<i32>(-0x80000000i, 0i, 0i, 0i));\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = extractBits(-2147483648i, 0u, 8u);\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = bitcast<u32>(-2147483648i);\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = bitcast<u32>(-0x80000000i);\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = ldexp(1.0f, -2147483648i);\n@compute @workgroup_size(1) fn main() { _ = c; }",
+        ];
+        for src in invalid_cases {
+            assert!(
+                compile_with_meta(src).is_err(),
+                "expected illegal i32 literal to fail compilation:\n{src}"
+            );
+        }
+
+        let valid_cases = [
+            "const a: i32 = -2147483648;\nconst b: i32 = -2147483647i - 1i;\n@compute @workgroup_size(1) fn main() { _ = a; _ = b; }",
+            "const c = pack4xI8(vec4<i32>(-2147483648, 0, 0, 0));\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = extractBits(i32(-2147483648), 0u, 8u);\n@compute @workgroup_size(1) fn main() { _ = c; }",
+            "const c = bitcast<u32>(i32(-2147483648));\n@compute @workgroup_size(1) fn main() { let d = bitcast<u32>(-2147483647i - 1i); _ = c; _ = d; }",
+        ];
+        for src in valid_cases {
+            assert!(
+                compile_with_meta(src).is_ok(),
+                "expected valid abstract / subtracted i32::MIN to compile:\n{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn rev8_directives_restricted_to_prologue() {
+        let misplaced_enable = r#"
+const x = 1u;
+enable subgroups;
+@compute @workgroup_size(1)
+fn main() {
+    let v = subgroupAdd(x);
+    _ = v;
+}
+"#;
+        assert!(!enable_directive_lists_extension(misplaced_enable, "subgroups"));
+        assert!(
+            compile_with_meta(misplaced_enable).is_err(),
+            "misplaced enable subgroups after declaration must fail"
+        );
+
+        let after_empty_decl = ";\nenable subgroups;\n@compute @workgroup_size(1) fn main() { _ = subgroupAdd(1u); }\n";
+        assert!(!enable_directive_lists_extension(after_empty_decl, "subgroups"));
+        assert!(
+            compile_with_meta(after_empty_decl).is_err(),
+            "enable subgroups after empty global decl `;` must fail"
+        );
+
+        let misplaced_requires = r#"
+const x = 1u;
+requires immediate_address_space;
+@compute @workgroup_size(1)
+fn main() { _ = x; }
+"#;
+        assert!(
+            compile_with_meta(misplaced_requires).is_err(),
+            "misplaced requires after declaration must fail"
+        );
+
+        let valid_after_diagnostic = r#"
+diagnostic(off, derivative_uniformity);
+enable subgroups;
+requires immediate_address_space;
+@compute @workgroup_size(1)
+fn main() {
+    let v = subgroupAdd(1u);
+    _ = v;
+}
+"#;
+        assert!(enable_directive_lists_extension(
+            valid_after_diagnostic,
+            "subgroups"
+        ));
+        assert!(
+            compile_with_meta(valid_after_diagnostic).is_ok(),
+            "enable/requires after diagnostic in prologue must succeed"
+        );
+    }
+
+    #[test]
+    fn rev8_dx12_vector_ternary_handles_struct_members_and_builtins() {
+        let wgsl = r#"
+struct Uniforms {
+    pos: vec4<f32>,
+    vel: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read_write> out: vec4<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    let a = u.pos;
+    let b = u.vel;
+    let r1 = select(vec4<f32>(0.0), vec4<f32>(1.0), u.pos < u.vel);
+    let r2 = select(vec4<f32>(0.0), vec4<f32>(1.0), abs(a) < abs(b));
+    out = r1 + r2;
+}
+"#;
+        let spirv = wgsl_to_spirv(wgsl).expect("wgsl_to_spirv struct/builtin vector select");
+        let hlsl = spirv_to_hlsl_with_options(&spirv, Some("main"), Some("compute"), 0, 0)
+            .expect("compute SPIR-V -> HLSL");
+        assert!(
+            hlsl.contains("select(") && !hlsl.contains(" ? "),
+            "expected vector ternaries to lower to select() in HLSL:\n{hlsl}"
+        );
+        assert_dxc_compiles_if_available(&hlsl, "main", "cs_6_6");
+
+        let synthetic_hlsl = "\
+struct U {\n\
+    float4 pos;\n\
+    float4 vel;\n\
+    bool4 flags;\n\
+};\n\
+void main(U u, U arr[2], float4 a, float4 b, float4 d, bool4 c) {\n\
+    float4 r0 = (u.pos < u.vel ? a : b);\n\
+    float4 r1 = (arr[0].vel < float4(0.0) ? a : b);\n\
+    float4 r2 = (abs(a) < abs(b) ? a : b);\n\
+    float4 r3 = (u.flags ? a : b);\n\
+    float4 r4 = (isnan(abs(u.pos)) ? a : b);\n\
+    float4 r5 = (select(c, a, b) < d ? a : b);\n\
+    uint4 r6 = (select((u.pos != float4(0.0)), c, u.flags) ? uint4(1u, 1u, 1u, 1u) : uint4(0u, 0u, 0u, 0u));\n\
+    float4 s0 = (dot(a, b) < 1.0 ? a : b);\n\
+    float4 s1 = (length(u.pos) < 1.0 ? a : b);\n\
+    float4 s2 = (any(u.flags) ? a : b);\n\
+    float4 s3 = (u.pos[0] < 1.0 ? a : b);\n\
+}\n";
+        let lowered = lower_dx12_vector_ternary_selects(synthetic_hlsl);
+        assert!(lowered.contains("float4 r0 = select(u.pos < u.vel, a, b);"));
+        assert!(lowered.contains("float4 r1 = select(arr[0].vel < float4(0.0), a, b);"));
+        assert!(lowered.contains("float4 r2 = select(abs(a) < abs(b), a, b);"));
+        assert!(lowered.contains("float4 r3 = select(u.flags, a, b);"));
+        assert!(lowered.contains("float4 r4 = select(isnan(abs(u.pos)), a, b);"));
+        assert!(lowered.contains("float4 r5 = select(select(c, a, b) < d, a, b);"));
+        assert!(lowered.contains("uint4 r6 = select(select((u.pos != float4(0.0)), c, u.flags), uint4(1u, 1u, 1u, 1u), uint4(0u, 0u, 0u, 0u));"));
+        assert!(lowered.contains("float4 s0 = (dot(a, b) < 1.0 ? a : b);"));
+        assert!(lowered.contains("float4 s1 = (length(u.pos) < 1.0 ? a : b);"));
+        assert!(lowered.contains("float4 s2 = (any(u.flags) ? a : b);"));
+        assert!(lowered.contains("float4 s3 = (u.pos[0] < 1.0 ? a : b);"));
+    }
+
+    #[test]
+    fn rev8_atomic_vec2u_with_override_composite_access_validates_and_bakes() {
+        let src = r#"
+enable atomic_vec2u_min_max;
+override o: f32 = 1.0;
+@group(0) @binding(0) var<storage, read_write> out_max: atomic<vec2u>;
+
+fn helper() -> f32 {
+    let l = f32(1e30);
+    let tmp = mat2x2(vec2(o), vec2(o))[0] * mat2x2(vec2(o), vec2(l))[0];
+    return tmp.x;
+}
+
+@compute @workgroup_size(1)
+fn main() {
+    let v = helper();
+    atomicStoreMax(&out_max, vec2u(u32(v), 1u));
+}
+"#;
+        let compiled = compile_with_meta(src)
+            .expect("atomic_vec2u_min_max + override composite AccessIndex must compile");
+        assert!(compiled.spirv.is_some(), "SPIR-V should be emitted");
+
+        let mut constants = HashMap::new();
+        constants.insert("o".to_string(), 1e30);
+        let baked = bake_wgsl_with_constants_ex(src, constants, Some("main"));
+        assert!(
+            baked.is_some_and(|b| !b.spirv.is_empty()),
+            "atomic_vec2u_min_max + override composite AccessIndex must bake"
+        );
+    }
+
+    #[test]
+    fn rev8_nested_packed_builtins_fold_cleanly() {
+        let src = r#"
+const c = pack2x16float(unpack2x16float(0x3c003c00u));
+@compute @workgroup_size(1)
+fn main() {
+    let x = c;
+    _ = x;
+}
+"#;
+        let lowered = lower_packed_builtins_source(src, None);
+        assert!(
+            !lowered.contains("pack2x16float") && !lowered.contains("unpack2x16float"),
+            "expected nested pack/unpack to fold completely, got:\n{lowered}"
+        );
+        assert!(
+            wgsl_to_spirv(src).is_ok(),
+            "nested packed builtin const expression should compile to SPIR-V"
+        );
+    }
 }
 
 pub fn wgsl_to_spirv(source: &str) -> Result<Vec<u32>, String> {
@@ -22511,6 +26081,7 @@ pub fn wgsl_diagnostics(source: &str) -> Vec<WgslMessage> {
 // treat Access the same way once its index value is known after substitution.
 fn copy_override_access_components(
     module: &naga::Module,
+    val_caps: naga::valid::Capabilities,
 ) -> Option<(naga::Module, naga::valid::ModuleInfo)> {
     if module.overrides.is_empty() {
         return None;
@@ -22541,7 +26112,7 @@ fn copy_override_access_components(
         isolate_emits(&mut function.body, &folded);
     }
 
-    let info = Validator::new(WGSL_VALIDATION_FLAGS, WGSL_CAPABILITIES)
+    let info = Validator::new(WGSL_VALIDATION_FLAGS, val_caps)
         .validate(&copied)
         .ok()?;
     Some((copied, info))
@@ -22657,6 +26228,11 @@ fn isolate_emits(block: &mut naga::Block, isolated: &HashSet<naga::Handle<naga::
     }
 }
 
+pub struct BakeResult {
+    pub spirv: Vec<u32>,
+    pub required_subgroup_size: u32,
+}
+
 // Pipeline-time SPIR-V emit. Keys follow WGSL §10.3.2.3: decimal(@id(n)) if
 // annotated, else the override name. When entry_point is set, substitution is
 // scoped to that entry point so unused overrides are not evaluated.
@@ -22665,14 +26241,23 @@ pub fn bake_wgsl_with_constants(
     constants: HashMap<String, f64>,
     entry_point: Option<&str>,
 ) -> Option<Vec<u32>> {
+    bake_wgsl_with_constants_ex(source, constants, entry_point).map(|result| result.spirv)
+}
+
+pub fn bake_wgsl_with_constants_ex(
+    source: &str,
+    constants: HashMap<String, f64>,
+    entry_point: Option<&str>,
+) -> Option<BakeResult> {
     suppress_naga_panics();
     if !validate_parse_frontend_source(source).is_empty() {
         return None;
     }
     let (atomic_source, atomic_vec2u_ctx) = atomic_vec2u::preprocess_source(source).ok()?;
+    let (ssc_source, ssc_ctx) = subgroup_size_control::preprocess_source(&atomic_source).ok()?;
     let strip = strip_diagnostic_directives(&rename_continuing_shadows_source(
         &split_minus_minus_source(&lower_subgroups_source(
-            &strip_language_feature_directives_source(&atomic_source),
+            &strip_language_feature_directives_source(&ssc_source),
         )),
     ));
     if strip.has_error {
@@ -22772,12 +26357,12 @@ pub fn bake_wgsl_with_constants(
     );
     let parse_source = lower_abstract_float_output_snippets_source(&parse_source, Some(&constants));
     let parse_source = runtime_constant_lets_source(&parse_source);
+    let parse_source = lower_hex_f16_literals_source(&parse_source);
     let (parse_source, bitcast_errors) = lower_f16_bitcasts_source(&parse_source);
     if !bitcast_errors.is_empty() {
         return None;
     }
     let parse_source = lower_f16_frexp_source(&parse_source);
-    let parse_source = lower_hex_f16_literals_source(&parse_source);
     let (parse_source, frag_depth_modes, builtin_ext_errors) =
         lower_builtin_extensions_source(&parse_source);
     if !builtin_ext_errors.is_empty() {
@@ -22806,6 +26391,13 @@ pub fn bake_wgsl_with_constants(
     if let Err(errs) = atomic_vec2u::lower_ir(&mut module, &atomic_vec2u_ctx) {
         bridge_errors.extend(errs);
     }
+    let ssc_meta = match subgroup_size_control::validate_ir(&module, &ssc_ctx) {
+        Ok(meta) => meta,
+        Err(errs) => {
+            bridge_errors.extend(errs);
+            subgroup_size_control::SubgroupSizeMeta::default()
+        }
+    };
     if !bridge_errors.is_empty() {
         return None;
     }
@@ -22822,7 +26414,29 @@ pub fn bake_wgsl_with_constants(
     let (module, info) =
         texture_external_emit_module(&module, &parse_source, &frag_depth_modes)
             .unwrap_or((module, info));
-    let (module, info) = copy_override_access_components(&module).unwrap_or((module, info));
+    let (mut module, mut info) =
+        copy_override_access_components(&module, val_caps).unwrap_or((module, info));
+
+    let target_ep_name: Option<String> = match entry_point {
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ if module.entry_points.len() == 1 => Some(module.entry_points[0].name.clone()),
+        _ => None,
+    };
+    if let Some(ref target_ep) = target_ep_name {
+        if !subgroup_size_control::check_required_overrides_present(
+            &module,
+            &ssc_meta,
+            target_ep,
+            &constants,
+        ) {
+            return None;
+        }
+        if subgroup_size_control::attach_override_for_bake(&mut module, &ssc_meta, target_ep) {
+            info = Validator::new(WGSL_VALIDATION_FLAGS, val_caps)
+                .validate(&module)
+                .ok()?;
+        }
+    }
 
     // 0.0 stubs for missing no-default overrides; engine-side validation still
     // enforces "required but not provided" separately.
@@ -22853,63 +26467,80 @@ pub fn bake_wgsl_with_constants(
 
     let mut options = spv::Options::default();
     options.lang_version = (1, 3);
+    options.capabilities = Some(allowed_spv_capabilities());
     // naga polyfills f16 stage IO as f32: many GPUs (the RTX 4080 among them) lack storageInputOutput16.
     // ponytail: on every device; keep native f16 IO where it is enabled once the bridge knows the features.
     options.use_storage_input_output_16 = false;
     options.flags = spv::WriterFlags::ADJUST_COORDINATE_SPACE;
     options.bounds_check_policies = robust_access_policies();
-    let mut words: Vec<u32> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        process_overrides(&module, &info, ep_pair, &pipeline_constants)
-            .ok()
-            .and_then(|(processed_module, _processed_info)| {
-                let mut processed_module = processed_module.into_owned();
-                // After process_overrides bakes the supplied override values
-                // into the IR, re-run the div_rem zero-divisor check so
-                // pipeline-time `override o = 0; ... left / o` patterns
-                // surface as a bake failure (engine turns this into a
-                // pipeline-create validation error). The live-set filter is
-                // critical: process_overrides folds short-circuited LHS to a
-                // constant and leaves the now-unreachable Binary subtree as
-                // an orphan in the arena; without the filter we'd reject
-                // `false && (1 / zero) == 0` even though the divide is never
-                // evaluated.
-                if !validate_div_rem_live(&processed_module).is_empty() {
-                    return None;
-                }
-                // Same low>high check after override substitution so
-                // override-stage clamp/smoothstep failures surface as bake
-                // errors. Use the unfiltered walker — process_overrides
-                // doesn't fold these into orphans the way it folds short-
-                // circuit Binary subtrees.
-                if !validate_clamp_smoothstep(&processed_module).is_empty() {
-                    return None;
-                }
-                if !validate_texture_offsets(&processed_module).is_empty() {
-                    return None;
-                }
-                if !validate_bit_builtins_live(&processed_module).is_empty() {
-                    return None;
-                }
-                if !validate_subgroup_gather_ids(&processed_module).is_empty() {
-                    return None;
-                }
-                if !validate_f16_const_overflow(&processed_module).is_empty() {
-                    return None;
-                }
-                fold_bit_builtins(&mut processed_module);
-                let processed_info = Validator::new(WGSL_VALIDATION_FLAGS, val_caps)
-                    .validate(&processed_module)
-                    .ok()?;
-                spv::write_vec(&processed_module, &processed_info, &options, None).ok()
-            })
-    }))
-    .ok()
-    .flatten()?;
+    let (mut words, required_subgroup_size): (Vec<u32>, u32) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_overrides(&module, &info, ep_pair, &pipeline_constants)
+                .ok()
+                .and_then(|(processed_module, _processed_info)| {
+                    let mut processed_module = processed_module.into_owned();
+                    let baked_subgroup_size = match target_ep_name.as_deref() {
+                        Some(target_ep) => subgroup_size_control::extract_baked_subgroup_size(
+                            &processed_module,
+                            &ssc_meta,
+                            target_ep,
+                        )
+                        .ok()?,
+                        None => 0,
+                    };
+                    // After process_overrides bakes the supplied override values
+                    // into the IR, re-run the div_rem zero-divisor check so
+                    // pipeline-time `override o = 0; ... left / o` patterns
+                    // surface as a bake failure (engine turns this into a
+                    // pipeline-create validation error). The live-set filter is
+                    // critical: process_overrides folds short-circuited LHS to a
+                    // constant and leaves the now-unreachable Binary subtree as
+                    // an orphan in the arena; without the filter we'd reject
+                    // `false && (1 / zero) == 0` even though the divide is never
+                    // evaluated.
+                    if !validate_div_rem_live(&processed_module).is_empty() {
+                        return None;
+                    }
+                    // Same low>high check after override substitution so
+                    // override-stage clamp/smoothstep failures surface as bake
+                    // errors. Use the unfiltered walker — process_overrides
+                    // doesn't fold these into orphans the way it folds short-
+                    // circuit Binary subtrees.
+                    if !validate_clamp_smoothstep(&processed_module).is_empty() {
+                        return None;
+                    }
+                    if !validate_texture_offsets(&processed_module).is_empty() {
+                        return None;
+                    }
+                    if !validate_bit_builtins_live(&processed_module).is_empty() {
+                        return None;
+                    }
+                    if !validate_subgroup_gather_ids(&processed_module).is_empty() {
+                        return None;
+                    }
+                    if !validate_f16_const_overflow(&processed_module).is_empty() {
+                        return None;
+                    }
+                    fold_bit_builtins(&mut processed_module);
+                    let processed_info = Validator::new(WGSL_VALIDATION_FLAGS, val_caps)
+                        .validate(&processed_module)
+                        .ok()?;
+                    let words =
+                        spv::write_vec(&processed_module, &processed_info, &options, None).ok()?;
+                    Some((words, baked_subgroup_size))
+                })
+        }))
+        .ok()
+        .flatten()?;
     strip_workgroup_explicit_layout(&mut words);
     rewrite_signed_mod_to_remainder(&mut words);
     wrap_sample_mask_in_array(&mut words);
+    fix_constant_composite_int_signedness(&mut words);
     restore_local_sizes(&mut words, &real_local_sizes);
-    Some(words)
+    Some(BakeResult {
+        spirv: words,
+        required_subgroup_size,
+    })
 }
 
 fn hlsl_stage_from_str(stage: &str) -> Option<naga::ShaderStage> {
@@ -23053,51 +26684,373 @@ fn lower_dx12_webgpu_static_samplers(hlsl_source: &str) -> String {
     out
 }
 
-fn collect_hlsl_vector_bool_symbols(source: &str) -> HashSet<String> {
-    let mut symbols = HashSet::new();
+struct HlslVectorSymbols {
+    vector_bools: HashSet<String>,
+    vectors: HashSet<String>,
+    vector_bool_arrays: HashSet<String>,
+    vector_arrays: HashSet<String>,
+}
+
+fn collect_hlsl_vector_symbols(source: &str) -> HlslVectorSymbols {
+    const VEC_PREFIXES: &[&str] = &[
+        "bool2 ",
+        "bool3 ",
+        "bool4 ",
+        "float2 ",
+        "float3 ",
+        "float4 ",
+        "int2 ",
+        "int3 ",
+        "int4 ",
+        "uint2 ",
+        "uint3 ",
+        "uint4 ",
+        "half2 ",
+        "half3 ",
+        "half4 ",
+        "float16_t2 ",
+        "float16_t3 ",
+        "float16_t4 ",
+        "min16float2 ",
+        "min16float3 ",
+        "min16float4 ",
+    ];
+
+    let mut symbols = HlslVectorSymbols {
+        vector_bools: HashSet::new(),
+        vectors: HashSet::new(),
+        vector_bool_arrays: HashSet::new(),
+        vector_arrays: HashSet::new(),
+    };
+
     for line in source.lines() {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed
-            .strip_prefix("bool2 ")
-            .or_else(|| trimmed.strip_prefix("bool3 "))
-            .or_else(|| trimmed.strip_prefix("bool4 "))
-        else {
-            continue;
-        };
-
-        let name = rest
-            .split(|c: char| c.is_whitespace() || c == '=' || c == ';')
-            .next()
-            .unwrap_or_default()
-            .trim();
-        if !name.is_empty() {
-            symbols.insert(name.to_string());
+        for prefix in VEC_PREFIXES {
+            let is_bool = prefix.starts_with("bool");
+            let mut search = trimmed;
+            while let Some(pos) = search.find(prefix) {
+                let before_ok = pos == 0
+                    || !search.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                        && search.as_bytes()[pos - 1] != b'_';
+                let rest = &search[pos + prefix.len()..];
+                if before_ok {
+                    let rest_trimmed = rest.trim_start();
+                    let name = rest_trimmed
+                        .split(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, '=' | ';' | ',' | ')' | '[' | ':')
+                        })
+                        .next()
+                        .unwrap_or_default();
+                    if is_plain_hlsl_ident(name) {
+                        let after_name = rest_trimmed[name.len()..].trim_start();
+                        let is_array = after_name.starts_with('[');
+                        if is_array {
+                            symbols.vector_arrays.insert(name.to_string());
+                            if is_bool {
+                                symbols.vector_bool_arrays.insert(name.to_string());
+                            }
+                        } else {
+                            symbols.vectors.insert(name.to_string());
+                            if is_bool {
+                                symbols.vector_bools.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+                search = rest;
+            }
         }
     }
+
     symbols
 }
 
-fn is_vector_hlsl_ternary_condition(
-    condition: &str,
-    vector_bool_symbols: &HashSet<String>,
+fn is_plain_hlsl_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|&b| is_ident_char(b))
+}
+
+fn strip_trailing_hlsl_indices(mut expr: &str) -> &str {
+    loop {
+        expr = expr.trim();
+        if !expr.ends_with(']') {
+            return expr;
+        }
+        let bytes = expr.as_bytes();
+        let mut depth = 0i32;
+        let mut open = None;
+        for i in (0..bytes.len()).rev() {
+            match bytes[i] {
+                b']' => depth += 1,
+                b'[' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(open) = open else {
+            return expr;
+        };
+        expr = &expr[..open];
+    }
+}
+
+fn hlsl_expr_matches_symbol(
+    expr: &str,
+    direct_symbols: &HashSet<String>,
+    array_symbols: &HashSet<String>,
 ) -> bool {
-    let condition = condition.trim();
-    if condition.starts_with("bool2(")
-        || condition.starts_with("bool3(")
-        || condition.starts_with("bool4(")
-        || vector_bool_symbols.contains(condition)
-    {
-        return true;
+    let trimmed = expr.trim();
+    let stripped = strip_trailing_hlsl_indices(trimmed);
+    let had_trailing_index = stripped.len() < trimmed.len();
+    let ident = match stripped.rfind('.') {
+        Some(dot) => stripped[dot + 1..].trim(),
+        None => stripped,
+    };
+    if !is_plain_hlsl_ident(ident) {
+        return false;
     }
 
-    let Some(dot) = condition.rfind('.') else {
+    if had_trailing_index {
+        array_symbols.contains(ident)
+    } else {
+        direct_symbols.contains(ident)
+    }
+}
+
+fn strip_outer_hlsl_parens(mut expr: &str) -> &str {
+    loop {
+        expr = expr.trim();
+        if expr.starts_with('(')
+            && expr.ends_with(')')
+            && find_matching_paren(expr, 0) == Some(expr.len() - 1)
+        {
+            expr = &expr[1..expr.len() - 1];
+        } else {
+            return expr;
+        }
+    }
+}
+
+fn has_hlsl_vector_swizzle(expr: &str) -> bool {
+    let Some(dot) = expr.rfind('.') else {
         return false;
     };
-    let suffix = condition[dot + 1..].trim();
+    let suffix = expr[dot + 1..].trim();
     suffix.len() > 1
         && suffix
             .chars()
             .all(|c| matches!(c, 'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a'))
+}
+
+fn find_top_level_hlsl_op<'a>(expr: &'a str, ops: &[&str]) -> Option<(&'a str, &'a str)> {
+    let bytes = expr.as_bytes();
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            _ if paren_depth == 0 && bracket_depth == 0 => {
+                for &op in ops {
+                    if bytes[i..].starts_with(op.as_bytes()) {
+                        // Avoid matching single '<'/'>' inside '<='/'>>='/etc., or '&'/'|' inside '&&'/'||'.
+                        if op.len() == 1
+                            && i + 1 < bytes.len()
+                            && matches!(bytes[i + 1], b'=' | b'<' | b'>' | b'&' | b'|')
+                        {
+                            continue;
+                        }
+                        if op.len() == 1
+                            && i > 0
+                            && matches!(bytes[i - 1], b'<' | b'>' | b'&' | b'|' | b'=' | b'!')
+                        {
+                            continue;
+                        }
+                        return Some((expr[..i].trim(), expr[i + op.len()..].trim()));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_vector_hlsl_value_expr(expr: &str, symbols: &HlslVectorSymbols, depth: u8) -> bool {
+    const CTOR_PREFIXES: &[&str] = &[
+        "float2(",
+        "float3(",
+        "float4(",
+        "int2(",
+        "int3(",
+        "int4(",
+        "uint2(",
+        "uint3(",
+        "uint4(",
+        "bool2(",
+        "bool3(",
+        "bool4(",
+        "half2(",
+        "half3(",
+        "half4(",
+        "float16_t2(",
+        "float16_t3(",
+        "float16_t4(",
+        "min16float2(",
+        "min16float3(",
+        "min16float4(",
+    ];
+    const VECTOR_RETURNING_BUILTINS: &[&str] = &[
+        "abs",
+        "min",
+        "max",
+        "clamp",
+        "floor",
+        "ceil",
+        "trunc",
+        "round",
+        "sqrt",
+        "rsqrt",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "atan2",
+        "sinh",
+        "cosh",
+        "tanh",
+        "exp",
+        "exp2",
+        "log",
+        "log2",
+        "pow",
+        "fmod",
+        "frac",
+        "lerp",
+        "mad",
+        "saturate",
+        "sign",
+        "step",
+        "smoothstep",
+        "normalize",
+        "reflect",
+        "refract",
+        "cross",
+        "faceforward",
+        "ldexp",
+        "fma",
+        "asfloat",
+        "asint",
+        "asuint",
+        "f16tof32",
+        "f32tof16",
+        "reversebits",
+        "countbits",
+        "firstbithigh",
+        "firstbitlow",
+    ];
+
+    if depth > 8 {
+        return false;
+    }
+
+    let expr = strip_outer_hlsl_parens(expr);
+    let expr = expr
+        .strip_prefix('-')
+        .or_else(|| expr.strip_prefix('+'))
+        .or_else(|| expr.strip_prefix('~'))
+        .or_else(|| expr.strip_prefix('!'))
+        .map(strip_outer_hlsl_parens)
+        .unwrap_or(expr);
+
+    if expr.is_empty() {
+        return false;
+    }
+
+    if let Some((lhs, rhs)) = find_top_level_hlsl_op(expr, &["+", "-", "*", "/", "%", "<<", ">>"]) {
+        return is_vector_hlsl_value_expr(lhs, symbols, depth + 1)
+            || is_vector_hlsl_value_expr(rhs, symbols, depth + 1);
+    }
+
+    if CTOR_PREFIXES.iter().any(|p| expr.starts_with(p))
+        || has_hlsl_vector_swizzle(expr)
+        || hlsl_expr_matches_symbol(expr, &symbols.vectors, &symbols.vector_arrays)
+    {
+        return true;
+    }
+
+    if let Some((callee, args)) = parse_full_call(expr) {
+        if callee == "select" && args.len() == 3 {
+            return is_vector_hlsl_value_expr(&args[1], symbols, depth + 1)
+                || is_vector_hlsl_value_expr(&args[2], symbols, depth + 1);
+        }
+        if VECTOR_RETURNING_BUILTINS.contains(&callee.as_str()) {
+            return args
+                .iter()
+                .any(|arg| is_vector_hlsl_value_expr(arg, symbols, depth + 1));
+        }
+    }
+
+    false
+}
+
+fn is_vector_hlsl_ternary_condition(
+    condition: &str,
+    symbols: &HlslVectorSymbols,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+
+    let condition = strip_outer_hlsl_parens(condition);
+    if let Some(inner) = condition.strip_prefix('!') {
+        return is_vector_hlsl_ternary_condition(inner, symbols, depth + 1);
+    }
+
+    if let Some((lhs, rhs)) = find_top_level_hlsl_op(condition, &["&&", "||", "&", "|", "^"]) {
+        return is_vector_hlsl_ternary_condition(lhs, symbols, depth + 1)
+            || is_vector_hlsl_ternary_condition(rhs, symbols, depth + 1);
+    }
+
+    if let Some((lhs, rhs)) = find_top_level_hlsl_op(condition, &["==", "!=", "<=", ">=", "<", ">"])
+    {
+        return is_vector_hlsl_value_expr(lhs, symbols, depth + 1)
+            || is_vector_hlsl_value_expr(rhs, symbols, depth + 1);
+    }
+
+    if let Some((callee, args)) = parse_full_call(condition) {
+        if matches!(callee.as_str(), "any" | "all") {
+            return false;
+        }
+        if matches!(callee.as_str(), "isnan" | "isinf") && args.len() == 1 {
+            return is_vector_hlsl_value_expr(&args[0], symbols, depth + 1);
+        }
+        if callee == "select" && args.len() == 3 {
+            return is_vector_hlsl_ternary_condition(&args[1], symbols, depth + 1)
+                || is_vector_hlsl_ternary_condition(&args[2], symbols, depth + 1);
+        }
+    }
+
+    condition.starts_with("bool2(")
+        || condition.starts_with("bool3(")
+        || condition.starts_with("bool4(")
+        || has_hlsl_vector_swizzle(condition)
+        || hlsl_expr_matches_symbol(condition, &symbols.vector_bools, &symbols.vector_bool_arrays)
 }
 
 fn find_top_level_ternary(expr: &str) -> Option<(usize, usize)> {
@@ -23145,7 +27098,7 @@ fn find_matching_paren(source: &str, start: usize) -> Option<usize> {
 
 fn find_dx12_vector_ternary(
     source: &str,
-    vector_bool_symbols: &HashSet<String>,
+    symbols: &HlslVectorSymbols,
 ) -> Option<(usize, usize, String)> {
     for (start, b) in source.bytes().enumerate() {
         if b != b'(' {
@@ -23161,7 +27114,7 @@ fn find_dx12_vector_ternary(
         };
 
         let condition = expr[..question].trim();
-        if !is_vector_hlsl_ternary_condition(condition, vector_bool_symbols) {
+        if !is_vector_hlsl_ternary_condition(condition, symbols, 0) {
             continue;
         }
 
@@ -23177,14 +27130,9 @@ fn find_dx12_vector_ternary(
     None
 }
 
-fn lower_dx12_vector_ternary_selects_line(
-    line: &str,
-    vector_bool_symbols: &HashSet<String>,
-) -> String {
+fn lower_dx12_vector_ternary_selects_line(line: &str, symbols: &HlslVectorSymbols) -> String {
     let mut lowered = line.to_string();
-    while let Some((start, end, replacement)) =
-        find_dx12_vector_ternary(&lowered, vector_bool_symbols)
-    {
+    while let Some((start, end, replacement)) = find_dx12_vector_ternary(&lowered, symbols) {
         lowered.replace_range(start..end, &replacement);
     }
     lowered
@@ -23195,13 +27143,10 @@ fn lower_dx12_vector_ternary_selects(hlsl_source: &str) -> String {
         return hlsl_source.to_string();
     }
 
-    let vector_bool_symbols = collect_hlsl_vector_bool_symbols(hlsl_source);
+    let symbols = collect_hlsl_vector_symbols(hlsl_source);
     let mut out = String::with_capacity(hlsl_source.len());
     for line in hlsl_source.lines() {
-        out.push_str(&lower_dx12_vector_ternary_selects_line(
-            line,
-            &vector_bool_symbols,
-        ));
+        out.push_str(&lower_dx12_vector_ternary_selects_line(line, &symbols));
         out.push('\n');
     }
     out
@@ -23377,13 +27322,1828 @@ fn strip_atomic_wg_zero_init_stores(module: &mut naga::Module) {
     }
 }
 
-pub fn spirv_to_hlsl_with_error(
+fn float_vertex_component_info(inner: &naga::TypeInner) -> Option<(u8, naga::Scalar)> {
+    match *inner {
+        naga::TypeInner::Scalar(scalar)
+            if scalar == naga::Scalar::F32 || scalar == naga::Scalar::F16 =>
+        {
+            Some((1, scalar))
+        }
+        naga::TypeInner::Vector { size, scalar }
+            if scalar == naga::Scalar::F32 || scalar == naga::Scalar::F16 =>
+        {
+            Some((u8::from(size), scalar))
+        }
+        _ => None,
+    }
+}
+
+fn emit_dx12_snorm10_unpack(
+    expressions: &mut naga::Arena<naga::Expression>,
+    types: &mut naga::UniqueArena<naga::Type>,
+    raw_expr: naga::Handle<naga::Expression>,
+    target_ty: naga::Handle<naga::Type>,
+    prologue_emits: &mut Vec<naga::Range<naga::Expression>>,
+) -> Option<naga::Handle<naga::Expression>> {
+    use naga::{
+        BinaryOperator, Expression, Literal, MathFunction, Range, Scalar, ScalarKind, Span, Type,
+        TypeInner, VectorSize,
+    };
+
+    let (comp_count_u8, orig_scalar) = float_vertex_component_info(&types[target_ty].inner)?;
+    let comp_count = comp_count_u8 as usize;
+
+    // Pre-emit literals first so the emitted range covers only computed ops.
+    let lit_22 = expressions.append(Expression::Literal(Literal::U32(22)), Span::UNDEFINED);
+    let lit_12 = (comp_count >= 2)
+        .then(|| expressions.append(Expression::Literal(Literal::U32(12)), Span::UNDEFINED));
+    let lit_2 = (comp_count >= 3)
+        .then(|| expressions.append(Expression::Literal(Literal::U32(2)), Span::UNDEFINED));
+    let lit_30 = (comp_count >= 4)
+        .then(|| expressions.append(Expression::Literal(Literal::U32(30)), Span::UNDEFINED));
+    let lit_511 = expressions.append(Expression::Literal(Literal::F32(511.0)), Span::UNDEFINED);
+    let lit_neg1 = expressions.append(Expression::Literal(Literal::F32(-1.0)), Span::UNDEFINED);
+
+    let mut first_computed = None;
+    let mut add = |expr: Expression| {
+        let h = expressions.append(expr, Span::UNDEFINED);
+        first_computed.get_or_insert(h);
+        h
+    };
+
+    let mut components = Vec::with_capacity(comp_count);
+
+    // 10-bit signed channels: r = bits[0..9], g = bits[10..19], b = bits[20..29].
+    let shifts = [Some(lit_22), lit_12, lit_2];
+    for shift_opt in shifts.into_iter().take(comp_count.min(3)) {
+        let shl_bits = shift_opt.expect("shift literal present");
+        let shl = add(Expression::Binary {
+            op: BinaryOperator::ShiftLeft,
+            left: raw_expr,
+            right: shl_bits,
+        });
+        let as_i32 = add(Expression::As {
+            expr: shl,
+            kind: ScalarKind::Sint,
+            convert: None,
+        });
+        let shr = add(Expression::Binary {
+            op: BinaryOperator::ShiftRight,
+            left: as_i32,
+            right: lit_22,
+        });
+        let as_f32 = add(Expression::As {
+            expr: shr,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let scaled = add(Expression::Binary {
+            op: BinaryOperator::Divide,
+            left: as_f32,
+            right: lit_511,
+        });
+        let clamped = add(Expression::Math {
+            fun: MathFunction::Max,
+            arg: scaled,
+            arg1: Some(lit_neg1),
+            arg2: None,
+            arg3: None,
+        });
+        components.push(clamped);
+    }
+
+    // 2-bit signed alpha channel: bits[30..31], normalized by 1.0 and clamped to [-1.0, 1.0].
+    if comp_count >= 4 {
+        let lit_30 = lit_30.expect("alpha shift literal present");
+        let as_i32 = add(Expression::As {
+            expr: raw_expr,
+            kind: ScalarKind::Sint,
+            convert: None,
+        });
+        let shr = add(Expression::Binary {
+            op: BinaryOperator::ShiftRight,
+            left: as_i32,
+            right: lit_30,
+        });
+        let as_f32 = add(Expression::As {
+            expr: shr,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let clamped = add(Expression::Math {
+            fun: MathFunction::Max,
+            arg: as_f32,
+            arg1: Some(lit_neg1),
+            arg2: None,
+            arg3: None,
+        });
+        components.push(clamped);
+    }
+
+    let unpacked_f32 = if comp_count == 1 {
+        components[0]
+    } else {
+        let compose_ty = if orig_scalar == Scalar::F16 {
+            let size = match comp_count_u8 {
+                2 => VectorSize::Bi,
+                3 => VectorSize::Tri,
+                4 => VectorSize::Quad,
+                _ => return None,
+            };
+            types.insert(
+                Type {
+                    name: None,
+                    inner: TypeInner::Vector {
+                        size,
+                        scalar: Scalar::F32,
+                    },
+                },
+                Span::UNDEFINED,
+            )
+        } else {
+            target_ty
+        };
+
+        add(Expression::Compose {
+            ty: compose_ty,
+            components,
+        })
+    };
+
+    let result = if orig_scalar == Scalar::F16 {
+        add(Expression::As {
+            expr: unpacked_f32,
+            kind: ScalarKind::Float,
+            convert: Some(2),
+        })
+    } else {
+        unpacked_f32
+    };
+
+    if let Some(first) = first_computed {
+        prologue_emits.push(Range::new_from_bounds(first, result));
+    }
+
+    Some(result)
+}
+
+fn unpack_dx12_snorm10_vertex_inputs(
+    module: &mut naga::Module,
+    entry_point: Option<&str>,
+    snorm10_vertex_loc_mask: u32,
+) {
+    use naga::{Binding, Block, Expression, Handle, Range, Scalar, Span, Statement, Type, TypeInner};
+    use std::mem;
+
+    if snorm10_vertex_loc_mask == 0 {
+        return;
+    }
+
+    let u32_ty = module.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Scalar(Scalar::U32),
+        },
+        Span::UNDEFINED,
+    );
+
+    let matches_mask = |binding: &Option<Binding>| -> bool {
+        matches!(
+            binding,
+            Some(Binding::Location { location, .. })
+                if *location < 32 && (snorm10_vertex_loc_mask & (1u32 << *location)) != 0
+        )
+    };
+
+    let ep_count = module.entry_points.len();
+    for ep_idx in 0..ep_count {
+        let ep_matches = module.entry_points[ep_idx].stage == naga::ShaderStage::Vertex
+            && entry_point.is_none_or(|name| {
+                name.is_empty() || name == module.entry_points[ep_idx].name
+            });
+        if !ep_matches {
+            continue;
+        }
+
+        let arg_count = module.entry_points[ep_idx].function.arguments.len();
+        let mut direct_rewrites: Vec<(u32, Handle<Type>)> = Vec::new();
+        let mut struct_rewrites: Vec<(u32, Handle<Type>, Vec<Option<Handle<Type>>>)> = Vec::new();
+
+        for arg_idx in 0..arg_count {
+            let arg_ty = module.entry_points[ep_idx].function.arguments[arg_idx].ty;
+            let arg_binding = module.entry_points[ep_idx].function.arguments[arg_idx]
+                .binding
+                .clone();
+
+            if matches_mask(&arg_binding) {
+                if float_vertex_component_info(&module.types[arg_ty].inner).is_some() {
+                    let arg = &mut module.entry_points[ep_idx].function.arguments[arg_idx];
+                    arg.ty = u32_ty;
+                    if let Some(Binding::Location {
+                        interpolation,
+                        sampling,
+                        ..
+                    }) = &mut arg.binding
+                    {
+                        *interpolation = None;
+                        *sampling = None;
+                    }
+                    direct_rewrites.push((arg_idx as u32, arg_ty));
+                }
+                continue;
+            }
+
+            if arg_binding.is_some() {
+                continue;
+            }
+
+            let struct_info = match &module.types[arg_ty].inner {
+                TypeInner::Struct { members, .. } => {
+                    Some((module.types[arg_ty].name.clone(), members.clone()))
+                }
+                _ => None,
+            };
+            let Some((struct_name, mut raw_members)) = struct_info else {
+                continue;
+            };
+
+            let mut any_rewritten = false;
+            let mut member_rewrites: Vec<Option<Handle<Type>>> =
+                Vec::with_capacity(raw_members.len());
+            for member in raw_members.iter_mut() {
+                if matches_mask(&member.binding)
+                    && float_vertex_component_info(&module.types[member.ty].inner).is_some()
+                {
+                    let orig_member_ty = member.ty;
+                    member.ty = u32_ty;
+                    if let Some(Binding::Location {
+                        interpolation,
+                        sampling,
+                        ..
+                    }) = &mut member.binding
+                    {
+                        *interpolation = None;
+                        *sampling = None;
+                    }
+                    member_rewrites.push(Some(orig_member_ty));
+                    any_rewritten = true;
+                } else {
+                    member_rewrites.push(None);
+                }
+            }
+
+            if any_rewritten {
+                let mut layouter = naga::proc::Layouter::default();
+                let _ = layouter.update(module.to_ctx());
+                let mut offset = 0u32;
+                let mut max_align = naga::proc::Alignment::ONE;
+                for member in &mut raw_members {
+                    let layout = layouter[member.ty];
+                    offset = layout.alignment.round_up(offset);
+                    max_align = max_align.max(layout.alignment);
+                    member.offset = offset;
+                    offset += layout.size;
+                }
+
+                let raw_span = max_align.round_up(offset);
+                let raw_struct_ty = module.types.insert(
+                    Type {
+                        name: struct_name.map(|n| format!("{n}_snorm10_raw")),
+                        inner: TypeInner::Struct {
+                            members: raw_members,
+                            span: raw_span,
+                        },
+                    },
+                    Span::UNDEFINED,
+                );
+                module.entry_points[ep_idx].function.arguments[arg_idx].ty = raw_struct_ty;
+                struct_rewrites.push((arg_idx as u32, arg_ty, member_rewrites));
+            }
+        }
+
+        if direct_rewrites.is_empty() && struct_rewrites.is_empty() {
+            continue;
+        }
+
+        let types = &mut module.types;
+        let f = &mut module.entry_points[ep_idx].function;
+        let drained: Vec<(Handle<Expression>, Expression, Span)> =
+            mem::take(&mut f.expressions).drain().collect();
+
+        let mut arg_unpacked: HashMap<u32, Handle<Expression>> = HashMap::new();
+        let mut prologue_emits: Vec<Range<Expression>> = Vec::new();
+
+        for (arg_idx, orig_ty) in direct_rewrites {
+            let raw = f
+                .expressions
+                .append(Expression::FunctionArgument(arg_idx), Span::UNDEFINED);
+            if let Some(unpacked) =
+                emit_dx12_snorm10_unpack(&mut f.expressions, types, raw, orig_ty, &mut prologue_emits)
+            {
+                arg_unpacked.insert(arg_idx, unpacked);
+            }
+        }
+
+        for (arg_idx, orig_struct_ty, member_rewrites) in struct_rewrites {
+            let raw = f
+                .expressions
+                .append(Expression::FunctionArgument(arg_idx), Span::UNDEFINED);
+            let mut components = Vec::with_capacity(member_rewrites.len());
+            for (m_idx, opt_orig_ty) in member_rewrites.into_iter().enumerate() {
+                let acc = f.expressions.append(
+                    Expression::AccessIndex {
+                        base: raw,
+                        index: m_idx as u32,
+                    },
+                    Span::UNDEFINED,
+                );
+                prologue_emits.push(Range::new_from_bounds(acc, acc));
+
+                if let Some(orig_member_ty) = opt_orig_ty {
+                    let unpacked = emit_dx12_snorm10_unpack(
+                        &mut f.expressions,
+                        types,
+                        acc,
+                        orig_member_ty,
+                        &mut prologue_emits,
+                    )
+                    .unwrap_or(acc);
+                    components.push(unpacked);
+                } else {
+                    components.push(acc);
+                }
+            }
+            let composed = f.expressions.append(
+                Expression::Compose {
+                    ty: orig_struct_ty,
+                    components,
+                },
+                Span::UNDEFINED,
+            );
+            prologue_emits.push(Range::new_from_bounds(composed, composed));
+            arg_unpacked.insert(arg_idx, composed);
+        }
+
+        let mut remap: HashMap<Handle<Expression>, Handle<Expression>> = HashMap::new();
+        for (old_h, mut expr, span) in drained {
+            if let Expression::FunctionArgument(arg_idx) = expr {
+                if let Some(&unpacked) = arg_unpacked.get(&arg_idx) {
+                    remap.insert(old_h, unpacked);
+                    continue;
+                }
+            }
+
+            adjust_expr_with_map(&remap, &mut expr);
+            let new_h = f.expressions.append(expr, span);
+            remap.insert(old_h, new_h);
+        }
+
+        adjust_block_with_remap(&remap, &mut f.body);
+        if !prologue_emits.is_empty() {
+            let old = mem::take(&mut f.body);
+            let mut body = Block::with_capacity(old.len() + prologue_emits.len());
+            for range in prologue_emits {
+                body.push(Statement::Emit(range), Span::UNDEFINED);
+            }
+            for (stmt, span) in old.span_into_iter() {
+                body.push(stmt, span);
+            }
+            f.body = body;
+        }
+
+        let old_named = mem::take(&mut f.named_expressions);
+        for (old_h, name) in old_named {
+            f.named_expressions
+                .insert(remap.get(&old_h).copied().unwrap_or(old_h), name);
+        }
+    }
+}
+
+fn int_scalar_shape(inner: &naga::TypeInner) -> Option<(Option<naga::VectorSize>, naga::Scalar)> {
+    match *inner {
+        naga::TypeInner::Scalar(scalar)
+            if matches!(
+                scalar.kind,
+                naga::ScalarKind::Sint | naga::ScalarKind::Uint
+            ) =>
+        {
+            Some((None, scalar))
+        }
+        naga::TypeInner::Vector { size, scalar }
+            if matches!(
+                scalar.kind,
+                naga::ScalarKind::Sint | naga::ScalarKind::Uint
+            ) =>
+        {
+            Some((Some(size), scalar))
+        }
+        _ => None,
+    }
+}
+
+fn collect_mixed_signedness_math_fixes(
+    module: &naga::Module,
+    func: &naga::Function,
+) -> HashMap<naga::Handle<naga::Expression>, [bool; 3]> {
+    use naga::{Expression, MathFunction, Scalar, ScalarKind, TypeInner};
+
+    let mut resolved: Vec<Option<TypeResolution>> = vec![None; func.expressions.len()];
+    let mut fixes: HashMap<naga::Handle<Expression>, [bool; 3]> = HashMap::new();
+
+    for (h, expr) in func.expressions.iter() {
+        if let Expression::Math {
+            fun: MathFunction::Min | MathFunction::Max | MathFunction::Clamp,
+            arg,
+            arg1,
+            arg2,
+            arg3: None,
+        } = *expr
+        {
+            let operand_handles = [Some(arg), arg1, arg2];
+            let mut shapes: [Option<(Option<naga::VectorSize>, Scalar)>; 3] = [None; 3];
+            let mut all_present_int = true;
+            let mut has_sint = false;
+            let mut has_uint = false;
+            let mut expected_shape: Option<(Option<naga::VectorSize>, u8)> = None;
+
+            for (slot, opt_op) in operand_handles.iter().enumerate() {
+                let Some(op_h) = *opt_op else {
+                    continue;
+                };
+                let Some(res) = resolved.get(op_h.index()).and_then(|r| r.as_ref()) else {
+                    all_present_int = false;
+                    break;
+                };
+                let Some((vec_size, scalar)) = int_scalar_shape(res.inner_with(&module.types))
+                else {
+                    all_present_int = false;
+                    break;
+                };
+
+                if let Some((exp_vec, exp_width)) = expected_shape {
+                    if vec_size != exp_vec || scalar.width != exp_width {
+                        all_present_int = false;
+                        break;
+                    }
+                } else {
+                    expected_shape = Some((vec_size, scalar.width));
+                }
+
+                match scalar.kind {
+                    ScalarKind::Sint => has_sint = true,
+                    ScalarKind::Uint => has_uint = true,
+                    _ => {}
+                }
+                shapes[slot] = Some((vec_size, scalar));
+            }
+
+            if all_present_int && has_sint && has_uint {
+                let (vec_size, width) = expected_shape.expect("present operands");
+                let cast_mask = [
+                    shapes[0].is_some_and(|(_, s)| s.kind == ScalarKind::Sint),
+                    shapes[1].is_some_and(|(_, s)| s.kind == ScalarKind::Sint),
+                    shapes[2].is_some_and(|(_, s)| s.kind == ScalarKind::Sint),
+                ];
+                fixes.insert(h, cast_mask);
+
+                let uint_scalar = Scalar {
+                    kind: ScalarKind::Uint,
+                    width,
+                };
+                let uint_inner = match vec_size {
+                    Some(size) => TypeInner::Vector {
+                        size,
+                        scalar: uint_scalar,
+                    },
+                    None => TypeInner::Scalar(uint_scalar),
+                };
+                resolved[h.index()] = Some(TypeResolution::Value(uint_inner));
+                continue;
+            }
+        }
+
+        let res = {
+            let ctx = ResolveContext::with_locals(module, &func.local_variables, &func.arguments);
+            ctx.resolve(expr, |past_h| {
+                resolved
+                    .get(past_h.index())
+                    .and_then(|r| r.as_ref())
+                    .ok_or(naga::proc::ResolveError::InvalidPointer(past_h))
+            })
+        };
+        resolved[h.index()] = res.ok();
+    }
+
+    fixes
+}
+
+fn widen_emit_starts_for_inserted_casts(
+    block: &mut naga::Block,
+    new_math_to_first_as: &HashMap<
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    >,
+) {
+    use naga::{Range, Statement};
+
+    for stmt in block.iter_mut() {
+        match *stmt {
+            Statement::Emit(ref mut range) => {
+                if let Some((first, last)) = range.first_and_last() {
+                    if let Some(&earlier) = new_math_to_first_as.get(&first) {
+                        *range = Range::new_from_bounds(earlier, last);
+                    }
+                }
+            }
+            Statement::Block(ref mut inner) => {
+                widen_emit_starts_for_inserted_casts(inner, new_math_to_first_as);
+            }
+            Statement::If {
+                ref mut accept,
+                ref mut reject,
+                ..
+            } => {
+                widen_emit_starts_for_inserted_casts(accept, new_math_to_first_as);
+                widen_emit_starts_for_inserted_casts(reject, new_math_to_first_as);
+            }
+            Statement::Switch { ref mut cases, .. } => {
+                for case in cases.iter_mut() {
+                    widen_emit_starts_for_inserted_casts(&mut case.body, new_math_to_first_as);
+                }
+            }
+            Statement::Loop {
+                ref mut body,
+                ref mut continuing,
+                ..
+            } => {
+                widen_emit_starts_for_inserted_casts(body, new_math_to_first_as);
+                widen_emit_starts_for_inserted_casts(continuing, new_math_to_first_as);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_math_uint_casts(
+    func: &mut naga::Function,
+    fixes: &HashMap<naga::Handle<naga::Expression>, [bool; 3]>,
+) {
+    use naga::{Expression, Handle, ScalarKind, Span};
+    use std::mem;
+
+    let drained: Vec<(Handle<Expression>, Expression, Span)> =
+        mem::take(&mut func.expressions).drain().collect();
+
+    let mut remap: HashMap<Handle<Expression>, Handle<Expression>> =
+        HashMap::with_capacity(drained.len());
+    let mut new_math_to_first_as: HashMap<Handle<Expression>, Handle<Expression>> =
+        HashMap::with_capacity(fixes.len());
+
+    for (old_h, mut expr, span) in drained {
+        adjust_expr_with_map(&remap, &mut expr);
+
+        let mut first_as: Option<Handle<Expression>> = None;
+        if let Some(&cast_mask) = fixes.get(&old_h) {
+            if let Expression::Math {
+                ref mut arg,
+                ref mut arg1,
+                ref mut arg2,
+                ..
+            } = expr
+            {
+                let mut bitcast_to_uint = |slot: &mut Handle<Expression>| {
+                    let cast_h = func.expressions.append(
+                        Expression::As {
+                            expr: *slot,
+                            kind: ScalarKind::Uint,
+                            convert: None,
+                        },
+                        span,
+                    );
+                    first_as.get_or_insert(cast_h);
+                    *slot = cast_h;
+                };
+
+                if cast_mask[0] {
+                    bitcast_to_uint(arg);
+                }
+                if cast_mask[1] {
+                    if let Some(op) = arg1.as_mut() {
+                        bitcast_to_uint(op);
+                    }
+                }
+                if cast_mask[2] {
+                    if let Some(op) = arg2.as_mut() {
+                        bitcast_to_uint(op);
+                    }
+                }
+            }
+        }
+
+        let new_h = func.expressions.append(expr, span);
+        remap.insert(old_h, new_h);
+        if let Some(earlier) = first_as {
+            new_math_to_first_as.insert(new_h, earlier);
+        }
+    }
+
+    adjust_block_with_remap(&remap, &mut func.body);
+    widen_emit_starts_for_inserted_casts(&mut func.body, &new_math_to_first_as);
+
+    let old_named = mem::take(&mut func.named_expressions);
+    for (old_h, name) in old_named {
+        func.named_expressions
+            .insert(remap.get(&old_h).copied().unwrap_or(old_h), name);
+    }
+}
+
+// naga::back::spv's Restrict bounds check emits `GLSL.std.450 UMin(i32_index, u32_bound)` so
+// negative signed indices wrap to large unsigned values and clamp to `u32_bound`. naga::front::spv
+// parses that directly into `Expression::Math { fun: Min, arg: i32, arg1: u32 }`, which Naga's
+// validator rejects for mixed integer signedness. Bitcasting the signed operand(s) to unsigned
+// preserves the exact UMin bit-pattern semantics and satisfies Naga's type checker.
+fn fix_spv_math_signedness(module: &mut naga::Module) {
+    let fn_fixes: Vec<_> = module
+        .functions
+        .iter()
+        .filter_map(|(fn_h, func)| {
+            let fixes = collect_mixed_signedness_math_fixes(module, func);
+            (!fixes.is_empty()).then_some((fn_h, fixes))
+        })
+        .collect();
+
+    let ep_fixes: Vec<_> = module
+        .entry_points
+        .iter()
+        .enumerate()
+        .filter_map(|(ep_idx, ep)| {
+            let fixes = collect_mixed_signedness_math_fixes(module, &ep.function);
+            (!fixes.is_empty()).then_some((ep_idx, fixes))
+        })
+        .collect();
+
+    for (fn_h, fixes) in fn_fixes {
+        apply_math_uint_casts(&mut module.functions[fn_h], &fixes);
+    }
+
+    for (ep_idx, fixes) in ep_fixes {
+        apply_math_uint_casts(&mut module.entry_points[ep_idx].function, &fixes);
+    }
+}
+
+fn entry_point_uses_builtin(
+    types: &naga::UniqueArena<naga::Type>,
+    function: &naga::Function,
+    target: naga::BuiltIn,
+) -> bool {
+    let is_target = |binding: &Option<naga::Binding>| {
+        matches!(binding, Some(naga::Binding::BuiltIn(bi)) if *bi == target)
+    };
+
+    function.arguments.iter().any(|arg| {
+        let struct_member_matches = match &types[arg.ty].inner {
+            naga::TypeInner::Struct { members, .. } => {
+                members.iter().any(|m| is_target(&m.binding))
+            }
+            _ => false,
+        };
+        is_target(&arg.binding) || struct_member_matches
+    })
+}
+
+// Allow every SPIR-V capability Naga 29's SPIR-V backend can emit EXCEPT `Int8`,
+// so `pack4xI8`/`pack4xU8`/`unpack4xI8`/`unpack4xU8` always use Naga's built-in
+// 32-bit shift/mask polyfill. That avoids `OpTypeInt 8`, which fails `front::spv`
+// -> `back::hlsl` validation (`Uint scalar width 1 is not supported`) on DX12 and
+// removes any `shaderInt8` requirement on Vulkan.
+fn allowed_spv_capabilities() -> naga::FastHashSet<spv::Capability> {
+    use spv::Capability as C;
+    [
+        C::AtomicFloat32AddEXT,
+        C::ClipDistance,
+        C::CooperativeMatrixKHR,
+        C::CullDistance,
+        C::DerivativeControl,
+        C::DotProduct,
+        C::DotProductInput4x8BitPacked,
+        C::DrawParameters,
+        C::Float16,
+        C::Float64,
+        C::FragmentBarycentricKHR,
+        C::Geometry,
+        C::GroupNonUniform,
+        C::GroupNonUniformArithmetic,
+        C::GroupNonUniformBallot,
+        C::GroupNonUniformQuad,
+        C::GroupNonUniformShuffle,
+        C::GroupNonUniformShuffleRelative,
+        C::GroupNonUniformVote,
+        C::Image1D,
+        C::ImageCubeArray,
+        C::ImageQuery,
+        C::Int16,
+        C::Int64,
+        C::Int64Atomics,
+        C::Int64ImageEXT,
+        C::Linkage,
+        C::MeshShadingEXT,
+        C::MultiView,
+        C::RayQueryKHR,
+        C::RayQueryPositionFetchKHR,
+        C::Sampled1D,
+        C::SampledCubeArray,
+        C::SampleRateShading,
+        C::Shader,
+        C::ShaderNonUniform,
+        C::StorageBuffer16BitAccess,
+        C::StorageImageExtendedFormats,
+        C::StorageImageReadWithoutFormat,
+        C::StorageImageWriteWithoutFormat,
+        C::StorageInputOutput16,
+        C::SubgroupBallotKHR,
+        C::UniformAndStorageBuffer16BitAccess,
+        C::VulkanMemoryModel,
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn needs_dx12_num_workgroups_cbuffer(
+    module: &naga::Module,
+    entry_point: Option<&str>,
+    selected_stage: Option<naga::ShaderStage>,
+) -> bool {
+    let mut has_compute_num_workgroups = false;
+    let mut has_vertex_special_builtin = false;
+
+    for ep in &module.entry_points {
+        let matches_ep = entry_point.is_none_or(|name| name.is_empty() || name == ep.name)
+            && selected_stage.is_none_or(|s| s == ep.stage);
+        if !matches_ep {
+            continue;
+        }
+
+        if ep.stage == naga::ShaderStage::Compute
+            && entry_point_uses_builtin(
+                &module.types,
+                &ep.function,
+                naga::BuiltIn::NumWorkGroups,
+            )
+        {
+            has_compute_num_workgroups = true;
+        }
+
+        if ep.stage == naga::ShaderStage::Vertex
+            && (entry_point_uses_builtin(
+                &module.types,
+                &ep.function,
+                naga::BuiltIn::VertexIndex,
+            ) || entry_point_uses_builtin(
+                &module.types,
+                &ep.function,
+                naga::BuiltIn::InstanceIndex,
+            ))
+        {
+            has_vertex_special_builtin = true;
+        }
+    }
+
+    has_compute_num_workgroups || has_vertex_special_builtin
+}
+
+fn parse_b0_immediate_cbuffer_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("ConstantBuffer<")?;
+    let (ty, rest) = rest.split_once("> ")?;
+    let var = rest.strip_suffix(": register(b0);")?;
+    if ty.is_empty() || var.is_empty() || var == "_NagaConstants" {
+        return None;
+    }
+    Some((ty, var))
+}
+
+// On DX12, root constants at register(b0, space0) reserve dwords 0..15 (c0..c3) for
+// var<immediate> and dwords 16..18 (c4.xyz) for @builtin(num_workgroups).
+// Rewrite Naga's _NagaConstants declaration and references to read _pe_num_workgroups at
+// packoffset(c4), merging into the same b0/space0 cbuffer when var<immediate> is also present.
+fn lower_dx12_num_workgroups_root_constants(hlsl_source: &str) -> String {
+    const NAGA_CONSTANTS_DECL: &str = concat!(
+        "struct NagaConstants {\n",
+        "    int first_vertex;\n",
+        "    int first_instance;\n",
+        "    uint other;\n",
+        "};\n",
+        "ConstantBuffer<NagaConstants> _NagaConstants: register(b0);\n",
+    );
+    const NAGA_NUM_WORKGROUPS_EXPR: &str =
+        "uint3(_NagaConstants.first_vertex, _NagaConstants.first_instance, _NagaConstants.other)";
+    const SPECIAL_CBUFFER_DECL: &str = concat!(
+        "cbuffer _pe_special_constants : register(b0, space0) {\n",
+        "    uint3 _pe_num_workgroups : packoffset(c4);\n",
+        "};\n",
+    );
+
+    if !hlsl_source.contains("_NagaConstants") {
+        return hlsl_source.to_string();
+    }
+
+    let replaced = hlsl_source
+        .replace(NAGA_NUM_WORKGROUPS_EXPR, "_pe_num_workgroups")
+        .replace("_NagaConstants.first_vertex", "asint(_pe_num_workgroups.x)")
+        .replace(
+            "_NagaConstants.first_instance",
+            "asint(_pe_num_workgroups.y)",
+        )
+        .replace("_NagaConstants.other", "_pe_num_workgroups.z");
+    let has_immediate_b0 = replaced
+        .lines()
+        .any(|line| parse_b0_immediate_cbuffer_line(line).is_some());
+
+    if !has_immediate_b0 {
+        return replaced.replacen(NAGA_CONSTANTS_DECL, SPECIAL_CBUFFER_DECL, 1);
+    }
+
+    let without_naga_decl = if replaced.contains(&format!("{NAGA_CONSTANTS_DECL}\n")) {
+        replaced.replacen(&format!("{NAGA_CONSTANTS_DECL}\n"), "", 1)
+    } else {
+        replaced.replacen(NAGA_CONSTANTS_DECL, "", 1)
+    };
+
+    let mut out = String::with_capacity(without_naga_decl.len() + 96);
+    for line in without_naga_decl.lines() {
+        if let Some((ty, var)) = parse_b0_immediate_cbuffer_line(line) {
+            out.push_str("cbuffer _pe_root_constants : register(b0, space0) {\n");
+            out.push_str(&format!("    {ty} {var} : packoffset(c0);\n"));
+            out.push_str("    uint3 _pe_num_workgroups : packoffset(c4);\n");
+            out.push_str("};\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn inject_dx12_wave_size(hlsl_source: &str, required_subgroup_size: u32) -> String {
+    if required_subgroup_size == 0 || !hlsl_source.contains("[numthreads(") {
+        return hlsl_source.to_string();
+    }
+
+    let mut out = String::with_capacity(hlsl_source.len() + 24);
+    for line in hlsl_source.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[numthreads(") {
+            let indent = &line[..line.len() - trimmed.len()];
+            out.push_str(indent);
+            out.push_str(&format!("[WaveSize({required_subgroup_size})]\n"));
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_special_naga_struct(module: &naga::Module, ty_h: naga::Handle<naga::Type>) -> bool {
+    let sp = &module.special_types;
+    sp.ray_desc == Some(ty_h)
+        || sp.ray_intersection == Some(ty_h)
+        || sp.ray_vertex_return == Some(ty_h)
+        || sp.external_texture_params == Some(ty_h)
+        || sp.external_texture_transfer_function == Some(ty_h)
+        || sp.predeclared_types.values().any(|&h| h == ty_h)
+}
+
+// Naga's HLSL backend decomposes any unbound `matCx2` struct member `X` into
+// `X_0 .. X_{C-1}` without reserving those suffixed names in `Namer`, causing
+// DXC duplicate-member errors for unnamed SPIR-V fields (`member`, `member_1`)
+// or colliding user names. Naming members `pe_m{i}f` (non-digit tail) produces
+// `pe_m{i}f` vs `pe_m{i}f_{col}`, which cannot collide with each other or with
+// Naga's `_pad` / `_end_pad` fields.
+fn disambiguate_hlsl_struct_member_names(module: &mut naga::Module) {
+    let type_handles: Vec<naga::Handle<naga::Type>> =
+        module.types.iter().map(|(h, _)| h).collect();
+
+    for ty_h in type_handles {
+        if is_special_naga_struct(module, ty_h) {
+            continue;
+        }
+
+        let has_decomposed_mat_cx2 = match &module.types[ty_h].inner {
+            naga::TypeInner::Struct { members, .. } => members.iter().any(|m| {
+                m.binding.is_none()
+                    && matches!(
+                        module.types[m.ty].inner,
+                        naga::TypeInner::Matrix {
+                            rows: naga::VectorSize::Bi,
+                            ..
+                        }
+                    )
+            }),
+            _ => false,
+        };
+        if !has_decomposed_mat_cx2 {
+            continue;
+        }
+
+        let mut updated = module.types[ty_h].clone();
+        let mut salt: usize = 0;
+        loop {
+            if let naga::TypeInner::Struct {
+                ref mut members, ..
+            } = updated.inner
+            {
+                for (idx, member) in members.iter_mut().enumerate() {
+                    member.name = if salt == 0 {
+                        Some(format!("pe_m{idx}f"))
+                    } else {
+                        Some(format!("pe_s{salt}_m{idx}f"))
+                    };
+                }
+            }
+
+            match module.types.get(&updated) {
+                Some(existing) if existing == ty_h => break,
+                Some(_) => salt += 1,
+                None => {
+                    module.types.replace(ty_h, updated);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// Naga 29 `front::spv::null::generate_default_built_in` produces a scalar
+// `Literal::U32(u32::MAX)` for `BuiltIn::SampleMask`, whereas SPIR-V output
+// SampleMask globals have type `array<u32, 1>`. Wrap any scalar-u32 default
+// initializer targeting a fixed-size integer array in `Expression::Compose`.
+fn wrap_scalar_init_for_array_ty(
+    types: &naga::UniqueArena<naga::Type>,
+    global_expressions: &mut naga::Arena<naga::Expression>,
+    expected_ty: naga::Handle<naga::Type>,
+    init_h: naga::Handle<naga::Expression>,
+) -> Option<naga::Handle<naga::Expression>> {
+    let (base_ty, count) = match types[expected_ty].inner {
+        naga::TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(n),
+            ..
+        } => (base, n.get() as usize),
+        _ => return None,
+    };
+
+    let elem_scalar = match types[base_ty].inner {
+        naga::TypeInner::Scalar(s) => s,
+        _ => return None,
+    };
+
+    let elem_h = match global_expressions[init_h] {
+        naga::Expression::Literal(naga::Literal::U32(v)) => {
+            if elem_scalar == naga::Scalar::U32 {
+                init_h
+            } else if elem_scalar == naga::Scalar::I32 {
+                let span = global_expressions.get_span(init_h);
+                global_expressions.append(
+                    naga::Expression::Literal(naga::Literal::I32(v as i32)),
+                    span,
+                )
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let span = global_expressions.get_span(init_h);
+    Some(global_expressions.append(
+        naga::Expression::Compose {
+            ty: expected_ty,
+            components: vec![elem_h; count],
+        },
+        span,
+    ))
+}
+
+fn fix_spv_sample_mask_global_init(module: &mut naga::Module) {
+    let gv_handles: Vec<naga::Handle<naga::GlobalVariable>> =
+        module.global_variables.iter().map(|(h, _)| h).collect();
+
+    for gv_h in gv_handles {
+        let Some(init_h) = module.global_variables[gv_h].init else {
+            continue;
+        };
+        let gv_ty = module.global_variables[gv_h].ty;
+
+        if let Some(wrapped) = wrap_scalar_init_for_array_ty(
+            &module.types,
+            &mut module.global_expressions,
+            gv_ty,
+            init_h,
+        ) {
+            module.global_variables[gv_h].init = Some(wrapped);
+            continue;
+        }
+
+        if let naga::TypeInner::Struct { ref members, .. } = module.types[gv_ty].inner {
+            let member_tys: Vec<naga::Handle<naga::Type>> =
+                members.iter().map(|m| m.ty).collect();
+            let comps = match &module.global_expressions[init_h] {
+                naga::Expression::Compose { ty, components }
+                    if *ty == gv_ty && components.len() == member_tys.len() =>
+                {
+                    components.clone()
+                }
+                _ => continue,
+            };
+
+            let mut new_comps = comps.clone();
+            let mut changed = false;
+            for (idx, &m_ty) in member_tys.iter().enumerate() {
+                if let Some(wrapped) = wrap_scalar_init_for_array_ty(
+                    &module.types,
+                    &mut module.global_expressions,
+                    m_ty,
+                    comps[idx],
+                ) {
+                    new_comps[idx] = wrapped;
+                    changed = true;
+                }
+            }
+            if changed {
+                let span = module.global_expressions.get_span(init_h);
+                let new_init = module.global_expressions.append(
+                    naga::Expression::Compose {
+                        ty: gv_ty,
+                        components: new_comps,
+                    },
+                    span,
+                );
+                module.global_variables[gv_h].init = Some(new_init);
+            }
+        }
+    }
+}
+
+fn sample_mask_array1_scalar(
+    types: &naga::UniqueArena<naga::Type>,
+    ty: naga::Handle<naga::Type>,
+) -> Option<naga::Scalar> {
+    let naga::TypeInner::Array {
+        base,
+        size: naga::ArraySize::Constant(n),
+        ..
+    } = types[ty].inner
+    else {
+        return None;
+    };
+    if n.get() != 1 {
+        return None;
+    }
+    match types[base].inner {
+        naga::TypeInner::Scalar(s) if s == naga::Scalar::U32 || s == naga::Scalar::I32 => Some(s),
+        _ => None,
+    }
+}
+
+fn rewrite_sample_mask_input_stores_in_block(
+    block: &mut naga::Block,
+    expressions: &mut naga::Arena<naga::Expression>,
+    arg_idx: u32,
+    arr_ty: naga::Handle<naga::Type>,
+    elem_scalar: naga::Scalar,
+) {
+    let mut i = 0;
+    while i < block.len() {
+        let mut insert_emit: Option<naga::Range<naga::Expression>> = None;
+        match &mut block[i] {
+            naga::Statement::Store { value, .. } => {
+                if matches!(
+                    expressions[*value],
+                    naga::Expression::FunctionArgument(idx) if idx == arg_idx
+                ) {
+                    let span = expressions.get_span(*value);
+                    let arg_h = *value;
+                    let elem_h = if elem_scalar == naga::Scalar::I32 {
+                        expressions.append(
+                            naga::Expression::As {
+                                expr: arg_h,
+                                kind: naga::ScalarKind::Sint,
+                                convert: Some(4),
+                            },
+                            span,
+                        )
+                    } else {
+                        arg_h
+                    };
+                    let comp_h = expressions.append(
+                        naga::Expression::Compose {
+                            ty: arr_ty,
+                            components: vec![elem_h],
+                        },
+                        span,
+                    );
+                    let first_new = if elem_scalar == naga::Scalar::I32 {
+                        elem_h
+                    } else {
+                        comp_h
+                    };
+                    *value = comp_h;
+                    insert_emit = Some(naga::Range::new_from_bounds(first_new, comp_h));
+                }
+            }
+            naga::Statement::Block(inner) => {
+                rewrite_sample_mask_input_stores_in_block(
+                    inner,
+                    expressions,
+                    arg_idx,
+                    arr_ty,
+                    elem_scalar,
+                );
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                rewrite_sample_mask_input_stores_in_block(
+                    accept,
+                    expressions,
+                    arg_idx,
+                    arr_ty,
+                    elem_scalar,
+                );
+                rewrite_sample_mask_input_stores_in_block(
+                    reject,
+                    expressions,
+                    arg_idx,
+                    arr_ty,
+                    elem_scalar,
+                );
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases.iter_mut() {
+                    rewrite_sample_mask_input_stores_in_block(
+                        &mut case.body,
+                        expressions,
+                        arg_idx,
+                        arr_ty,
+                        elem_scalar,
+                    );
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                rewrite_sample_mask_input_stores_in_block(
+                    body,
+                    expressions,
+                    arg_idx,
+                    arr_ty,
+                    elem_scalar,
+                );
+                rewrite_sample_mask_input_stores_in_block(
+                    continuing,
+                    expressions,
+                    arg_idx,
+                    arr_ty,
+                    elem_scalar,
+                );
+            }
+            _ => {}
+        }
+
+        if let Some(range) = insert_emit {
+            let span = block.span_iter().nth(i).map(|(_, &s)| s).unwrap_or_default();
+            let mut emit_block = naga::Block::with_capacity(1);
+            emit_block.push(naga::Statement::Emit(range), span);
+            block.splice(i..i, emit_block);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn rewrite_sample_mask_returns_in_block(
+    block: &mut naga::Block,
+    expressions: &mut naga::Arena<naga::Expression>,
+    old_struct_ty: Option<naga::Handle<naga::Type>>,
+    new_struct_ty: Option<naga::Handle<naga::Type>>,
+    member_count: usize,
+    sm_members: &[(usize, naga::Scalar)],
+    direct_scalar: Option<naga::Scalar>,
+) {
+    let mut i = 0;
+    while i < block.len() {
+        let mut insert_emit: Option<naga::Range<naga::Expression>> = None;
+        match &mut block[i] {
+            naga::Statement::Return { value: Some(ret_h) } => {
+                let orig_ret = *ret_h;
+                let span = expressions.get_span(orig_ret);
+                if let Some(elem_scalar) = direct_scalar {
+                    let elem_h = expressions.append(
+                        naga::Expression::AccessIndex {
+                            base: orig_ret,
+                            index: 0,
+                        },
+                        span,
+                    );
+                    let final_h = if elem_scalar == naga::Scalar::I32 {
+                        expressions.append(
+                            naga::Expression::As {
+                                expr: elem_h,
+                                kind: naga::ScalarKind::Uint,
+                                convert: Some(4),
+                            },
+                            span,
+                        )
+                    } else {
+                        elem_h
+                    };
+                    *ret_h = final_h;
+                    insert_emit = Some(naga::Range::new_from_bounds(elem_h, final_h));
+                } else if let (Some(old_st), Some(new_st)) = (old_struct_ty, new_struct_ty) {
+                    let existing_comps = match &expressions[orig_ret] {
+                        naga::Expression::Compose { ty, components }
+                            if *ty == old_st && components.len() == member_count =>
+                        {
+                            Some(components.clone())
+                        }
+                        _ => None,
+                    };
+                    let mut first_new: Option<naga::Handle<naga::Expression>> = None;
+                    let mut new_comps = Vec::with_capacity(member_count);
+                    for idx in 0..member_count {
+                        let base_comp = if let Some(ref comps) = existing_comps {
+                            comps[idx]
+                        } else {
+                            let h = expressions.append(
+                                naga::Expression::AccessIndex {
+                                    base: orig_ret,
+                                    index: idx as u32,
+                                },
+                                span,
+                            );
+                            if first_new.is_none() {
+                                first_new = Some(h);
+                            }
+                            h
+                        };
+
+                        if let Some(&(_, elem_scalar)) =
+                            sm_members.iter().find(|&&(m_idx, _)| m_idx == idx)
+                        {
+                            let elem_h = expressions.append(
+                                naga::Expression::AccessIndex {
+                                    base: base_comp,
+                                    index: 0,
+                                },
+                                span,
+                            );
+                            if first_new.is_none() {
+                                first_new = Some(elem_h);
+                            }
+                            let final_comp = if elem_scalar == naga::Scalar::I32 {
+                                expressions.append(
+                                    naga::Expression::As {
+                                        expr: elem_h,
+                                        kind: naga::ScalarKind::Uint,
+                                        convert: Some(4),
+                                    },
+                                    span,
+                                )
+                            } else {
+                                elem_h
+                            };
+                            new_comps.push(final_comp);
+                        } else {
+                            new_comps.push(base_comp);
+                        }
+                    }
+
+                    let new_ret = expressions.append(
+                        naga::Expression::Compose {
+                            ty: new_st,
+                            components: new_comps,
+                        },
+                        span,
+                    );
+                    let start = first_new.unwrap_or(new_ret);
+                    *ret_h = new_ret;
+                    insert_emit = Some(naga::Range::new_from_bounds(start, new_ret));
+                }
+            }
+            naga::Statement::Block(inner) => {
+                rewrite_sample_mask_returns_in_block(
+                    inner,
+                    expressions,
+                    old_struct_ty,
+                    new_struct_ty,
+                    member_count,
+                    sm_members,
+                    direct_scalar,
+                );
+            }
+            naga::Statement::If { accept, reject, .. } => {
+                rewrite_sample_mask_returns_in_block(
+                    accept,
+                    expressions,
+                    old_struct_ty,
+                    new_struct_ty,
+                    member_count,
+                    sm_members,
+                    direct_scalar,
+                );
+                rewrite_sample_mask_returns_in_block(
+                    reject,
+                    expressions,
+                    old_struct_ty,
+                    new_struct_ty,
+                    member_count,
+                    sm_members,
+                    direct_scalar,
+                );
+            }
+            naga::Statement::Switch { cases, .. } => {
+                for case in cases.iter_mut() {
+                    rewrite_sample_mask_returns_in_block(
+                        &mut case.body,
+                        expressions,
+                        old_struct_ty,
+                        new_struct_ty,
+                        member_count,
+                        sm_members,
+                        direct_scalar,
+                    );
+                }
+            }
+            naga::Statement::Loop {
+                body, continuing, ..
+            } => {
+                rewrite_sample_mask_returns_in_block(
+                    body,
+                    expressions,
+                    old_struct_ty,
+                    new_struct_ty,
+                    member_count,
+                    sm_members,
+                    direct_scalar,
+                );
+                rewrite_sample_mask_returns_in_block(
+                    continuing,
+                    expressions,
+                    old_struct_ty,
+                    new_struct_ty,
+                    member_count,
+                    sm_members,
+                    direct_scalar,
+                );
+            }
+            _ => {}
+        }
+
+        if let Some(range) = insert_emit {
+            let span = block.span_iter().nth(i).map(|(_, &s)| s).unwrap_or_default();
+            let mut emit_block = naga::Block::with_capacity(1);
+            emit_block.push(naga::Statement::Emit(range), span);
+            block.splice(i..i, emit_block);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// Naga 29 `front::spv` preserves SPIR-V's `array<u32, 1>` type on entry-point
+// `BuiltIn::SampleMask` arguments and return values, whereas Naga's validator
+// and `back::hlsl` (`SV_Coverage`) require scalar `u32`. Convert `array<u32, 1>`
+// entry-point `BuiltIn::SampleMask` inputs/outputs to scalar `u32`.
+fn fix_spv_sample_mask_io(module: &mut naga::Module) {
+    let mut u32_ty: Option<naga::Handle<naga::Type>> = None;
+    let get_u32_ty = |types: &mut naga::UniqueArena<naga::Type>,
+                      cache: &mut Option<naga::Handle<naga::Type>>|
+     -> naga::Handle<naga::Type> {
+        if let Some(h) = *cache {
+            return h;
+        }
+        let h = types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar::U32),
+            },
+            Default::default(),
+        );
+        *cache = Some(h);
+        h
+    };
+
+    for ep in module.entry_points.iter_mut() {
+        if ep.stage != naga::ShaderStage::Fragment {
+            continue;
+        }
+
+        for arg_idx in 0..ep.function.arguments.len() {
+            let is_sm = matches!(
+                ep.function.arguments[arg_idx].binding,
+                Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))
+            );
+            if !is_sm {
+                continue;
+            }
+            let old_arr_ty = ep.function.arguments[arg_idx].ty;
+            let Some(elem_scalar) = sample_mask_array1_scalar(&module.types, old_arr_ty) else {
+                continue;
+            };
+            ep.function.arguments[arg_idx].ty = get_u32_ty(&mut module.types, &mut u32_ty);
+            rewrite_sample_mask_input_stores_in_block(
+                &mut ep.function.body,
+                &mut ep.function.expressions,
+                arg_idx as u32,
+                old_arr_ty,
+                elem_scalar,
+            );
+        }
+
+        let Some(ref mut res) = ep.function.result else {
+            continue;
+        };
+        if matches!(
+            res.binding,
+            Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))
+        ) {
+            if let Some(elem_scalar) = sample_mask_array1_scalar(&module.types, res.ty) {
+                res.ty = get_u32_ty(&mut module.types, &mut u32_ty);
+                rewrite_sample_mask_returns_in_block(
+                    &mut ep.function.body,
+                    &mut ep.function.expressions,
+                    None,
+                    None,
+                    0,
+                    &[],
+                    Some(elem_scalar),
+                );
+            }
+            continue;
+        }
+
+        if res.binding.is_none() {
+            let old_struct_ty = res.ty;
+            let struct_info = match &module.types[old_struct_ty].inner {
+                naga::TypeInner::Struct { members, span } => {
+                    let mut sm_members = Vec::new();
+                    for (idx, m) in members.iter().enumerate() {
+                        if matches!(
+                            m.binding,
+                            Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))
+                        ) {
+                            if let Some(elem_scalar) =
+                                sample_mask_array1_scalar(&module.types, m.ty)
+                            {
+                                sm_members.push((idx, elem_scalar));
+                            }
+                        }
+                    }
+                    if sm_members.is_empty() {
+                        None
+                    } else {
+                        Some((members.clone(), *span, sm_members))
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((mut new_members, span, sm_members)) = struct_info {
+                let scalar_u32 = get_u32_ty(&mut module.types, &mut u32_ty);
+                let member_count = new_members.len();
+                for &(idx, _) in &sm_members {
+                    new_members[idx].ty = scalar_u32;
+                }
+                let new_struct_ty = module.types.insert(
+                    naga::Type {
+                        name: None,
+                        inner: naga::TypeInner::Struct {
+                            members: new_members,
+                            span,
+                        },
+                    },
+                    Default::default(),
+                );
+                res.ty = new_struct_ty;
+                rewrite_sample_mask_returns_in_block(
+                    &mut ep.function.body,
+                    &mut ep.function.expressions,
+                    Some(old_struct_ty),
+                    Some(new_struct_ty),
+                    member_count,
+                    &sm_members,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+// Work around a Naga 29 `front::spv` bug in `Binding::apply_default_interpolation`:
+// when SPIR-V uses default perspective interpolation (`interpolation == None`) together
+// with `Decoration::Sample` or `Decoration::Centroid`, `apply_default_interpolation`
+// unconditionally overwrites `sampling` with `Some(Sampling::Center)`. Restore the
+// SPIR-V `Sample`/`Centroid` sampling qualifiers onto each entry point's IO bindings.
+fn restore_spv_io_sampling(words: &[u32], module: &mut naga::Module) {
+    if words.len() < 5 {
+        return;
+    }
+
+    const OP_ENTRY_POINT: u32 = 15;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_VARIABLE: u32 = 59;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const SC_INPUT: u32 = 1;
+    const SC_OUTPUT: u32 = 3;
+    const DEC_CENTROID: u32 = 16;
+    const DEC_SAMPLE: u32 = 17;
+    const DEC_LOCATION: u32 = 30;
+
+    let mut entry_points: Vec<(naga::ShaderStage, String, Vec<u32>)> = Vec::new();
+    let mut var_loc: HashMap<u32, u32> = HashMap::new();
+    let mut var_sampling: HashMap<u32, naga::Sampling> = HashMap::new();
+    let mut member_loc: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut member_sampling: HashMap<(u32, u32), naga::Sampling> = HashMap::new();
+    let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
+    let mut var_info: HashMap<u32, (u32, u32)> = HashMap::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xFFFF;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+
+        match opcode {
+            OP_ENTRY_POINT if count >= 4 => {
+                let stage = match words[i + 1] {
+                    0 => Some(naga::ShaderStage::Vertex),
+                    4 => Some(naga::ShaderStage::Fragment),
+                    _ => None,
+                };
+                if let Some(stage) = stage {
+                    let mut name_bytes = Vec::new();
+                    let mut name_words = 0usize;
+                    for &w in &words[i + 3..i + count] {
+                        name_words += 1;
+                        let bytes = w.to_le_bytes();
+                        if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+                            name_bytes.extend_from_slice(&bytes[..nul]);
+                            break;
+                        }
+                        name_bytes.extend_from_slice(&bytes);
+                    }
+                    if let Ok(name) = String::from_utf8(name_bytes) {
+                        let iface_start = i + 3 + name_words;
+                        let iface = if iface_start <= i + count {
+                            words[iface_start..i + count].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        entry_points.push((stage, name, iface));
+                    }
+                }
+            }
+            OP_TYPE_POINTER if count >= 4 => {
+                ptr_pointee.insert(words[i + 1], words[i + 3]);
+            }
+            OP_VARIABLE if count >= 4 => {
+                let sc = words[i + 3];
+                if sc == SC_INPUT || sc == SC_OUTPUT {
+                    var_info.insert(words[i + 2], (sc, words[i + 1]));
+                }
+            }
+            OP_DECORATE if count >= 3 => {
+                let target = words[i + 1];
+                match words[i + 2] {
+                    DEC_LOCATION if count >= 4 => {
+                        var_loc.insert(target, words[i + 3]);
+                    }
+                    DEC_CENTROID => {
+                        var_sampling.insert(target, naga::Sampling::Centroid);
+                    }
+                    DEC_SAMPLE => {
+                        var_sampling.insert(target, naga::Sampling::Sample);
+                    }
+                    _ => {}
+                }
+            }
+            OP_MEMBER_DECORATE if count >= 4 => {
+                let key = (words[i + 1], words[i + 2]);
+                match words[i + 3] {
+                    DEC_LOCATION if count >= 5 => {
+                        member_loc.insert(key, words[i + 4]);
+                    }
+                    DEC_CENTROID => {
+                        member_sampling.insert(key, naga::Sampling::Centroid);
+                    }
+                    DEC_SAMPLE => {
+                        member_sampling.insert(key, naga::Sampling::Sample);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+
+        i += count;
+    }
+
+    if var_sampling.is_empty() && member_sampling.is_empty() {
+        return;
+    }
+
+    for (stage, name, iface_ids) in entry_points {
+        let mut in_sampling: HashMap<u32, naga::Sampling> = HashMap::new();
+        let mut out_sampling: HashMap<u32, naga::Sampling> = HashMap::new();
+
+        for vid in iface_ids {
+            let Some(&(sc, ptr_ty)) = var_info.get(&vid) else {
+                continue;
+            };
+            let target_map = if sc == SC_INPUT {
+                &mut in_sampling
+            } else {
+                &mut out_sampling
+            };
+
+            if let (Some(&loc), Some(&samp)) = (var_loc.get(&vid), var_sampling.get(&vid)) {
+                target_map.insert(loc, samp);
+            }
+            if let Some(&pointee_ty) = ptr_pointee.get(&ptr_ty) {
+                for (&(sid, midx), &samp) in &member_sampling {
+                    if sid == pointee_ty {
+                        let loc = member_loc
+                            .get(&(sid, midx))
+                            .copied()
+                            .or_else(|| var_loc.get(&vid).map(|&base| base + midx));
+                        if let Some(loc) = loc {
+                            target_map.insert(loc, samp);
+                        }
+                    }
+                }
+            }
+        }
+
+        if in_sampling.is_empty() && out_sampling.is_empty() {
+            continue;
+        }
+
+        let Some(ep) = module
+            .entry_points
+            .iter_mut()
+            .find(|ep| ep.stage == stage && ep.name == name)
+        else {
+            continue;
+        };
+
+        for arg in ep.function.arguments.iter_mut() {
+            if let Some(naga::Binding::Location {
+                location, sampling, ..
+            }) = &mut arg.binding
+            {
+                if let Some(&s) = in_sampling.get(location) {
+                    *sampling = Some(s);
+                }
+            }
+        }
+
+        if let Some(res) = ep.function.result.as_mut() {
+            if let Some(naga::Binding::Location {
+                location, sampling, ..
+            }) = &mut res.binding
+            {
+                if let Some(&s) = out_sampling.get(location) {
+                    *sampling = Some(s);
+                }
+            } else if res.binding.is_none() && !out_sampling.is_empty() {
+                let old_ty = res.ty;
+                let updated_struct = match &module.types[old_ty].inner {
+                    naga::TypeInner::Struct { members, span } => {
+                        let mut changed = false;
+                        let mut new_members = members.clone();
+                        for m in &mut new_members {
+                            if let Some(naga::Binding::Location {
+                                location, sampling, ..
+                            }) = &mut m.binding
+                            {
+                                if let Some(&s) = out_sampling.get(location) {
+                                    if *sampling != Some(s) {
+                                        *sampling = Some(s);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            Some((
+                                module.types[old_ty].name.clone(),
+                                new_members,
+                                *span,
+                                module.types.get_span(old_ty),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some((old_name, new_members, struct_span, type_span)) = updated_struct {
+                    let new_ty = module.types.insert(
+                        naga::Type {
+                            name: old_name,
+                            inner: naga::TypeInner::Struct {
+                                members: new_members,
+                                span: struct_span,
+                            },
+                        },
+                        type_span,
+                    );
+                    if new_ty != old_ty {
+                        res.ty = new_ty;
+                        for (_, expr) in ep.function.expressions.iter_mut() {
+                            if let naga::Expression::Compose { ty, .. } = expr {
+                                if *ty == old_ty {
+                                    *ty = new_ty;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Work around a Naga 29 `front::spv` bug in `parse_image_sample`: for depth images
+// without `depth_ref`, Naga unconditionally wraps the result in `Expression::Splat(Quad, ...)`,
+// even when `gather: Some(_)` already produces a `vec4<f32>`. Replace that invalid
+// `Splat(vec4)` in place with an identity `Swizzle([X, Y, Z, W])` to keep handles intact.
+fn fix_spv_depth_gather_splat(module: &mut naga::Module) {
+    let patch_fn = |func: &mut naga::Function| {
+        let mut to_patch: Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)> =
+            Vec::new();
+        for (h, expr) in func.expressions.iter() {
+            if let naga::Expression::Splat {
+                size: naga::VectorSize::Quad,
+                value,
+            } = *expr
+            {
+                if matches!(
+                    func.expressions[value],
+                    naga::Expression::ImageSample {
+                        gather: Some(_),
+                        ..
+                    }
+                ) {
+                    to_patch.push((h, value));
+                }
+            }
+        }
+        for (h, value) in to_patch {
+            func.expressions[h] = naga::Expression::Swizzle {
+                size: naga::VectorSize::Quad,
+                vector: value,
+                pattern: [
+                    naga::SwizzleComponent::X,
+                    naga::SwizzleComponent::Y,
+                    naga::SwizzleComponent::Z,
+                    naga::SwizzleComponent::W,
+                ],
+            };
+        }
+    };
+
+    for (_, func) in module.functions.iter_mut() {
+        patch_fn(func);
+    }
+    for ep in module.entry_points.iter_mut() {
+        patch_fn(&mut ep.function);
+    }
+}
+
+pub fn spirv_to_hlsl_with_options(
     words: &[u32],
     entry_point: Option<&str>,
     stage: Option<&str>,
+    required_subgroup_size: u32,
+    snorm10_vertex_loc_mask: u32,
 ) -> Result<String, String> {
     if words.is_empty() {
         return Err("SPIR-V input is empty".to_string());
+    }
+
+    let selected_stage = stage.and_then(hlsl_stage_from_str);
+    if required_subgroup_size > 0
+        && selected_stage.is_none_or(|s| s == naga::ShaderStage::Compute)
+        && !required_subgroup_size.is_power_of_two()
+    {
+        return Err(format!(
+            "invalid required_subgroup_size {required_subgroup_size}: must be a power of two"
+        ));
     }
 
     // WebGPU SPIR-V follows the Vulkan backend's Y-down clip space (WGSL is flipped on the way in);
@@ -23410,7 +29170,6 @@ pub fn spirv_to_hlsl_with_error(
         }
     };
 
-    let selected_stage = stage.and_then(hlsl_stage_from_str);
     let mut hlsl_depth_semantic: Option<&'static str> = None;
     for ep in module.entry_points.iter_mut() {
         if let Some(naga::EarlyDepthTest::Allow { conservative }) = ep.early_depth_test.take() {
@@ -23427,6 +29186,18 @@ pub fn spirv_to_hlsl_with_error(
     }
 
     strip_atomic_wg_zero_init_stores(&mut module);
+    if snorm10_vertex_loc_mask != 0
+        && selected_stage.is_none_or(|s| s == naga::ShaderStage::Vertex)
+    {
+        unpack_dx12_snorm10_vertex_inputs(&mut module, entry_point, snorm10_vertex_loc_mask);
+    }
+    fix_spv_math_signedness(&mut module);
+    fix_spv_sample_mask_global_init(&mut module);
+    fix_spv_sample_mask_io(&mut module);
+    fix_spv_depth_gather_splat(&mut module);
+    restore_spv_io_sampling(&normalized_words, &mut module);
+    let real_local_sizes = flatten_subgroup_workgroup_sizes(&mut module);
+    disambiguate_hlsl_struct_member_names(&mut module);
 
     let info = Validator::new(WGSL_VALIDATION_FLAGS, hlsl::supported_capabilities())
         .validate(&module)
@@ -23437,6 +29208,19 @@ pub fn spirv_to_hlsl_with_error(
             )
         })?;
 
+    for (name, real_size) in &real_local_sizes {
+        if let Some(ep) = module
+            .entry_points
+            .iter_mut()
+            .find(|ep| ep.name == *name && ep.stage == naga::ShaderStage::Compute)
+        {
+            ep.workgroup_size = *real_size;
+        }
+    }
+
+    let uses_num_workgroups =
+        needs_dx12_num_workgroups_cbuffer(&module, entry_point, selected_stage);
+
     let mut options = hlsl::Options::default();
     options.shader_model = hlsl::ShaderModel::V6_6;
     options.fake_missing_bindings = false;
@@ -23445,6 +29229,13 @@ pub fn spirv_to_hlsl_with_error(
         register: 0,
         ..Default::default()
     });
+    if uses_num_workgroups {
+        options.special_constants_binding = Some(hlsl::BindTarget {
+            space: 0,
+            register: 0,
+            ..Default::default()
+        });
+    }
     apply_dx12_webgpu_binding_map(&mut options, &module);
     apply_dx12_webgpu_sampler_buffer_map(&mut options, &module);
 
@@ -23457,18 +29248,65 @@ pub fn spirv_to_hlsl_with_error(
         },
     };
 
+    let selected_ep_index = entry_point.and_then(|req| {
+        if req.is_empty() {
+            return None;
+        }
+        module
+            .entry_points
+            .iter()
+            .position(|ep| ep.name == req && selected_stage.is_none_or(|s| s == ep.stage))
+    });
+
     let output_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut output = String::new();
         let mut writer = hlsl::Writer::new(&mut output, &options, &pipeline_options);
-        writer.write(&module, &info, None).map(|_| output)
+        writer
+            .write(&module, &info, None)
+            .map(|refl| (output, refl))
     }));
 
     match output_result {
-        Ok(Ok(output)) => {
+        Ok(Ok((output, refl))) => {
+            let output = if uses_num_workgroups {
+                lower_dx12_num_workgroups_root_constants(&output)
+            } else {
+                output
+            };
             let output = lower_dx12_webgpu_static_samplers(&output);
             let output = lower_dx12_vector_ternary_selects(&output);
             let output = match hlsl_depth_semantic {
                 Some(semantic) => output.replace(": SV_Depth", &format!(": {semantic}")),
+                None => output,
+            };
+            let output = if required_subgroup_size > 0
+                && selected_stage.is_none_or(|s| s == naga::ShaderStage::Compute)
+            {
+                inject_dx12_wave_size(&output, required_subgroup_size)
+            } else {
+                output
+            };
+            let emitted_entry_override = if let Some(idx) = selected_ep_index {
+                let refl_idx = if pipeline_options.entry_point.is_some() {
+                    0
+                } else {
+                    idx
+                };
+                match refl.entry_point_names.get(refl_idx) {
+                    Some(Ok(actual)) => match entry_point {
+                        Some(req) if actual != req => Some(actual.as_str()),
+                        _ => None,
+                    },
+                    Some(Err(err)) => {
+                        return Err(format!("naga HLSL entry point emission failed: {err}"));
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let output = match emitted_entry_override {
+                Some(actual) => format!("// PE_DX12_ENTRY: {actual}\n{output}"),
                 None => output,
             };
             Ok(output)
@@ -23479,6 +29317,14 @@ pub fn spirv_to_hlsl_with_error(
             panic_message(payload)
         )),
     }
+}
+
+pub fn spirv_to_hlsl_with_error(
+    words: &[u32],
+    entry_point: Option<&str>,
+    stage: Option<&str>,
+) -> Result<String, String> {
+    spirv_to_hlsl_with_options(words, entry_point, stage, 0, 0)
 }
 
 pub fn spirv_to_hlsl(

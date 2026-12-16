@@ -4,8 +4,13 @@
 #include "Surface.h"
 #include "Utils.h"
 #include "WGPULimits.h"
+#include "API/GraphicsApiSelection.h"
 #include "API/RHI.h"
 #include "API/Vulkan/VulkanRhiImpl.h"
+
+#if defined(PE_WIN32)
+#include "API/DX12/Dx12RhiImpl.h"
+#endif
 
 namespace
 {
@@ -35,20 +40,30 @@ namespace
             {
                 pe::Log::Init();
 
+                const pe::GraphicsApiSelection apiSel = pe::ResolveGraphicsApi(0, nullptr);
+                if (!apiSel.Succeeded())
+                {
+                    pe::Log::Error(std::string("[WebGPU] Standalone RHI bootstrap failed: ") + apiSel.error);
+                    return;
+                }
+
                 if (!SDL_WasInit(SDL_INIT_VIDEO))
                 {
                     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0)
                         return;
                 }
 
-                uint32_t windowFlags = SDL_WINDOW_HIDDEN | SDL_WINDOW_VULKAN;
+                uint32_t windowFlags = SDL_WINDOW_HIDDEN;
+                if (apiSel.api == PE_GRAPHICS_API_VULKAN)
+                    windowFlags |= SDL_WINDOW_VULKAN;
+
                 s_standaloneWindow =
                     SDL_CreateWindow("Phasma WebGPU", 0, 0, 64, 64, windowFlags);
                 if (!s_standaloneWindow)
                     return;
 
                 pe::EventSystem::Init();
-                rhi.Init(s_standaloneWindow);
+                rhi.Init(s_standaloneWindow, apiSel.api);
                 s_standaloneBootstrapped = true;
                 ok = true;
             }
@@ -172,6 +187,120 @@ namespace
         WGPUWGSLLanguageFeatureName_FragmentDepth,
     };
 
+#if defined(PE_WIN32)
+    WGPUSurface CreateWindowsHwndSurface(pe::RHI *rhi, WGPUSurfaceDescriptor const *descriptor)
+    {
+        const WGPUSurfaceSourceWindowsHWND *winSrc = nullptr;
+        int sourceCount = 0;
+
+        for (const WGPUChainedStruct *chain = descriptor->nextInChain;
+             chain != nullptr;
+             chain = chain->next)
+        {
+            if (chain->sType == WGPUSType_SurfaceSourceWindowsHWND)
+            {
+                ++sourceCount;
+                if (sourceCount > 1)
+                {
+                    PE_WARN("[WebGPU] wgpuInstanceCreateSurface: duplicate surface source in nextInChain");
+                    return nullptr;
+                }
+                winSrc = reinterpret_cast<const WGPUSurfaceSourceWindowsHWND *>(chain);
+            }
+            else
+            {
+                PE_WARN("[WebGPU] wgpuInstanceCreateSurface: unsupported surface source sType 0x%x",
+                        static_cast<unsigned>(chain->sType));
+                return nullptr;
+            }
+        }
+
+        if (!winSrc || !winSrc->hwnd)
+        {
+            PE_WARN("[WebGPU] wgpuInstanceCreateSurface: WGPUSurfaceSourceWindowsHWND.hwnd is null");
+            return nullptr;
+        }
+
+        HWND hwnd = static_cast<HWND>(winSrc->hwnd);
+        if (!::IsWindow(hwnd))
+        {
+            PE_WARN("[WebGPU] wgpuInstanceCreateSurface: WGPUSurfaceSourceWindowsHWND.hwnd is not a valid window");
+            return nullptr;
+        }
+
+        if (!SDL_WasInit(SDL_INIT_VIDEO))
+        {
+            if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) < 0)
+            {
+                PE_WARN("[WebGPU] wgpuInstanceCreateSurface: SDL_Init failed: %s", SDL_GetError());
+                return nullptr;
+            }
+        }
+
+        bool restoredVulkanHint = false;
+        bool hadPreviousVulkanHint = false;
+        std::string previousVulkanHint;
+        if (rhi->GetApi() == PE_GRAPHICS_API_VULKAN)
+        {
+            const char *prev = SDL_GetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_VULKAN);
+            if (prev)
+            {
+                hadPreviousVulkanHint = true;
+                previousVulkanHint = prev;
+            }
+            SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_VULKAN, "1");
+            restoredVulkanHint = true;
+        }
+
+        SDL_Window *sdlWin = SDL_CreateWindowFrom(winSrc->hwnd);
+
+        if (restoredVulkanHint)
+        {
+            SDL_SetHint(SDL_HINT_VIDEO_FOREIGN_WINDOW_VULKAN,
+                        hadPreviousVulkanHint ? previousVulkanHint.c_str() : "0");
+        }
+
+        if (!sdlWin)
+        {
+            PE_WARN("[WebGPU] wgpuInstanceCreateSurface: SDL_CreateWindowFrom failed: %s", SDL_GetError());
+            return nullptr;
+        }
+
+        pe::Surface *peSurf = nullptr;
+        try
+        {
+            peSurf = pe::Surface::Create(sdlWin);
+        }
+        catch (const std::exception &e)
+        {
+            PE_WARN("[WebGPU] wgpuInstanceCreateSurface: pe::Surface::Create failed: %s", e.what());
+            peSurf = nullptr;
+        }
+        catch (...)
+        {
+            PE_WARN("[WebGPU] wgpuInstanceCreateSurface: pe::Surface::Create failed with unknown exception");
+            peSurf = nullptr;
+        }
+
+        if (!peSurf)
+        {
+            SDL_DestroyWindow(sdlWin);
+            return nullptr;
+        }
+
+        auto *surf = new WGPUSurfaceImpl();
+        surf->rhi = rhi;
+        surf->foreignWindow = sdlWin;
+        surf->surface = peSurf;
+        surf->swapchain = nullptr;
+        surf->ownsNativeSurface = true;
+        surf->ownsSwapchain = true;
+        if (descriptor->label.data)
+            surf->label = pwgpu::ToString(descriptor->label);
+        return surf;
+    }
+#endif
+
 } // namespace
 
 extern "C"
@@ -246,17 +375,42 @@ extern "C"
 
     WGPUSurface wgpuInstanceCreateSurface(WGPUInstance instance, WGPUSurfaceDescriptor const *descriptor)
     {
+        if (instance && !instance->rhi)
+        {
+            if (EnsureRhiInitialized())
+                instance->rhi = &pe::GetRHI();
+        }
+
         // Prefer the instance's own RHI so multi-instance embeddings don't latch onto the global.
         pe::RHI *rhi = instance ? instance->rhi : &pe::GetRHI();
-        if (!rhi)
-            return nullptr;
-        auto *surf = new WGPUSurfaceImpl();
-        surf->rhi = rhi;
-        surf->surface = rhi->GetSurface();
-        surf->swapchain = rhi->GetSwapchain();
-        if (descriptor && descriptor->label.data)
-            surf->label = pwgpu::ToString(descriptor->label);
-        return surf;
+        if (!rhi || !rhi->GetImpl())
+        {
+            if (!EnsureRhiInitialized())
+                return nullptr;
+            rhi = &pe::GetRHI();
+            if (instance && !instance->rhi)
+                instance->rhi = rhi;
+        }
+
+        if (!descriptor || !descriptor->nextInChain)
+        {
+            auto *surf = new WGPUSurfaceImpl();
+            surf->rhi = rhi;
+            surf->surface = rhi->GetSurface();
+            surf->swapchain = rhi->GetSwapchain();
+            surf->ownsNativeSurface = false;
+            surf->ownsSwapchain = false;
+            if (descriptor && descriptor->label.data)
+                surf->label = pwgpu::ToString(descriptor->label);
+            return surf;
+        }
+
+#if defined(PE_WIN32)
+        return CreateWindowsHwndSurface(rhi, descriptor);
+#else
+        PE_WARN("[WebGPU] wgpuInstanceCreateSurface: chained surface sources are not supported on this platform");
+        return nullptr;
+#endif
     }
 
     void wgpuGetInstanceFeatures(WGPUSupportedInstanceFeatures *features)
@@ -435,10 +589,13 @@ extern "C"
             vk11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
             VkPhysicalDeviceVulkan12Features vk12Features{};
             vk12Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            VkPhysicalDeviceVulkan13Features vk13Features{};
+            vk13Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
             VkPhysicalDeviceDepthClipEnableFeaturesEXT depthClipFeatures{};
             depthClipFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT;
             vk11Features.pNext = &vk12Features;
-            vk12Features.pNext = &depthClipFeatures;
+            vk12Features.pNext = &vk13Features;
+            vk13Features.pNext = &depthClipFeatures;
             VkPhysicalDeviceFeatures2 features2{};
             features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             features2.pNext = &vk11Features;
@@ -508,7 +665,88 @@ extern "C"
                     adapter->chainedCaps.subgroupMaxSize = vk11Props.subgroupSize;
                 }
             }
+
+            const bool vk13Enabled = rhi->GetCaps().effectiveApiVersion >= VK_API_VERSION_1_3;
+            const bool hasComputeRequiredSubgroupSize =
+                (vk13Props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+            const bool hasSubgroupBounds =
+                adapter->chainedCaps.subgroupMinSize != 0 &&
+                adapter->chainedCaps.subgroupMaxSize != 0;
+            adapter->chainedCaps.maxComputeWorkgroupSubgroups =
+                vk13Enabled ? vk13Props.maxComputeWorkgroupSubgroups : 0u;
+            adapter->chainedCaps.subgroupSizeControl =
+                adapter->chainedCaps.subgroups &&
+                vk13Enabled &&
+                vk13Features.subgroupSizeControl != 0 &&
+                hasComputeRequiredSubgroupSize &&
+                hasSubgroupBounds;
         }
+#if defined(PE_WIN32)
+        else if (rhi->GetApi() == PE_GRAPHICS_API_DX12)
+        {
+            auto *dx12 = static_cast<pe::Dx12RhiImpl *>(rhi->GetImpl());
+            ID3D12Device *dxDev = dx12 ? dx12->GetDevice() : nullptr;
+            if (dxDev)
+            {
+                auto isPowerOfTwo = [](uint32_t v)
+                {
+                    return v != 0 && (v & (v - 1u)) == 0;
+                };
+
+                D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
+                const HRESULT hr1 = dxDev->CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1));
+
+                D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4{};
+                const HRESULT hr4 = dxDev->CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS4, &opts4, sizeof(opts4));
+
+                D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+                const HRESULT hrSm = dxDev->CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm));
+
+                const bool validWaveRange =
+                    opts1.WaveLaneCountMin >= 4 &&
+                    opts1.WaveLaneCountMax >= opts1.WaveLaneCountMin &&
+                    isPowerOfTwo(opts1.WaveLaneCountMin) &&
+                    isPowerOfTwo(opts1.WaveLaneCountMax);
+                adapter->chainedCaps.subgroups =
+                    SUCCEEDED(hr1) &&
+                    opts1.WaveOps != FALSE &&
+                    validWaveRange;
+
+                if (adapter->chainedCaps.subgroups)
+                {
+                    adapter->chainedCaps.subgroupMinSize =
+                        std::clamp<uint32_t>(opts1.WaveLaneCountMin, 4u, 128u);
+                    adapter->chainedCaps.subgroupMaxSize =
+                        std::clamp<uint32_t>(opts1.WaveLaneCountMax,
+                                             adapter->chainedCaps.subgroupMinSize,
+                                             128u);
+                }
+
+                adapter->chainedCaps.subgroupSizeControl =
+                    adapter->chainedCaps.subgroups &&
+                    SUCCEEDED(hrSm) &&
+                    sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+
+                if (SUCCEEDED(hr4) && opts4.Native16BitShaderOpsSupported != FALSE)
+                {
+                    adapter->chainedCaps.shaderFloat16 = true;
+                    adapter->chainedCaps.storageBuffer16 = true;
+                    adapter->featureSupport.shaderFloat16 = true;
+                }
+
+                // D3D12 rasterizer DepthClipEnable = FALSE natively provides unclipped depth.
+                adapter->chainedCaps.depthClipEnable = true;
+                adapter->featureSupport.depthClipControl = true;
+
+                // D3D12 ExecuteIndirect natively supports StartInstanceLocation and
+                // ExecuteDx12IndirectDraw forwards firstInstance to b0 c4.
+                adapter->featureSupport.drawIndirectFirstInstance = true;
+            }
+        }
+#endif
 
         pwgpu_PopulateAdapterFeatureCache(*adapter);
 

@@ -17,6 +17,7 @@
 #if defined(PE_WIN32)
 #include "API/DX12/Dx12CommandBufferImpl.h"
 #include "API/DX12/Dx12RhiImpl.h"
+#include "API/DX12/Dx12RootSignature.h"
 #include "dxcapi.h"
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -49,6 +50,33 @@ namespace
     void ReportPassValidation(WGPUComputePassEncoder cpe, const char *msg)
     {
         ReportPassError(cpe, WGPUErrorType_Validation, msg);
+    }
+
+    void FailPassFromBindingCache(WGPUComputePassEncoder cpe)
+    {
+        if (!cpe)
+            return;
+
+        const WGPUErrorType errorType =
+            cpe->bindingCache.failureErrorType != WGPUErrorType_NoError
+                ? cpe->bindingCache.failureErrorType
+                : WGPUErrorType_OutOfMemory;
+        const char *errorMessage =
+            cpe->bindingCache.failureErrorMessage
+                ? cpe->bindingCache.failureErrorMessage
+                : "ComputePassEncoder: backend resource allocation failed";
+
+        cpe->invalid = true;
+        ReportPassError(cpe, errorType, errorMessage);
+        if (cpe->parent)
+        {
+            cpe->parent->invalid = true;
+            if (cpe->parent->deferredErrorMessage.empty())
+            {
+                cpe->parent->deferredErrorType = errorType;
+                cpe->parent->deferredErrorMessage = errorMessage;
+            }
+        }
     }
 
     bool PassOpen(WGPUComputePassEncoder cpe, const char *apiName)
@@ -143,10 +171,14 @@ namespace
                 return;
 
             LazyInitBindGroupTextures(cpe->cmd, bg);
+            SyncBindGroupDx12SliceShadows(cpe->cmd, bg);
 
             for (const auto &use : bg->textureUses)
             {
                 if (!use.view || !use.view->texture || !use.view->texture->image)
+                    continue;
+                if (use.kind == pwgpu::SubresourceUsageKind::Sampled &&
+                    pwgpu::TextureViewNeedsDx12SliceShadowSync(use.view))
                     continue;
 
                 pe::ImageBarrierInfo barrier{};
@@ -418,19 +450,27 @@ namespace
 
         auto *dx12 = static_cast<pe::Dx12RhiImpl *>(device->rhi->GetImpl());
         ID3D12Device *d3dDevice = dx12 ? dx12->GetDevice() : nullptr;
-        if (!d3dDevice)
+        ID3D12RootSignature *sharedRootSig =
+            (dx12 && dx12->GetSharedRootSig()) ? dx12->GetSharedRootSig()->Get() : nullptr;
+        if (!d3dDevice || !sharedRootSig)
             return nullptr;
 
-        D3D12_INDIRECT_ARGUMENT_DESC argument{};
-        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_INDIRECT_ARGUMENT_DESC arguments[2] = {};
+        arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        arguments[0].Constant.RootParameterIndex = pe::DX12_ROOT_CONSTANTS_INDEX;
+        arguments[0].Constant.DestOffsetIn32BitValues = 16;
+        arguments[0].Constant.Num32BitValuesToSet = 3;
+        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+
+        static_assert(sizeof(uint32_t) * 3 + sizeof(D3D12_DISPATCH_ARGUMENTS) == 24);
 
         D3D12_COMMAND_SIGNATURE_DESC desc{};
-        desc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
-        desc.NumArgumentDescs = 1;
-        desc.pArgumentDescs = &argument;
+        desc.ByteStride = sizeof(uint32_t) * 3 + sizeof(D3D12_DISPATCH_ARGUMENTS);
+        desc.NumArgumentDescs = 2;
+        desc.pArgumentDescs = arguments;
 
         ID3D12CommandSignature *sig = nullptr;
-        if (FAILED(d3dDevice->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&sig))) || !sig)
+        if (FAILED(d3dDevice->CreateCommandSignature(&desc, sharedRootSig, IID_PPV_ARGS(&sig))) || !sig)
             return nullptr;
 
         device->dx12DispatchIndirectSignature = PeToBackendHandle(sig);
@@ -473,7 +513,9 @@ void main()
                 valid = false;
         }
     }
-    dst.Store3(0, valid ? counts : uint3(0, 0, 0));
+    const uint3 result = valid ? counts : uint3(0, 0, 0);
+    dst.Store3(0, result);
+    dst.Store3(12, result);
 }
 )HLSL";
 
@@ -579,7 +621,7 @@ void main()
         try
         {
             arguments = pe::Buffer::Create({
-                .size = 16,
+                .size = 32,
                 .usage = PE_BUFFER_USAGE_INDIRECT_BUFFER | PE_BUFFER_USAGE_STORAGE_BUFFER,
                 .memoryUsage = PE_MEMORY_USAGE_GPU_ONLY,
                 .name = "wgpu_dx12_indirect_dispatch_arguments",
@@ -650,15 +692,16 @@ void main()
         cpe->bindingCache.computePipeline = nullptr;
         cpe->bindingCache.computeBindGroups.clear();
         pwgpu::BindWebGPUComputePipeline(cpe->cmd, cpe->pipeline, &cpe->bindingCache);
-        if (cpe->pipeline->layout)
-        {
-            pwgpu::RebindWebGPUCompatibleBindGroups(
+        if (cpe->pipeline->layout &&
+            !pwgpu::RebindWebGPUCompatibleBindGroups(
                 cpe->cmd,
                 pwgpu::PipelineBindingPoint::Compute,
                 cpe->pipeline->layout,
                 cpe->currentBindGroups,
                 &cpe->currentDynamicOffsets,
-                &cpe->bindingCache);
+                &cpe->bindingCache))
+        {
+            return nullptr;
         }
 
         return arguments;
@@ -684,7 +727,7 @@ extern "C"
             for (auto *p : cpe->retainedPipelines)
                 wgpuComputePipelineRelease(p);
             for (auto *bg : cpe->retainedBindGroups)
-                wgpuBindGroupRelease(bg);
+                ReleaseRecordedBindGroup(bg);
             for (auto *buf : cpe->usedBuffers)
                 wgpuBufferRelease(buf);
             if (cpe->timestampQuerySet)
@@ -728,11 +771,15 @@ extern "C"
             return;
         }
 
-        if (pipeline->layout)
-            pwgpu::RebindWebGPUCompatibleBindGroups(
+        if (pipeline->layout &&
+            !pwgpu::RebindWebGPUCompatibleBindGroups(
                 cpe->cmd, pwgpu::PipelineBindingPoint::Compute,
                 pipeline->layout, cpe->currentBindGroups, &cpe->currentDynamicOffsets,
-                &cpe->bindingCache);
+                &cpe->bindingCache))
+        {
+            FailPassFromBindingCache(cpe);
+            return;
+        }
     }
 
     // ---- §14.1 setBindGroup ----
@@ -801,7 +848,7 @@ extern "C"
 
         if (group)
         {
-            wgpuBindGroupAddRef(group);
+            RetainRecordedBindGroup(group);
             cpe->retainedBindGroups.push_back(group);
         }
 
@@ -885,7 +932,7 @@ extern "C"
         if (!cpe->pipeline || !cpe->pipeline->layout)
             return;
 
-        if (!group || !group->descriptor)
+        if (!HasBindGroupDescriptor(group))
             return;
 
         auto &bgls = cpe->pipeline->layout->bindGroupLayouts;
@@ -900,6 +947,8 @@ extern "C"
         pwgpu::BindWebGPUBindGroup(cpe->cmd, pwgpu::PipelineBindingPoint::Compute,
                                    cpe->pipeline->layout, groupIndex, group,
                                    dynamicOffsetCount, dynamicOffsets, &cpe->bindingCache);
+        if (cpe->bindingCache.allocationFailed)
+            FailPassFromBindingCache(cpe);
     }
 
     // ---- §16.1.2 dispatchWorkgroups ----
@@ -1126,6 +1175,19 @@ extern "C"
         ValidateDispatchUsageScope(cpe);
         EmitDispatchResourceBarriers(cpe);
         pwgpu::PushWebGPUImmediates(cpe->cmd, cpe->pipeline->layout, cpe->immediates, true);
+#if defined(PE_WIN32)
+        const PeGraphicsApi api =
+            (cpe->device && cpe->device->rhi) ? cpe->device->rhi->GetApi() : pe::GetRHI().GetApi();
+        if (api == PE_GRAPHICS_API_DX12)
+        {
+            if (ID3D12GraphicsCommandList *list = pe::GetDx12CommandList(cpe->cmd))
+            {
+                const uint32_t numWorkgroups[3] = {x, y, z};
+                list->SetComputeRoot32BitConstants(
+                    pe::DX12_ROOT_CONSTANTS_INDEX, 3, numWorkgroups, 16);
+            }
+        }
+#endif
 
         if (!pwgpu::DispatchWebGPUCompute(cpe->cmd, x, y, z))
             cpe->invalid = true;
@@ -1223,6 +1285,12 @@ extern "C"
             pe::Buffer *arguments = ValidatedDx12IndirectArguments(cpe, buffer, offset);
             if (!arguments)
             {
+                if (cpe->bindingCache.allocationFailed)
+                {
+                    FailPassFromBindingCache(cpe);
+                    return;
+                }
+
                 ReportPassError(
                     cpe,
                     WGPUErrorType_Internal,

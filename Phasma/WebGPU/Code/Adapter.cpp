@@ -127,6 +127,8 @@ namespace
             return a.primitiveIndex;
         case WGPUFeatureName_Subgroups:
             return a.chainedCaps.subgroups;
+        case WGPUFeatureName_SubgroupSizeControl:
+            return a.chainedCaps.subgroupSizeControl;
         case WGPUFeatureName_AtomicVec2uMinMax:
             return a.atomicVec2uMinMax;
         default:
@@ -161,6 +163,7 @@ namespace
             WGPUFeatureName_TextureComponentSwizzle,
             WGPUFeatureName_PrimitiveIndex,
             WGPUFeatureName_Subgroups,
+            WGPUFeatureName_SubgroupSizeControl,
             WGPUFeatureName_AtomicVec2uMinMax,
         };
         for (WGPUFeatureName f : kCandidates)
@@ -459,8 +462,7 @@ void pwgpu_PopulateAdapterFeatureCache(WGPUAdapterImpl &a)
         // D3D12 pixel shaders can consume SV_PrimitiveID directly, which is
         // enough for WebGPU's optional primitive-index feature.
         a.primitiveIndex = true;
-        // ponytail: keep atomicVec2uMinMax false on DX12 until D3D12_OPTIONS9/11 + SM 6.6 InterlockedMin64/Max64 is wired and verified.
-        a.atomicVec2uMinMax = false;
+        a.atomicVec2uMinMax = a.rhi && a.rhi->GetCaps().atomicInt64;
     }
 #endif
     else
@@ -663,6 +665,8 @@ extern "C"
             appendFeatureUnique(dev->features, WGPUFeatureName_TextureFormatsTier1);
         if (deviceHas(WGPUFeatureName_TextureFormatsTier1))
             appendFeatureUnique(dev->features, WGPUFeatureName_RG11B10UfloatRenderable);
+        if (deviceHas(WGPUFeatureName_SubgroupSizeControl))
+            appendFeatureUnique(dev->features, WGPUFeatureName_Subgroups);
 
         dev->limits = pwgpu::ResolveDeviceLimits(adapterLim,
                                                  descriptor ? descriptor->requiredLimits : nullptr);
@@ -677,6 +681,7 @@ extern "C"
         dev->adapterDeviceID = adapter->adapterInfo.deviceId;
         dev->adapterSubgroupMinSize = adapter->chainedCaps.subgroupMinSize;
         dev->adapterSubgroupMaxSize = adapter->chainedCaps.subgroupMaxSize;
+        dev->adapterMaxComputeWorkgroupSubgroups = adapter->chainedCaps.maxComputeWorkgroupSubgroups;
         dev->resolvedDepth24Plus = adapter->resolvedDepth24Plus;
         dev->resolvedDepth24PlusStencil8 = adapter->resolvedDepth24PlusStencil8;
         dev->resolvedStencil8 = adapter->resolvedStencil8;

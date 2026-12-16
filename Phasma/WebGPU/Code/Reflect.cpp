@@ -428,6 +428,57 @@ namespace pwgpu
             return spirvMinSize;
         }
 
+        // Active SPIR-V interface variables for the selected entry point and
+        // the (set, binding) pairs that have at least one active variable.
+        // When WGSL reflection is present, a phony-used binding (`_ = res;`)
+        // emits no SPIR-V reference, so inactive SPIR-V variables are only
+        // skipped when that (set, binding) has an active sibling variable in
+        // this entry point.
+        struct ActiveEntryResources
+        {
+            std::unordered_set<spirv_cross::VariableID> activeVars;
+            std::set<BindingKey> activeBindings;
+
+            bool ShouldSkipInactiveAlias(uint32_t resourceId, uint32_t set, uint32_t binding) const
+            {
+                return activeBindings.count(BindingKey{set, binding}) > 0 &&
+                       activeVars.count(resourceId) == 0;
+            }
+        };
+
+        ActiveEntryResources CollectActiveEntryResources(const spirv_cross::Compiler &compiler,
+                                                         const spirv_cross::ShaderResources &res,
+                                                         bool hasEntryPoint)
+        {
+            ActiveEntryResources result;
+            if (!hasEntryPoint)
+                return result;
+
+            result.activeVars = compiler.get_active_interface_variables();
+
+            auto record = [&](const spirv_cross::SmallVector<spirv_cross::Resource> &list)
+            {
+                for (const auto &r : list)
+                {
+                    if (result.activeVars.count(r.id) == 0)
+                        continue;
+
+                    const uint32_t set = compiler.get_decoration(r.id, spv::DecorationDescriptorSet);
+                    const uint32_t binding = compiler.get_decoration(r.id, spv::DecorationBinding);
+                    result.activeBindings.insert(BindingKey{set, binding});
+                }
+            };
+
+            record(res.uniform_buffers);
+            record(res.storage_buffers);
+            record(res.separate_images);
+            record(res.sampled_images);
+            record(res.separate_samplers);
+            record(res.storage_images);
+
+            return result;
+        }
+
         bool ReflectOneStage(const AutoLayoutStageInput &stage,
                              std::map<uint32_t, std::map<uint32_t, ReflectedBinding>> &merged,
                              std::string &errMsg)
@@ -483,6 +534,10 @@ namespace pwgpu
                         ? compiler.get_shader_resources()
                         : compiler.get_shader_resources(
                               compiler.get_active_interface_variables());
+                const ActiveEntryResources activeEntry =
+                    useStaticallyUsed
+                        ? CollectActiveEntryResources(compiler, res, !stage.entryPoint.empty())
+                        : ActiveEntryResources{};
                 const SampledImageUsage sampledImageUsage =
                     CollectSampledImageUsage(*stage.spirv, stage.entryPoint, stage.executionModel);
 
@@ -490,19 +545,26 @@ namespace pwgpu
                 {
                     if (!useStaticallyUsed)
                         return true;
-                    uint32_t set = compiler.get_decoration(resourceId, spv::DecorationDescriptorSet);
-                    uint32_t bind = compiler.get_decoration(resourceId, spv::DecorationBinding);
+
+                    const uint32_t set = compiler.get_decoration(resourceId, spv::DecorationDescriptorSet);
+                    const uint32_t bind = compiler.get_decoration(resourceId, spv::DecorationBinding);
+                    if (activeEntry.ShouldSkipInactiveAlias(resourceId, set, bind))
+                        return false;
+
+                    if (stage.staticallyUsedNames && !stage.staticallyUsedNames->empty())
+                    {
+                        const std::string resourceName = compiler.get_name(resourceId);
+                        if (!resourceName.empty() &&
+                            stage.staticallyUsedNames->count(resourceName) == 0)
+                            return false;
+                    }
+
                     if (stage.staticallyUsedResources && !stage.staticallyUsedResources->empty())
                     {
                         return stage.staticallyUsedResources->count(
                                    BindingResourceKey{set, bind, resourceKind ? resourceKind : ""}) > 0;
                     }
-                    if (stage.staticallyUsedNames && !stage.staticallyUsedNames->empty())
-                    {
-                        std::string resourceName = compiler.get_name(resourceId);
-                        if (!resourceName.empty())
-                            return stage.staticallyUsedNames->count(resourceName) > 0;
-                    }
+
                     return stage.staticallyUsed && stage.staticallyUsed->count(BindingKey{set, bind}) > 0;
                 };
 
@@ -673,6 +735,8 @@ namespace pwgpu
                 {
                     uint32_t set = compiler.get_decoration(r.id, spv::DecorationDescriptorSet);
                     uint32_t bind = compiler.get_decoration(r.id, spv::DecorationBinding);
+                    if (activeEntry.ShouldSkipInactiveAlias(r.id, set, bind))
+                        continue;
 
                     // The WGSL bridge emits texture_external as texture_2d<f32>;
                     // only its reflection kind tells the two apart.
@@ -1060,6 +1124,8 @@ namespace pwgpu
                     compiler.set_entry_point(stageIn.entryPoint,
                                              static_cast<spv::ExecutionModel>(stageIn.executionModel));
                 spirv_cross::ShaderResources res = compiler.get_shader_resources();
+                const ActiveEntryResources activeEntry =
+                    CollectActiveEntryResources(compiler, res, !stageIn.entryPoint.empty());
                 const SampledImageUsage sampledImageUsage =
                     CollectSampledImageUsage(*stageIn.spirv, stageIn.entryPoint, stageIn.executionModel);
 
@@ -1103,6 +1169,9 @@ namespace pwgpu
                     {
                         uint32_t set = compiler.get_decoration(r.id, spv::DecorationDescriptorSet);
                         uint32_t binding = compiler.get_decoration(r.id, spv::DecorationBinding);
+                        if (activeEntry.ShouldSkipInactiveAlias(r.id, set, binding))
+                            continue;
+
                         // Filter only when authoritative. Empty-as-fallback
                         // here would silently skip every binding when the
                         // per-EP set is missing/empty for an EP that does use

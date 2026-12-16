@@ -32,6 +32,8 @@ extern "C"
         uint64_t immediate_slots;
         bool uses_workgroup_index;
         bool uses_global_invocation_index;
+        uint32_t required_subgroup_size;
+        bool has_subgroup_size_attr;
     } NagaEntryPointView;
 
     typedef struct NagaOverrideView
@@ -84,11 +86,21 @@ extern "C"
                                              const NagaConstantKv *kvs, size_t kv_count,
                                              const char *entry_point,
                                              size_t *out_word_count);
+    const uint32_t *naga_bake_with_constants_ex(const char *source, size_t source_len,
+                                                const NagaConstantKv *kvs, size_t kv_count,
+                                                const char *entry_point,
+                                                size_t *out_word_count,
+                                                uint32_t *out_required_subgroup_size);
     void naga_bake_free(const uint32_t *spirv);
 
     const char *naga_spirv_to_hlsl(const uint32_t *words, size_t word_count,
                                    const char *entry_point, const char *stage,
                                    size_t *out_len);
+    const char *naga_spirv_to_hlsl_ex(const uint32_t *words, size_t word_count,
+                                      const char *entry_point, const char *stage,
+                                      uint32_t required_subgroup_size,
+                                      uint32_t snorm10_vertex_loc_mask,
+                                      size_t *out_len);
     const char *naga_spirv_to_hlsl_error(void);
     void naga_string_free(const char *text);
 

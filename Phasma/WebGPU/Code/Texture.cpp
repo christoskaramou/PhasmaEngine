@@ -14,6 +14,8 @@
 #include "API/DX12/Dx12CommandBufferImpl.h"
 #include "API/DX12/Dx12ImageImpl.h"
 #include "API/DX12/Dx12ImageViewImpl.h"
+#include "API/DX12/Dx12RhiImpl.h"
+#include "API/DX12/Dx12Translate.h"
 #endif
 
 namespace pwgpu
@@ -180,6 +182,11 @@ namespace pwgpu
         if (!texture || !texture->image || format == texture->format)
             return PE_FORMAT_UNDEFINED;
 
+        const bool combinedDepthStencil =
+            HasDepthAspect(texture->format) && HasStencilAspect(texture->format);
+        if (combinedDepthStencil || texture->format == WGPUTextureFormat_Stencil8)
+            return PE_FORMAT_UNDEFINED;
+
         VkFormat vkFormat = ToVkFormat(format);
         if (texture->device)
         {
@@ -215,25 +222,314 @@ namespace pwgpu
         }
     }
 
+    static D3D12_SRV_DIMENSION ToDx12SrvDimension(PeImageViewType type, bool multisampled)
+    {
+        if (multisampled)
+        {
+            switch (type)
+            {
+            case PE_IMAGE_VIEW_TYPE_2D_ARRAY:
+            case PE_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+                return D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            case PE_IMAGE_VIEW_TYPE_2D:
+            case PE_IMAGE_VIEW_TYPE_CUBE:
+            default:
+                return D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            }
+        }
+
+        switch (type)
+        {
+        case PE_IMAGE_VIEW_TYPE_1D:
+            return D3D12_SRV_DIMENSION_TEXTURE1D;
+        case PE_IMAGE_VIEW_TYPE_1D_ARRAY:
+            return D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+        case PE_IMAGE_VIEW_TYPE_2D:
+            return D3D12_SRV_DIMENSION_TEXTURE2D;
+        case PE_IMAGE_VIEW_TYPE_2D_ARRAY:
+            return D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        case PE_IMAGE_VIEW_TYPE_3D:
+            return D3D12_SRV_DIMENSION_TEXTURE3D;
+        case PE_IMAGE_VIEW_TYPE_CUBE:
+            return D3D12_SRV_DIMENSION_TEXTURECUBE;
+        case PE_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+            return D3D12_SRV_DIMENSION_TEXTURECUBEARRAY;
+        default:
+            return D3D12_SRV_DIMENSION_TEXTURE2D;
+        }
+    }
+
+    static UINT ToDx12ShaderComponentMapping(WGPUComponentSwizzle s,
+                                             bool stencilInG,
+                                             bool depthOnly)
+    {
+        if (stencilInG)
+        {
+            switch (s)
+            {
+            case WGPUComponentSwizzle_R:
+                return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
+            case WGPUComponentSwizzle_G:
+            case WGPUComponentSwizzle_B:
+            case WGPUComponentSwizzle_Zero:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+            case WGPUComponentSwizzle_A:
+            case WGPUComponentSwizzle_One:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+            default:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+            }
+        }
+
+        if (depthOnly)
+        {
+            switch (s)
+            {
+            case WGPUComponentSwizzle_R:
+                return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+            case WGPUComponentSwizzle_G:
+            case WGPUComponentSwizzle_B:
+            case WGPUComponentSwizzle_Zero:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+            case WGPUComponentSwizzle_A:
+            case WGPUComponentSwizzle_One:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+            default:
+                return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+            }
+        }
+
+        switch (s)
+        {
+        case WGPUComponentSwizzle_R:
+            return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        case WGPUComponentSwizzle_G:
+            return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
+        case WGPUComponentSwizzle_B:
+            return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+        case WGPUComponentSwizzle_A:
+            return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
+        case WGPUComponentSwizzle_Zero:
+            return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+        case WGPUComponentSwizzle_One:
+            return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+        default:
+            return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        }
+    }
+
+    static void FillCustomDx12SrvDesc(D3D12_SHADER_RESOURCE_VIEW_DESC &srv,
+                                      const pe::ImageViewDesc &ivDesc,
+                                      DXGI_FORMAT srvFormat,
+                                      UINT planeSlice,
+                                      UINT componentMapping,
+                                      bool multisampled)
+    {
+        srv.Format = srvFormat;
+        srv.Shader4ComponentMapping = componentMapping;
+        srv.ViewDimension = ToDx12SrvDimension(ivDesc.viewType, multisampled);
+
+        switch (srv.ViewDimension)
+        {
+        case D3D12_SRV_DIMENSION_TEXTURE1D:
+            srv.Texture1D.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.Texture1D.MipLevels = ivDesc.levelCount;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            srv.Texture1DArray.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.Texture1DArray.MipLevels = ivDesc.levelCount;
+            srv.Texture1DArray.FirstArraySlice = ivDesc.baseArrayLayer;
+            srv.Texture1DArray.ArraySize = ivDesc.layerCount;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2D:
+            srv.Texture2D.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.Texture2D.MipLevels = ivDesc.levelCount;
+            srv.Texture2D.PlaneSlice = planeSlice;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            srv.Texture2DArray.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.Texture2DArray.MipLevels = ivDesc.levelCount;
+            srv.Texture2DArray.FirstArraySlice = ivDesc.baseArrayLayer;
+            srv.Texture2DArray.ArraySize = ivDesc.layerCount;
+            srv.Texture2DArray.PlaneSlice = planeSlice;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+            srv.Texture2DMSArray.FirstArraySlice = ivDesc.baseArrayLayer;
+            srv.Texture2DMSArray.ArraySize = ivDesc.layerCount;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D:
+            srv.Texture3D.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.Texture3D.MipLevels = ivDesc.levelCount;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE:
+            srv.TextureCube.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.TextureCube.MipLevels = ivDesc.levelCount;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            srv.TextureCubeArray.MostDetailedMip = ivDesc.baseMipLevel;
+            srv.TextureCubeArray.MipLevels = ivDesc.levelCount;
+            srv.TextureCubeArray.First2DArrayFace = ivDesc.baseArrayLayer;
+            srv.TextureCubeArray.NumCubes = ivDesc.layerCount / 6;
+            break;
+        default:
+            break;
+        }
+    }
+
+    static pe::Image *CreateDx12SliceShadowImage(WGPUTextureImpl *texture,
+                                                 uint32_t arrayLayers,
+                                                 const std::string &viewName)
+    {
+        if (!texture || !texture->image || arrayLayers == 0)
+            return nullptr;
+
+        pe::ImageDesc shadowDesc{};
+        shadowDesc.width = texture->size.width;
+        shadowDesc.height = texture->size.height;
+        shadowDesc.depth = 1;
+        shadowDesc.mipLevels = texture->mipLevelCount;
+        shadowDesc.arrayLayers = arrayLayers;
+        shadowDesc.cubeCompatible = (arrayLayers == 6u);
+        shadowDesc.format = texture->image->GetFormat();
+        shadowDesc.samples = texture->image->GetSamples();
+        shadowDesc.imageType = PE_IMAGE_TYPE_2D;
+        shadowDesc.usage = PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_TRANSFER_DST;
+        if (HasDepthAspect(texture->format) || HasStencilAspect(texture->format))
+        {
+            shadowDesc.usage |= PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
+            shadowDesc.clearColor = vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        if (!texture->viewFormats.empty())
+            shadowDesc.mutableFormat = true;
+
+        shadowDesc.name = viewName + "_dx12_slice_shadow";
+
+        try
+        {
+            return pe::Image::Create(shadowDesc);
+        }
+        catch (...)
+        {
+            return nullptr;
+        }
+    }
+
     static pe::ImageView *CreateDx12TextureView(WGPUTextureImpl *texture,
                                                 const WGPUTextureViewDescriptor &resolved,
                                                 const WGPUTextureComponentSwizzle &swizzle,
                                                 pe::Dx12ImageViewKind kind,
-                                                const std::string &name)
+                                                const std::string &name,
+                                                pe::Image *targetImageOverride = nullptr)
     {
+        pe::Image *targetImage = targetImageOverride ? targetImageOverride : texture->image;
+        const bool usingSliceShadow = (targetImageOverride != nullptr);
+
         pe::ImageViewDesc ivDesc{};
         ivDesc.viewType = pwgpu::ToPeImageViewType(resolved.dimension);
+        // D3D12 TEXTURE2D / TEXTURE1D RTV and DSV descriptors have no FirstArraySlice
+        // field, so single-layer 2D/1D attachment views into arrayed textures promote to
+        // array-view dimensions to target baseArrayLayer > 0. TEXTURE2D and TEXTURECUBE
+        // SRVs also lack a first-array-slice field and cannot promote to array SRV
+        // dimensions (D3D12 forbids binding an array SRV to a non-array HLSL register),
+        // so wgpuTextureCreateView backs them with a per-view shadow image synced before
+        // dispatch/draw.
+        if ((kind == pe::Dx12ImageViewKind::Rtv || kind == pe::Dx12ImageViewKind::Dsv) &&
+            targetImage &&
+            (resolved.baseArrayLayer > 0 || targetImage->GetArrayLayers() > 1))
+        {
+            if (ivDesc.viewType == PE_IMAGE_VIEW_TYPE_2D)
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_2D_ARRAY;
+            else if (ivDesc.viewType == PE_IMAGE_VIEW_TYPE_1D)
+                ivDesc.viewType = PE_IMAGE_VIEW_TYPE_1D_ARRAY;
+        }
         ivDesc.format = pwgpu::ToPeTextureViewFormat(texture, resolved.format);
         ivDesc.aspectMask = pwgpu::ToPeAspectMask(resolved.format, resolved.aspect);
         ivDesc.baseMipLevel = resolved.baseMipLevel;
         ivDesc.levelCount = resolved.mipLevelCount;
-        ivDesc.baseArrayLayer = resolved.baseArrayLayer;
+        ivDesc.baseArrayLayer = usingSliceShadow ? 0u : resolved.baseArrayLayer;
         ivDesc.layerCount = resolved.arrayLayerCount;
         ivDesc.swizzleR = ToPeComponentSwizzle(swizzle.r);
         ivDesc.swizzleG = ToPeComponentSwizzle(swizzle.g);
         ivDesc.swizzleB = ToPeComponentSwizzle(swizzle.b);
         ivDesc.swizzleA = ToPeComponentSwizzle(swizzle.a);
-        return pe::Dx12ImageViewImpl::Create(texture->image, ivDesc, kind, name);
+
+        pe::ImageView *iv = pe::Dx12ImageViewImpl::Create(targetImage, ivDesc, kind, name);
+        if (!iv || kind != pe::Dx12ImageViewKind::Srv)
+            return iv;
+
+        auto resolveComp = [](WGPUComponentSwizzle s, WGPUComponentSwizzle identityComp)
+        {
+            return (s == WGPUComponentSwizzle_Undefined) ? identityComp : s;
+        };
+
+        const WGPUComponentSwizzle cR = resolveComp(swizzle.r, WGPUComponentSwizzle_R);
+        const WGPUComponentSwizzle cG = resolveComp(swizzle.g, WGPUComponentSwizzle_G);
+        const WGPUComponentSwizzle cB = resolveComp(swizzle.b, WGPUComponentSwizzle_B);
+        const WGPUComponentSwizzle cA = resolveComp(swizzle.a, WGPUComponentSwizzle_A);
+        const bool isStencilOnly = (ivDesc.aspectMask == PE_IMAGE_ASPECT_STENCIL);
+        const bool hasCustomSwizzle =
+            cR != WGPUComponentSwizzle_R ||
+            cG != WGPUComponentSwizzle_G ||
+            cB != WGPUComponentSwizzle_B ||
+            cA != WGPUComponentSwizzle_A;
+
+        if (!isStencilOnly && !hasCustomSwizzle)
+            return iv;
+
+        const auto *dxImg = pe::Dx12ImageImpl::From(targetImage);
+        ID3D12Device *d3dDevice = pe::GetDx12Device();
+        if (!dxImg || !dxImg->GetResource() || !d3dDevice)
+            return iv;
+
+        const DXGI_FORMAT baseFmt =
+            (ivDesc.format == PE_FORMAT_UNDEFINED)
+                ? dxImg->GetViewFormat()
+                : pe_dx12::Format(ivDesc.format);
+
+        DXGI_FORMAT srvFormat = pe_dx12::DepthToSRVFormat(baseFmt);
+        UINT planeSlice = 0;
+        bool stencilInG = false;
+
+        if (isStencilOnly)
+        {
+            if (baseFmt == DXGI_FORMAT_D24_UNORM_S8_UINT)
+            {
+                srvFormat = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+                planeSlice = 1;
+                stencilInG = true;
+            }
+            else if (baseFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            {
+                srvFormat = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+                planeSlice = 1;
+                stencilInG = true;
+            }
+        }
+
+        const bool depthOnly =
+            !stencilInG && HasDepthAspect(resolved.format) &&
+            resolved.aspect != WGPUTextureAspect_StencilOnly;
+        const UINT componentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+            ToDx12ShaderComponentMapping(cR, stencilInG, depthOnly),
+            ToDx12ShaderComponentMapping(cG, stencilInG, depthOnly),
+            ToDx12ShaderComponentMapping(cB, stencilInG, depthOnly),
+            ToDx12ShaderComponentMapping(cA, stencilInG, depthOnly));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        FillCustomDx12SrvDesc(srv,
+                              ivDesc,
+                              srvFormat,
+                              planeSlice,
+                              componentMapping,
+                              targetImage->GetSamples() != PE_SAMPLE_COUNT_1);
+
+        d3dDevice->CreateShaderResourceView(dxImg->GetResource(),
+                                            &srv,
+                                            pe::Dx12ImageViewImpl::From(iv)->GetCpuHandle());
+        return iv;
     }
 #endif
 
@@ -913,6 +1209,153 @@ namespace pwgpu
         destroyOne(view->storageBindingView);
         destroyOne(view->renderAttachmentView);
     }
+
+    bool TextureViewNeedsDx12SliceShadowSync(const WGPUTextureViewImpl *view)
+    {
+        return view &&
+               view->dx12SliceShadowImage &&
+               view->texture &&
+               !view->texture->destroyed &&
+               view->texture->image;
+    }
+
+    void SyncDx12TextureViewSliceShadow(pe::CommandBuffer *cmd, const WGPUTextureViewImpl *view)
+    {
+#if defined(PE_WIN32)
+        if (!cmd ||
+            pe::GetRHI().GetApi() != PE_GRAPHICS_API_DX12 ||
+            !TextureViewNeedsDx12SliceShadowSync(view))
+            return;
+
+        pe::Dx12CommandBufferImpl *dxCmd = pe::Dx12CommandBufferImpl::From(cmd);
+        ID3D12GraphicsCommandList *list = dxCmd ? dxCmd->Get() : nullptr;
+        pe::Dx12ImageImpl *srcImg = pe::Dx12ImageImpl::From(view->texture->image);
+        pe::Dx12ImageImpl *dstImg = pe::Dx12ImageImpl::From(view->dx12SliceShadowImage);
+        if (!list || !srcImg || !srcImg->GetResource() || !dstImg || !dstImg->GetResource())
+            return;
+
+        const DXGI_FORMAT srcViewFmt = srcImg->GetViewFormat();
+        const bool hasTwoPlanes =
+            srcViewFmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+            srcViewFmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        const bool copyPlane0 =
+            !hasTwoPlanes ||
+            (view->aspect != WGPUTextureAspect_StencilOnly &&
+             view->texture->format != WGPUTextureFormat_Stencil8);
+        const bool copyPlane1 =
+            hasTwoPlanes &&
+            HasStencilAspect(view->texture->format) &&
+            view->aspect != WGPUTextureAspect_DepthOnly;
+        if (!copyPlane0 && !copyPlane1)
+            return;
+
+        const uint32_t layerCount = std::min(view->arrayLayerCount,
+                                             view->dx12SliceShadowImage->GetArrayLayers());
+        if (layerCount == 0)
+            return;
+
+        LazyInitViewRangeOnEncoder(cmd,
+                                   view->texture,
+                                   view->baseMipLevel,
+                                   view->mipLevelCount,
+                                   view->baseArrayLayer,
+                                   layerCount,
+                                   AspectsForView(view->texture->format, view->aspect));
+
+        pe::ImageBarrierInfo srcToCopy{};
+        srcToCopy.image = view->texture->image;
+        srcToCopy.layout = PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        srcToCopy.stageFlags = PE_STAGE_TRANSFER;
+        srcToCopy.accessMask = PE_ACCESS_TRANSFER_READ;
+        srcToCopy.baseMipLevel = view->baseMipLevel;
+        srcToCopy.mipLevels = view->mipLevelCount;
+        srcToCopy.baseArrayLayer = view->baseArrayLayer;
+        srcToCopy.arrayLayers = layerCount;
+
+        pe::ImageBarrierInfo dstToCopy{};
+        dstToCopy.image = view->dx12SliceShadowImage;
+        dstToCopy.layout = PE_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        dstToCopy.stageFlags = PE_STAGE_TRANSFER;
+        dstToCopy.accessMask = PE_ACCESS_TRANSFER_WRITE;
+        dstToCopy.baseMipLevel = view->baseMipLevel;
+        dstToCopy.mipLevels = view->mipLevelCount;
+        dstToCopy.baseArrayLayer = 0;
+        dstToCopy.arrayLayers = layerCount;
+
+        cmd->ImageBarrier(srcToCopy);
+        cmd->ImageBarrier(dstToCopy);
+        dxCmd->FlushBarriers();
+
+        const UINT srcMipLevels = view->texture->image->GetMipLevels();
+        const UINT srcArrayLayers = view->texture->image->GetArrayLayers();
+        const UINT dstMipLevels = view->dx12SliceShadowImage->GetMipLevels();
+        const UINT dstArrayLayers = view->dx12SliceShadowImage->GetArrayLayers();
+
+        auto copyPlane = [&](UINT plane)
+        {
+            for (uint32_t layer = 0; layer < layerCount; ++layer)
+            {
+                const UINT srcLayer = view->baseArrayLayer + layer;
+                const UINT dstLayer = layer;
+
+                for (uint32_t m = 0; m < view->mipLevelCount; ++m)
+                {
+                    const UINT mip = view->baseMipLevel + m;
+
+                    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+                    srcLoc.pResource = srcImg->GetResource();
+                    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    srcLoc.SubresourceIndex =
+                        mip +
+                        srcLayer * srcMipLevels +
+                        plane * srcMipLevels * srcArrayLayers;
+
+                    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+                    dstLoc.pResource = dstImg->GetResource();
+                    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dstLoc.SubresourceIndex =
+                        mip +
+                        dstLayer * dstMipLevels +
+                        plane * dstMipLevels * dstArrayLayers;
+
+                    list->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+                }
+            }
+        };
+
+        if (copyPlane0)
+            copyPlane(0u);
+        if (copyPlane1)
+            copyPlane(1u);
+
+        pe::ImageBarrierInfo dstToRead{};
+        dstToRead.image = view->dx12SliceShadowImage;
+        dstToRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        dstToRead.stageFlags = PE_STAGE_ALL_COMMANDS;
+        dstToRead.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        dstToRead.baseMipLevel = view->baseMipLevel;
+        dstToRead.mipLevels = view->mipLevelCount;
+        dstToRead.baseArrayLayer = 0;
+        dstToRead.arrayLayers = layerCount;
+
+        pe::ImageBarrierInfo srcToRead{};
+        srcToRead.image = view->texture->image;
+        srcToRead.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        srcToRead.stageFlags = PE_STAGE_ALL_COMMANDS;
+        srcToRead.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        srcToRead.baseMipLevel = view->baseMipLevel;
+        srcToRead.mipLevels = view->mipLevelCount;
+        srcToRead.baseArrayLayer = view->baseArrayLayer;
+        srcToRead.arrayLayers = layerCount;
+
+        cmd->ImageBarrier(dstToRead);
+        cmd->ImageBarrier(srcToRead);
+        dxCmd->FlushBarriers();
+#else
+        (void)cmd;
+        (void)view;
+#endif
+    }
 } // namespace pwgpu
 
 void TeardownTextureGpuResources(WGPUTextureImpl *texture)
@@ -1322,10 +1765,39 @@ extern "C"
 #if defined(PE_WIN32)
             if (pe::GetRHI().GetApi() == PE_GRAPHICS_API_DX12)
             {
+                const bool isArrayed2dSlice =
+                    resolved.dimension == WGPUTextureViewDimension_2D &&
+                    texture->image->GetArrayLayers() > 1;
+                const bool isArrayedCubeSlice =
+                    resolved.dimension == WGPUTextureViewDimension_Cube &&
+                    texture->image->GetArrayLayers() > 6;
+                const bool needsSliceShadow =
+                    (viewUsage & WGPUTextureUsage_TextureBinding) != 0 &&
+                    resolved.baseArrayLayer > 0 &&
+                    (isArrayed2dSlice || isArrayedCubeSlice);
+
+                if (needsSliceShadow)
+                {
+                    view->dx12SliceShadowImage = pwgpu::CreateDx12SliceShadowImage(
+                        texture, resolved.arrayLayerCount, viewName);
+                    if (!view->dx12SliceShadowImage)
+                    {
+                        if (texture->device)
+                        {
+                            texture->device->reportError(
+                                WGPUErrorType_OutOfMemory,
+                                pwgpu::ToStringView(
+                                    "wgpuTextureCreateView: DX12 slice shadow image allocation failed"));
+                        }
+                        return view;
+                    }
+                }
+
                 bool nativeCreationFailed = false;
                 auto createNative = [&](pe::ImageView *&slot,
                                         pe::Dx12ImageViewKind kind,
-                                        const char *suffix)
+                                        const char *suffix,
+                                        pe::Image *targetImageOverride = nullptr)
                 {
                     try
                     {
@@ -1333,7 +1805,8 @@ extern "C"
                                                             resolved,
                                                             view->swizzle,
                                                             kind,
-                                                            viewName + suffix);
+                                                            viewName + suffix,
+                                                            targetImageOverride);
                         if (!slot)
                             nativeCreationFailed = true;
                         if (!view->view)
@@ -1347,7 +1820,12 @@ extern "C"
                 };
 
                 if (viewUsage & WGPUTextureUsage_TextureBinding)
-                    createNative(view->textureBindingView, pe::Dx12ImageViewKind::Srv, "_srv");
+                {
+                    createNative(view->textureBindingView,
+                                 pe::Dx12ImageViewKind::Srv,
+                                 "_srv",
+                                 view->dx12SliceShadowImage);
+                }
                 if (viewUsage & WGPUTextureUsage_StorageBinding)
                     createNative(view->storageBindingView, pe::Dx12ImageViewKind::Uav, "_uav");
                 if (viewUsage & WGPUTextureUsage_RenderAttachment)
@@ -1365,7 +1843,14 @@ extern "C"
                 }
 
                 if (nativeCreationFailed)
+                {
                     pwgpu::DestroyNativeImageViews(view);
+                    if (view->dx12SliceShadowImage)
+                    {
+                        pe::Image::Destroy(view->dx12SliceShadowImage);
+                        view->dx12SliceShadowImage = nullptr;
+                    }
+                }
             }
             else
 #endif
@@ -1567,10 +2052,16 @@ extern "C"
                 cv.erase(std::remove(cv.begin(), cv.end(), view), cv.end());
             }
             // Submitted command buffers and descriptor sets may still reference the
-            // native views; the texture stays alive until they are destroyed.
+            // native views and any DX12 slice shadow image; the texture stays alive
+            // until they are destroyed.
             pwgpu::DeferDestroy(texture ? texture->device : nullptr, [view, texture]()
                                 {
                                     pwgpu::DestroyNativeImageViews(view);
+                                    if (view->dx12SliceShadowImage)
+                                    {
+                                        pe::Image::Destroy(view->dx12SliceShadowImage);
+                                        view->dx12SliceShadowImage = nullptr;
+                                    }
                                     if (texture)
                                         wgpuTextureRelease(texture);
                                     delete view; });
