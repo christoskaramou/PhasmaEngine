@@ -253,6 +253,16 @@ namespace pe
                 T(true);
             }
             Hint("color_grading_mask");
+
+            char lutBuf[256];
+            snprintf(lutBuf, sizeof(lutBuf), "%s", pp.color_grading_lut.c_str());
+            if (ImGui::InputText(ui::LabelAbove("Display LUT##CG"), lutBuf, sizeof(lutBuf)))
+            {
+                pp.color_grading_lut = lutBuf;
+                T(true);
+            }
+            ui::ItemTooltip("Assets-relative RGB PNG strip: N*N by N, red across, green down, blue slices.");
+            T(ImGui::SliderFloat(ui::LabelAbove("LUT Blend##CG"), &pp.color_grading_lut_blend, 0.0f, 1.0f));
             ImGui::Unindent(16.0f);
         }
 

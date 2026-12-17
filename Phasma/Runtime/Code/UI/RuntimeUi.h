@@ -169,6 +169,7 @@ namespace pe
         virtual bool IsSupported() const = 0;
         virtual bool Init(const RuntimeUiBackendInitInfo &initInfo) = 0;
         virtual void Shutdown() = 0;
+        virtual void DisplayFormatChanged(Image *) {}
         virtual bool ProcessEvent(const SDL_Event &event) = 0;
         virtual void BeginFrame(const RuntimeUiFrameInfo &frameInfo) = 0;
         virtual bool BeginScreen(const RuntimeUiScreenDesc &screen) = 0;
@@ -199,6 +200,12 @@ namespace pe
 
         bool Init(std::unique_ptr<IRuntimeUiBackend> backend, Image *renderTarget);
         void Shutdown();
+
+        void DisplayFormatChanged(Image *display)
+        {
+            if (m_backend)
+                m_backend->DisplayFormatChanged(display);
+        }
         bool IsInitialized() const { return m_initialized; }
         const std::string &GetBackendName() const { return m_backendName; }
 

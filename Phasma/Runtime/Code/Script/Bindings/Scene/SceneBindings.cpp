@@ -14,6 +14,7 @@
 #include "Render/SceneRendererHost.h"
 #include "Render/ScenePerception.h"
 #include "RenderPasses/VirtualShadowMapPass.h"
+#include "RenderPasses/GbufferPass.h"
 #include "ECS/Context.h"
 
 namespace pe
@@ -499,6 +500,11 @@ namespace pe
                     tbl["vertex_pool_bytes"] = stats.vertexPoolBytes;
                     tbl["streamed_vertex_pages"] = stats.streamedVertexPages;
                     return tbl;
+                });
+
+                scene.set_function("water_draw_count", []() {
+                    const auto *pass = GetGlobalComponent<GbufferTransparentPass>();
+                    return pass ? pass->WaterDrawCount() : 0u;
                 });
 
                 scene.set_function("get_vsm_stats", [](sol::this_state s) {

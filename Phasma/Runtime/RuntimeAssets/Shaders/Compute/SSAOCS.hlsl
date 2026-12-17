@@ -27,11 +27,11 @@ struct SSAOUniforms
     float4 framebuffer;     // AO working (half) res: xy = size, zw = 1/size
     float4 fullFramebuffer; // full res (depth/normal/output): xy = size, zw = 1/size
     float4 params;          // x = radius, y = bias, z = intensity, w = power
-    float4 misc;            // x = sample count
+    float4 misc;            // x = sample count, y = clear depth
 };
 
 // Core WebGPU has no r8 or r16f storage textures (texture-formats-tier1): the web profile's targets are r32f (SSAOPass).
-#ifdef PE_WEB_PROFILE
+#if defined(PE_WEB_PROFILE) || defined(SSAO_R32)
 #define SSAO_HALF_FORMAT "r32f"
 #define SSAO_OUT_FORMAT "r32f"
 #else
@@ -97,16 +97,6 @@ float BlurDepthWeight(float centerDistance, float sampleDistance)
 }
 
 #if !defined(SSAO_BLUR_PASS) && !defined(SSAO_UPSAMPLE_PASS)
-// Deterministic per-index hash -> [0,1)^3. Same kernel for every pixel (a FIXED kernel),
-// which is what lets the bilateral denoise resolve the per-pixel rotation into smooth AO.
-float3 HashKernel(uint i)
-{
-    float n = float(i) + 1.0f;
-    float3 p = frac(float3(n * 0.1031f, n * 0.1030f, n * 0.0973f));
-    p += dot(p, p.yxz + 33.33f);
-    return frac((p.xxy + p.yzz) * p.zyx);
-}
-
 // Per-pixel hash -> [0,1)^2, used to rotate the kernel about the surface normal.
 float2 HashPixel(float2 p)
 {
@@ -119,22 +109,23 @@ float2 HashPixel(float2 p)
 // length is biased toward the surface so AO responds to nearby geometry only.
 float3 KernelSample(uint i, uint sampleCount)
 {
-    float3 r = HashKernel(i);
-    float3 dir = normalize(float3(r.xy * 2.0f - 1.0f, r.z + 0.05f));
-    float scale = float(i) / float(sampleCount);
-    scale = lerp(0.1f, 1.0f, scale * scale); // accelerating interpolation -> cluster near surface
-    return dir * scale * (0.4f + 0.6f * r.z);
+    // Stratify distance and decorrelate elevation from azimuth, even at eight taps.
+    float t = (float(i) + 0.5f) / float(sampleCount);
+    float z = frac(0.5f + float(i) * 0.754877666f);
+    float2 direction;
+    sincos(float(i) * 2.39996323f, direction.y, direction.x);
+    return float3(direction * sqrt(1.0f - z * z), z) * lerp(0.1f, 1.0f, t * t);
 }
 
 // halfPixel is a coordinate in the half-res ssaoRaw target; depth/normal are read at full res.
 float ComputeAO(uint2 halfPixel)
 {
-    float2 uv = PixelToUv(halfPixel, cb.framebuffer.zw);
-    int2 fullPixel = int2(uv * cb.fullFramebuffer.xy);
+    uint2 fullPixel = halfPixel * 2u;
+    float2 uv = PixelToUv(fullPixel, cb.fullFramebuffer.zw);
 
     // Reverse-Z: depth == 0 is the far plane (sky / no geometry) -> fully lit.
     float depth = Depth.Load(int3(fullPixel, 0));
-    if (depth <= 0.0f)
+    if (depth == cb.misc.y)
         return 1.0f;
 
     float3 viewPos = ViewPosFromDepth(uv, depth, cb);
@@ -175,7 +166,7 @@ float ComputeAO(uint2 halfPixel)
 
         int2 samplePixel = int2(sampleUv * cb.fullFramebuffer.xy);
         float sampleDepth = Depth.Load(int3(samplePixel, 0));
-        if (sampleDepth <= 0.0f)
+        if (sampleDepth == cb.misc.y)
             continue;
 
         // Distance (from camera) of the real surface seen at this screen location vs. our sample.
@@ -211,10 +202,10 @@ void mainCS(uint3 id : SV_DispatchThreadID)
 // at its downsampled SSAO size rather than at full output resolution.
 float BilateralDenoiseHalf(uint2 halfPixel)
 {
-    float2 uv = PixelToUv(halfPixel, cb.framebuffer.zw);
-    int2 fullPixel = int2(uv * cb.fullFramebuffer.xy);
+    uint2 fullPixel = halfPixel * 2u;
+    float2 uv = PixelToUv(fullPixel, cb.fullFramebuffer.zw);
     float centerDepth = FilterDepth.Load(int3(fullPixel, 0));
-    if (centerDepth <= 0.0f)
+    if (centerDepth == cb.misc.y)
         return 1.0f;
 
     float centerDistance = ViewZAbs(uv, centerDepth, cb);
@@ -230,10 +221,10 @@ float BilateralDenoiseHalf(uint2 halfPixel)
         for (int x = -2; x <= 2; ++x)
         {
             int2 q = clamp(int2(halfPixel) + int2(x, y), int2(0, 0), halfDimsMax);
-            float2 sampleUv = PixelToUv(uint2(q), cb.framebuffer.zw);
-            int2 sampleFull = int2(sampleUv * cb.fullFramebuffer.xy);
+            int2 sampleFull = q * 2;
+            float2 sampleUv = PixelToUv(uint2(sampleFull), cb.fullFramebuffer.zw);
             float sampleDepth = FilterDepth.Load(int3(sampleFull, 0));
-            if (sampleDepth <= 0.0f)
+            if (sampleDepth == cb.misc.y)
                 continue;
 
             float sampleDistance = ViewZAbs(sampleUv, sampleDepth, cb);
@@ -264,14 +255,14 @@ void mainCS(uint3 id : SV_DispatchThreadID)
 float JointBilateralUpsample(uint2 fullPixel)
 {
     float centerDepth = FilterDepth.Load(int3(fullPixel, 0));
-    if (centerDepth <= 0.0f)
+    if (centerDepth == cb.misc.y)
         return 1.0f;
 
     float2 uv = PixelToUv(fullPixel, cb.fullFramebuffer.zw);
     float centerDistance = ViewZAbs(uv, centerDepth, cb);
 
     int2 halfDimsMax = int2(int(cb.framebuffer.x) - 1, int(cb.framebuffer.y) - 1);
-    float2 f = uv * cb.framebuffer.xy - 0.5f;
+    float2 f = float2(fullPixel) * 0.5f;
     int2 base = int2(floor(f));
     float2 frac2 = f - float2(base);
 
@@ -286,10 +277,10 @@ float JointBilateralUpsample(uint2 fullPixel)
         {
             int2 q = clamp(base + int2(x, y), int2(0, 0), halfDimsMax);
             float bilinear = (x == 0 ? 1.0f - frac2.x : frac2.x) * (y == 0 ? 1.0f - frac2.y : frac2.y);
-            float2 sampleUv = PixelToUv(uint2(q), cb.framebuffer.zw);
-            int2 sampleFull = int2(sampleUv * cb.fullFramebuffer.xy);
+            int2 sampleFull = q * 2;
+            float2 sampleUv = PixelToUv(uint2(sampleFull), cb.fullFramebuffer.zw);
             float sampleDepth = FilterDepth.Load(int3(sampleFull, 0));
-            if (sampleDepth <= 0.0f)
+            if (sampleDepth == cb.misc.y)
                 continue;
 
             float sampleDistance = ViewZAbs(sampleUv, sampleDepth, cb);
@@ -299,10 +290,8 @@ float JointBilateralUpsample(uint2 fullPixel)
         }
     }
 
-    // All four corners rejected (a thin sliver whose half-res footprint is all other-surface):
-    // fall back to the nearest half-res texel rather than leaking a wrong-surface average.
-    int2 nearest = clamp(int2(uv * cb.framebuffer.xy), int2(0, 0), halfDimsMax);
-    return weightSum > 0.0f ? saturate(weightedAO / weightSum) : FilterInput[uint2(nearest)];
+    // No depth-compatible representative: never borrow background AO for a thin rail.
+    return weightSum > 1e-4f ? saturate(weightedAO / weightSum) : 1.0f;
 }
 
 [numthreads(8, 8, 1)]

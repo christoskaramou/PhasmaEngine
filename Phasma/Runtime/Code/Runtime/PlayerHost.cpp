@@ -841,7 +841,8 @@ namespace pe
                     return !m_surfaceRecreatePending;
                 }
 
-                if (m_resizePending || WindowDrawableExtentChanged())
+                auto *chain = RHII.GetSwapchain();
+                if (m_resizePending || WindowDrawableExtentChanged() || (chain && chain->DisplayChanged(m_window)))
                     ResizeSwapchain();
                 return true;
             }
@@ -865,7 +866,12 @@ namespace pe
                 if (!extent.IsValid())
                     return;
 
+                const auto format = m_renderer.GetDisplayRT()->GetFormat();
                 m_renderer.Resize(static_cast<uint32_t>(extent.width), static_cast<uint32_t>(extent.height), recreateSurface);
+                Image *display = m_renderer.GetDisplayRT();
+                if (m_runtimeUi && display->GetFormat() != format)
+                    m_runtimeUi->DisplayFormatChanged(display);
+
                 m_resizePending = false;
                 m_surfaceRecreatePending = false;
             }
@@ -948,6 +954,11 @@ namespace pe
 #endif
 
             RuntimeWindow window(windowDesc);
+#if defined(PE_WIN32)
+            const char *hdr = SDL_getenv("PE_HDR_DISPLAY");
+            if (hdr && std::string_view(hdr) == "1")
+                SDL_SetWindowData(window.Get(), "pe.hdr", window.Get());
+#endif
             RuntimeRhiSession rhi(window.Get(), api, false);
 
             const std::optional<PePresentMode> forcedPresentMode = ReadStartupPresentModeOverride();

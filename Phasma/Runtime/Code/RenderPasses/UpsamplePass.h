@@ -27,7 +27,8 @@ namespace pe
         bool MatchesQuality(const PostProcessProfile &profile) const;
 
         // LDR only: where the upscale lands when Sharpen runs after it (Sharpen then writes display).
-        Image *GetResolvedImage() const { return m_resolved; }
+        Image *GetResolvedImage() const { return m_resolved ? m_resolved : m_viewportRT; }
+        bool BypassesCopy();
 
         void UseBlitFallback();
         bool UsesBlitFallback() const { return m_blitFallback; }
@@ -35,7 +36,7 @@ namespace pe
         bool UsesCopy()
         {
             Image *output = OutputImage();
-            return m_viewportRT && output && CopiesInput(output);
+            return m_viewportRT && output && output != m_viewportRT && CopiesInput(output);
         }
 
     private:

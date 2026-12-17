@@ -90,8 +90,22 @@ namespace pe
         if (capabilities.maxImageCount > 0 && desiredImageCount > capabilities.maxImageCount)
             desiredImageCount = capabilities.maxImageCount;
         swapchainCreateInfo.minImageCount = desiredImageCount;
-        const vk::Format surfaceFormat = ToVkFormat(surface->GetFormat());
-        const vk::ColorSpaceKHR surfaceColorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
+        auto imageFormat = surface->GetFormat();
+        auto surfaceColorSpace = vk::ColorSpaceKHR::eSrgbNonlinear;
+        if (m_owner->m_hdrPeakNits > 0.f)
+        {
+            const auto formats = VulkanRhi::Gpu().getSurfaceFormatsKHR(pe::GetVulkanSurface(surface));
+            const vk::SurfaceFormatKHR hdr{vk::Format::eR16G16B16A16Sfloat, vk::ColorSpaceKHR::eExtendedSrgbLinearEXT};
+            if (std::find(formats.begin(), formats.end(), hdr) != formats.end())
+            {
+                imageFormat = PE_FORMAT_R16G16B16A16_SFLOAT;
+                surfaceColorSpace = hdr.colorSpace;
+            }
+            else
+                m_owner->m_hdrPeakNits = 0.f;
+        }
+
+        const vk::Format surfaceFormat = ToVkFormat(imageFormat);
         swapchainCreateInfo.imageFormat = surfaceFormat;
         swapchainCreateInfo.imageColorSpace = surfaceColorSpace;
         swapchainCreateInfo.imageExtent = chosenExtent;
@@ -156,7 +170,7 @@ namespace pe
             VulkanImageImpl::From(img)->m_vkFormat = surfaceFormat;
             img->m_width = chosenExtent.width;
             img->m_height = chosenExtent.height;
-            img->m_format = surface->GetFormat();
+            img->m_format = imageFormat;
             img->m_usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_TRANSFER_DST;
             img->m_name = "Swapchain_image_" + std::to_string(i);
             img->m_trackInfos.resize(1);
@@ -173,7 +187,7 @@ namespace pe
         {
             ImageViewDesc imageViewCreateInfo{};
             imageViewCreateInfo.viewType = PE_IMAGE_VIEW_TYPE_2D;
-            imageViewCreateInfo.format = surface->GetFormat();
+            imageViewCreateInfo.format = imageFormat;
             imageViewCreateInfo.aspectMask = PE_IMAGE_ASPECT_COLOR;
             imageViewCreateInfo.baseMipLevel = 0;
             imageViewCreateInfo.levelCount = 1;

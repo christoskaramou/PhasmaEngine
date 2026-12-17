@@ -6,7 +6,8 @@ struct PushConstants_TonemapBlend
 {
     float blend;
     uint linearColor;
-    float exposure; // exp2(exposure_ev): 1 leaves the image unchanged
+    float exposure; // exp2(exposure_ev)
+    float headroom;
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants_TonemapBlend> pc;
 
@@ -27,7 +28,17 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 #else
     color.rgb *= pc.exposure;
 #endif
-    output.color.rgb = lerp(color.rgb, ACESFitted(color.rgb), saturate(pc.blend));
+    float3 mapped = ACESFitted(color.rgb);
+    if (pc.headroom > 1.0)
+    {
+        // Match SDR midtones, roll specular energy into the available headroom above paper white.
+        float3 extra = max(color.rgb - 1.0, 0.0);
+        float ceiling = pc.linearColor != 0 ? pc.headroom : LinearToSrgb(pc.headroom.xxx).x;
+        float span = max(ceiling - 1.0, 1e-5);
+        mapped += span * (extra / (span + extra));
+    }
+
+    output.color.rgb = lerp(color.rgb, mapped, saturate(pc.blend));
     if (pc.linearColor != 0)
         output.color.rgb = LinearToSrgb(output.color.rgb); // the one display encode; later passes see display values
     output.color.a = color.a;

@@ -68,7 +68,7 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
     const float dofDepth = hides ? input.position.z : 0.0;
     output.dofDepth = 0.0;
 #endif
-    if (pc.depth_only != 0u)
+    if (pc.depth_only == 1u || pc.depth_only == 2u)
     {
 #ifdef PE_FORWARD_DOF_DEPTH
         if (pc.depth_only == 2u) // Hybrid traces this mesh: only depth of field's depth, no colour or velocity
@@ -77,6 +77,7 @@ PeForwardOutput mainPS(VS_OUTPUT_Gbuffer input)
         return output;
     }
 
+    pe_surfaceDepth = input.position.z;
     float3 color = pe_shade_inputs(inputs).rgb;
 
     color = pe_apply_fog(color, alpha);

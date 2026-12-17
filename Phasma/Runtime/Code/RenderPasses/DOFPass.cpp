@@ -161,6 +161,8 @@ namespace pe
         const uint32_t tilesY = DivideRoundUp(height, kTileSize);
         m_packed = CreateStorageImage("dofPacked", PE_FORMAT_R16G16B16A16_SFLOAT, width, height);
         m_tiles = CreateStorageImage("dofTiles", PE_FORMAT_R32_SFLOAT, tilesX, tilesY);
+        m_halfGather = CreateStorageImage("dofHalfGather", PE_FORMAT_R16G16B16A16_SFLOAT,
+                                          DivideRoundUp(width, 2u), DivideRoundUp(height, 2u));
         m_reach = CreateStorageImage("dofReach", PE_FORMAT_R32_SFLOAT, tilesX, tilesY);
 
         // Loaded: the gather writes colour only, and the display keeps its alpha.
@@ -173,6 +175,7 @@ namespace pe
     void DOFPass::UpdatePassInfo()
     {
         m_prepassInfo = ComputePassInfo(m_prepassInfo, "dof_prepass_pipeline", "Shaders/DepthOfField/DOFPrepassCS.hlsl");
+        m_gatherInfo = ComputePassInfo(m_gatherInfo, "dof_half_pipeline", "Shaders/DepthOfField/DOFGatherCS.hlsl");
         m_dilateInfo = ComputePassInfo(m_dilateInfo, "dof_dilate_pipeline", "Shaders/DepthOfField/DOFTileDilateCS.hlsl");
 
         m_passInfo->name = "dof_pipeline";
@@ -204,7 +207,7 @@ namespace pe
 
     void DOFPass::UpdateDescriptorSets()
     {
-        if (!m_prepassInfo || !m_dilateInfo)
+        if (!m_prepassInfo || !m_dilateInfo || !m_gatherInfo)
             return;
 
         Image *transparentDepth = m_transparentDepth ? m_transparentDepth : m_depth;
@@ -225,10 +228,17 @@ namespace pe
             dilate->SetImageView(1, m_reach->GetUAV(0));
             dilate->Update();
 
-            Descriptor *gather = m_passInfo->GetDescriptors(i)[0];
+            Descriptor *gather = m_gatherInfo->GetDescriptors(i)[0];
             gather->SetImageView(0, m_packed->GetSRV());
             gather->SetImageView(1, m_reach->GetSRV());
+            gather->SetImageView(2, m_halfGather->GetUAV(0));
             gather->Update();
+
+            Descriptor *composite = m_passInfo->GetDescriptors(i)[0];
+            composite->SetImageView(0, m_packed->GetSRV());
+            composite->SetImageView(1, m_reach->GetSRV());
+            composite->SetImageView(2, m_halfGather->GetSRV());
+            composite->Update();
         }
     }
 
@@ -275,7 +285,15 @@ namespace pe
         cmd->PushConstants();
         cmd->Dispatch(DivideRoundUp(tilesX, kDilateGroupSize), DivideRoundUp(tilesY, kDilateGroupSize), 1);
 
-        // Gather into the display target.
+        ReadBarrier(cmd, m_packed, PE_STAGE_COMPUTE_SHADER);
+        ReadBarrier(cmd, m_reach, PE_STAGE_COMPUTE_SHADER);
+        WriteBarrier(cmd, m_halfGather);
+        cmd->BindPipeline(*m_gatherInfo);
+        cmd->SetConstants(pc);
+        cmd->PushConstants();
+        cmd->Dispatch(tilesX, tilesY, 1);
+
+        ReadBarrier(cmd, m_halfGather, PE_STAGE_FRAGMENT_SHADER);
         ReadBarrier(cmd, m_packed, PE_STAGE_FRAGMENT_SHADER);
         ReadBarrier(cmd, m_reach, PE_STAGE_FRAGMENT_SHADER);
         cmd->BeginPass(1, m_attachments.data(), "DOF");
@@ -302,6 +320,7 @@ namespace pe
         DestroyImages();
         DestroyComputePassInfo(m_prepassInfo);
         DestroyComputePassInfo(m_dilateInfo);
+        DestroyComputePassInfo(m_gatherInfo);
     }
 
     std::vector<PassInfo *> DOFPass::GetPassInfos() noexcept
@@ -312,6 +331,9 @@ namespace pe
         if (m_dilateInfo)
             passInfos.push_back(m_dilateInfo.get());
 
+        if (m_gatherInfo)
+            passInfos.push_back(m_gatherInfo.get());
+
         return passInfos;
     }
 
@@ -320,6 +342,7 @@ namespace pe
         Image::Destroy(m_frameImage);
         Image::Destroy(m_packed);
         Image::Destroy(m_tiles);
+        Image::Destroy(m_halfGather);
         Image::Destroy(m_reach);
     }
 } // namespace pe

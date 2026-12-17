@@ -185,11 +185,11 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         {
             cluster = GeometryClusters[clusterOffset + i];
             float coarserErr = PeClusterProjectedError(cluster.coarserBounds, cluster.coarserError, world, scale,
-                                                       camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
+                                                       camPos, pc.clusterProjectionScale, pc.clusterOrthographic, dispPad);
             if (cluster.indexCount >= 3u && coarserErr > pc.clusterErrorPixels)
             {
                 float finerErr = PeClusterProjectedError(cluster.finerBounds, cluster.finerError, world, scale,
-                                                         camPos, pc.clusterProjectionScale, pc.clusterOrthographic);
+                                                         camPos, pc.clusterProjectionScale, pc.clusterOrthographic, dispPad);
                 if (clusterStreamingEnabled != 0u || finerErr <= pc.clusterErrorPixels)
                 {
                     clusterCenter = mul(float4(cluster.bounds.xyz, 1.0), world).xyz;

@@ -1,4 +1,5 @@
 #include "LightPass.h"
+#include "GbufferPass.h"
 #include "GlobalIlluminationPass.h"
 #include "MaterialThinPass.h"
 #include "ReflectionPass.h"
@@ -35,9 +36,11 @@ namespace pe
 {
     namespace
     {
-        bool ProbeLightingActive(uint32_t frame)
+        bool ProbeLightingActive(uint32_t frame, bool specular = false)
         {
-            if (!Settings::Get<SceneSettings>().global_illumination || !RHII.GetCaps().rayTracing)
+            const auto &settings = Settings::Get<SceneSettings>();
+            const bool enabled = specular ? settings.NeedsProbeTracing() : settings.global_illumination;
+            if (!enabled || !RHII.GetCaps().rayTracing)
                 return false;
 
             auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
@@ -68,7 +71,7 @@ namespace pe
         // rt_reflections is off), or null: then every lighting path binds the fallback and keeps its cubemap specular.
         Image *ActiveReflections(uint32_t frame)
         {
-            if (!Settings::Get<SceneSettings>().rt_reflections || !ActiveScreenIrradiance(frame))
+            if (!Settings::Get<SceneSettings>().rt_reflections || !ProbeLightingActive(frame, true))
                 return nullptr;
 
             auto *reflections = GetGlobalComponent<ReflectionPass>();
@@ -445,7 +448,7 @@ namespace pe
                 return nullptr;
 
             const auto &gs = Settings::Get<SceneSettings>();
-            if (!gs.shadows || !gs.reverse_depth || !SceneSettingsActive())
+            if (!gs.shadows || !SceneSettingsActive())
                 return nullptr;
 
             if (SceneUsesWebProfile() || RHII.GetApi() == PE_GRAPHICS_API_WEBGPU || SceneUsesVirtualShadowMaps())
@@ -575,10 +578,10 @@ namespace pe
                 set->SetImageView(14, (tint ? tint : fallbackAtlas)->GetSRV());
         }
 
-        // PushConstants_Lighting::shadow_tint: ShadowPass draws the tint maps when the scene has Transmission meshes.
+        // PushConstants_Lighting::shadow_tint: ShadowPass draws the tint maps when the scene has transparent meshes.
         uint32_t ShadowTintActive(const ShadowPass &shadows)
         {
-            if (ShadowsActive(shadows) && GetActiveScene()->HasTransmissionMeshes())
+            if (ShadowsActive(shadows) && GetActiveScene()->HasTransparentMeshes())
                 return 1u;
 
             return shadows.GetLocalTint() && LocalShadowAtlas(RHII.GetFrameIndex()) ? 1u : 0u;
@@ -815,11 +818,15 @@ namespace pe
                 .stage = PE_SHADER_STAGE_VERTEX,
                 .defines = definesVert,
             });
+            auto pixelDefines = definesFrag;
+            if (transparentPass && !SceneUsesWebProfile())
+                pixelDefines.push_back(Define{"PE_LAYER_LIGHTING", "1"});
+
             passInfo.pFragShader = Shader::Create({
                 .sourcePath = Path::RuntimeAssets + fragShaderPath,
                 .entryPoint = "mainPS",
                 .stage = PE_SHADER_STAGE_FRAGMENT,
-                .defines = definesFrag,
+                .defines = pixelDefines,
             });
             passInfo.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
             passInfo.cullMode = PE_CULL_MODE_NONE;
@@ -839,6 +846,28 @@ namespace pe
                 passInfo.stencilTestEnable = false;
 
             passInfo.Update();
+        }
+
+        void BindTransmission(Descriptor *set, Image *fallback)
+        {
+            auto &host = RequireActiveSceneRendererHost();
+            if (set->HasBinding(28))
+            {
+                Image *color = host.GetRenderTarget("weightedColor");
+                Image *emission = host.GetRenderTarget("weightedEmission");
+                set->SetImageView(28, (color ? color : fallback)->GetSRV());
+                set->SetImageView(29, (emission ? emission : fallback)->GetSRV());
+            }
+            if (set->HasBinding(26))
+            {
+                Image *color = host.GetRenderTarget("transmissionColor");
+                set->SetImageView(26, (color ? color : fallback)->GetSRV());
+            }
+            if (set->HasBinding(27))
+            {
+                Image *depth = host.GetRenderTarget("transmissionDepth");
+                set->SetImageView(27, (depth ? depth : fallback)->GetSRV());
+            }
         }
 
         void UpdateLightingPassInfo(PassInfo &dst,
@@ -1073,6 +1102,7 @@ namespace pe
                 {
                     auto *DSet = sets[0];
                     Image *ssaoRT = res.ssaoRT ? res.ssaoRT : res.albedoRT;
+                    BindTransmission(DSet, res.albedoRT);
                     if (DSet->HasBinding(0))
                         DSet->SetImageView(0, res.depthStencilRT->GetSRV(), res.depthStencilRT->GetSampler());
                     if (DSet->HasBinding(1))
@@ -1378,7 +1408,7 @@ namespace pe
             static const char *s_warnedReason = nullptr;
 
             const bool hasLocalLights = !scene.GetPointLights().empty() || !scene.GetSpotLights().empty();
-            if (!Settings::Get<SceneSettings>().shadows || !hasLocalLights)
+            if (!Settings::Get<SceneSettings>().shadows || !hasLocalLights || !SceneSettingsActive())
                 return;
 
             if (atlas)
@@ -1390,10 +1420,14 @@ namespace pe
             const char *reason = "local shadow atlas unavailable";
             if (SceneUsesWebProfile() || RHII.GetApi() == PE_GRAPHICS_API_WEBGPU)
                 reason = "local shadow atlas unsupported on web";
-            else if (!Settings::Get<SceneSettings>().reverse_depth)
-                reason = "local shadow atlas requires reverse depth";
             else if (SceneUsesVirtualShadowMaps())
                 reason = "virtual shadow map resources unavailable";
+            else if (const auto *shadows = GetGlobalComponent<ShadowPass>();
+                     shadows && shadows->HasLiveResources() && !shadows->HasLocalViews())
+            {
+                // Disabled and zero-intensity lights do not request an atlas.
+                return;
+            }
 
             if (reason == s_warnedReason)
                 return;
@@ -1406,9 +1440,8 @@ namespace pe
     Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
     {
 #if defined(PE_ANDROID)
-        // SceneRenderGraph schedules neither AO producer on Android.
-        (void)renderer;
-        (void)pp;
+        if (pp.ssao || pp.gtao)
+            return renderer.GetRenderTarget("ssao");
 #else
         if (pp.gtao)
             return renderer.GetRenderTarget("gtao");
@@ -1423,9 +1456,7 @@ namespace pe
     uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT)
     {
 #if defined(PE_ANDROID)
-        (void)pp;
-        (void)aoRT;
-        return 0u;
+        return aoRT && (pp.ssao || pp.gtao) ? 1u : 0u;
 #else
         if (!aoRT)
             return 0u;
@@ -2566,7 +2597,7 @@ namespace pe
 
         m_ubo.invViewProj = camera->GetInvViewProjection();
         m_ubo.camPos = vec4(camera->GetPosition(), 1.0f);
-        m_ubo.camForward = vec4(camera->GetFront(), 0.0f);
+        m_ubo.camForward = vec4(camera->GetFront(), m_depthStencilRT->GetClearColor().x);
         m_ubo.ssao = EncodeAmbientOcclusionFlags(pp, m_ssaoRT);
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
@@ -2578,7 +2609,7 @@ namespace pe
         m_ubo.skyboxTanHalfFovY = tan(camera->Fovy() * 0.5f);
         m_ubo.physical_point_falloff = gSettings.physical_point_falloff ? 1.0f : 0.0f;
         m_ubo.forward_plus = forwardPlusEnabled ? 1u : 0u;
-        m_ubo.fog_density = gSettings.fog ? gSettings.fog_density : 0.0f;
+        m_ubo.fog_density = gSettings.fog && !gSettings.atmosphere ? gSettings.fog_density : 0.0f;
         m_ubo.fog_start = gSettings.fog_start;
         m_ubo.linear_color = SceneUsesLinearColor() ? 1u : 0u;
         Image *screenIrradiance = ActiveScreenIrradiance(RHII.GetFrameIndex());
@@ -3518,7 +3549,7 @@ namespace pe
 
         m_ubo.invViewProj = camera->GetInvViewProjection();
         m_ubo.camPos = vec4(camera->GetPosition(), 1.0f);
-        m_ubo.camForward = vec4(camera->GetFront(), 0.0f);
+        m_ubo.camForward = vec4(camera->GetFront(), m_depthStencilRT->GetClearColor().x);
         m_ubo.ssao = EncodeAmbientOcclusionFlags(pp, m_ssaoRT);
         m_ubo.ssr = pp.ssr;
         m_ubo.IBL = pp.IBL;
@@ -3530,7 +3561,7 @@ namespace pe
         m_ubo.skyboxTanHalfFovY = tan(camera->Fovy() * 0.5f);
         m_ubo.physical_point_falloff = gSettings.physical_point_falloff ? 1.0f : 0.0f;
         m_ubo.forward_plus = forwardPlusEnabled ? 1u : 0u;
-        m_ubo.fog_density = gSettings.fog ? gSettings.fog_density : 0.0f;
+        m_ubo.fog_density = gSettings.fog && !gSettings.atmosphere ? gSettings.fog_density : 0.0f;
         m_ubo.fog_start = gSettings.fog_start;
         m_ubo.linear_color = SceneUsesLinearColor() ? 1u : 0u;
 
@@ -3560,12 +3591,34 @@ namespace pe
 
     void LightTransparentPass::ExecutePass(CommandBuffer *cmd)
     {
+        Scene &scene = *GetActiveScene();
+        if (!GbufferTransparentPass::OrderedLayers(scene))
+        {
+            Composite(cmd, false);
+            return;
+        }
+
+        // Mixed scenes use the same list in OpenPBRForward, after the opaque resolves.
+        if (SceneUsesOpenPBR() && !scene.GetOpenPBRForwardModules().empty())
+            return;
+
+        auto *gbuffer = GetGlobalComponent<GbufferTransparentPass>();
+        for (const auto &draw : scene.GetOpenPBRForwardDraws(*scene.GetActiveCamera(), true))
+        {
+            gbuffer->DrawLayer(cmd, scene, draw.slot, draw.indexCount,
+                               draw.firstIndex, draw.vertexOffset, draw.transmission);
+            Composite(cmd, true);
+        }
+    }
+
+    void LightTransparentPass::Composite(CommandBuffer *cmd, bool layer)
+    {
         if (!m_descriptorsBound)
             return;
 
         // Only the transparent G-buffer can populate the mask before this composite.
         Scene &scene = *GetActiveScene();
-        if (!scene.HasTransparentMeshes() && !scene.HasTransparentArenaVoxels())
+        if (!scene.HasTransparentMeshes() && !GetGlobalComponent<GbufferTransparentPass>()->WaterDrawCount())
             return;
 
         const auto &gSettings = Settings::Get<SceneSettings>();
@@ -3584,7 +3637,11 @@ namespace pe
         cmd->SetConstantAt(3, ShadowTintActive(shadows));               // shadow tint maps drawn
         cmd->SetConstantAt(4, m_viewportRT->GetWidth_f());              // framebuffer width
         cmd->SetConstantAt(5, m_viewportRT->GetHeight_f());             // framebuffer height
-        cmd->SetConstantAt(6, 1u);                                      // transparent pass
+        const bool weighted = scene.NeedsWeightedBlend() &&
+                              RequireActiveSceneRendererHost().GetRenderTarget("weightedColor");
+        const uint32_t mode = layer ? 4u : weighted ? 3u
+                                                    : 1u;
+        cmd->SetConstantAt(6, mode);
         for (uint32_t i = 0; i < 4u; i++)
         {
             const bool active = shadowsAvailable && i < shadowmapCascades;
@@ -3862,6 +3919,7 @@ namespace pe
         Image *ao = ActiveAmbientOcclusionTarget(renderer, ActivePostProcessProfile());
         Descriptor *set = info.GetDescriptors(frame)[0];
 
+        BindTransmission(set, m_albedoRT);
         BindMaterialImage(set, 2, m_albedoRT);
         BindMaterialImage(set, 3, renderer.GetRenderTarget("srm"));
         BindMaterialBuffer(set, 4, scene->GetLightUniform(frame));
@@ -4113,7 +4171,7 @@ namespace pe
 
         SetLightingPushConstants(cmd, m_viewportRT, 0u, m_builtShadowCascades);
         cmd->SetConstantAt(21, static_cast<uint32_t>(scene->GetVerticesOffset())); // vertices_offset (PE_OPENPBR_SHADE)
-        const int envSamples = std::clamp(Settings::Get<SceneSettings>().openpbr_env_samples, 1, 512);
+        const int envSamples = EffectiveOpenPBREnvSamples(Settings::Get<SceneSettings>());
         cmd->SetConstantAt(22, static_cast<uint32_t>(envSamples));
 
         cmd->BeginDebugRegion("MaterialShadePass");
@@ -4489,9 +4547,11 @@ namespace pe
         Camera *camera = scene ? scene->GetActiveCamera() : nullptr;
         const uint32_t frame = RHII.GetFrameIndex();
         const bool canDraw = !m_definesMismatch && camera && frame < m_boundFrames.size() && m_boundFrames[frame];
-        const std::vector<Scene::OpenPBRForwardDraw> draws =
-            canDraw ? scene->GetOpenPBRForwardDraws(*camera)
-                    : std::vector<Scene::OpenPBRForwardDraw>{};
+        std::vector<Scene::OpenPBRForwardDraw> draws;
+        const bool ordered = camera && GbufferTransparentPass::OrderedLayers(*scene);
+        if (ordered || canDraw)
+            draws = scene->GetOpenPBRForwardDraws(*camera, ordered);
+
         if (draws.empty())
         {
             if (m_transparentDepthRT)
@@ -4504,14 +4564,21 @@ namespace pe
         if (m_opaqueDepthRT && ActivePostProcessProfile().dof)
             cmd->CopyImage(m_depthStencilRT, m_opaqueDepthRT);
 
-        SetLightingPushConstants(cmd, m_viewportRT, 1u, m_builtShadowCascades);
-        const int envSamples = std::clamp(Settings::Get<SceneSettings>().openpbr_env_samples, 1, 512);
-        cmd->SetConstantAt(21, static_cast<uint32_t>(envSamples));                // env_samples (PE_OPENPBR_FORWARD)
-        cmd->SetConstantAt(22, static_cast<uint32_t>(scene->GetMaxJointCount())); // jointsCount
-        cmd->SetConstantAt(24, camera->GetProjJitter());                          // projJitter
-        cmd->SetConstantAt(26, camera->GetPrevProjJitter());                      // prevProjJitter
+        auto setForwardConstants = [&]()
+        {
+            SetLightingPushConstants(cmd, m_viewportRT, 1u, m_builtShadowCascades);
+            const int envSamples = EffectiveOpenPBREnvSamples(Settings::Get<SceneSettings>());
+            cmd->SetConstantAt(21, static_cast<uint32_t>(envSamples));                // env_samples (PE_OPENPBR_FORWARD)
+            cmd->SetConstantAt(22, static_cast<uint32_t>(scene->GetMaxJointCount())); // jointsCount
+            cmd->SetConstantAt(24, camera->GetProjJitter());                          // projJitter
+            cmd->SetConstantAt(26, camera->GetPrevProjJitter());                      // prevProjJitter
+        };
+        setForwardConstants();
+        auto attachments = m_attachments;
+        cmd->BeginPass(static_cast<uint32_t>(attachments.size()), attachments.data(), "OpenPBRForwardPass");
+        for (auto &attachment : attachments)
+            attachment.loadOp = PE_LOAD_OP_LOAD;
 
-        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "OpenPBRForwardPass");
         cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
         cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
 
@@ -4522,9 +4589,36 @@ namespace pe
             if (draw.dofOnly && !dofDepth)
                 continue;
 
-            const auto info = m_modulePassInfos.find(draw.module);
+            const auto info = canDraw ? m_modulePassInfos.find(draw.module) : m_modulePassInfos.end();
             if (info == m_modulePassInfos.end())
+            {
+                if (!ordered)
+                    continue;
+
+                // Use the mirrored legacy material while the forward module is compiling.
+                cmd->EndPass();
+                auto *gbuffer = GetGlobalComponent<GbufferTransparentPass>();
+                gbuffer->DrawLayer(cmd, *scene, draw.slot, draw.indexCount,
+                                   draw.firstIndex, draw.vertexOffset, draw.transmission);
+                GetGlobalComponent<LightTransparentPass>()->Composite(cmd, true);
+                setForwardConstants();
+                cmd->BeginPass(static_cast<uint32_t>(attachments.size()), attachments.data(), "OpenPBRResume");
+                cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
+                cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
+                boundModule = UINT32_MAX;
                 continue;
+            }
+
+            bool captured = false;
+            if (draw.transmission && !draw.dofOnly)
+            {
+                cmd->EndPass();
+                captured = GbufferTransparentPass::CaptureTransmission(cmd);
+                cmd->BeginPass(static_cast<uint32_t>(attachments.size()), attachments.data(), "OpenPBRTransmission");
+                cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
+                cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
+                boundModule = UINT32_MAX;
+            }
 
             if (draw.module != boundModule)
             {
@@ -4552,7 +4646,7 @@ namespace pe
             cmd->PushConstants();
             cmd->DrawIndexed(draw.indexCount, 1, draw.firstIndex, draw.vertexOffset, draw.slot);
 
-            cmd->SetConstantAt(28, 0u);
+            cmd->SetConstantAt(28, captured ? 3u : 0u);
             cmd->PushConstants();
             cmd->DrawIndexed(draw.indexCount, 1, draw.firstIndex, draw.vertexOffset, draw.slot);
         }

@@ -721,7 +721,8 @@ namespace pe
         {
             const auto &info = m_gpuTimerInfos[i];
             float timeMs = info.timer ? info.timer->GetTime() : 0.0f;
-            double startMs = (info.timer && timeMs > 0.0f) ? info.timer->GetStartTimeMs() : 0.0;
+            // Equal timestamp ticks still locate a short region on the timeline.
+            double startMs = info.timer ? info.timer->GetStartTimeMs() : 0.0;
             rawResults.push_back({timeMs, startMs});
             if (startMs > 0.0 && startMs < minStartMs)
                 minStartMs = startMs;
@@ -739,7 +740,9 @@ namespace pe
             sample.name = info.name;
             sample.depth = info.depth;
             sample.timeMs = rawResults[i].timeMs;
-            sample.startOffsetMs = static_cast<float>(rawResults[i].startMs - minStartMs);
+            if (rawResults[i].startMs > 0.0)
+                sample.startOffsetMs = static_cast<float>(rawResults[i].startMs - minStartMs);
+
             samples.emplace_back(std::move(sample));
         }
 

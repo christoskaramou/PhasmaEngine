@@ -46,7 +46,7 @@ TexSamplerDecl(6, 0, Emission)
 {
     float4x4    cb_invViewProj;
     float4      cb_camPos;
-    float4      cb_camForward;
+    float4      cb_camForward; // xyz: direction, w: depth clear value
     uint        cb_ssao;
     uint        cb_ssr;
     uint        cb_IBL;
@@ -215,6 +215,11 @@ uint ForwardPlusTileIndex(float2 uv)
     return tile.y * tileCounts.x + tile.x;
 }
 
+bool ClusterContains(uint entry, uint slice)
+{
+    return slice >= ((entry >> 16) & 255u) && slice <= (entry >> 24);
+}
+
 uint ForwardPlusListBase(uint tileIndex)
 {
     return tileIndex * FORWARD_PLUS_MAX_LIGHTS_PER_TILE;
@@ -282,6 +287,32 @@ bool ShadowGatherFootprint(float4 sc, float offsetScaled, out float2 middle)
 float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_shadow)
 {
     float offsetScaled  = max(pc.shadow_filter_radius, 0.0f) * SHADOWMAP_TEXEL_SIZE;
+    // Wide filters use an orthographic blocker search. Shadow depth is always reversed.
+    if (pc.shadow_filter_radius > 2.0f)
+    {
+        float blockerSum = 0.0f;
+        float blockers = 0.0f;
+        [unroll]
+        for (int i = 0; i < 9; ++i)
+        {
+            float2 uv = sc.xy + float2(i % 3 - 1, i / 3 - 1) * offsetScaled;
+            int2 pixel = clamp(int2(uv * SHADOWMAP_SIZE), 0, int(SHADOWMAP_SIZE) - 1);
+            float depth = shadowTex.Load(int3(pixel, 0)).r;
+            if (depth > sc.z)
+            {
+                blockerSum += depth;
+                blockers += 1.0f;
+            }
+        }
+
+        if (blockers > 0.0f)
+        {
+            float blocker = blockerSum / blockers;
+            float penumbra = (blocker - sc.z) / max(1.0f - blocker, 1e-5f);
+            offsetScaled = max(SHADOWMAP_TEXEL_SIZE, offsetScaled * saturate(penumbra));
+        }
+    }
+
     float dx            = offsetScaled;
     float dy            = offsetScaled;
 
@@ -610,15 +641,11 @@ float SampleLocalDepth(uint tile, float2 uv, float cmpDepth)
     return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
 }
 
-float3 SampleLocalTile(uint tile, float2 uv, float cmpDepth)
+float3 SampleLocalTint(uint tile, float2 uv, float cmpDepth)
 {
-    const float visibility = SampleLocalDepth(tile, uv, cmpDepth);
-    if (pc.shadow_tint == 0u)
-        return visibility;
-
-    // As for cascades, depth-test the half-resolution tint before interpolation.
+    // Depth-test each tint sample before interpolation, without crossing atlas cells.
     const uint2 cell = uint2(tile % 7u, tile / 7u);
-    const int size = int(LOCAL_TILE_SIZE * 0.5f);
+    const int size = int(LOCAL_TILE_SIZE);
     const float2 tintPixel = saturate(uv) * float(size) - 0.5f;
     const int2 base = int2(floor(tintPixel));
     const float2 f = frac(tintPixel);
@@ -631,7 +658,16 @@ float3 SampleLocalTile(uint tile, float2 uv, float cmpDepth)
         taps[t] = cmpDepth < tint.a ? tint.rgb : 1.0f;
     }
 
-    return visibility * lerp(lerp(taps[0], taps[1], f.x), lerp(taps[2], taps[3], f.x), f.y);
+    return lerp(lerp(taps[0], taps[1], f.x), lerp(taps[2], taps[3], f.x), f.y);
+}
+
+float3 SampleLocalTile(uint tile, float2 uv, float cmpDepth)
+{
+    const float visibility = SampleLocalDepth(tile, uv, cmpDepth);
+    if (pc.shadow_tint == 0u)
+        return visibility;
+
+    return visibility * SampleLocalTint(tile, uv, cmpDepth);
 }
 
 // At radius <= 1, three linear comparisons per axis touch at most four texels.
@@ -656,6 +692,45 @@ float FilterLocalDepth(uint tile, float2 uv, float cmpDepth, float radius)
     return lerp(lerp(a, b, weight.x), lerp(c, d, weight.x), weight.y);
 }
 
+float3 FilterTintEdge(uint tile, float2 uv, float cmpDepth, float radius, float fade)
+{
+    const float step = radius / LOCAL_TILE_SIZE;
+
+    // Keep every opaque comparison on the original PCF grid, including at crossed silhouettes.
+    const float2 x = float2(step, 0);
+    const float2 y = float2(0, step);
+
+    const float3 center = SampleLocalTint(tile, uv, cmpDepth);
+    const float span = 1.0f - 0.15f * fade;
+    const float3 tl = SampleLocalTint(tile, uv - (x + y) * span, cmpDepth);
+    const float3 br = SampleLocalTint(tile, uv + (x + y) * span, cmpDepth);
+    const float3 tr = SampleLocalTint(tile, uv + (x - y) * span, cmpDepth);
+    const float3 bl = SampleLocalTint(tile, uv - (x - y) * span, cmpDepth);
+
+    // Estimate both slopes across the whole cell, not a single texel row.
+    const float3 weights = float3(0.2126f, 0.7152f, 0.0722f);
+    const float u = dot(br - tl, weights);
+    const float v = dot(tr - bl, weights);
+    const float2 gradient = 0.5f * float2(u + v, u - v);
+    const float strength = length(gradient);
+    const float2 normal = gradient / max(strength, 1e-5f);
+    const float2 tangent = float2(-normal.y, normal.x) * 2.25f;
+    const float blend = fade * saturate(strength * 16.0f);
+    const float2 a = lerp(float2(1, 0), normal * 0.85f + tangent, blend) * step;
+    const float2 b = lerp(float2(0, 1), normal * 0.85f - tangent, blend) * step;
+
+    float3 sum = center * SampleLocalDepth(tile, uv, cmpDepth);
+    sum += tl * SampleLocalDepth(tile, uv - (x + y), cmpDepth);
+    sum += br * SampleLocalDepth(tile, uv + (x + y), cmpDepth);
+    sum += tr * SampleLocalDepth(tile, uv + (x - y), cmpDepth);
+    sum += bl * SampleLocalDepth(tile, uv - (x - y), cmpDepth);
+    sum += SampleLocalTint(tile, uv + a, cmpDepth) * SampleLocalDepth(tile, uv + x, cmpDepth);
+    sum += SampleLocalTint(tile, uv - a, cmpDepth) * SampleLocalDepth(tile, uv - x, cmpDepth);
+    sum += SampleLocalTint(tile, uv + b, cmpDepth) * SampleLocalDepth(tile, uv + y, cmpDepth);
+    sum += SampleLocalTint(tile, uv - b, cmpDepth) * SampleLocalDepth(tile, uv - y, cmpDepth);
+    return sum / 9.0f;
+}
+
 float3 FilterLocalShadow(uint tile, float3 proj, float3 biasedDir)
 {
     const float cmpDepth = saturate(proj.z + max(proj.z * 0.005f, 1e-6f));
@@ -667,6 +742,14 @@ float3 FilterLocalShadow(uint tile, float3 proj, float3 biasedDir)
     const bool interior = all(abs(proj.xy - 0.5f) <= 0.5f - (radius + 0.5f) / LOCAL_TILE_SIZE);
     if (pc.shadow_tint == 0u && radius <= 1.0f && interior)
         return FilterLocalDepth(tile, proj.xy, cmpDepth, radius);
+
+    const bool tintedPoint = pc.shadow_tint != 0u && tile >= VSM_MAX_SPOT_LIGHTS;
+    if (tintedPoint && radius <= 1.0f && interior)
+    {
+        const float2 margin = (0.5f - abs(proj.xy - 0.5f)) * LOCAL_TILE_SIZE - 0.5f;
+        const float fade = saturate((min(margin.x, margin.y) - radius) / (1.5f * radius));
+        return FilterTintEdge(tile, proj.xy, cmpDepth, radius, fade);
+    }
 
     float3 sum = 0.0f;
     [loop]
@@ -1264,13 +1347,17 @@ float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, floa
     float width     = light.size.x;
     float height    = light.size.y;
 
-    // Light Vectors using Quaternion
+    // Conservative range test before constructing the rectangle basis and closest point.
+    float3 toLight = worldPos - lightPos;
+    float bound = range + 0.5f * length(light.size.xy);
+    if (dot(toLight, toLight) > bound * bound)
+        return 0.0f;
+
     float3 lightForward = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
-    float3 lightRight = normalize(cross(lightForward, float3(0, 1, 0)));
+    float3 lightRight = normalize(RotateVectorByQuat(float3(1, 0, 0), light.rotation));
     float3 lightUp    = normalize(cross(lightRight, lightForward));
 
     // 2. Find closest point on area light to WorldPos for Attenuation/Range
-    float3 toLight = worldPos - lightPos;
     float distPlane = dot(toLight, lightForward);
     float3 pointOnPlane = worldPos - lightForward * distPlane;
     float3 localPoint = pointOnPlane - lightPos;

@@ -22,7 +22,10 @@ namespace pe
     private:
         friend class Renderer;
 
-        void LoadMask(const std::string &path);
+        void LoadMask(const std::string &path, bool lut);
+
+        Image *m_lutImage = nullptr;
+        std::string m_lutPath;
 
         Image *m_frameImage;
         Image *m_displayRT;

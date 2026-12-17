@@ -124,6 +124,7 @@ namespace pe
             info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_DEPTH_BIAS};
             info.cullMode = PE_CULL_MODE_NONE;
             info.depthFormat = RHII.GetDepthFormat();
+            info.depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
             info.depthTestEnable = true;
             info.depthWriteEnable = true;
             info.depthBiasEnable = true;
@@ -1532,7 +1533,7 @@ namespace pe
         out.vsmPointLightCount = 0u;
 
         const auto &gs = Settings::Get<SceneSettings>();
-        if (SceneUsesWebProfile() || !gs.reverse_depth)
+        if (SceneUsesWebProfile())
             return;
 
         constexpr float tileSize = 512.0f;
@@ -2226,7 +2227,9 @@ namespace pe
                 }
             }
 
-            if (allowEvictFallback && slot.fallbackOnly && slot.lastUsedFrame < oldestFallbackFrame)
+            // A newly assigned fallback still has a draw queued for this tile.
+            const bool cachedFallback = slot.fallbackOnly && slot.staticValid;
+            if (allowEvictFallback && cachedFallback && slot.lastUsedFrame < oldestFallbackFrame)
             {
                 oldestFallbackFrame = slot.lastUsedFrame;
                 bestFallbackSlot = i;
@@ -2553,6 +2556,8 @@ namespace pe
             }
         }
 
+        const auto budget = EffectiveVsmPageBudget(Settings::Get<SceneSettings>());
+        const auto pageLimit = std::clamp(budget, 1u, kMaxDirtyPagesPerFrame);
         uint32_t dirtyCount = 0u;
         if (!m_pendingMisses.empty())
         {
@@ -2588,7 +2593,7 @@ namespace pe
 
             for (const RequestedMiss &miss : m_pendingMisses)
             {
-                if (dirtyCount >= kMaxDirtyPagesPerFrame)
+                if (dirtyCount >= pageLimit)
                     break;
 
                 uint32_t physSlot = UINT32_MAX;

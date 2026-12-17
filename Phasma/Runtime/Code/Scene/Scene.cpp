@@ -706,7 +706,7 @@ namespace pe
     {
         // Retain dirty flags until a render mode or GI needs acceleration structures.
         const auto &settings = Settings::Get<SceneSettings>();
-        return RHII.GetCaps().rayTracing && (settings.render_mode != RenderMode::Raster || settings.global_illumination);
+        return RHII.GetCaps().rayTracing && (settings.render_mode != RenderMode::Raster || settings.NeedsProbeTracing());
     }
 
     bool Scene::HasPendingRenderUpdate() const
@@ -2854,9 +2854,9 @@ namespace pe
 
     void Scene::DrawWebShadowCasters(CommandBuffer *cmd, bool tints)
     {
-        // The buckets WebDrawBucket gives: Transmission casters tint, the rest (opaque, alpha-cut, alpha-blend) cast.
+        // Submit alpha blends to both passes; PeCastsTint selects exactly one in the vertex shader.
         static constexpr uint32_t kCasterBuckets[] = {0u, 1u, 2u, 5u, 6u};
-        static constexpr uint32_t kTintBuckets[] = {3u};
+        static constexpr uint32_t kTintBuckets[] = {2u, 3u};
 
         BuildWebDraws();
         Buffer *draws = m_shadowIndirectRegular[RHII.GetFrameIndex()];

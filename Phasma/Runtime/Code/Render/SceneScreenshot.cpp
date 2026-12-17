@@ -46,7 +46,8 @@ namespace pe
         if (!cmd || !sourceImage || !screenshotTarget)
             return false;
 
-        cmd->CopyImage(sourceImage, screenshotTarget);
+        if (sourceImage != screenshotTarget)
+            cmd->CopyImage(sourceImage, screenshotTarget);
 
         const uint32_t width = screenshotTarget->GetWidth();
         const uint32_t height = screenshotTarget->GetHeight();

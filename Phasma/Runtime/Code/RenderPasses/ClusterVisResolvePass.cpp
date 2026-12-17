@@ -186,7 +186,7 @@ namespace pe
     bool ClusterVisResolvePass::IsGiReflectionsActive() const
     {
         const auto &gs = Settings::Get<SceneSettings>();
-        if (!gs.global_illumination || !gs.rt_reflections || !RHII.GetCaps().rayTracing)
+        if (!gs.NeedsProbeTracing() || !gs.rt_reflections || !RHII.GetCaps().rayTracing)
             return false;
 
         Scene *scene = GetActiveScene();

@@ -65,6 +65,21 @@ namespace pe
 
         m_frameImage = CreateBlurSource(*m_displayRT);
 
+        if (m_velocityRT)
+        {
+            // MotionTilesCS reduces 64x64 velocity pixels per 16x16 workgroup.
+            constexpr uint32_t tileSize = 64;
+            ImageDesc desc{};
+            desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
+            desc.width = 2 * ((m_velocityRT->GetWidth() + tileSize - 1) / tileSize);
+            desc.height = (m_velocityRT->GetHeight() + tileSize - 1) / tileSize;
+            desc.usage = PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_STORAGE;
+            desc.name = "MotionTiles";
+            m_tiles = Image::Create(desc);
+            m_tiles->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            m_tiles->CreateUAV(PE_IMAGE_VIEW_TYPE_2D, 0);
+        }
+
         m_attachments.resize(1);
         m_attachments[0] = {};
         m_attachments[0].image = m_displayRT;
@@ -72,6 +87,16 @@ namespace pe
 
     void MotionBlurPass::UpdatePassInfo()
     {
+        if (!m_tileInfo)
+            m_tileInfo = std::make_shared<PassInfo>();
+
+        m_tileInfo->name = "motionTiles_pipeline";
+        m_tileInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/MotionBlur/MotionTilesCS.hlsl",
+                                                  .entryPoint = "mainCS",
+                                                  .stage = PE_SHADER_STAGE_COMPUTE,
+                                                  .defines = std::vector<Define>{}});
+        m_tileInfo->Update();
+
         m_passInfo->name = "motionBlur_pipeline";
         m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
         m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/MotionBlur/MotionBlurPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
@@ -101,7 +126,13 @@ namespace pe
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
             DSet->SetImageView(1, m_depth->GetSRV(), m_depth->GetSampler());
             DSet->SetImageView(2, m_velocityRT->GetSRV(), m_velocityRT->GetSampler());
+            DSet->SetImageView(3, m_tiles->GetSRV());
             DSet->Update();
+
+            auto *tiles = m_tileInfo->GetDescriptors(i)[0];
+            tiles->SetImageView(0, m_velocityRT->GetSRV());
+            tiles->SetImageView(1, m_tiles->GetUAV(0));
+            tiles->Update();
         }
     }
 
@@ -111,15 +142,61 @@ namespace pe
         builder.Read(m_depth);
     }
 
+    std::vector<PassInfo *> MotionBlurPass::GetPassInfos() noexcept
+    {
+        std::vector<PassInfo *> infos{m_passInfo.get()};
+        if (m_tileInfo)
+            infos.push_back(m_tileInfo.get());
+
+        return infos;
+    }
+
+    void MotionBlurPass::BuildMotionTiles(CommandBuffer *cmd)
+    {
+        ImageBarrierInfo barrier{};
+        barrier.image = m_velocityRT;
+        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.stageFlags = PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
+        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        cmd->ImageBarrier(barrier);
+
+        barrier.image = m_tiles;
+        barrier.layout = PE_IMAGE_LAYOUT_GENERAL;
+        barrier.stageFlags = PE_STAGE_COMPUTE_SHADER;
+        barrier.accessMask = PE_ACCESS_SHADER_WRITE;
+        cmd->ImageBarrier(barrier);
+
+        cmd->BindPipeline(*m_tileInfo);
+        cmd->Dispatch(m_tiles->GetWidth() / 2, m_tiles->GetHeight(), 1);
+
+        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
+        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        cmd->ImageBarrier(barrier);
+    }
+
     void MotionBlurPass::ExecutePass(CommandBuffer *cmd)
     {
         auto &gSettings = ActivePostProcessProfile();
         const float blend = ActivePostProcessBlend().motion_blur;
         const int samples = EffectiveMotionBlurSamples(gSettings);
-        if (samples <= 1 || gSettings.motion_blur_strength <= 0.f || blend <= 0.f)
+        if (!m_velocityRT || samples <= 1 || gSettings.motion_blur_strength <= 0.f || blend <= 0.f)
             return;
 
         Camera *camera = GetActiveScene()->GetActiveCamera();
+
+        // Match TAA's discontinuity rule; previous velocities cannot describe a cut.
+        const uint32_t frame = RHII.GetFrameCounter();
+        const bool continuous = camera == m_previousCamera &&
+                                frame - m_previousFrame <= 1u &&
+                                camera->IsOrthographic() == m_previousOrtho;
+        const bool cut = !continuous || dot(camera->GetFront(), m_previousFront) < 0.866f;
+        m_previousCamera = camera;
+        m_previousFront = camera->GetFront();
+        m_previousFrame = frame;
+        m_previousOrtho = camera->IsOrthographic();
+        if (cut)
+            return;
 
         const mat4 skyReprojection = camera->GetSkyReprojection();
 
@@ -130,6 +207,15 @@ namespace pe
         frameBarrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
 
         cmd->BeginDebugRegion("MotionBlurPass");
+        if (samples >= 16)
+            BuildMotionTiles(cmd);
+        else
+        {
+            frameBarrier.image = m_tiles;
+            cmd->ImageBarrier(frameBarrier);
+            frameBarrier.image = m_frameImage;
+        }
+
         cmd->CopyImage(m_displayRT, m_frameImage);
         cmd->ImageBarrier(frameBarrier);
 
@@ -151,6 +237,7 @@ namespace pe
 
     void MotionBlurPass::Resize(uint32_t width, uint32_t height)
     {
+        Image::Destroy(m_tiles);
         Image::Destroy(m_frameImage);
         Init();
         if (m_velocityRT)
@@ -159,6 +246,13 @@ namespace pe
 
     void MotionBlurPass::Destroy()
     {
+        if (m_tileInfo)
+        {
+            Shader::Destroy(m_tileInfo->pCompShader);
+            m_tileInfo.reset();
+        }
+
+        Image::Destroy(m_tiles);
         Image::Destroy(m_frameImage);
     }
 } // namespace pe

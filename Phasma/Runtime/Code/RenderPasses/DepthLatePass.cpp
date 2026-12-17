@@ -182,6 +182,7 @@ namespace pe
                 if (setUniforms->HasBinding(8))
                     setUniforms->SetBuffer(8, scene.GetClusterAttributeBuffer() ? scene.GetClusterAttributeBuffer() : fallback);
 
+                BindSubjectDepth(*setUniforms);
                 setUniforms->Update();
             }
 

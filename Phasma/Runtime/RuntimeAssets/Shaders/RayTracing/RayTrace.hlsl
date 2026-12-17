@@ -93,6 +93,9 @@ void raygeneration()
     output[launch] = float4(max(radiance, 0.0), payload.t >= 0.0 ? payload.t : ray.TMax);
 #elif defined(GI_PROBES)
     uint2 launch = DispatchRaysIndex().xy;
+    if (ProbeReuseRow(launch.y))
+        return;
+
     uint cascade = ProbeCascade(launch.y);
     // Last frame's relocation, from the history atlas this pass reads (ProbeUpdate.hlsl).
     float3 relocation = 0.0.xxx;
@@ -181,11 +184,12 @@ void raygeneration()
     // 2 = RayTracing
     uint mask = 0xFF;       // Trace all geometry
     // Clip both modes against view planes. Use near directly to avoid cancellation in ortho unprojection.
+    bool forwardDepth = cb_orthographicCamera != 0 && invProjection[2][2] > 0;
     float tMin = (cb_camPos.w - originView.z) / dirView.z;
     float tMax = 3.402823466e+38f; // Infinite reverse-Z perspective
     if (cb_orthographicCamera != 0)
     {
-        float4 farView = mul(float4(ndc, 0.0, 1.0), invProjection);
+        float4 farView = mul(float4(ndc, forwardDepth ? 1.0 : 0.0, 1.0), invProjection);
         tMax = max(tMin, farView.z / farView.w - originView.z);
     }
 
@@ -194,6 +198,9 @@ void raygeneration()
         mask = 0x80; // Transparent only
         // Full RT may have no raster depth. Zero leaves the camera far limit intact in either projection.
         float opaqueDepth = depthBuffer.Load(int3(launchIndex.xy, 0)).r;
+        if (forwardDepth)
+            opaqueDepth = 1 - opaqueDepth;
+
         if (opaqueDepth > 0.0)
         {
             float opaqueDist = cb_orthographicCamera != 0
@@ -250,12 +257,12 @@ void raygeneration()
     // the depth buffer so depth-testing overlays (grid, lines, selection outline) keep working.
     if (cb_renderMode == 2)
     {
-        float deviceZ = 0.0; // reverse-Z far
+        float deviceZ = forwardDepth ? 1.0 : 0.0;
         if (payload.t >= 0.0)
         {
             float3 hitWorld = originWorld + dirWorld * payload.t;
             float4 clip = mul(float4(hitWorld, 1.0), GetViewProjection());
-            deviceZ = clip.w > 0.0 ? saturate(clip.z / clip.w) : 0.0;
+            deviceZ = clip.w > 0.0 ? saturate(clip.z / clip.w) : deviceZ;
         }
         rtDepth[launchIndex.xy] = deviceZ;
 

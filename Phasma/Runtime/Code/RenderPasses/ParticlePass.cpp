@@ -54,6 +54,24 @@ namespace pe
         m_attachments[0].image = rs->GetRenderTarget(m_emission ? "hdrDisplay" : "display");
         m_attachments[0].loadOp = PE_LOAD_OP_LOAD;
         m_attachments[0].storeOp = PE_STORE_OP_STORE;
+
+        Image *display = m_attachments[0].image;
+        Image *depth = rs->GetDepthStencilTarget("depthStencil");
+        if (!m_emission || !depth || !display)
+            return;
+
+        if (depth->GetWidth() >= display->GetWidth() || depth->GetHeight() >= display->GetHeight())
+            return;
+
+        ImageDesc desc{};
+        desc.name = "ParticleEmission";
+        desc.format = display->GetFormat();
+        desc.width = depth->GetWidth();
+        desc.height = depth->GetHeight();
+        desc.usage = PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_COLOR_ATTACHMENT;
+        m_reduced = Image::Create(desc);
+        m_reduced->CreateRTV();
+        m_reduced->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
     }
 
     void ParticlePass::UpdatePassInfo()
@@ -70,6 +88,27 @@ namespace pe
         m_passInfo->depthWriteEnable = false;
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         m_passInfo->Update();
+
+        if (!m_resolveInfo)
+            m_resolveInfo = std::make_shared<PassInfo>();
+
+        m_resolveInfo->name = "ParticleResolve";
+        m_resolveInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
+                                                     .entryPoint = "mainVS",
+                                                     .stage = PE_SHADER_STAGE_VERTEX,
+                                                     .defines = std::vector<Define>{}});
+        m_resolveInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Particle/ParticleResolvePS.hlsl",
+                                                     .entryPoint = "mainPS",
+                                                     .stage = PE_SHADER_STAGE_FRAGMENT,
+                                                     .defines = std::vector<Define>{}});
+        m_resolveInfo->cullMode = PE_CULL_MODE_NONE;
+        m_resolveInfo->blendEnable = true;
+        m_resolveInfo->colorBlendAttachments = {BlendState::AdditiveAlpha};
+        m_resolveInfo->colorFormats = m_passInfo->colorFormats;
+        m_resolveInfo->depthTestEnable = false;
+        m_resolveInfo->depthWriteEnable = false;
+        m_resolveInfo->dynamicStates = m_passInfo->dynamicStates;
+        m_resolveInfo->Update();
     }
 
     void ParticlePass::CreateUniforms(CommandBuffer *cmd)
@@ -270,16 +309,20 @@ namespace pe
         Camera *camera = m_scene->GetActiveCamera();
         if (camera)
         {
-            pc.viewProjection = emission ? camera->GetProjectionNoJitter() * camera->GetView()
-                                         : camera->GetViewProjection();
-            pc.depthJitter = emission ? camera->GetProjJitter() * 0.5f : vec2(0.f);
+            // Both blend modes composite after temporal history is written.
+            pc.viewProjection = camera->GetProjectionNoJitter() * camera->GetView();
+            pc.depthJitter = camera->GetProjJitter() * 0.5f;
             pc.cameraRight = vec4(camera->GetRight(), 0.0f);
             pc.cameraUp = vec4(camera->GetUp(), 0.0f);
             pc.cameraPosition = vec4(camera->GetPosition(), 1.0f);
         }
+        const bool reduced = emission && m_reduced && display->GetFormat() == m_resolveInfo->colorFormats[0] &&
+                             m_reduced->GetFormat() == display->GetFormat();
+        Image *image = reduced ? m_reduced : display;
+
         // Spare .w components carry depth conversion and output resolution without growing the push constants.
-        pc.cameraPosition.w = m_attachments[0].image->GetWidth_f();
-        pc.cameraUp.w = m_attachments[0].image->GetHeight_f();
+        pc.cameraPosition.w = image->GetWidth_f();
+        pc.cameraUp.w = image->GetHeight_f();
         if (camera)
         {
             pc.cameraRight.w = camera->GetNearPlane();
@@ -300,11 +343,15 @@ namespace pe
 
         pc.emitterCount = pm->GetEmitterCount();
 
-        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "ParticlePass");
+        Attachment target = m_attachments[0];
+        target.image = image;
+        if (reduced)
+            target.loadOp = PE_LOAD_OP_CLEAR;
+
+        cmd->BeginPass(1, &target, "ParticlePass");
         cmd->BindPipeline(*m_passInfo);
 
         // Dynamic Viewport & Scissor
-        Image *image = m_attachments[0].image;
         cmd->SetViewport(0.0f, 0.0f, image->GetWidth_f(), image->GetHeight_f());
         cmd->SetScissor(0, 0, image->GetWidth(), image->GetHeight());
 
@@ -327,15 +374,60 @@ namespace pe
         }
 
         cmd->EndPass();
+
+        if (reduced)
+            ResolveEmission(cmd, depth, pc.depthJitter);
+    }
+
+    void ParticlePass::ResolveEmission(CommandBuffer *cmd, Image *depth, const vec2 &jitter)
+    {
+        ImageBarrierInfo barrier{};
+        barrier.image = m_reduced;
+        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
+        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        cmd->ImageBarrier(barrier);
+
+        auto *set = m_resolveInfo->GetDescriptors(RHII.GetFrameIndex())[0];
+        set->SetImageView(0, m_reduced->GetSRV());
+        set->SetImageView(1, depth->GetSRV());
+        set->Update();
+
+        Image *display = m_attachments[0].image;
+        cmd->BeginPass(1, m_attachments.data(), "ParticleResolve");
+        cmd->BindPipeline(*m_resolveInfo);
+        cmd->SetViewport(0.f, 0.f, display->GetWidth_f(), display->GetHeight_f());
+        cmd->SetScissor(0, 0, display->GetWidth(), display->GetHeight());
+        cmd->SetConstantAt(0, jitter);
+        cmd->PushConstants();
+        cmd->Draw(3, 1, 0, 0);
+        cmd->EndPass();
+    }
+
+    std::vector<PassInfo *> ParticlePass::GetPassInfos() noexcept
+    {
+        std::vector<PassInfo *> infos{m_passInfo.get()};
+        if (m_resolveInfo)
+            infos.push_back(m_resolveInfo.get());
+
+        return infos;
     }
 
     void ParticlePass::Resize(uint32_t width, uint32_t height)
     {
+        Image::Destroy(m_reduced);
         Init();
         UpdateDescriptorSets();
     }
 
     void ParticlePass::Destroy()
     {
+        Image::Destroy(m_reduced);
+        if (!m_resolveInfo)
+            return;
+
+        Shader::Destroy(m_resolveInfo->pVertShader);
+        Shader::Destroy(m_resolveInfo->pFragShader);
+        m_resolveInfo.reset();
     }
 } // namespace pe

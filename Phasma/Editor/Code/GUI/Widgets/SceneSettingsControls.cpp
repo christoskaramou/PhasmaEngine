@@ -73,6 +73,34 @@ namespace pe
         ui::ItemTooltip("Distance haze and atmospheric blending settings.");
         if (atmosphereOpen)
         {
+            Track(ImGui::Checkbox("Atmosphere", &gSettings.atmosphere));
+            if (gSettings.atmosphere)
+            {
+                Track(ImGui::Combo("Quality##atmosphere", &gSettings.atmosphere_quality,
+                                   "Low\0Medium\0High\0Ultra\0Custom\0"));
+                if (gSettings.atmosphere_quality == static_cast<int>(QualityTier::Custom))
+                    Track(ImGui::SliderInt("Steps##atmosphere", &gSettings.atmosphere_steps, 1, 32));
+            }
+
+            Track(ImGui::Checkbox("Clouds", &gSettings.clouds));
+            if (gSettings.clouds)
+            {
+                Track(ImGui::Combo("Quality##clouds", &gSettings.clouds_quality,
+                                   "Low\0Medium\0High\0Ultra\0Custom\0"));
+                if (gSettings.clouds_quality == static_cast<int>(QualityTier::Custom))
+                    Track(ImGui::SliderInt("Steps##clouds", &gSettings.clouds_steps, 1, 32));
+                Track(ImGui::SliderFloat("Coverage", &gSettings.cloud_coverage, 0.f, 1.f));
+            }
+
+            Track(ImGui::Checkbox("Shafts", &gSettings.shafts));
+            if (gSettings.shafts)
+            {
+                Track(ImGui::Combo("Quality##shafts", &gSettings.shafts_quality,
+                                   "Low\0Medium\0High\0Ultra\0Custom\0"));
+                if (gSettings.shafts_quality == static_cast<int>(QualityTier::Custom))
+                    Track(ImGui::SliderInt("Steps##shafts", &gSettings.shafts_steps, 1, 32));
+            }
+
             Track(ImGui::Checkbox("Distance Haze", &gSettings.fog));
             ui::ItemTooltip("Exponential fog toward the skybox color past the start distance. Softens the horizon "
                             "and masks far voxel LOD transitions.");

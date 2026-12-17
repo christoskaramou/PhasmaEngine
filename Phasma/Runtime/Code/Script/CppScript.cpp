@@ -1431,6 +1431,13 @@ namespace pe
                     return 0;
                 return InputState::Rumble(lowFreq, highFreq, ms) ? 1u : 0u; });
         };
+        m_api.setCutawaySubject = [](void *ctx, phasma::Node handle, uint32_t enabled) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            {
+                NodeId *node = static_cast<CppScriptSystem *>(ctx)->Resolve(handle);
+                return node && GetActiveScene()->SetCutawaySubject(node, enabled != 0); });
+        };
     }
 
     bool CppScriptSystem::HasModule() const

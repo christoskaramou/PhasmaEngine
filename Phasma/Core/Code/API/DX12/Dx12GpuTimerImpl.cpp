@@ -104,6 +104,9 @@ namespace pe
 
     double Dx12GpuTimerImpl::GetStartTimeMs() const
     {
+        if (!m_resultsReady || m_queries[1] < m_queries[0])
+            return 0.0;
+
         return static_cast<double>(m_queries[0]) * m_msPerTick;
     }
 } // namespace pe

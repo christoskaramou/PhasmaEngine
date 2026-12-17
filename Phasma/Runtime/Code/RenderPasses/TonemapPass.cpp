@@ -11,6 +11,7 @@
 #include "API/Image.h"
 #include "API/Pipeline.h"
 #include "API/RHI.h"
+#include "API/Swapchain.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
 #include "API/Sampler.h"
@@ -25,6 +26,7 @@ namespace pe
         float blend;
         uint32_t linearColor;
         float exposure; // exp2(exposure_ev)
+        float headroom;
     };
     void TonemapPass::Init()
     {
@@ -70,13 +72,21 @@ namespace pe
         return Shader::Create(desc);
     }
 
-    static void ConfigureTonemap(PassInfo &info, ::PeFormat format, bool automatic)
+    static void ConfigureTonemap(PassInfo &info, ::PeFormat format, bool automatic, bool output = false)
     {
         info.name = automatic ? "tonemap_auto_pipeline" : "tonemap_pipeline";
         info.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
                                            .entryPoint = "mainVS",
                                            .stage = PE_SHADER_STAGE_VERTEX});
-        info.pFragShader = TonemapShader(automatic);
+        if (output)
+        {
+            info.name = "display_output";
+            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Tonemap/DisplayPS.hlsl",
+                                               .entryPoint = "mainPS",
+                                               .stage = PE_SHADER_STAGE_FRAGMENT});
+        }
+        else
+            info.pFragShader = TonemapShader(automatic);
         info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
         info.cullMode = PE_CULL_MODE_NONE;
         info.colorBlendAttachments = {BlendState::Default};
@@ -85,6 +95,39 @@ namespace pe
         info.depthWriteEnable = false;
         info.stencilTestEnable = false;
         info.Update();
+    }
+
+    void DrawDisplayOutput(std::shared_ptr<PassInfo> &pipeline, CommandBuffer *cmd,
+                           Image *source, Image *target, float peakNits)
+    {
+        if (!pipeline)
+        {
+            pipeline = std::make_shared<PassInfo>();
+            ConfigureTonemap(*pipeline, target->GetFormat(), false, true);
+        }
+
+        auto *set = pipeline->GetDescriptors(RHII.GetFrameIndex())[0];
+        set->SetImageView(0, source->GetSRV(), source->GetSampler());
+        set->Update();
+
+        ImageBarrierInfo barrier{};
+        barrier.image = source;
+        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
+        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        cmd->ImageBarrier(barrier);
+
+        Attachment attachment{};
+        attachment.image = target;
+        attachment.loadOp = PE_LOAD_OP_DONT_CARE;
+        cmd->BeginPass(1, &attachment, "DisplayOutput");
+        cmd->BindPipeline(*pipeline);
+        cmd->SetViewport(0.f, 0.f, target->GetWidth_f(), target->GetHeight_f());
+        cmd->SetScissor(0, 0, target->GetWidth(), target->GetHeight());
+        cmd->SetConstantAt(0, peakNits);
+        cmd->PushConstants();
+        cmd->Draw(3, 1, 0, 0);
+        cmd->EndPass();
     }
 
     void TonemapPass::UpdatePassInfo()
@@ -132,6 +175,7 @@ namespace pe
         uint32_t frame = 0;
         vec3 position{};
         vec3 front{};
+        float projectionScale = 0.f;
         bool orthographic = false;
         bool linear = false;
 
@@ -202,6 +246,9 @@ namespace pe
             const bool cut = dot(front, view->GetFront()) < 0.8660254f || dot(delta, delta) > 100.f;
             const bool changed = current != scene || current->GetGeneration() != generation || camera != view;
             const bool mode = orthographic != view->IsOrthographic() || linear != SceneUsesLinearColor();
+            const float scale = std::abs(view->GetProjectionNoJitter()[1][1]);
+            const bool lensCut = scale > projectionScale * 1.5f || projectionScale > scale * 1.5f;
+            projectionScale = scale;
             const bool gap = RHII.GetFrameCounter() - frame > 1u;
 
             scene = current;
@@ -212,7 +259,7 @@ namespace pe
             front = view->GetFront();
             orthographic = view->IsOrthographic();
             linear = SceneUsesLinearColor();
-            return changed || mode || cut || gap;
+            return changed || mode || cut || lensCut || gap;
         }
 
         void Dispatch(CommandBuffer *cmd, Image *input, const AutoExposureSettings &settings)
@@ -418,6 +465,7 @@ namespace pe
         PassInfo &pipeline = MeterScene(cmd) ? m_meter->apply : *m_passInfo;
         TonemapBlendPC pc{};
         pc.blend = ActivePostProcessProfile().tonemapping ? ActivePostProcessBlend().tonemapping : 0.f;
+        pc.headroom = RHII.GetSwapchain() ? RHII.GetSwapchain()->GetHdrPeakNits() / 203.f : 0.f;
         pc.linearColor = SceneUsesLinearColor() ? 1u : 0u;
         pc.exposure = std::exp2(ActivePostProcessProfile().exposure_ev);
 

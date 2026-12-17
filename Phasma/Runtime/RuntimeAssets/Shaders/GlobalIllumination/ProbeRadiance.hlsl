@@ -29,7 +29,18 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const uint probe = group.x + group.y * gi_gridSize;
     const uint index = thread.x + thread.y * 16;
     const bool valid = probe < ProbeCount();
-    if (valid && index < gi_rayCount)
+    if (!valid)
+        return;
+
+    if (ProbeReuseRow(probe))
+    {
+        uint2 retained = ProbeRadianceTile(probe) + thread.xy;
+        probeRadiance[retained] = radianceHistory.Load(int3(retained, 0));
+        probeFarRadiance[retained] = farRadianceHistory.Load(int3(retained, 0));
+        return;
+    }
+
+    if (index < gi_rayCount)
     {
         float4 sample = probeRays.Load(int3(index, probe, 0));
         uint2 texel = min(uint2(ProbeOctEncode(rayDirections.Load(int3(index, probe, 0)).xyz) * PROBE_RADIANCE_SIZE),
@@ -40,8 +51,6 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         s_far[index] = float4(ProbeFiniteRadiance(far.rgb), far.a);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (!valid)
-        return;
 
     float3 sum = 0.0.xxx;
     float3 farSum = 0.0.xxx;

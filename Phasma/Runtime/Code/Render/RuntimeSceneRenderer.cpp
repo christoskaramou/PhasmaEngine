@@ -1,5 +1,6 @@
 #include "Render/RuntimeSceneRenderer.h"
 #include "RenderPasses/TAAPass.h"
+#include "RenderPasses/TonemapPass.h"
 #include "API/Command.h"
 #include "API/Image.h"
 #include "API/Queue.h"
@@ -231,7 +232,8 @@ namespace pe
         }
 
         // Screenshot frames read the offscreen display: the swapchain may lack TRANSFER_SRC and must reach Present in PRESENT.
-        const bool directPresent = !m_overlay && !m_screenshotRequested && !m_scriptsNeedOffscreenDisplay &&
+        const float peakNits = RHII.GetSwapchain()->GetHdrPeakNits();
+        const bool directPresent = peakNits == 0.f && !m_overlay && !m_screenshotRequested && !m_scriptsNeedOffscreenDisplay &&
                                    CanDirectPresentToSwapchain(m_sceneRenderer);
         if (directPresent)
             m_sceneRenderer.SetFrameDisplayOverride(RHII.GetSwapchain()->GetImage(imageIndex));
@@ -247,10 +249,23 @@ namespace pe
         m_sceneRenderer.ExecuteDeferredRenderGraph(cmd);
         if (m_overlay)
             m_overlay(cmd, displayRT);
-        if (directPresent)
+        Image *present = displayRT;
+        if (peakNits > 0.f)
+        {
+            present = RHII.GetSwapchain()->GetImage(imageIndex);
+            DrawDisplayOutput(m_hdrOutput, cmd, displayRT, present, peakNits);
+            if (m_screenshotRequested)
+            {
+                Image *capture = m_sceneRenderer.GetScreenshotRT();
+                DrawDisplayOutput(m_sdrCapture, cmd, displayRT, capture, 0.f);
+                displayRT = capture;
+            }
+        }
+
+        if (directPresent || peakNits > 0.f)
         {
             ImageBarrierInfo barrier{};
-            barrier.image = displayRT;
+            barrier.image = present;
             barrier.layout = PE_IMAGE_LAYOUT_PRESENT_SRC;
             barrier.stageFlags = PE_STAGE_ALL_COMMANDS;
             barrier.accessMask = PE_ACCESS_NONE;
@@ -291,6 +306,8 @@ namespace pe
             return;
 
         RHII.WaitDeviceIdle();
+        m_hdrOutput.reset();
+        m_sdrCapture.reset();
         m_sceneRenderer.DestroyFrameResources();
 
         m_sceneRenderer.DestroyRenderPassComponents();
@@ -363,6 +380,8 @@ namespace pe
 
         RHII.WaitDeviceIdle();
         const bool hasRTGeom = SupportsRayTracingPass() && m_scene.GetTLAS() != nullptr;
+        m_hdrOutput.reset();
+        m_sdrCapture.reset();
         m_sceneRenderer.DestroyFrameResources();
 
         if (recreateSurface)

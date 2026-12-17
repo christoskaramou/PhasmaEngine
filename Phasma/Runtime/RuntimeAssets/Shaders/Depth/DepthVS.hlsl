@@ -1,6 +1,9 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 #include "../Common/Wpo.hlsl"
+#ifdef PE_SUBJECT_DEPTH
+#include "../Common/Cutaway.hlsl"
+#endif
 #ifdef VISIBILITY
 #include "../Common/DeformedGeometry.hlsl"
 [[vk::binding(3, 0)]] ByteAddressBuffer pe_deformed;
@@ -264,6 +267,15 @@ VS_OUTPUT_Position_Uv_ID PeDepthVertex(PE_DEPTH_VS_INPUT input)
 #ifndef PE_OPENPBR_MASK
 VS_OUTPUT_Position_Uv_ID mainVS(PE_DEPTH_VS_INPUT input)
 {
+#ifdef PE_SUBJECT_DEPTH
+    if ((constants[input.id].editorFlags & PE_EDITOR_FLAG_CUTAWAY_SUBJECT) == 0u)
+    {
+        VS_OUTPUT_Position_Uv_ID clipped = (VS_OUTPUT_Position_Uv_ID)0;
+        clipped.position = float4(0.0f, 0.0f, -1.0f, 1.0f);
+        return clipped;
+    }
+#endif
+
     VS_OUTPUT_Position_Uv_ID output = PeDepthVertex(input);
     return output;
 }

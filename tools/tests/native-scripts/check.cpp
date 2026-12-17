@@ -79,6 +79,28 @@ static void CheckFindSource(const char *probe)
     std::filesystem::remove_all(directory);
 }
 
+static void CheckCutawaySubject()
+{
+    bool marked[2]{};
+    phasma::ScriptApi api{phasma::ScriptAbiVersion, sizeof(phasma::ScriptApi), marked};
+    api.setCutawaySubject = [](void *ctx, phasma::Node node, uint32_t enabled) noexcept -> uint32_t
+    {
+        if (node != 1 && node != 2)
+            return 0;
+
+        static_cast<bool *>(ctx)[node - 1] = enabled != 0;
+        return 1;
+    };
+
+    const phasma::World world(api);
+    Require(world.SetCutawaySubject(2, true));
+    Require(world.SetCutawaySubject(2, true));
+    Require(!world.SetCutawaySubject(0, true));
+    Require(!marked[0] && marked[1]);
+    Require(world.SetCutawaySubject(2, false));
+    Require(!marked[0] && !marked[1]);
+}
+
 static void CheckController(const char *path)
 {
     struct State
@@ -1122,6 +1144,7 @@ int main(int argc, char **argv)
     CheckTrs();
     CheckDetachedTask();
     CheckGameKit();
+    CheckCutawaySubject();
     CheckController(argv[7]);
     CheckInstalledLoad(argv[1]);
     CheckLiveReloadPolicy(argv[1]);

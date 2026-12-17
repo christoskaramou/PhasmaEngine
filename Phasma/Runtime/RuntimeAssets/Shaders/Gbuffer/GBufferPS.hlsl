@@ -116,10 +116,17 @@ PS_OUTPUT_Gbuffer mainPS(PS_INPUT_Gbuffer input)
     }
 
     output.normal = float4(normalWS * 0.5f + 0.5f, 1.0f);
-    // 8-bit albedo keeps sRGB precision (Unreal's GBuffer base colour is an sRGB target); its readers decode it.
-    output.albedo = float4(pc.linearColor != 0 ? LinearToSrgb(combinedColor.xyz) : combinedColor.xyz, combinedColor.a);
     // Mixed transparent draws share one depth-sorted list.
     bool glass = pc.passType == 2u || (pc.passType == 3u && constants[id].renderType == 4u);
+    if (glass && mat.transmissionVolume.x > 0.0 && mat.transmissionVolume.y > 0.0)
+    {
+        float opticalDepth = mat.transmissionVolume.x / mat.transmissionVolume.y;
+        float3 tint = pow(clamp(mat.attenuationColor.rgb, 1e-6, 1.0), opticalDepth);
+        combinedColor.rgb *= pc.linearColor != 0 ? tint : LinearToSrgb(tint);
+    }
+
+    // 8-bit albedo keeps sRGB precision (Unreal's GBuffer base colour is an sRGB target); its readers decode it.
+    output.albedo = float4(pc.linearColor != 0 ? LinearToSrgb(combinedColor.xyz) : combinedColor.xyz, combinedColor.a);
     float transmission = glass ? 1.0f : 0.0f;
     output.metRough = float4(occlusion, roughness, metallic, transmission);
     // attenuationColor.w = nightEmissive flag; alpha 0 marks the pixel for the

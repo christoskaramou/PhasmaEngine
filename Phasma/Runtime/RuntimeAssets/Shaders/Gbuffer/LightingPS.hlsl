@@ -1,4 +1,9 @@
 #include "Lighting.hlsl"
+#ifdef PE_LAYER_LIGHTING
+#include "Transmission.hlsl"
+[[vk::binding(28, 0)]] Texture2D<float4> weightedColor;
+[[vk::binding(29, 0)]] Texture2D<float4> weightedEmission;
+#endif
 
 PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
@@ -9,8 +14,14 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
     float depth = DepthAt(Depth, sampler_Depth, input.uv);
 
-    // if the depth is near zero it hits the skybox (use epsilon for robustness)
-    if (depth == 0.0)
+#ifdef PE_LAYER_LIGHTING
+    // Previous layers retain their TAA mask. Shade only samples this draw replaced.
+    if (pc.passType == 4u && depth == pe_behindDepth.Load(int3(input.uv * pc.framebufferSize, 0)))
+        discard;
+#endif
+
+    // The clear value depends on the camera depth convention.
+    if (depth == cb_camForward.w)
     {
         // No need to re-sample skybox for transparent pass
         if (pc.passType)
@@ -39,6 +50,20 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float4 emissionSample = Emission.Sample(sampler_Emission, input.uv);
     float3 emmission = emissionSample.xyz;
     float3 wolrdPos  = GetPosFromUV(input.uv, depth, cb_invViewProj);
+
+#ifdef PE_LAYER_LIGHTING
+    if (pc.passType == 3u)
+    {
+        int3 location = int3(input.uv * pc.framebufferSize, 0);
+        float4 sum = weightedColor.Load(location);
+        float4 emission = weightedEmission.Load(location);
+        if (sum.a > 0.0)
+        {
+            albedo = float4(sum.rgb / sum.a, 1.0 - exp2(-emission.a));
+            emmission = emission.rgb / sum.a;
+        }
+    }
+#endif
 
     Material material;
     material.albedo    = albedo.xyz;
@@ -81,7 +106,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float3 diffuseOcclusion = (pc.passType == 0u && (cb_ssao & 4u) != 0u)
                                   ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
                                   : occlusion.xxx;
-    const float3 directOcclusion = (cb_ssao & 2u) != 0u ? materialAO.xxx : diffuseOcclusion;
+    const float3 directOcclusion = materialAO.xxx;
 
     float3 V = cb_orthographicCamera != 0u
                    ? normalize(-cb_camForward.xyz)
@@ -157,6 +182,10 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             fragColor += DirectLight(LoadDirectionalLight(i), material, wolrdPos, V, normal, directOcclusion, 1.0, energyCompensation);
     }
 
+    uint areaCount = cb_numAreaLights;
+    uint areaBase = 0u;
+    bool useAreaList = false;
+    uint slice = 0u;
     if (cb_forwardPlus == 0u)
     {
         for (uint i = 0; i < cb_numPointLights; ++i)
@@ -165,11 +194,20 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         for (uint j = 0; j < cb_numSpotLights; ++j)
             fragColor += ComputeSpotLight(j, material, wolrdPos, V, normal, directOcclusion, energyCompensation);
     }
-    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u)
+    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u || cb_numAreaLights != 0u)
     {
         uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
         uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
         uint4 forwardPlusTileData = ForwardPlusTileLightData[forwardPlusTileIndex];
+
+        slice = asuint(distance(cb_camPos.xyz, wolrdPos)) >> 23;
+        useAreaList = (forwardPlusTileData.z & 4u) == 0u;
+        if (useAreaList)
+        {
+            uint2 counts = ForwardPlusTileCounts();
+            areaBase = ForwardPlusListBase(counts.x * counts.y) + forwardPlusTileIndex * 32u;
+            areaCount = forwardPlusTileData.z >> 8;
+        }
 
         if ((forwardPlusTileData.z & 1u) != 0u)
         {
@@ -179,13 +217,19 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         else
         {
             for (uint i = 0; i < forwardPlusTileData.x; ++i)
-                fragColor += ComputePointLight(ForwardPlusPointLightIndices[forwardPlusListBase + i],
+            {
+                uint entry = ForwardPlusPointLightIndices[forwardPlusListBase + i];
+                if (!ClusterContains(entry, slice))
+                    continue;
+
+                fragColor += ComputePointLight(entry & 65535u,
                                                material,
                                                wolrdPos,
                                                V,
                                                normal,
                                                directOcclusion,
                                                energyCompensation);
+            }
         }
 
         if ((forwardPlusTileData.z & 2u) != 0u)
@@ -196,18 +240,36 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         else
         {
             for (uint j = 0; j < forwardPlusTileData.y; ++j)
-                fragColor += ComputeSpotLight(ForwardPlusSpotLightIndices[forwardPlusListBase + j],
-                                              material,
-                                              wolrdPos,
-                                              V,
-                                              normal,
-                                              directOcclusion,
-                                              energyCompensation);
+            {
+                uint entry = ForwardPlusSpotLightIndices[forwardPlusListBase + j];
+                if (!ClusterContains(entry, slice))
+                    continue;
+
+                fragColor += ComputeSpotLight(entry & 65535u,
+                                               material,
+                                               wolrdPos,
+                                               V,
+                                               normal,
+                                               directOcclusion,
+                                               energyCompensation);
+            }
         }
     }
 
-    for (uint k = 0; k < cb_numAreaLights; ++k)
-        fragColor += ComputeAreaLight(k, material, wolrdPos, V, normal, directOcclusion, energyCompensation);
+    for (uint k = 0u; k < areaCount; ++k)
+    {
+        uint index = k;
+        if (useAreaList)
+        {
+            uint entry = ForwardPlusSpotLightIndices[areaBase + k];
+            if (!ClusterContains(entry, slice))
+                continue;
+
+            index = entry & 65535u;
+        }
+
+        fragColor += ComputeAreaLight(index, material, wolrdPos, V, normal, directOcclusion, energyCompensation);
+    }
 
     float4 indirect = ProbeLighting(wolrdPos, normal);
     if (cb_screenProbes != 0 && pc.passType == 0)
@@ -257,6 +319,12 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         Cube.GetDimensions(0, cubeWidth, cubeHeight, cubeLevels);
         float transmissionMip = material.roughness * material.roughness * max(0.0f, cubeLevels - 1.0f);
         float3 transmitted = Cube.SampleLevel(sampler_Cube, transmissionDir, transmissionMip).rgb * material.albedo;
+#ifdef PE_LAYER_LIGHTING
+        float3 behind;
+        if (pc.passType == 4u && TransmissionSample(uint2(input.uv * pc.framebufferSize), depth, wolrdPos, normal, V, 1.5, behind))
+            transmitted = behind * material.albedo;
+#endif
+
         fragColor = lerp(fragColor, transmitted, transmissionWeight * 0.8f);
     }
 
@@ -271,7 +339,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     output.color.a   = pc.passType == 0u ? 1.0f : albedo.a;
 
     // Distance haze: exponential fog past cb_fogStart toward the blurred skybox in the view
-    // direction — the haze color IS the sky behind the pixel, so there is no horizon line. Softens
+    // direction â€” the haze color IS the sky behind the pixel, so there is no horizon line. Softens
     // far detail (e.g. voxel LOD band transitions). Runs for the transparent pass too (water).
     if (cb_fogDensity > 0.0f)
     {

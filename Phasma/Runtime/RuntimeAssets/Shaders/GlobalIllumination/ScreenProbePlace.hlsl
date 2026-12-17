@@ -14,28 +14,8 @@
 [[vk::binding(17, 0)]] RWStructuredBuffer<uint> sp_adaptiveCountOut;
 
 groupshared uint s_choice;
-groupshared float s_cosine[64];
-groupshared float s_light[64];
+groupshared float2 s_mass[64];
 groupshared float s_cdf[64];
-
-void InclusiveScan(uint t, inout float value, uint which)
-{
-    for (uint offset = 1; offset < 64; offset <<= 1)
-    {
-        float add = 0.0;
-        if (t >= offset)
-            add = which == 0 ? s_cosine[t - offset] : (which == 1 ? s_light[t - offset] : s_cdf[t - offset]);
-        GroupMemoryBarrierWithGroupSync();
-        value += add;
-        if (which == 0)
-            s_cosine[t] = value;
-        else if (which == 1)
-            s_light[t] = value;
-        else
-            s_cdf[t] = value;
-        GroupMemoryBarrierWithGroupSync();
-    }
-}
 
 // One workgroup per tile. Thread t is a placement candidate, then direction bin t (8x8 world-space octahedral
 // bins), then ray t.
@@ -135,19 +115,24 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const float3 prior = history ? ProbeFiniteRadiance(sp_binRadianceHistory.Load(int3(oldTile * 8 + bin, 0)).rgb) : 0.0.xxx;
     sp_binPriorOut[rayPixel] = float4(prior, history ? 1.0 : 0.0);
     float light = dot(prior, float3(0.2126, 0.7152, 0.0722)) * cosine;
-    const float ownCosine = cosine;
-    const float ownLight = light;
-    s_cosine[t] = cosine;
-    s_light[t] = light;
+    // Prefix sums commute with the mixture. Scan both masses together, then normalize once.
+    float2 mass = float2(cosine, light);
+    s_mass[t] = mass;
     GroupMemoryBarrierWithGroupSync();
-    InclusiveScan(t, cosine, 0);
-    InclusiveScan(t, light, 1);
-    const float totalCosine = s_cosine[63];
-    const float totalLight = s_light[63];
-    float weight = totalLight > 0.0 ? 0.25 * ownCosine / totalCosine + 0.75 * ownLight / totalLight : ownCosine / totalCosine;
-    s_cdf[t] = weight;
+    for (uint offset = 1; offset < 64; offset <<= 1)
+    {
+        if (t >= offset)
+            mass += s_mass[t - offset];
+
+        GroupMemoryBarrierWithGroupSync();
+        s_mass[t] = mass;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    const float2 totals = s_mass[63];
+    const float base = mass.x / totals.x;
+    s_cdf[t] = totals.y > 0.0 ? 0.25 * base + 0.75 * mass.y / totals.y : base;
     GroupMemoryBarrierWithGroupSync();
-    InclusiveScan(t, weight, 2);
     const float total = s_cdf[63];
 
     // Stratified: ray t takes the t-th of 64 equal slices of the distribution, all shifted by one random offset.

@@ -51,6 +51,7 @@ namespace pe
         Image *GetViewportRT() override { return m_sceneRenderer.GetViewportRT(); }
         Image *GetDepthStencilRT() override { return m_sceneRenderer.GetDepthStencilRT(); }
         Image *CreateFSSampledImage(Image *source) override;
+        void SetDynamicResolutionTarget(unsigned fps) override { m_sceneRenderer.SetDynamicResolutionTarget(fps); }
         uint64_t GetRenderedFrames() const override { return m_sceneRenderer.GetRenderedFrames(); }
         OpenPBRBuildProgress GetOpenPBRBuildProgress() const override { return m_sceneRenderer.GetOpenPBRBuildProgress(); }
 
@@ -75,6 +76,8 @@ namespace pe
         void ApplyPendingRenderScaleResize();
         void ApplyPendingOptionalRTSync();
 
+        std::shared_ptr<class PassInfo> m_hdrOutput;
+        std::shared_ptr<class PassInfo> m_sdrCapture;
         Scene &m_scene;
         SceneRendererCore m_sceneRenderer;
         RuntimeUiSystem *m_runtimeUi = nullptr;

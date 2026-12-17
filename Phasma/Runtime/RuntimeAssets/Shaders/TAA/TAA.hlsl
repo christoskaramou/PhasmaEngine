@@ -26,6 +26,9 @@ struct PushConstants
     float historyValid; // 0 on the first frame, after a reset and on a camera cut
     float orthoNearOrigin; // depth of view-space zero in near=1 space; zero for perspective
     float4x4 skyReprojection; // current NDC -> previous NDC for the infinitely distant sky
+#ifdef TAA_DEPTH_JITTER
+    float2 previousDepthOffset;
+#endif
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> pc;
@@ -73,7 +76,7 @@ int2 ClampInput(int2 p)
 
 float3 LoadCurrent(int2 p)
 {
-    return Tonemap(in_color.Load(int3(ClampInput(p), 0)).rgb);
+    return Tonemap(Sanitize(in_color.Load(int3(ClampInput(p), 0)).rgb));
 }
 
 float3 ClipToBox(float3 boxMin, float3 boxMax, float3 history)
@@ -207,10 +210,10 @@ void main(uint3 id : SV_DispatchThreadID)
                 moment2 += color * color;
             }
 
-            if (filteredCurrent)
+            if (filteredCurrent || pc.historyValid == 0.0)
             {
                 const float2 distance = float2(x, y) + sampleOffset;
-                const float weight = exp(-2.29 * dot(distance, distance));
+                const float weight = exp(-3.5 * dot(distance, distance));
                 filtered += color * weight;
                 filteredWeight += weight;
             }
@@ -220,9 +223,10 @@ void main(uint3 id : SV_DispatchThreadID)
             if (fullNeighborhood && !corner && !centerTap)
                 continue;
 
-            // Strict comparison keeps the first tap on ties.
+            // Prefer the center motion vector on equal-depth surfaces.
             const float depth = in_depth.Load(int3(ClampInput(tap), 0));
-            if (TAA_REVERSE_DEPTH ? depth > closestDepth : depth < closestDepth)
+            const bool nearer = TAA_REVERSE_DEPTH ? depth > closestDepth : depth < closestDepth;
+            if (nearer || (centerTap && depth == closestDepth))
             {
                 closestDepth = depth;
                 closestTap = ClampInput(tap);
@@ -252,7 +256,12 @@ void main(uint3 id : SV_DispatchThreadID)
     // Disocclusion: the reprojected position held a closer surface last frame, so its colour is not this one's.
     if (historyValid)
     {
-        const float previousDepth = FarthestPreviousDepth(historyUV);
+        // History is resolved, but the depth copy still occupies the previous jittered grid.
+        float2 depthUV = historyUV;
+#ifdef TAA_DEPTH_JITTER
+        depthUV += pc.previousDepthOffset;
+#endif
+        const float previousDepth = FarthestPreviousDepth(depthUV);
         // Apply the same tolerance in near=1 space, after selecting taps at native precision.
         const float previousNear = TAA_REVERSE_DEPTH ? previousDepth : 1.0 - previousDepth;
         const float currentNear = TAA_REVERSE_DEPTH ? closestDepth : 1.0 - closestDepth;
@@ -265,7 +274,14 @@ void main(uint3 id : SV_DispatchThreadID)
 
     if (!historyValid)
     {
-        // No usable history: a stable, de-jittered bilinear fetch of this frame alone.
+        // Seed cuts in the same compressed domain as accumulation. Filtering raw HDR
+        // before tonemapping lets a single bright sample flood adjacent pixels.
+        if (pc.historyValid == 0.0)
+        {
+            out_color[coord] = float4(Sanitize(InverseTonemap(filtered / filteredWeight)), 1.0);
+            return;
+        }
+
         const float3 spatial = in_color.SampleLevel(sampler_linear_clamp, inputPosition / pc.resolution, 0).rgb;
         out_color[coord] = float4(Sanitize(spatial), 1.0);
         return;
@@ -285,8 +301,10 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         const float3 mean = moment1 / tapCount;
         const float3 sigma = sqrt(max(moment2 / tapCount - mean * mean, 0.0));
-        boxMin = max(boxMin, mean - sigma);
-        boxMax = min(boxMax, mean + sigma);
+        // A thin line can sit outside one sigma. Keep more of it on opaque surfaces.
+        const float3 radius = sigma * lerp(1.5, 1.0, reactive);
+        boxMin = max(boxMin, mean - radius);
+        boxMax = min(boxMax, mean + radius);
     }
 
     history = ClipToBox(boxMin, boxMax, history);
@@ -298,15 +316,24 @@ void main(uint3 id : SV_DispatchThreadID)
     const float difference = abs(currentLuma - historyLuma) / max(max(currentLuma, historyLuma), 0.2);
     const float agreement = (1.0 - difference) * (1.0 - difference);
     const float speed = length(velocity * 0.5 * pc.displaySize);
-    const float maxFeedback = lerp(0.94, bicubic ? 0.85 : 0.7, saturate(speed * 0.125));
+    const float maxFeedback = lerp(0.94, bicubic ? 0.80 : 0.7, saturate(speed * 0.125));
     const float feedback = lerp(min(0.8, maxFeedback), maxFeedback, agreement);
 
-    // When upscaling, an input sample far from this output pixel's centre says less about it.
+    // Prefer centred phases even at native size. The Gaussian path already accounts for jitter.
     const float2 scale = pc.displaySize / pc.resolution;
     const float upscale = max(scale.x * scale.y - 1.0, 0.0);
     float currentWeight = 1.0 - feedback;
+    const float distanceSq = dot(sampleOffset, sampleOffset);
+    if (!filteredCurrent)
+        currentWeight *= 1.5 * exp(-3.0 * distanceSq);
+
     if (upscale > 0.0)
-        currentWeight *= exp(-4.0 * upscale * dot(sampleOffset, sampleOffset));
+    {
+        // A narrower footprint otherwise starves moving pixels at half scale:
+        // compensate for the lower number of contributing phases per display pixel.
+        const float density = 1.0 + min(upscale, 3.0) * saturate(speed * 0.25);
+        currentWeight = min(0.5, currentWeight * density * exp(-4.0 * upscale * distanceSq));
+    }
 
     // A changed light or a moving background behind glass need not follow surface velocity.
     // A jittered edge already represented near the history tap is not a lighting change.

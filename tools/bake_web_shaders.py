@@ -78,12 +78,13 @@ def required_editor_variants():
                       "Particle/ParticleVS"),
         (FRAGMENT, "mainPS", "Depth/DepthPS Utilities/GridPS Utilities/LinesPS Utilities/AABBsPS "
                        "Utilities/AdditivePS Outline/OutlineMaskPS Outline/OutlineCompositePS Perception/ObjectIdPS Tonemap/TonemapPS "
-                       "SSR/SSRPS Bloom/BrightFilterPS Bloom/DownsamplePS "
+                       "SSR/SSRPS Atmosphere/Sky Bloom/BrightFilterPS Bloom/DownsamplePS "
                        "Bloom/CompositePS ColorGrading/ColorGradingPS DepthOfField/DOFPS MotionBlur/MotionBlurPS "
-                       "Particle/ParticlePS"),
+                       "Particle/ParticlePS Particle/ParticleResolvePS"),
         (COMPUTE, "mainCS", "Compute/ShadowCullCS Compute/BitonicSortCS Compute/SSAOCS Particle/ParticleCS "
                        "Particle/ParticleCompactCS Particle/ParticleScheduleCS Particle/ParticleSimIndirectCS "
-                       "DepthOfField/DOFPrepassCS DepthOfField/DOFTileDilateCS"),
+                       "DepthOfField/DOFPrepassCS DepthOfField/DOFTileDilateCS "
+                       "DepthOfField/DOFGatherCS MotionBlur/MotionTilesCS SSR/SSRDepth"),
         (COMPUTE, "main", "Sharpen/RCAS"),
         (COMPUTE, "clearCS", "Perception/ObjectIdClearCS"),
         (COMPUTE, "reduceCS", "Perception/ObjectIdReduceCS"),
@@ -92,12 +93,14 @@ def required_editor_variants():
             yield path, stage, entry, ()
 
     yield "Compute/CullingCS", COMPUTE, "mainCS", (("VOXEL_HIZ", "1"),)
+    yield "Atmosphere/Sky", FRAGMENT, "scatterPS", ()
+    yield "SSR/SSRPS", FRAGMENT, "mainPS", (("SSR_ULTRA", "1"),)
     # Match the Custom variants and the define order passed to Shader::Create.
     yield "Tonemap/AutoExposureHistogram", COMPUTE, "main", ()
     yield "Tonemap/AutoExposureReduce", COMPUTE, "main", ()
     yield "Tonemap/TonemapPS", FRAGMENT, "mainPS", (("AUTO_EXPOSURE", "1"),)
     for flags in range(16):
-        defines = (("TAA_FLAGS", f"{flags}u"),)
+        defines = (("TAA_DEPTH_JITTER", "1"), ("TAA_FLAGS", f"{flags}u"))
         yield "TAA/TAA", COMPUTE, "main", defines
         yield "TAA/TAA", COMPUTE, "main", (*defines, ("HDR_SCENE", "1"))
     for steps in range(13):
@@ -109,6 +112,11 @@ def required_editor_variants():
 
     for define in ("SSAO_BLUR_PASS", "SSAO_UPSAMPLE_PASS"):
         yield "Compute/SSAOCS", COMPUTE, "mainCS", ((define, "1"),)
+
+    # GTAOPass::UpdateComputePassInfo appends a local profile define after the global one.
+    for kernel in ("", "DEPTH_COPY", "DEPTH_REDUCE", "DENOISE", "UPSAMPLE"):
+        defines = ((f"GTAO_{kernel}_PASS", "1"),) if kernel else ()
+        yield "Compute/GTAOCS", COMPUTE, "mainCS", (*defines, ("PE_WEB_PROFILE", "1"))
 
     # PassInfo::Apply and GbufferPass::ApplyGBufferSurface select these material stages.
     for asset in ("PassInfo/standard_pbr.pass", "Shaders/Voxel/voxel_gbuffer.passinfo",

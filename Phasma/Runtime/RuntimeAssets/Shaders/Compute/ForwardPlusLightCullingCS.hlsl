@@ -28,7 +28,7 @@
 [[vk::binding(4, 0)]] cbuffer ForwardPlusCullingUBO : register(b4, space0)
 {
     float4x4 cb_viewProj;
-    float4 cb_cameraRight;
+    float4 cb_cameraPosition;
     float4 cb_cameraUp;
     float4 cb_framebufferAndTiles; // xy: framebuffer size, zw: tile counts
 };
@@ -37,7 +37,16 @@
 
 groupshared uint gs_pointCount;
 groupshared uint gs_spotCount;
-groupshared uint gs_overflowMask;
+groupshared uint gs_areaCount;
+
+// Two logarithmic radial slice endpoints per entry. Expand one bin for reconstruction error.
+uint ClusterEntry(uint index, float3 center, float radius)
+{
+    float d = distance(center, cb_cameraPosition.xyz);
+    uint lo = asuint(max(0.0f, d - radius)) >> 23;
+    uint hi = asuint(d + radius) >> 23;
+    return index | ((max(lo, 1u) - 1u) << 16) | (min(hi + 1u, 255u) << 24);
+}
 
 PointLight LoadPointLight(uint index)
 {
@@ -90,8 +99,7 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     {
         gs_pointCount = 0;
         gs_spotCount = 0;
-        gs_overflowMask = 0;
-        TileLightData[tileIndex] = uint4(0, 0, 0, 0);
+        gs_areaCount = 0;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -110,9 +118,7 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
             uint slot;
             InterlockedAdd(gs_pointCount, 1, slot);
             if (slot < FORWARD_PLUS_MAX_LIGHTS_PER_TILE)
-                PointLightIndices[listBase + slot] = i;
-            else
-                InterlockedOr(gs_overflowMask, 1);
+                PointLightIndices[listBase + slot] = ClusterEntry(i, light.position.xyz, light.position.w);
         }
     }
 
@@ -124,9 +130,22 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
             uint slot;
             InterlockedAdd(gs_spotCount, 1, slot);
             if (slot < FORWARD_PLUS_MAX_LIGHTS_PER_TILE)
-                SpotLightIndices[listBase + slot] = j;
-            else
-                InterlockedOr(gs_overflowMask, 2);
+                SpotLightIndices[listBase + slot] = ClusterEntry(j, light.position.xyz, light.position.w);
+        }
+    }
+
+    const uint areaBase = tileCountX * tileCountY * FORWARD_PLUS_MAX_LIGHTS_PER_TILE + tileIndex * 32u;
+    for (uint k = groupThreadId.x; k < cb_numAreaLights; k += 64)
+    {
+        uint offset = cb_offsetAreaLights + k * 64;
+        float4 position = asfloat(LightsBuffer.Load4(offset + 16));
+        float radius = position.w + 0.5f * length(asfloat(LightsBuffer.Load2(offset + 48)));
+        if (SphereOverlapsTile(position.xyz, radius, ndcMin, ndcMax))
+        {
+            uint slot;
+            InterlockedAdd(gs_areaCount, 1, slot);
+            if (slot < 32u)
+                SpotLightIndices[areaBase + slot] = ClusterEntry(k, position.xyz, radius);
         }
     }
 
@@ -134,9 +153,14 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
     if (groupThreadId.x == 0)
     {
-        TileLightData[tileIndex] = uint4(min(gs_pointCount, (uint)FORWARD_PLUS_MAX_LIGHTS_PER_TILE),
-                                         min(gs_spotCount, (uint)FORWARD_PLUS_MAX_LIGHTS_PER_TILE),
-                                         gs_overflowMask,
-                                         0);
+        const uint limit = FORWARD_PLUS_MAX_LIGHTS_PER_TILE;
+        uint mask = gs_pointCount > limit || cb_numPointLights > 65536u ? 1u : 0u;
+        mask |= gs_spotCount > limit || cb_numSpotLights > 65536u ? 2u : 0u;
+        mask |= gs_areaCount > 32u || cb_numAreaLights > 65536u ? 4u : 0u;
+        uint spills = gs_pointCount - min(gs_pointCount, limit);
+        spills += gs_spotCount - min(gs_spotCount, limit);
+        spills += gs_areaCount - min(gs_areaCount, 32u);
+        mask |= min(gs_areaCount, 32u) << 8;
+        TileLightData[tileIndex] = uint4(min(gs_pointCount, limit), min(gs_spotCount, limit), mask, spills);
     }
 }

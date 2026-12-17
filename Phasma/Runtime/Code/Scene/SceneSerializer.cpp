@@ -280,7 +280,9 @@ namespace pe
             v.AddMember("color_grading_saturation", p.color_grading_saturation, alloc);
             v.AddMember("color_grading_contrast", p.color_grading_contrast, alloc);
             v.AddMember("color_grading_intensity", p.color_grading_intensity, alloc);
+            v.AddMember("color_grading_lut_blend", p.color_grading_lut_blend, alloc);
             v.AddMember("color_grading_mask", rapidjson::Value(p.color_grading_mask.c_str(), alloc), alloc);
+            v.AddMember("color_grading_lut", rapidjson::Value(p.color_grading_lut.c_str(), alloc), alloc);
             v.AddMember("dof", p.dof, alloc);
             v.AddMember("dof_blur_range", p.dof_blur_range, alloc);
             v.AddMember("dof_quality", p.dof_quality, alloc);
@@ -391,8 +393,11 @@ namespace pe
             F("color_grading_saturation", p.color_grading_saturation);
             F("color_grading_contrast", p.color_grading_contrast);
             F("color_grading_intensity", p.color_grading_intensity);
+            F("color_grading_lut_blend", p.color_grading_lut_blend);
             if (v.HasMember("color_grading_mask") && v["color_grading_mask"].IsString())
                 p.color_grading_mask = v["color_grading_mask"].GetString();
+            if (v.HasMember("color_grading_lut") && v["color_grading_lut"].IsString())
+                p.color_grading_lut = v["color_grading_lut"].GetString();
             B("dof", p.dof);
             F("dof_blur_range", p.dof_blur_range);
             I("dof_quality", p.dof_quality);
@@ -436,6 +441,7 @@ namespace pe
             settings.AddMember("linear_color", s.linear_color, allocator);
             settings.AddMember("openpbr", s.openpbr, allocator);
             settings.AddMember("openpbr_debug", s.openpbr_debug, allocator);
+            settings.AddMember("openpbr_env_quality", s.openpbr_env_quality, allocator);
             settings.AddMember("openpbr_env_samples", std::clamp(s.openpbr_env_samples, 1, 512), allocator);
             settings.AddMember("dynamic_rendering", s.dynamic_rendering, allocator);
             settings.AddMember("use_Disney_PBR", s.use_Disney_PBR, allocator);
@@ -472,12 +478,15 @@ namespace pe
             settings.AddMember("gi_hysteresis", s.gi_hysteresis, allocator);
             settings.AddMember("gi_traced_visibility", s.gi_traced_visibility, allocator);
             settings.AddMember("rt_reflections", s.rt_reflections, allocator);
+            settings.AddMember("rt_reflections_without_gi", s.rt_reflections_without_gi, allocator);
             settings.AddMember("rt_reflections_quality", s.rt_reflections_quality, allocator);
             const float distance = s.rt_reflections_max_distance;
             settings.AddMember("rt_reflections_max_distance", std::isfinite(distance) ? distance : 10000.f, allocator);
             settings.AddMember("rt_reflections_samples", s.rt_reflections_samples, allocator);
             settings.AddMember("shadows", s.shadows, allocator);
             settings.AddMember("virtual_shadow_maps", s.virtual_shadow_maps, allocator);
+            settings.AddMember("vsm_quality", s.vsm_quality, allocator);
+            settings.AddMember("vsm_page_budget", s.vsm_page_budget, allocator);
             settings.AddMember("shadow_map_size", s.shadow_map_size, allocator);
             settings.AddMember("num_cascades", s.num_cascades, allocator);
             settings.AddMember("shadow_distance", s.shadow_distance, allocator);
@@ -525,6 +534,16 @@ namespace pe
             settings.AddMember("right_handed", gSettings.right_handed, allocator);
             settings.AddMember("reverse_depth", gSettings.reverse_depth, allocator);
             AddPipelineMembers(settings, allocator, gSettings);
+            settings.AddMember("atmosphere", gSettings.atmosphere, allocator);
+            settings.AddMember("clouds", gSettings.clouds, allocator);
+            settings.AddMember("shafts", gSettings.shafts, allocator);
+            settings.AddMember("atmosphere_quality", gSettings.atmosphere_quality, allocator);
+            settings.AddMember("clouds_quality", gSettings.clouds_quality, allocator);
+            settings.AddMember("shafts_quality", gSettings.shafts_quality, allocator);
+            settings.AddMember("atmosphere_steps", gSettings.atmosphere_steps, allocator);
+            settings.AddMember("clouds_steps", gSettings.clouds_steps, allocator);
+            settings.AddMember("shafts_steps", gSettings.shafts_steps, allocator);
+            settings.AddMember("cloud_coverage", gSettings.cloud_coverage, allocator);
             settings.AddMember("fog", gSettings.fog, allocator);
             settings.AddMember("fog_density", gSettings.fog_density, allocator);
             settings.AddMember("fog_start", gSettings.fog_start, allocator);
@@ -717,6 +736,11 @@ namespace pe
             gSettings.openpbr = settings.HasMember("openpbr") && settings["openpbr"].IsBool() && settings["openpbr"].GetBool();
             gSettings.openpbr_debug = settings.HasMember("openpbr_debug") && settings["openpbr_debug"].IsBool() && settings["openpbr_debug"].GetBool();
 
+            const auto envTier = settings.FindMember("openpbr_env_quality");
+            gSettings.openpbr_env_quality = envTier != settings.MemberEnd() && envTier->value.IsInt()
+                                                ? envTier->value.GetInt()
+                                                : static_cast<int>(QualityTier::Custom);
+
             const auto envSamples = settings.FindMember("openpbr_env_samples");
             gSettings.openpbr_env_samples = envSamples != settings.MemberEnd() && envSamples->value.IsInt()
                                                 ? std::clamp(envSamples->value.GetInt(), 1, 512)
@@ -747,6 +771,11 @@ namespace pe
             const auto rtReflections = settings.FindMember("rt_reflections");
             gSettings.rt_reflections = rtReflections == settings.MemberEnd() || !rtReflections->value.IsBool() ||
                                        rtReflections->value.GetBool();
+
+            const auto standalone = settings.FindMember("rt_reflections_without_gi");
+            gSettings.rt_reflections_without_gi = standalone != settings.MemberEnd() &&
+                                                  standalone->value.IsBool() &&
+                                                  standalone->value.GetBool();
 
             const auto tier = settings.FindMember("rt_reflections_quality");
             gSettings.rt_reflections_quality = tier != settings.MemberEnd() && tier->value.IsInt()
@@ -796,6 +825,10 @@ namespace pe
             gSettings.virtual_shadow_maps = settings.HasMember("virtual_shadow_maps") &&
                                             settings["virtual_shadow_maps"].IsBool() &&
                                             settings["virtual_shadow_maps"].GetBool();
+            if (settings.HasMember("vsm_quality") && settings["vsm_quality"].IsInt())
+                gSettings.vsm_quality = settings["vsm_quality"].GetInt();
+            if (settings.HasMember("vsm_page_budget") && settings["vsm_page_budget"].IsUint())
+                gSettings.vsm_page_budget = std::clamp(settings["vsm_page_budget"].GetUint(), 1u, 64u);
             if (settings.HasMember("shadow_map_size"))
                 gSettings.shadow_map_size = settings["shadow_map_size"].GetUint();
             if (settings.HasMember("num_cascades"))
@@ -874,11 +907,28 @@ namespace pe
             auto &gSettings = Settings::Get<SceneSettings>();
             // Legacy files omit newer fields. Start with scene defaults, not the last scene's profile.
             static_cast<PostProcessProfile &>(gSettings) = PostProcessProfile{};
+            gSettings.virtual_shadow_maps = false;
+            gSettings.vsm_quality = static_cast<int>(QualityTier::Custom);
+            gSettings.vsm_page_budget = 64;
+            gSettings.atmosphere = false;
+            gSettings.clouds = false;
+            gSettings.shafts = false;
+            gSettings.atmosphere_quality = static_cast<int>(QualityTier::High);
+            gSettings.clouds_quality = static_cast<int>(QualityTier::High);
+            gSettings.shafts_quality = static_cast<int>(QualityTier::High);
+            gSettings.atmosphere_steps = 12;
+            gSettings.clouds_steps = 12;
+            gSettings.shafts_steps = 12;
+            gSettings.cloud_coverage = 0.48f;
+
             if (!document.HasMember("settings") || !document["settings"].IsObject())
             {
+                gSettings.openpbr_env_quality = static_cast<int>(QualityTier::Custom);
+                gSettings.openpbr_env_samples = 8;
                 gSettings.screen_probes_quality = static_cast<int>(QualityTier::High);
                 gSettings.screen_probe_spacing = 16;
                 gSettings.rt_reflections = true;
+                gSettings.rt_reflections_without_gi = false;
                 gSettings.rt_reflections_quality = static_cast<int>(QualityTier::High);
                 gSettings.rt_reflections_max_distance = 10000.f;
                 gSettings.rt_reflections_samples = 9;
@@ -899,6 +949,36 @@ namespace pe
                 PE_WARN("[Scene] Ignoring saved reverse_depth=%s; this is fixed by the active runtime/backend setup",
                         settings["reverse_depth"].GetBool() ? "true" : "false");
             }
+            if (settings.HasMember("atmosphere") && settings["atmosphere"].IsBool())
+                gSettings.atmosphere = settings["atmosphere"].GetBool();
+
+            if (settings.HasMember("clouds") && settings["clouds"].IsBool())
+                gSettings.clouds = settings["clouds"].GetBool();
+
+            if (settings.HasMember("shafts") && settings["shafts"].IsBool())
+                gSettings.shafts = settings["shafts"].GetBool();
+
+            if (settings.HasMember("atmosphere_quality") && settings["atmosphere_quality"].IsInt())
+                gSettings.atmosphere_quality = settings["atmosphere_quality"].GetInt();
+
+            if (settings.HasMember("clouds_quality") && settings["clouds_quality"].IsInt())
+                gSettings.clouds_quality = settings["clouds_quality"].GetInt();
+
+            if (settings.HasMember("shafts_quality") && settings["shafts_quality"].IsInt())
+                gSettings.shafts_quality = settings["shafts_quality"].GetInt();
+
+            if (settings.HasMember("atmosphere_steps") && settings["atmosphere_steps"].IsInt())
+                gSettings.atmosphere_steps = settings["atmosphere_steps"].GetInt();
+
+            if (settings.HasMember("clouds_steps") && settings["clouds_steps"].IsInt())
+                gSettings.clouds_steps = settings["clouds_steps"].GetInt();
+
+            if (settings.HasMember("shafts_steps") && settings["shafts_steps"].IsInt())
+                gSettings.shafts_steps = settings["shafts_steps"].GetInt();
+
+            if (settings.HasMember("cloud_coverage") && settings["cloud_coverage"].IsNumber())
+                gSettings.cloud_coverage = settings["cloud_coverage"].GetFloat();
+
             if (settings.HasMember("fog"))
                 gSettings.fog = settings["fog"].GetBool();
             if (settings.HasMember("fog_density"))

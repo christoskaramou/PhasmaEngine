@@ -8,6 +8,7 @@
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
 #include "Scene/Scene.h"
+#include "Scene/ModelAsset.h"
 #include "Scene/SceneAccess.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
@@ -125,6 +126,9 @@ namespace pe
         PushConstants_DepthPass constants;
         constants.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
         constants.cutaway = GetCutawayConstants(depth.GetWidth_f(), depth.GetHeight_f());
+        if (GetGlobalComponent<DepthPass>()->GetSubjectDepth())
+            constants.cutaway.params.z = Settings::Get<SceneSettings>().reverse_depth ? 2.0f : -2.0f;
+
         const uint32_t verticesOffset = static_cast<uint32_t>(scene.GetVerticesOffset());
         std::memcpy(&constants.cutaway.params.w, &verticesOffset, sizeof(uint32_t));
         const uint32_t positionsOffset = static_cast<uint32_t>(scene.GetPositionsOffset());
@@ -365,6 +369,7 @@ namespace pe
                 set0->SetBuffer(11, clusterMeshletVerts);
             if (set0->HasBinding(12))
                 set0->SetBuffer(12, clusterMeshletTris);
+            BindSubjectDepth(*set0);
             set0->Update();
         };
 
@@ -394,9 +399,43 @@ namespace pe
         cmd->DrawMeshTasksIndirect(counters, static_cast<size_t>(indirectArgSlot) * sizeof(uint32_t), 1u);
     }
 
+    void DepthPass::SyncSubjectDepth(const Scene &scene)
+    {
+        if (!scene.HasCutawaySubjects())
+        {
+            m_subjectDepth = nullptr;
+            return;
+        }
+
+        if (m_subjectDepth)
+            return;
+
+        if (!m_subjectSS)
+        {
+            ConfigurePasses(true);
+            UpdateDescriptorSets();
+        }
+
+        m_subjectDepth = RequireActiveSceneRendererHost().CreateDepthStencilTarget(
+            "cutawaySubjects", RHII.GetDepthFormat(), PE_IMAGE_USAGE_NONE, true, m_depthStencil->GetClearColor().x);
+    }
+
+    void BindSubjectDepth(Descriptor &set)
+    {
+        if (!set.HasBinding(13))
+            return;
+
+        Image *image = GetGlobalComponent<DepthPass>()->GetSubjectDepth();
+        if (!image)
+            image = ModelAsset::GetDefaultResources().black;
+
+        set.SetImageView(13, image->GetSRV());
+    }
+
     void DepthPass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
+        m_subjectDepth = nullptr;
         m_depthStencil = rs->GetDepthStencilTarget("depthStencil");
         m_visibility = SceneUsesVisibilityBuffer() ? rs->GetRenderTarget("visibility") : nullptr;
 
@@ -422,20 +461,31 @@ namespace pe
 
     void DepthPass::UpdatePassInfo()
     {
-        const bool visibility = m_visibility != nullptr;
         m_openpbrActive = SceneUsesOpenPBR();
+        ConfigurePasses(false);
+    }
+
+    void DepthPass::ConfigurePasses(bool subjectsOnly)
+    {
+        const bool visibility = m_visibility != nullptr;
         const bool openpbrActive = m_openpbrActive;
         auto configureDepthPass = [visibility, openpbrActive](PassInfo &passInfo,
                                                               const std::string &name,
                                                               PeCullMode cullMode,
-                                                              bool clusterPull)
+                                                              bool clusterPull,
+                                                              bool subject = false)
         {
             std::vector<Define> defines;
             if (visibility)
                 defines.push_back(Define{"VISIBILITY", "1"});
             if (visibility && openpbrActive)
                 defines.push_back(Define{"OPENPBR_ACTIVE", "1"});
-            const std::string fragmentSource = visibility ? "Shaders/Depth/VisibilityPS.hlsl" : "Shaders/Depth/DepthPS.hlsl";
+            if (subject)
+                defines.push_back(Define{"PE_SUBJECT_DEPTH", "1"});
+
+            const bool writeVisibility = visibility && !subject;
+            const std::string fragmentSource = writeVisibility ? "Shaders/Depth/VisibilityPS.hlsl"
+                                                               : "Shaders/Depth/DepthPS.hlsl";
 
             std::vector<Define> vertDefines = defines;
             if (visibility && !SceneUsesWebProfile())
@@ -455,16 +505,31 @@ namespace pe
             passInfo.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
             passInfo.cullMode = cullMode;
 
-            passInfo.colorFormats = visibility ? std::vector<::PeFormat>{PE_FORMAT_R32G32B32A32_UINT}
-                                               : std::vector<::PeFormat>{};
-            passInfo.colorBlendAttachments = visibility ? std::vector<BlendState>{VisibilityBlendState(true)}
-                                                        : std::vector<BlendState>{};
+            passInfo.colorFormats = writeVisibility ? std::vector<::PeFormat>{PE_FORMAT_R32G32B32A32_UINT}
+                                                    : std::vector<::PeFormat>{};
+            passInfo.colorBlendAttachments = writeVisibility ? std::vector<BlendState>{VisibilityBlendState(true)}
+                                                             : std::vector<BlendState>{};
 
             passInfo.depthFormat = RHII.GetDepthFormat();
             passInfo.depthTestEnable = true;
             passInfo.depthWriteEnable = true;
             passInfo.Update();
         };
+
+        // A normal rebuild also refreshes existing subject variants, but never creates unused ones.
+        if (subjectsOnly || m_subjectSS)
+        {
+            if (!m_subjectSS)
+                m_subjectSS = std::make_shared<PassInfo>();
+            if (!m_subjectDS)
+                m_subjectDS = std::make_shared<PassInfo>();
+
+            configureDepthPass(*m_subjectSS, "SubjectDepth_pipeline", PE_CULL_MODE_FRONT, false, true);
+            configureDepthPass(*m_subjectDS, "SubjectDepth_DS_pipeline", PE_CULL_MODE_NONE, false, true);
+        }
+
+        if (subjectsOnly)
+            return;
 
         configureDepthPass(*m_passInfo, "DepthPrePass_pipeline", PE_CULL_MODE_FRONT, false);
 
@@ -502,6 +567,8 @@ namespace pe
         m_masks.Update(scene);
         uint32_t frame = RHII.GetFrameIndex();
 
+        const std::array passes{m_passInfo.get(), m_passInfoDS.get(), m_subjectSS.get(), m_subjectDS.get(),
+                                m_clusterPullPassInfo.get(), m_clusterPullPassInfoDS.get()};
         uint64_t geoVersion = scene.GetGeometryVersion();
         if (geoVersion != m_lastGeometryVersion)
         {
@@ -509,7 +576,7 @@ namespace pe
 
             for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
-                for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get(), m_clusterPullPassInfo.get(), m_clusterPullPassInfoDS.get()})
+                for (PassInfo *passInfo : passes)
                 {
                     if (!passInfo)
                         continue;
@@ -530,7 +597,7 @@ namespace pe
 
         if (scene.GetMeshCount() > 0)
         {
-            for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get(), m_clusterPullPassInfo.get(), m_clusterPullPassInfoDS.get()})
+            for (PassInfo *passInfo : passes)
             {
                 if (!passInfo)
                     continue;
@@ -561,6 +628,7 @@ namespace pe
                 if (setUniforms->HasBinding(8))
                     setUniforms->SetBuffer(8, scene.GetClusterAttributeBuffer() ? scene.GetClusterAttributeBuffer() : fallback);
 
+                BindSubjectDepth(*setUniforms);
                 setUniforms->Update();
             }
 
@@ -634,6 +702,36 @@ namespace pe
             Buffer *alphaCutDS = occlusion ? m_scene->GetOccAlphaCutDSA(frame) : m_scene->GetIndirectAlphaCutDS(frame);
             Buffer *hwClusterSS = occlusion ? m_scene->GetOccClusterHwSSA(frame) : m_scene->GetIndirectClusterHwSS(frame);
             Buffer *hwClusterDS = occlusion ? m_scene->GetOccClusterHwDSA(frame) : m_scene->GetIndirectClusterHwDS(frame);
+
+            if (m_subjectDepth)
+            {
+                // Replay the same visible LODs, instance IDs, pose and alpha coverage. Only the subject
+                // vertex variant clips non-subjects. Clear every frame, including empty draw buckets.
+                Attachment depth{};
+                depth.image = m_subjectDepth;
+                depth.loadOp = PE_LOAD_OP_CLEAR;
+                depth.storeOp = PE_STORE_OP_STORE;
+                cmd->BeginPass(1, &depth, "SubjectDepth");
+                cmd->SetViewport(0.f, 0.f, m_subjectDepth->GetWidth_f(), m_subjectDepth->GetHeight_f());
+                cmd->SetScissor(0, 0, m_subjectDepth->GetWidth(), m_subjectDepth->GetHeight());
+                cmd->BindPipeline(*m_subjectSS);
+                cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+                cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
+                m_scene->BindDrawIdBuffer(cmd);
+                cmd->SetConstants(pushConstants);
+                cmd->PushConstants();
+                m_scene->DrawBucket(cmd, opaqueSS, counters, 0, opaqueMaxDraws);
+                m_scene->DrawBucket(cmd, alphaCutSS, counters, 1, meshMaxDraws);
+                cmd->BindPipeline(*m_subjectDS);
+                m_scene->DrawBucket(cmd, opaqueDS, counters, 5, opaqueMaxDraws);
+                m_scene->DrawBucket(cmd, alphaCutDS, counters, 6, meshMaxDraws);
+                cmd->EndPass();
+
+                cmd->ImageBarrier({.image = m_subjectDepth,
+                                   .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                                   .accessMask = PE_ACCESS_SHADER_READ});
+            }
 
             m_masks.Prepare(cmd, *m_scene);
 
@@ -749,6 +847,7 @@ namespace pe
         m_masks.Clear();
         m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
 
+        DestroyClusterMeshPassInfos(m_subjectSS, m_subjectDS);
         DestroyClusterSwPassInfos(m_swRasterPassInfo, m_swResolvePassInfo);
         DestroyClusterMeshPassInfos(m_clusterMeshPassInfo, m_clusterMeshPassInfoDS);
         DestroyClusterMeshPassInfos(m_clusterPullPassInfo, m_clusterPullPassInfoDS);

@@ -30,7 +30,14 @@ namespace pe
     void SharpenPass::UpdatePassInfo()
     {
         m_passInfo->name = "Sharpen_Pipeline";
-        m_passInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Sharpen/RCAS.hlsl", .entryPoint = "main", .stage = PE_SHADER_STAGE_COMPUTE, .defines = std::vector<Define>{}});
+        ShaderDesc desc{};
+        desc.sourcePath = Path::RuntimeAssets + "Shaders/Sharpen/RCAS.hlsl";
+        desc.entryPoint = "main";
+        desc.stage = PE_SHADER_STAGE_COMPUTE;
+        if (RequireActiveSceneRendererHost().GetDisplayRT()->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT)
+            desc.defines.push_back({"HDR_DISPLAY", "1"});
+
+        m_passInfo->pCompShader = Shader::Create(desc);
         m_passInfo->Update();
     }
 

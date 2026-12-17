@@ -1,5 +1,6 @@
 #include "Render/SceneRendererCore.h"
 #include "Render/ScenePerception.h"
+#include "Base/Timer.h"
 #include "API/Buffer.h"
 #include "API/Command.h"
 #include "API/Image.h"
@@ -99,13 +100,17 @@ namespace pe
         m_openpbr = SceneUsesOpenPBR();
         m_visibilityBuffer = SceneUsesVisibilityBuffer();
 
+        const auto oldFormat = m_displayRT ? m_displayRT->GetFormat() : PE_FORMAT_UNDEFINED;
         const SceneRenderTargets targets =
             CreateDefaultSceneRenderTargets(m_renderTargets, m_depthStencilTargets, hasRayTracingGeometry);
         m_depthStencil = targets.depthStencil;
         m_viewportRT = targets.viewport;
         m_displayRT = targets.display;
+        if (oldFormat != PE_FORMAT_UNDEFINED && oldFormat != m_displayRT->GetFormat())
+            m_colorFormatChanged = true;
         m_screenshotRT = targets.screenshot;
         m_renderTargetScale = Settings::Get<SceneSettings>().render_scale;
+        SetDynamicResolutionTarget(m_targetFps);
     }
 
     void SceneRendererCore::DestroyRenderTargets()
@@ -116,11 +121,55 @@ namespace pe
         m_displayRT = nullptr;
         m_screenshotRT = nullptr;
         m_renderTargetScale = 0.0f;
+        SetDynamicResolutionTarget(0);
     }
 
-    bool SceneRendererCore::NeedsRenderScaleResize() const
+    void SceneRendererCore::SetDynamicResolutionTarget(unsigned fps)
     {
-        return m_displayRT && (m_renderTargetScale != Settings::Get<SceneSettings>().render_scale || m_hdr != SceneRequestsHDR());
+        m_targetFps = fps;
+        m_sampleSeconds = 0;
+        m_sampleCount = 0;
+        m_lastSampleFrame = m_renderedFrames;
+    }
+
+    bool SceneRendererCore::NeedsRenderScaleResize()
+    {
+        if (!m_displayRT)
+            return false;
+
+        auto &scale = Settings::Get<SceneSettings>().render_scale;
+        if (m_renderTargetScale != scale || m_hdr != SceneRequestsHDR())
+            return true;
+
+        if (!m_targetFps || m_lastSampleFrame == m_renderedFrames)
+            return false;
+
+        m_lastSampleFrame = m_renderedFrames;
+        const auto &timer = FrameTimer::Instance();
+        const double seconds = timer.GetDelta();
+        const bool background = timer.GetBackgroundCap() && !SDL_GetKeyboardFocus();
+        if (background || !(seconds > 0 && seconds < 0.25))
+        {
+            SetDynamicResolutionTarget(m_targetFps);
+            return false;
+        }
+
+        // Target recreation drains the GPU. Ignore warmup and require sustained pressure or headroom.
+        if (++m_sampleCount <= 8)
+            return false;
+
+        m_sampleSeconds += seconds;
+        if (m_sampleSeconds < 1.0 || m_sampleCount < 24)
+            return false;
+
+        const double load = m_sampleSeconds * m_targetFps / (m_sampleCount - 8);
+        SetDynamicResolutionTarget(m_targetFps);
+        if (load > 1.1 && scale > 0.5f)
+            scale = std::max(0.5f, scale - 0.0625f);
+        else if (load < 0.8)
+            scale = std::min(kMaxRenderScale, scale + 0.0625f);
+
+        return m_renderTargetScale != scale;
     }
 
     bool SceneRendererCore::SyncOptionalRenderTargets(bool hasRayTracingGeometry)
@@ -714,8 +763,9 @@ namespace pe
         if (IsSceneRenderGraphPassUnavailable(passId))
             return false;
 
-        // TAA initializes before Upsample. A missing Web module changes the route in that same loop.
-        if (passId == SceneRenderGraphPassId::Upsample && IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId::TAA))
+        // TAA initializes first. Keep spatial reconstruction and replace its AA when the bake lacks TAA.
+        const bool fallback = passId == SceneRenderGraphPassId::Upsample || passId == SceneRenderGraphPassId::FXAA;
+        if (fallback && IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId::TAA))
             return m_renderGraphPassEnabled[static_cast<size_t>(SceneRenderGraphPassId::TAA)] ||
                    m_renderGraphPassEnabled[static_cast<size_t>(passId)];
 
@@ -894,6 +944,7 @@ namespace pe
 
     void SceneRendererCore::DestroyFrameResources()
     {
+        m_frameDisplayOverride = nullptr;
         WaitSceneFrameCommands(m_cmds);
         m_cmds.clear();
 

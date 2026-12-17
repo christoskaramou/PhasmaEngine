@@ -10,6 +10,7 @@
 #include "API/Sampler.h"
 #include "API/Shader.h"
 #include "Camera/Camera.h"
+#include "Project/ProjectSelection.h"
 #include "Scene/HingeField.h"
 #include "Scene/PassInfoAsset.h"
 #include "Scene/Scene.h"
@@ -40,6 +41,20 @@ namespace pe
                                  bool writeVisibility, bool openpbrActive = false)
         {
             pi.Apply(surface);
+
+#if !defined(PE_WEB)
+            // Apply already loads the velocity variant. A TAA-enabled startup scene never
+            // selects the other layout, but the browser can disable TAA or lose its module.
+            static const bool bakeWeb = SceneUsesWebProfile() && ReadRuntimeBakeWebShaders();
+            if (bakeWeb && writeVelocity && !surface.fragmentShader.empty() && pi.pFragShader)
+            {
+                Shader *shader = Shader::Create({.sourcePath = Path::ResolveAsset(surface.fragmentShader),
+                                                 .entryPoint = "mainPS",
+                                                 .stage = PE_SHADER_STAGE_FRAGMENT,
+                                                 .defines = {{"GBUFFER_NO_VELOCITY", "1"}}});
+                Shader::Destroy(shader);
+            }
+#endif
 
             const bool visibilityVariant = visibilityAttachment && writeVisibility;
             const bool deformationVariant = openpbrActive && visibilityAttachment && !writeVisibility;
@@ -688,6 +703,8 @@ namespace pe
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
 
+        m_weightedColor = rs->GetRenderTarget("weightedColor");
+        m_weightedEmission = rs->GetRenderTarget("weightedEmission");
         m_srmRT = rs->GetRenderTarget("srm"); // Specular Roughness Metallic
         m_normalRT = rs->GetRenderTarget("normal");
         m_albedoRT = rs->GetRenderTarget("albedo");
@@ -745,6 +762,38 @@ namespace pe
             m_passInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
         m_passInfo->Update();
 
+        if (m_weightedColor && m_weightedEmission)
+        {
+            if (!m_weighted)
+                m_weighted = std::make_shared<PassInfo>();
+
+            auto &info = *m_weighted;
+            info.name = "weighted_transparency";
+            info.pVertShader = Shader::Create({.sourcePath = Path::ResolveAsset(transparent->vertexShader),
+                                               .entryPoint = "mainVS",
+                                               .stage = PE_SHADER_STAGE_VERTEX,
+                                               .defines = {Define{"GBUFFER_TRANSPARENT", "1"}}});
+            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Gbuffer/WeightedBlend.hlsl",
+                                               .entryPoint = "mainPS",
+                                               .stage = PE_SHADER_STAGE_FRAGMENT});
+            info.dynamicStates = m_passInfo->dynamicStates;
+            info.depthFormat = depthFormat;
+            info.depthCompareOp = m_passInfo->depthCompareOp;
+            info.depthTestEnable = true;
+            info.depthWriteEnable = false;
+            info.cullMode = m_passInfo->cullMode;
+            info.colorFormats = {m_weightedColor->GetFormat(), m_weightedEmission->GetFormat()};
+            info.blendEnable = true;
+            const BlendState sum(true, PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ONE, PE_BLEND_OP_ADD,
+                                 PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ONE, PE_BLEND_OP_ADD, PE_COLOR_COMPONENT_RGBA);
+            info.colorBlendAttachments = {sum, sum};
+            info.Update();
+        }
+        else
+        {
+            m_weighted.reset();
+        }
+
         // Voxel water pipeline: the transparent variant of voxel_gbuffer (blend on, transparency MRT).
         // depthCompareOp is left unset so it inherits the reverse-Z default (an explicit value here once
         // made opaque voxels invisible under reverse-Z — see voxel core-engine notes). Failure to build
@@ -793,6 +842,17 @@ namespace pe
     void GbufferTransparentPass::Update()
     {
         Scene &scene = *GetActiveScene();
+        // Lighting applies opacity. Only the unsplit multi-pane fallback needs preblended materials.
+        const bool preblend = scene.HasMultiplePanes() && !m_weighted && !OrderedLayers(scene);
+        auto &states = m_passInfo->colorBlendAttachments;
+        if (states[1].blendEnable != preblend)
+        {
+            CommandBuffer::RetirePipelines(*m_passInfo);
+            states[1].blendEnable = preblend;
+            states[m_velocityRT ? 4 : 3].blendEnable = preblend;
+            static_cast<Hashable &>(*m_passInfo).UpdateHash();
+        }
+
         uint32_t frame = RHII.GetFrameIndex();
         const bool voxelPipelineReady = m_voxelPassInfo && m_voxelPassInfo->pFragShader;
 
@@ -828,13 +888,18 @@ namespace pe
             // Update ALL frames' texture descriptors since buffers changed
             for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
-                const auto &sets = m_passInfo->GetDescriptors(i);
-                Descriptor *setTextures = sets[1];
-                setTextures->SetBuffer(0, scene.GetMeshConstants());
-                setTextures->SetSampler(1, scene.GetDefaultSampler());
-                setTextures->SetBuffer(2, scene.GetMaterialTable());
-                setTextures->SetBuffer(3, scene.GetMaterialByteBuffer());
-                setTextures->Update();
+                for (PassInfo *info : {m_passInfo.get(), m_weighted.get()})
+                {
+                    if (!info)
+                        continue;
+
+                    Descriptor *setTextures = info->GetDescriptors(i)[1];
+                    setTextures->SetBuffer(0, scene.GetMeshConstants());
+                    setTextures->SetSampler(1, scene.GetDefaultSampler());
+                    setTextures->SetBuffer(2, scene.GetMaterialTable());
+                    setTextures->SetBuffer(3, scene.GetMaterialByteBuffer());
+                    setTextures->Update();
+                }
             }
 
             updateVoxelAtlasDescriptors(scene.GetVoxelAtlasView());
@@ -845,11 +910,16 @@ namespace pe
 
         if (scene.GetMeshCount() > 0)
         {
-            const auto &sets = m_passInfo->GetDescriptors(frame);
-            Descriptor *setUniforms = sets[0];
-            setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-            setUniforms->SetBuffer(1, scene.GetMeshConstants());
-            setUniforms->Update();
+            for (PassInfo *info : {m_passInfo.get(), m_weighted.get()})
+            {
+                if (!info)
+                    continue;
+
+                Descriptor *setUniforms = info->GetDescriptors(frame)[0];
+                setUniforms->SetBuffer(0, scene.GetUniforms(frame));
+                setUniforms->SetBuffer(1, scene.GetMeshConstants());
+                setUniforms->Update();
+            }
 
             if (voxelPipelineReady)
             {
@@ -875,9 +945,112 @@ namespace pe
             builder.ReadBuffer(scene->GetCullingCountersBuffer(RHII.GetFrameIndex()));
     }
 
+    void GbufferTransparentPass::DrawWeighted(CommandBuffer *cmd, const PushConstants_GBuffer &constants)
+    {
+        Attachment attachments[3]{};
+        attachments[0].image = m_weightedColor;
+        attachments[1].image = m_weightedEmission;
+        attachments[0].loadOp = PE_LOAD_OP_CLEAR;
+        attachments[1].loadOp = PE_LOAD_OP_CLEAR;
+        attachments[0].storeOp = PE_STORE_OP_STORE;
+        attachments[1].storeOp = PE_STORE_OP_STORE;
+        attachments[2] = m_attachments.back();
+
+        cmd->BeginPass(3, attachments, "WeightedTransparency");
+        cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
+        cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
+        cmd->BindPipeline(*m_weighted);
+        cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
+        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
+        m_scene->BindDrawIdBuffer(cmd);
+        cmd->SetConstants(constants);
+        cmd->PushConstants();
+        const uint32_t frame = RHII.GetFrameIndex();
+        m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaBlend(frame),
+                            m_scene->GetCullingCountersBuffer(frame), 2, m_scene->GetMeshCount());
+        cmd->EndPass();
+
+        for (Image *image : {m_weightedColor, m_weightedEmission})
+        {
+            cmd->ImageBarrier({.image = image,
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        }
+    }
+
+    bool GbufferTransparentPass::OrderedLayers(const Scene &scene)
+    {
+        if (Settings::Get<SceneSettings>().render_mode != RenderMode::Raster || scene.HasTransparentArenaVoxels())
+            return false;
+
+        return RequireActiveSceneRendererHost().GetRenderTarget("transmissionColor") != nullptr;
+    }
+
+    void GbufferTransparentPass::DrawLayer(CommandBuffer *cmd, Scene &scene, uint32_t slot, uint32_t count,
+                                           uint32_t firstIndex, int32_t vertexOffset, bool transmission)
+    {
+        CaptureTransmission(cmd);
+        Camera *camera = scene.GetActiveCamera();
+        PushConstants_GBuffer constants{};
+        constants.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
+        constants.projJitter = camera->GetProjJitter();
+        constants.prevProjJitter = camera->GetPrevProjJitter();
+        constants.passType = transmission ? 2u : 1u;
+        constants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
+
+        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GBufferLayer");
+        cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
+        cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
+        cmd->BindPipeline(*m_passInfo);
+        cmd->BindIndexBuffer(scene.GetBuffer(), 0);
+        cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetVerticesOffset());
+        scene.BindDrawIdBuffer(cmd);
+        cmd->SetConstants(constants);
+        cmd->PushConstants();
+        cmd->DrawIndexed(count, 1, firstIndex, vertexOffset, slot);
+        cmd->EndPass();
+
+        for (Image *image : {m_depthStencilRT, m_normalRT, m_albedoRT, m_srmRT, m_emissiveRT, m_transparencyRT})
+        {
+            cmd->ImageBarrier({.image = image,
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        }
+    }
+
+    bool GbufferTransparentPass::CaptureTransmission(CommandBuffer *cmd)
+    {
+        auto &host = RequireActiveSceneRendererHost();
+        Image *color = host.GetRenderTarget("transmissionColor");
+        Image *depth = host.GetRenderTarget("transmissionDepth");
+        if (!color || !depth)
+            return false;
+
+        cmd->CopyImage(host.GetRenderTarget("viewport"), color);
+        cmd->CopyImage(host.GetDepthStencilTarget("depthStencil"), depth);
+        for (Image *image : {color, depth})
+        {
+            cmd->ImageBarrier({.image = image,
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        }
+
+        return true;
+    }
+
     void GbufferTransparentPass::ExecutePass(CommandBuffer *cmd)
     {
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
+
+        if (OrderedLayers(*m_scene))
+        {
+            m_waterDrawCount = 0;
+            m_scene = nullptr;
+            return;
+        }
 
         const bool hasAlphaBlendMeshes = m_scene->HasAlphaBlendMeshes();
         const bool hasTransmissionMeshes = m_scene->HasTransmissionMeshes();
@@ -889,6 +1062,7 @@ namespace pe
         if (voxelReady)
             voxelDraws = m_scene->GetVoxelTransparentDraws();
         const bool hasVoxelWater = !voxelDraws.empty();
+        m_waterDrawCount = m_scene->GetMeshCount() ? static_cast<uint32_t>(voxelDraws.size()) : 0u;
 
         if (m_scene->GetMeshCount() == 0 || (!hasAlphaBlendMeshes && !hasTransmissionMeshes && !hasVoxelWater))
         {
@@ -902,10 +1076,14 @@ namespace pe
         pushConstants.jointsCount = static_cast<uint32_t>(m_scene->GetMaxJointCount());
         pushConstants.projJitter = camera->GetProjJitter();
         pushConstants.prevProjJitter = camera->GetPrevProjJitter();
+
         pushConstants.passType = hasAlphaBlendMeshes && hasTransmissionMeshes ? 3u : 1u;
         pushConstants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
         pushConstants.openpbrForward = SceneUsesOpenPBR() ? 1u : 0u;
         uint32_t frame = RHII.GetFrameIndex();
+
+        if (m_weighted && hasAlphaBlendMeshes && !hasTransmissionMeshes)
+            DrawWeighted(cmd, pushConstants);
 
         if (hasAlphaBlendMeshes)
         {
@@ -964,7 +1142,11 @@ namespace pe
         Init();
         const std::vector<::PeFormat> colorFormats = BuildGBufferColorFormats(
             m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, nullptr);
-        if (m_passInfo && m_passInfo->colorFormats == colorFormats && m_passInfo->depthFormat == RHII.GetDepthFormat())
+        const bool weighted = m_weightedColor && m_weightedEmission;
+        const bool variantsMatch = weighted == bool(m_weighted);
+        const bool formatsMatch = m_passInfo && m_passInfo->colorFormats == colorFormats &&
+                                  m_passInfo->depthFormat == RHII.GetDepthFormat();
+        if (variantsMatch && formatsMatch)
             return;
 
         for (PassInfo *pi : GetPassInfos())
@@ -994,6 +1176,12 @@ namespace pe
 
     void GbufferTransparentPass::Destroy()
     {
+        if (m_weighted)
+        {
+            m_weighted->DestroyShaders();
+            m_weighted.reset();
+        }
+
         m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
         if (m_voxelPassInfo)
         {

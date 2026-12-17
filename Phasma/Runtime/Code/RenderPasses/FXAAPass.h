@@ -5,7 +5,7 @@
 namespace pe
 {
     struct PostProcessProfile;
-    std::string FXAAQualityDetail(const PostProcessProfile &pp);
+    std::string FXAAQualityDetail(const PostProcessProfile &pp, bool stacked = false);
 
     class Image;
     class CommandBuffer;

@@ -9,7 +9,7 @@ namespace pe
     struct ForwardPlusLightCullingUBO
     {
         mat4 viewProj = mat4(1.0f);
-        vec4 cameraRight = vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        vec4 cameraPosition = vec4(1.0f, 0.0f, 0.0f, 0.0f);
         vec4 cameraUp = vec4(0.0f, 1.0f, 0.0f, 0.0f);
         vec4 framebufferAndTiles = vec4(1.0f, 1.0f, 1.0f, 1.0f);
     };

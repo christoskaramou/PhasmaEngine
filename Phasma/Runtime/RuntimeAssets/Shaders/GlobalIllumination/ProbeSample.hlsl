@@ -37,7 +37,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     const uint probe = group.x;
     const uint t = thread.x;
-    if (probe >= ProbeCount())
+    if (probe >= ProbeCount() || ProbeReuseRow(probe))
         return;
 
     const uint2 texel = uint2(t % PROBE_RADIANCE_SIZE, t / PROBE_RADIANCE_SIZE);

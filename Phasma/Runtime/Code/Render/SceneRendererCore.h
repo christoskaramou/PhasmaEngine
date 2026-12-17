@@ -53,7 +53,8 @@ namespace pe
         Image *CreateFSSampledImage(const std::string &name, Image *source);
         void CreateRenderTargets(bool hasRayTracingGeometry = false);
         void DestroyRenderTargets();
-        bool NeedsRenderScaleResize() const;
+        void SetDynamicResolutionTarget(unsigned fps);
+        bool NeedsRenderScaleResize();
         // Synchronize optional velocity membership and configurable scene-target formats.
         // Returns true if membership/format changed — callers should refresh pass attachments.
         bool SyncOptionalRenderTargets(bool hasRayTracingGeometry);
@@ -176,6 +177,10 @@ namespace pe
         ModuleBuild m_moduleBuild;
         std::map<uint32_t, uint64_t> m_failedModules; // module -> GenerationSum(owners) when its build failed
         float m_renderTargetScale = 0.0f;
+        unsigned m_targetFps = 0;
+        unsigned m_sampleCount = 0;
+        double m_sampleSeconds = 0;
+        uint64_t m_lastSampleFrame = 0;
         bool m_hdr = false;
         bool m_colorFormatChanged = false;
         bool m_openpbr = false;          // SceneUsesOpenPBR() the passes were last built for

@@ -75,9 +75,15 @@ namespace pe
                 queue->Submit(1, &frameCmd, acquireSemaphore, submitSemaphore);
             }
 
+            try
             {
                 PE_PROFILE_SCOPE_DYNAMIC(labels.present);
                 queue->Present(swapchain, imageIndex, submitSemaphore);
+            }
+            catch (const SwapchainOutOfDateError &)
+            {
+                // Submission succeeded. Finish readback with this frame's extent before resize replaces the target.
+                EventSystem::PushEvent(EventType::Resize);
             }
 
             if (screenshotPending)
@@ -94,7 +100,7 @@ namespace pe
         }
         catch (const SwapchainOutOfDateError &)
         {
-            // Acquire or present reported the swapchain out-of-date/suboptimal (a window resize, or an
+            // Acquire reported the swapchain out-of-date/suboptimal (a window resize, or an
             // Android device rotation that changed the surface transform). Request a rebuild: the editor
             // and player frame loops both handle EventType::Resize by recreating the swapchain at the
             // surface's current extent and transform, which keeps the rendered aspect ratio correct.

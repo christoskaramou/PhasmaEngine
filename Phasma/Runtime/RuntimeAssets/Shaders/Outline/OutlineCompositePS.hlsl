@@ -12,7 +12,7 @@ TexSamplerDecl(0, 0, Mask)
 // ponytail: in-shader clamp instead of a dedicated clamp sampler; only this pass reads the mask.
 float SampleMask(float2 uv, float2 texel)
 {
-    return Mask.Sample(sampler_Mask, clamp(uv, 0.5 * texel, 1.0 - 0.5 * texel)).r;
+    return Mask.SampleLevel(sampler_Mask, clamp(uv, 0.5 * texel, 1.0 - 0.5 * texel), 0.0).r;
 }
 
 // Average the solid band and native fade samples over the mask pixel's display footprint.
@@ -81,18 +81,18 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         float a = 0.39269908 * dir; // 22.5 deg steps
         float2 direction = float2(cos(a), sin(a));
         float2 dirStep = direction * texel;
+        float stepPx = integrateCoverage ? length(direction * displayPitch) : 1.0;
         [loop] for (float r = 1.0; r <= reach; r += 1.0)
         {
+            float candidate = integrateCoverage ? (r - 1.0) * stepPx : r;
+            if (candidate >= dist)
+                break;
+
             float s = SampleMask(input.uv + dirStep * r, texel);
             if ((s > 0.5) != inside)
             {
-                float stepPx = integrateCoverage ? length(direction * displayPitch) : 1.0;
-                float candidate = integrateCoverage ? (r - 1.0) * stepPx : r;
-                if (candidate < dist)
-                {
-                    dist = candidate;
-                    pitch = stepPx;
-                }
+                dist = candidate;
+                pitch = stepPx;
                 break;
             }
         }

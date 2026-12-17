@@ -104,7 +104,7 @@ namespace pe
         cmd->BindPipeline(*m_passInfo);
 
         const auto &settings = Settings::Get<SceneSettings>();
-        const bool trace = scene->GetTLAS() && (settings.render_mode != RenderMode::Raster || settings.global_illumination);
+        const bool trace = scene->GetTLAS() && (settings.render_mode != RenderMode::Raster || settings.NeedsProbeTracing());
         DispatchSkinning(cmd, *scene, trace);
 
         BufferBarrierInfo ready{};

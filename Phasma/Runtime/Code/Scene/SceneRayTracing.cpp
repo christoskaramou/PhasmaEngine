@@ -405,6 +405,7 @@ namespace pe
         if (!buffer || m_rtInstances.empty())
             return false;
 
+        m_hasHybridInstances = false;
         auto *fallbackBlas = m_rtInstances.front().blas;
 
         buffer->Map();
@@ -445,6 +446,7 @@ namespace pe
             const bool forwardRaster = m_openpbrForwardRaster && MeshUsesOpenPBRForward(mesh) && !tracedGlass;
             const uint32_t visibleMask = forwardRaster ? 0x02u : (isTransparent ? 0x80u : 0x01u);
             const uint32_t mask = hidden ? 0x00u : visibleMask;
+            m_hasHybridInstances |= (mask & 0x80u) != 0;
             const uint32_t hitGroup = RTHitGroup(mesh, m_rtHitModules);
 
             if (vkInstances)

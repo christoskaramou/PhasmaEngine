@@ -359,11 +359,34 @@ PeSurfacePoint PeSurfaceAtBarycentrics(PeTriangle t, float3 b)
     return sp;
 }
 
+// Orthographic slivers can be only a few subpixels wide. Match raster setup
+// before evaluating the edge equations, including for derivative helper lanes.
+float3 PeRasterBarycentrics(PeTriangle t, float2 pixelCentre, float2 size)
+{
+    if (t.c0.w == 1.0 && t.c1.w == 1.0 && t.c2.w == 1.0)
+    {
+        // ponytail: 8 fractional bits on the tested desktop rasterizers; use the
+        // device grid if a backend with different subpixel precision is added.
+        const float3 x = float3(t.c0.x, t.c1.x, t.c2.x);
+        const float3 y = float3(t.c0.y, t.c1.y, t.c2.y);
+        const float3 u = round((x * 0.5 + 0.5) * size.x * 256.0) / 256.0 - pixelCentre.x;
+        const float3 v = round((y * 0.5 + 0.5) * size.y * 256.0) / 256.0 - pixelCentre.y;
+        const float3 n = cross(u, v);
+        const float area = n.x + n.y + n.z;
+        if (area != 0.0)
+            return n / area;
+    }
+
+    // Retain homogeneous interpolation at the eye plane and for triangles
+    // that collapse on the grid but still have a software visibility sample.
+    return PeClipBarycentrics(t.c0, t.c1, t.c2, PeNdcFromPixel(pixelCentre, size));
+}
+
 // The surface a pixel shader rasterising tri would see at ndc: perspective-correct barycentrics and
 // SV_Position = (pixel centre, NDC depth, 1/w).
 PeSurfacePoint PeSurfaceAt(PeTriangle t, float2 pixelCentre, float2 size)
 {
-    const float3 b = PeClipBarycentrics(t.c0, t.c1, t.c2, PeNdcFromPixel(pixelCentre, size));
+    const float3 b = PeRasterBarycentrics(t, pixelCentre, size);
     PeSurfacePoint sp = PeSurfaceAtBarycentrics(t, b);
 
     const float clipW = dot(b, float3(t.c0.w, t.c1.w, t.c2.w));

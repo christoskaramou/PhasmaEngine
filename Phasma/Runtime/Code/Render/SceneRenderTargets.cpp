@@ -51,7 +51,7 @@ namespace pe
     bool SceneRequestsHDR()
     {
         const auto &settings = Settings::Get<SceneSettings>();
-        return settings.hdr || settings.linear_color || (settings.global_illumination && RHII.GetCaps().rayTracing);
+        return settings.hdr || settings.linear_color || (settings.NeedsProbeTracing() && RHII.GetCaps().rayTracing);
     }
 
     bool SceneUsesHDR()
@@ -59,6 +59,9 @@ namespace pe
         // Scene load can rebuild pass orders before resize. Match the targets Tonemap actually has.
         SceneRendererHost *host = GetActiveSceneRendererHost();
         Image *viewport = host ? host->GetViewportRT() : nullptr;
+        if (viewport && RHII.GetSwapchain() && RHII.GetSwapchain()->GetHdrPeakNits() > 0.f)
+            return host->GetRenderTarget("hdrDisplay") != host->GetRenderTarget("display");
+
         return viewport ? viewport->GetFormat() != kDisplayColorFormat : SceneRequestsHDR();
     }
 
@@ -125,12 +128,57 @@ namespace pe
         return true;
     }
 
+    static const char *VsmAtlasLimit(uint32_t size, uint32_t limit, ::PeFormat depth, uint64_t used, uint64_t budget)
+    {
+        if (limit && size > limit)
+            return "virtual shadow atlas exceeds maximum texture dimension";
+
+        if (!PeFormatIsDepthOnly(depth) && !PeFormatIsDepthAndStencil(depth))
+            return "virtual shadow atlas requires a depth format";
+
+        const uint64_t bytes = depth == PE_FORMAT_D16_UNORM ? 2 : depth == PE_FORMAT_D32_SFLOAT_S8_UINT ? 8
+                                                                                                        : 4;
+        const uint64_t atlases = 2 * bytes * size * size;
+        if (budget && (used >= budget || budget - used < atlases))
+            return "insufficient GPU memory for both virtual shadow atlases";
+
+        return nullptr;
+    }
+
+    // Check before lazy allocation, including after retirement. Do not count resident atlases against themselves.
+    static const char *g_vsmAtlasLimit = nullptr;
+
+    static const char *VsmSceneLimit();
+
+    bool PrepareVirtualShadowMaps(uint32_t atlasSize, bool resident)
+    {
+        g_vsmAtlasLimit = nullptr;
+        if (VsmSceneLimit())
+            return false;
+
+        if (resident)
+            return true;
+
+        const auto memory = RHII.GetGpuMemorySnapshot().vram;
+        const auto limit = RHII.GetGpuLimits().maxTextureDimension2D;
+        g_vsmAtlasLimit = VsmAtlasLimit(atlasSize, limit, RHII.GetDepthFormat(), memory.used, memory.budget);
+        return !g_vsmAtlasLimit;
+    }
+
     bool SceneUsesVirtualShadowMaps()
     {
         return VirtualShadowMapsOffReason() == nullptr;
     }
 
     const char *VirtualShadowMapsOffReason()
+    {
+        if (const char *limit = VsmSceneLimit())
+            return limit;
+
+        return g_vsmAtlasLimit;
+    }
+
+    static const char *VsmSceneLimit()
     {
         const auto &gs = Settings::Get<SceneSettings>();
         if (!gs.shadows)
@@ -151,15 +199,15 @@ namespace pe
         // ponytail: VSM marks pages from opaque+AlphaCut reverse-Z depth and draws regular + cluster + voxel
         // depth casters, MaterialX generated-mask casters through their mask modules (VirtualShadowMapPass
         // m_masks). Transparent receivers (OpenPBR forward, LightTransparentPass incl. transparent arena voxels)
-        // sample VSM with its coarser-level fallback. Transmission meshes keep ShadowPass: VSM has no RGB tint
+        // sample VSM with its coarser-level fallback. Tint casters keep ShadowPass: VSM has no RGB tint
         // pages for the ShadowTint maps (upgrade: a tint atlas beside the depth atlas), nor hinge casters.
         Scene *activeScene = GetActiveScene();
         const HingeField *hinges = activeScene ? activeScene->GetHingeField() : nullptr;
         if (hinges && hinges->Ready() && hinges->CastsShadows())
             return "a hinge field casts shadows";
 
-        if (activeScene && activeScene->HasTransmissionMeshes())
-            return "the scene has transmission meshes";
+        if (activeScene && activeScene->HasShadowTintCasters())
+            return "a shadow caster requires RGB tint";
 
         return nullptr;
     }
@@ -272,9 +320,10 @@ namespace pe
     {
         const auto &pp = ActivePostProcessProfile();
         const auto &gs = Settings::Get<SceneSettings>();
+        hasRayTracingGeometry = hasRayTracingGeometry && RHII.GetCaps().rayTracing;
         const bool renderRaster = gs.render_mode != RenderMode::RayTracing || !hasRayTracingGeometry;
         // GI's screen probes and reflections reproject their histories with it, as Lumen does.
-        const bool giHistories = gs.global_illumination && hasRayTracingGeometry && renderRaster;
+        const bool giHistories = gs.NeedsProbeTracing() && hasRayTracingGeometry && renderRaster;
         return pp.taa || giHistories || pp.motion_blur;
     }
 
@@ -517,10 +566,13 @@ namespace pe
     {
         CommandBuffer::ClearFramebufferCache();
 
+        const bool hdrOutput = RHII.GetSwapchain() && RHII.GetSwapchain()->GetHdrPeakNits() > 0.f;
+        const auto displayFormat = hdrOutput ? PE_FORMAT_R16G16B16A16_SFLOAT : kDisplayColorFormat;
+
         // GUI may already reference the display this frame when a scene setting changes HDR.
         Image *display = GetSceneRenderTarget(renderTargets, "display");
         if (display && display->GetWidth() == RHII.GetWidth() &&
-            display->GetHeight() == RHII.GetHeight() && display->GetFormat() == kDisplayColorFormat)
+            display->GetHeight() == RHII.GetHeight() && display->GetFormat() == displayFormat)
             renderTargets.erase(StringHash("display"));
         else
             display = nullptr;
@@ -533,7 +585,7 @@ namespace pe
         }
 
         SceneRenderTargets targets{};
-        const ::PeFormat sceneColorFormat = SceneRequestsHDR() ? PE_FORMAT_R16G16B16A16_SFLOAT : kDisplayColorFormat;
+        const ::PeFormat sceneColorFormat = SceneRequestsHDR() ? PE_FORMAT_R16G16B16A16_SFLOAT : displayFormat;
         targets.depthStencil =
             CreateSceneDepthStencilTarget(depthStencilTargets,
                                           "depthStencil",
@@ -546,7 +598,7 @@ namespace pe
                                     PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST, false);
         targets.display = CreateSceneRenderTarget(renderTargets,
                                                   "display",
-                                                  kDisplayColorFormat,
+                                                  displayFormat,
                                                   PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
                                                   false);
         targets.screenshot = CreateSceneRenderTarget(renderTargets,
@@ -595,8 +647,18 @@ namespace pe
         const bool normalChanged = !normal || normal->GetFormat() != normalFormat;
         const bool visibilityChanged = SceneUsesVisibilityBuffer() != (visibility != nullptr);
         const bool transparentDepthChanged = SceneUsesOpenPBR() != (transparentDepth != nullptr);
+        const Scene *scene = GetActiveScene();
+        const bool weighted = scene && !SceneUsesWebProfile() && scene->NeedsWeightedBlend();
+        const bool weightedChanged = weighted != (GetSceneRenderTarget(renderTargets, "weightedColor") != nullptr);
+        const bool forward = scene && SceneUsesOpenPBR() && !scene->GetOpenPBRForwardModules().empty();
+        const bool raster = Settings::Get<SceneSettings>().render_mode == RenderMode::Raster;
+        const bool layers = scene && (scene->HasTransmissionMeshes() || (forward && scene->HasMultiplePanes()));
+        const bool transmission = layers && raster && !SceneUsesWebProfile() && !scene->HasTransparentArenaVoxels();
+        const bool transmissionChanged = transmission != (GetSceneRenderTarget(renderTargets, "transmissionColor") != nullptr);
         const bool visibilityDebugChanged = SceneUsesOpenPBRDebug() != (visibilityDebug != nullptr);
-        if (!velocityChanged && !normalChanged && !visibilityChanged && !transparentDepthChanged && !visibilityDebugChanged)
+        const bool panesChanged = weightedChanged || transmissionChanged || transparentDepthChanged;
+        const bool visibilityTargetsChanged = visibilityChanged || visibilityDebugChanged;
+        if (!panesChanged && !velocityChanged && !normalChanged && !visibilityTargetsChanged)
             return false;
 
         RHII.WaitDeviceIdle();
@@ -622,6 +684,38 @@ namespace pe
                 DestroySceneRenderTarget(renderTargets, "visibility");
             else
                 CreateSceneRenderTarget(renderTargets, "visibility", PE_FORMAT_R32G32B32A32_UINT);
+        }
+
+        if (weightedChanged)
+        {
+            for (const char *name : {"weightedColor", "weightedEmission"})
+            {
+                if (weighted)
+                {
+                    CreateSceneRenderTarget(renderTargets, name, PE_FORMAT_R16G16B16A16_SFLOAT,
+                                            PE_IMAGE_USAGE_TRANSFER_DST, true, false, vec4(0.f), false);
+                }
+                else
+                {
+                    DestroySceneRenderTarget(renderTargets, name);
+                }
+            }
+        }
+
+        if (transmissionChanged)
+        {
+            if (transmission)
+            {
+                const auto format = GetSceneRenderTarget(renderTargets, "viewport")->GetFormat();
+                CreateSceneRenderTarget(renderTargets, "transmissionColor", format,
+                                        PE_IMAGE_USAGE_TRANSFER_DST, true, false, Color::Black, false);
+                CreateSceneDepthStencilTarget(renderTargets, "transmissionDepth", RHII.GetDepthFormat());
+            }
+            else
+            {
+                DestroySceneRenderTarget(renderTargets, "transmissionColor");
+                DestroySceneRenderTarget(renderTargets, "transmissionDepth");
+            }
         }
 
         if (transparentDepthChanged)

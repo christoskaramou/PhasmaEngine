@@ -1,6 +1,7 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 #include "../Common/IBL.hlsl"
+#include "../GlobalIllumination/ReflectionSampling.hlsl"
 
 // Sampler Declarations
 TexSamplerDecl(0, 0, Color)
@@ -16,6 +17,8 @@ TexSamplerDecl(9, 0, Transparency)
 struct PushConstants_SSRBlend
 {
     float blend;
+    uint historyValid;
+    float probeIntensity;
     uint linearColor; // albedo target holds sRGB-encoded albedo
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants_SSRBlend> pc;
@@ -26,10 +29,17 @@ struct PushConstants_SSRBlend
     float4 cb_camPos;
     float4 cb_camFront;
     float4 cb_env; // LightPass's IBL intensity (0 = IBL off), fog density, fog start and cb_ssao AO flags
-    float4 cb_march; // x: maximum steps, y: thickness coefficient
+    float4 cb_march; // x: maximum steps, y: thickness coefficient, z: stochastic phase or zero
     float4x4 cb_projection;
     float4x4 cb_view;
     float4x4 cb_invProj;
+    float4x4 cb_toPreviousView;
+}
+
+// Only orthographic cameras support a forward depth range.
+float OrderedDepth(float depth)
+{
+    return cb_projection[3][3] != 0 && cb_projection[2][2] > 0 ? 1 - depth : depth;
 }
 
 // Constants for better readability and tweaking
@@ -43,9 +53,8 @@ float2 GetUVFromViewPos(float3 view_position)
 }
 
 // Marches the view-space reflection ray: rgb = the lit colour it hits, a = hit confidence (screen-edge fade), 0 = miss.
-float4 ScreenSpaceReflections(float3 position, float3 normal, float3 incident, bool orthographic, float2 originUV)
+float4 ScreenSpaceReflections(float3 position, float3 reflection, float3 incident, bool orthographic, float2 originUV)
 {
-    float3 reflection = reflect(incident, normalize(normal));
     float VdotR       = saturate(dot(incident, normalize(reflection)));
     float3 step       = reflection;
     float3 new_pos    = position + step;
@@ -73,8 +82,7 @@ float4 ScreenSpaceReflections(float3 position, float3 normal, float3 incident, b
 
         float depth_sample = DepthAt(Depth, sampler_Depth, uv);
 
-        // Reverse Z: 0 is the sky at the far plane, which the ray can only pass in front of
-        if (depth_sample == 0.0f)
+        if (OrderedDepth(depth_sample) == 0.0f)
         {
             new_pos += step + 0.000001;
             continue;
@@ -165,10 +173,57 @@ float3 CubeSpecular(float3 R, float roughness)
     return Cube.SampleLevel(sampler_Cube, R, roughness * max(0.0f, levels - 1.0f)).rgb * cb_env.x;
 }
 
-// Main Pixel Shader
-PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
+// Gather outgoing light before SSR writes it. Reject separated layers and occluded chords.
+float3 ScreenBounce(float2 uv, float3 position, float3 normal, float scale)
 {
-    PS_OUTPUT_Color output;
+    uint width, height;
+    Depth.GetDimensions(width, height);
+    float2 size = float2(width, height);
+    float3 sum = 0;
+    [unroll]
+    for (uint i = 0; i < 8; ++i)
+    {
+        float angle = i * 2.399963;
+        float2 offset = float2(cos(angle), sin(angle)) * ((i + 1) * 0.006 * height) / size;
+        float2 source = uv + offset;
+        if (any(source <= 0) || any(source >= 1))
+            continue;
+
+        int3 tap = int3(source * size, 0);
+        float depth = Depth.Load(tap).r;
+        if (OrderedDepth(depth) == 0 || Transparency.Load(tap).r >= 0.5)
+            continue;
+
+        float3 delta = GetPosFromUV(source, depth, cb_invProj) - position;
+        float distance = length(delta);
+        float3 L = delta / max(distance, 1e-5);
+        float cosine = saturate(dot(normal, L));
+        if (cosine == 0 || distance > scale * 0.25)
+            continue;
+
+        float3 mid = position + 0.5 * delta;
+        float2 midUV = GetUVFromViewPos(mid);
+        float z = Depth.Load(int3(midUV * size, 0)).r;
+        if (OrderedDepth(z) > 0 && GetPosFromUV(midUV, z, cb_invProj).z < mid.z - scale * 0.002)
+            continue;
+
+        float3 n = Normal.Load(tap).xyz * 2 - 1;
+        float facing = saturate(-dot(mul(float4(n, 0), cb_view).xyz, L));
+        sum += Color.Load(tap).rgb * cosine * facing * saturate(1 - distance * 4 / scale);
+    }
+
+    return sum / 8;
+}
+
+// Main Pixel Shader
+#ifdef SSR_ULTRA
+#include "SSRHierarchy.hlsl"
+#else
+#define ReflectionOutput PS_OUTPUT_Color
+#endif
+ReflectionOutput mainPS(PS_INPUT_UV input)
+{
+    ReflectionOutput output = (ReflectionOutput)0;
 
     float4 albedo            = Albedo.Sample(sampler_Albedo, input.uv);
     if (pc.linearColor != 0)
@@ -177,18 +232,88 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float depth              = DepthAt(Depth, sampler_Depth, input.uv);
 
     output.color = color;
-    if (depth == 0.0)
+    const bool sky = OrderedDepth(depth) == 0.0;
+#ifdef SSR_ULTRA
+    output.surface.w = -1;
+#else
+    if (sky)
         return output;
+#endif
 
-    float3 position          = GetPosFromUV(input.uv, depth, cb_invProj);
-    float3 worldNormal       = normalize(Normal.Sample(sampler_Normal, input.uv).xyz * 2.0 - 1.0);
-    float3 normal            = normalize(mul(float4(worldNormal, 0.0), cb_view).xyz);
-    float4 metallicRoughness = MetallicRoughness.Sample(sampler_MetallicRoughness, input.uv);
-    float roughness          = metallicRoughness.g;
+    float3 position = float3(0, 0, 1);
+    float3 worldNormal = float3(0, 0, 1);
+    float4 metallicRoughness = 0;
+    if (!sky)
+    {
+        position = GetPosFromUV(input.uv, depth, cb_invProj);
+        worldNormal = normalize(Normal.SampleLevel(sampler_Normal, input.uv, 0).xyz * 2.0 - 1.0);
+        metallicRoughness = MetallicRoughness.SampleLevel(sampler_MetallicRoughness, input.uv, 0);
+    }
+
+    float3 normal = normalize(mul(float4(worldNormal, 0.0), cb_view).xyz);
+    float roughness = metallicRoughness.g;
 
     bool orthographic = cb_projection[3][3] != 0.0f;
+    if (!sky && cb_camPos.w > 0 && Transparency.SampleLevel(sampler_Transparency, input.uv, 0).r < 0.5)
+    {
+        float scale = orthographic ? abs(cb_invProj[1][1]) : abs(position.z);
+        float diffuse = (1 - metallicRoughness.b) * (1 - metallicRoughness.a) * metallicRoughness.r;
+        color.rgb += ScreenBounce(input.uv, position, normal, scale) * albedo.rgb * diffuse * cb_camPos.w;
+        output.color = color;
+    }
+#ifndef SSR_ULTRA
+    if (pc.blend <= 0)
+        return output;
+#endif
+
     float3 incident = orthographic ? float3(0.0f, 0.0f, 1.0f) : normalize(position);
-    float4 hit = ScreenSpaceReflections(position, normal, incident, orthographic, input.uv);
+    float3 reflection = reflect(incident, normalize(normal));
+    bool stochastic = !sky && cb_march.z > 0.0 && roughness > REFLECTION_MIN_ROUGHNESS;
+    if (stochastic)
+    {
+        uint width, height;
+        Depth.GetDimensions(width, height);
+        uint2 pixel = uint2(input.uv * float2(width, height));
+        float2 random = ReflectionRandom(pixel, uint(cb_march.z));
+        reflection = ReflectionSample(normal, -incident, roughness, random).xyz;
+    }
+
+#ifdef SSR_ULTRA
+    float4 hit = 0;
+    if (!sky && dot(normal, reflection) > 0)
+        hit = TraceHierarchy(position, reflection, input.uv, orthographic);
+
+    // A missed stochastic ray can have a hit next door. Evaluate the quad
+    // before sky pixels leave; for a miss the derivatives are the adjacent confidences.
+    const float adjacent = saturate(abs(ddx_fine(hit.a)) + abs(ddy_fine(hit.a)));
+    if (sky)
+        return output;
+
+    output.surface = Surface(worldNormal, position.z, roughness);
+    bool glass = Transparency.SampleLevel(sampler_Transparency, input.uv, 0).r >= 0.5;
+    if (glass)
+        output.surface.w = -1;
+
+    // A stationary receiver does not imply a stationary reflected object.
+    // Deterministic rays already have the current answer, including misses.
+    if (!glass && stochastic)
+        hit = ResolveReflection(input.uv, hit, output.surface, position, adjacent);
+
+    output.radiance = hit;
+    // Screen probes supply cosine-integrated irradiance, suitable only for broad glossy lobes.
+    // The unclaimed fraction keeps LightPass's prefiltered sky.
+    if (!glass && pc.probeIntensity > 0)
+    {
+        uint w, h;
+        LocalIrradiance.GetDimensions(w, h);
+        float4 probe = LocalIrradiance.Load(int3(input.uv * float2(w, h), 0));
+        float local = (1 - hit.a) * saturate(probe.a) * smoothstep(0.35, 0.85, roughness);
+        hit.rgb = (hit.rgb * hit.a + local * probe.rgb * (pc.probeIntensity / PI)) / max(hit.a + local, 1e-5);
+        hit.a += local;
+    }
+#else
+    float4 hit = ScreenSpaceReflections(position, reflection, incident, orthographic, input.uv);
+#endif
     float confidence = hit.a * (1.0f - roughness) * saturate(pc.blend);
     if (confidence <= 0.0f)
         return output;

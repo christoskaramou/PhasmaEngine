@@ -329,9 +329,9 @@ namespace pe
         frameInfo.safeAreaMinY = m_frameSafeAreaMinY;
         frameInfo.safeAreaWidth = m_frameSafeAreaWidth;
         frameInfo.safeAreaHeight = m_frameSafeAreaHeight;
-        // A fitted canvas with no host input rect (the player): the window spans the canvas.
+        // SDL reports logical window coordinates even on an unfitted high-DPI canvas.
         int windowW = 0, windowH = 0;
-        if (m_frameFit < 1.0f && m_frameInputEnabled && !m_frameInputRectValid && RHII.GetWindow())
+        if (m_frameInputEnabled && !m_frameInputRectValid && RHII.GetWindow())
             SDL_GetWindowSize(RHII.GetWindow(), &windowW, &windowH);
         if (windowW > 0 && windowH > 0)
         {

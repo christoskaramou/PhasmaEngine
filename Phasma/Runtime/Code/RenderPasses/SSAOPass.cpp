@@ -25,16 +25,25 @@ namespace pe
             vec4 framebuffer;     // AO working (half) res: xy size, zw 1/size
             vec4 fullFramebuffer; // full res (depth/normal/output): xy size, zw 1/size
             vec4 params;          // radius, bias, intensity, power
-            vec4 misc;            // sampleCount, _, _, _
+            vec4 misc;            // sampleCount, clearDepth, _, _
         };
 
         constexpr uint32_t kGroupSize = 8;
+
+#if defined(PE_ANDROID)
+        constexpr bool kMobileAO = true;
+#else
+        constexpr bool kMobileAO = false;
+#endif
 
         // Hemisphere samples per pixel; High is the ssao_samples default.
         constexpr int kSsaoPresetSamples[] = {8, 12, 16, 32};
 
         int EffectiveSsaoSamples(const PostProcessProfile &pp)
         {
+            if (kMobileAO)
+                return 8;
+
             const QualityTier tier = ResolveQualityTier(pp.ssao_quality);
             if (tier == QualityTier::Custom)
                 return std::clamp(pp.ssao_samples, 1, 64);
@@ -69,7 +78,7 @@ namespace pe
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
         m_ssaoRT = rs->GetRenderTarget("ssao");
         if (!m_ssaoRT)
-            m_ssaoRT = rs->CreateRenderTarget("ssao", SceneUsesWebProfile() ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R8_UNORM);
+            m_ssaoRT = rs->CreateRenderTarget("ssao", (kMobileAO || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R8_UNORM);
 
         m_normalRT = rs->GetRenderTarget("normal");
         m_depth = rs->GetDepthStencilTarget("depthStencil");
@@ -101,7 +110,7 @@ namespace pe
         {
             ImageDesc desc{};
             // Core WebGPU has no r8 or r16f storage textures (texture-formats-tier1); SSAOCS.hlsl declares r32f there.
-            desc.format = SceneUsesWebProfile() ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R16_SFLOAT;
+            desc.format = (kMobileAO || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R16_SFLOAT;
             desc.width = halfW;
             desc.height = halfH;
             desc.usage = PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_STORAGE | PE_IMAGE_USAGE_TRANSFER_DST;
@@ -118,26 +127,33 @@ namespace pe
 
     void SSAOPass::UpdatePassInfo()
     {
+        // R32 storage avoids optional extended storage image formats on mobile Vulkan.
+        std::vector<Define> defines;
+        if (kMobileAO)
+            defines.push_back(Define{"SSAO_R32", "1"});
+
         m_passInfo->name = "SSAO_pipeline";
         m_passInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/SSAOCS.hlsl",
                                                   .entryPoint = "mainCS",
                                                   .stage = PE_SHADER_STAGE_COMPUTE,
-                                                  .defines = std::vector<Define>{}});
+                                                  .defines = defines});
         m_passInfo->Update();
 
+        defines.push_back(Define{"SSAO_BLUR_PASS", "1"});
         m_blurPassInfo->name = "SSAOBlur_pipeline";
         m_blurPassInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/SSAOCS.hlsl",
                                                       .entryPoint = "mainCS",
                                                       .stage = PE_SHADER_STAGE_COMPUTE,
-                                                      .defines = std::vector<Define>{Define{"SSAO_BLUR_PASS", "1"}}});
+                                                      .defines = defines});
         m_blurPassInfo->Update();
 
+        defines.back() = Define{"SSAO_UPSAMPLE_PASS", "1"};
         m_upsamplePassInfo->name = "SSAOUpsample_pipeline";
         m_upsamplePassInfo->pCompShader =
             Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/SSAOCS.hlsl",
                             .entryPoint = "mainCS",
                             .stage = PE_SHADER_STAGE_COMPUTE,
-                            .defines = std::vector<Define>{Define{"SSAO_UPSAMPLE_PASS", "1"}}});
+                            .defines = defines});
         m_upsamplePassInfo->Update();
     }
 
@@ -223,7 +239,9 @@ namespace pe
     void SSAOPass::Update()
     {
         auto &gSettings = ActivePostProcessProfile();
-        if (!gSettings.ssao || m_uniforms.empty() || !m_ssaoRT || !m_ssaoRawRT)
+        const bool fallback = kMobileAO && gSettings.gtao;
+        const bool enabled = gSettings.ssao || fallback;
+        if (!enabled || m_uniforms.empty() || !m_ssaoRT || !m_ssaoRawRT)
             return;
 
         Camera *camera = GetActiveScene()->GetActiveCamera();
@@ -249,11 +267,12 @@ namespace pe
         data.fullFramebuffer = vec4(fullW, fullH, 1.0f / fullW, 1.0f / fullH);
         // Volume blend: scale AO intensity by the per-effect factor. At factor 0 the intensity is 0,
         // so ao -> 1 everywhere (no occlusion) — SSAO fades out smoothly instead of snapping off.
-        const float ssaoBlend = std::clamp(ActivePostProcessBlend().ssao, 0.0f, 1.0f);
+        const auto &blend = ActivePostProcessBlend();
+        const float ssaoBlend = std::clamp(fallback ? blend.gtao : blend.ssao, 0.0f, 1.0f);
         data.params =
             vec4(gSettings.ssao_radius, gSettings.ssao_bias, gSettings.ssao_intensity * ssaoBlend, gSettings.ssao_power);
         const float sampleCount = static_cast<float>(EffectiveSsaoSamples(gSettings));
-        data.misc = vec4(sampleCount, 0.0f, 0.0f, 0.0f);
+        data.misc = vec4(sampleCount, m_depth->GetClearColor().x, 0.0f, 0.0f);
 
         BufferRange range{};
         range.data = &data;

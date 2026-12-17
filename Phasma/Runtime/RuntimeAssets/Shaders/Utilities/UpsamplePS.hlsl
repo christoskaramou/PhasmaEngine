@@ -152,7 +152,8 @@ void AccumulateDirection(float left, float center, float right, float up, float 
     const float lenY = saturate(abs(dy) / spanY);
 
     dir += float2(dx, dy) * weight;
-    len += (lenX * lenX + lenY * lenY) * 0.5 * weight;
+    // A coherent shallow edge can have a near-zero gradient on one axis.
+    len += max(lenX * lenX, lenY * lenY) * weight;
 }
 
 // Approximate Lanczos-2 base (zeros at 1 and 2) times a window whose width follows the edge strength.
@@ -213,6 +214,12 @@ float3 EdgeAdaptive(float2 uv, float2 size)
     AccumulateDirection(lf, lg, lh, lc, lk, f.x * (1.0 - f.y), dir, len);
     AccumulateDirection(li, lj, lk, lf, ln, (1.0 - f.x) * f.y, dir, len);
     AccumulateDirection(lj, lk, ll, lg, lo, f.x * f.y, dir, len);
+
+    // Stabilize the normal across a stair step using the full footprint. Only
+    // reinforce agreeing gradients so opposite sides of thin lines stay separate.
+    const float2 wide = float2(lh + ll - le - li, ln + lo - lb - lc) / 3.0;
+    const float agreement = saturate(dot(dir, wide) / max(dot(wide, wide), 0.00001));
+    dir = lerp(dir, wide, 0.5 * agreement);
 
     const float dirLengthSq = dot(dir, dir);
     const bool flat = dirLengthSq < 1.0 / 32768.0;

@@ -345,6 +345,17 @@ namespace pe
         const bool changed = static_cast<size_t>(inputs) != m_historyInputs;
         m_historyInputs = static_cast<size_t>(inputs);
         static const bool bakeRequested = ReadRuntimeBakeGi();
+        // Preserve the full bake and High/Custom budgets. Each row starts with 32 fixed visibility rays.
+        const auto tier = ResolveQualityTier(settings.screen_probes_quality);
+        m_traceWidth = 256;
+        if (!bakeRequested && tier == QualityTier::Low)
+            m_traceWidth = 96;
+        else if (!bakeRequested && tier == QualityTier::Medium)
+            m_traceWidth = 160;
+
+        reset = reset || m_probeData.rayCount != m_traceWidth;
+        m_probeData.rayCount = m_traceWidth;
+
         if (bakeRequested)
         {
             m_bakeFrames = reset ? 0 : m_bakeFrames + 1;

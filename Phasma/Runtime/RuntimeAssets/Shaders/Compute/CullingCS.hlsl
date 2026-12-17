@@ -1,3 +1,4 @@
+#include "../Common/Cutaway.hlsl"
 #include "../Common/Structures.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
 
@@ -332,7 +333,11 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
 
 #if defined(PHASE1)
     if (Visibility[idx] == 0u)
-        return;
+    {
+        // Subjects contribute before occluders, including the first frame after a reveal.
+        if ((MeshConstants[idx].editorFlags & PE_EDITOR_FLAG_CUTAWAY_SUBJECT) == 0u)
+            return;
+    }
 #endif
 
     DrawIndexedIndirectCommand cmd = IndirectCommandsIn[idx];
@@ -350,7 +355,8 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     // not the standard-pbr two-phase Hi-Z buckets).
     bool isTerrain = (constants.editorFlags & 16u) != 0u;
     const bool clusterRenderType = constants.renderType == 1u || constants.renderType == 2u;
-    bool isClustered = (pc.cullFlags & 2u) != 0u && clustersEnabled != 0u &&
+    const bool subject = (constants.editorFlags & PE_EDITOR_FLAG_CUTAWAY_SUBJECT) != 0u;
+    bool isClustered = !subject && (pc.cullFlags & 2u) != 0u && clustersEnabled != 0u &&
                        constants.clusterBvhRootCount != 0u && clusterRenderType &&
                        !isVoxel && !isTerrain;
 
@@ -401,14 +407,26 @@ void EnqueueClusterBvhRoots(bool emitClusterRoots, uint packedInstanceIdx, Mesh_
     if (pc.enableFrustumCulling != 0u && !PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
         return;
 
+    if (subject)
+    {
+        Visibility[idx] = 1u; // already drawn in phase 1
+        return;
+    }
+
     uint wasVisible = Visibility[idx];
     bool visibleNow = !PeAABBOccluded(aabbMin, aabbMax, HiZPyramid,
                                       occViewProj, occPyrWidth, occPyrHeight, occMipCount, occBias);
     Visibility[idx] = visibleNow ? 1u : 0u;
     bool newlyVisible = visibleNow && wasVisible == 0u;
 
+    // Set A already owns visible posed clusters (no per-cluster Hi-Z for bind-pose bounds).
+    const bool posed = (constants.editorFlags & PE_EDITOR_FLAG_DEFORMED) != 0u;
+    isClustered = isClustered && (!posed || wasVisible == 0u);
+    if (!WaveActiveAnyTrue(newlyVisible || (visibleNow && isClustered)))
+        return;
+
     cmd.firstInstance = idx;
-    if (!isClustered)
+    if (newlyVisible && !isClustered)
         SelectLod(cmd, constants, aabbMin, aabbMax);
     EmitOpaque(cmd, constants.renderType, (constants.editorFlags & 2u) != 0u,
                skinBoundsOffset != 0u, newlyVisible && !isClustered);

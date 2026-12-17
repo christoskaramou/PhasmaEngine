@@ -17,8 +17,28 @@ TexSamplerDecl(3, 0, Veil)
 
 [[vk::push_constant]] PushConstants_Bloom pc;
 
+float3 Tent(Texture2D level, SamplerState state, float2 uv, float2 stepUV)
+{
+    float3 filtered = 0.0;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            float weight = (2 - abs(x)) * (2 - abs(y));
+            filtered += weight * level.SampleLevel(state, uv + float2(x, y) * stepUV, 0).rgb;
+        }
+    }
+
+    return filtered / 16.0;
+}
+
 float3 Reconstruct(Texture2D level, SamplerState state, float2 uv, float2 size)
 {
+    if (pc.strength > 0.0)
+        return Tent(level, state, uv, 1.0 / size);
+
     float2 d = 0.65 / size;
     float3 sum = level.SampleLevel(state, uv - d, 0).rgb + level.SampleLevel(state, uv + d, 0).rgb;
     d.y = -d.y;
@@ -32,7 +52,12 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     float range = max(pc.range, 0.0);
     float spread = range / (range + 0.6);
     float3 a = Reconstruct(NearGlow, sampler_NearGlow, input.uv, TextureSize(0, NearGlow).xy);
+#if BLOOM_LEVELS == 2
+    // Without a third level, keep a broad tail on the quarter-resolution image.
+    float3 b = Tent(MidGlow, sampler_MidGlow, input.uv, 1.75 / TextureSize(0, MidGlow).xy);
+#else
     float3 b = Reconstruct(MidGlow, sampler_MidGlow, input.uv, TextureSize(0, MidGlow).xy);
+#endif
 
     // The last level present takes the weight of the ones skipped, so the total stays the same.
 #if BLOOM_LEVELS >= 4

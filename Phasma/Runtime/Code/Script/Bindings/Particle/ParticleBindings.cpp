@@ -95,6 +95,9 @@ namespace pe
                         if (t["anim_cols"].valid()) e.animation.y = t["anim_cols"].get<float>();
                         if (t["anim_speed"].valid()) e.animation.z = t["anim_speed"].get<float>();
                         if (t["interpolate"].valid()) e.animation.w = t["interpolate"].get<bool>() ? 1.0f : 0.0f;
+                        if (t["ground_restitution"].valid())
+                            e.gravity.w = std::clamp(t["ground_restitution"].get<float>(), 0.f, 1.f);
+
                         if (t["orientation"].valid()) GetOrientation(t["orientation"], e.orientation);
                     }
 
@@ -134,6 +137,7 @@ namespace pe
                     t["color_start"] = e.colorStart;
                     t["color_end"] = e.colorEnd;
                     t["gravity"] = vec3(e.gravity);
+                    t["ground_restitution"] = e.gravity.w;
                     t["count"] = e.count;
                     t["size_min"] = e.sizeLife.x;
                     t["size_max"] = e.sizeLife.y;
@@ -165,7 +169,10 @@ namespace pe
                         else if (prop == "velocity") { vec3 v = val.as<vec3>(); e.velocity = vec4(v, 0.0f); }
                         else if (prop == "color_start") e.colorStart = val.as<vec4>();
                         else if (prop == "color_end") e.colorEnd = val.as<vec4>();
-                        else if (prop == "gravity") { vec3 g = val.as<vec3>(); e.gravity = vec4(g, 0.0f); }
+                        else if (prop == "gravity")
+                            e.gravity = vec4(val.as<vec3>(), e.gravity.w);
+                        else if (prop == "ground_restitution")
+                            e.gravity.w = std::clamp(val.as<float>(), 0.f, 1.f);
                         else if (prop == "count") e.count = static_cast<uint32_t>(val.as<double>());
                         else if (prop == "size_min") e.sizeLife.x = val.as<float>();
                         else if (prop == "size_max") e.sizeLife.y = val.as<float>();

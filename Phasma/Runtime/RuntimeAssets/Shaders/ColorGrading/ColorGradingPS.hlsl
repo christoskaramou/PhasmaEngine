@@ -3,6 +3,19 @@
 
 TexSamplerDecl(0, 0, Color)
 TexSamplerDecl(1, 0, Mask)
+TexSamplerDecl(2, 0, Lut)
+
+// Display RGB cube packed as horizontal blue slices, red across, green down.
+float3 SampleCubeStrip(float3 rgb)
+{
+    float2 size = TextureSize(0, Lut).xy;
+    float n = size.y;
+    float3 p = saturate(rgb) * (n - 1.0);
+    float2 uv = (p.xy + 0.5 + float2(floor(p.z) * n, 0.0)) / size;
+    float2 next = uv + float2(p.z < n - 1.0 ? 1.0 / n : 0.0, 0.0);
+    return lerp(Lut.SampleLevel(sampler_Lut, uv, 0).rgb,
+                Lut.SampleLevel(sampler_Lut, next, 0).rgb, frac(p.z));
+}
 
 [[vk::push_constant]] PushConstants_ColorGrading pc;
 
@@ -28,6 +41,12 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     // Contrast pivot at 0.5.
     graded = saturate((graded - 0.5) * max(pc.contrast, 0.0) + 0.5);
 
+    float lutBlend = saturate(pc.pad0);
+    if (lutBlend > 0.0)
+        graded = lerp(graded, SampleCubeStrip(graded), lutBlend);
+
+    // Keep extended display highlights outside the calibrated unit cube.
+    graded += max(color - 1.0, 0.0);
     float3 finalColor = lerp(color, graded, saturate(pc.intensity));
 
     // Single-channel strength mask (e.g. a vignette): scales the whole effect per pixel.

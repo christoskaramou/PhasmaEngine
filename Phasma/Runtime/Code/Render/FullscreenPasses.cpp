@@ -21,6 +21,7 @@ namespace pe
             PassInfo *pass = nullptr;
             FullscreenPassDesc desc;
             const void *owner = nullptr;
+            std::weak_ptr<std::function<void(CommandBuffer *)>> registration;
             uint32_t frameCount = 0;
             bool failed = false; // its shader failed; skipped until re-added
         };
@@ -139,6 +140,7 @@ namespace pe
                 }
             },
             owner, {"depthStencil", "normal"}, {"viewport"});
+        entry.registration = FindScriptRenderPass(name)->execute;
     }
 
     bool RemoveFullscreenPass(const std::string &name)
@@ -146,10 +148,15 @@ namespace pe
         auto it = s_passes.find(name);
         if (it == s_passes.end())
             return false;
-        UnregisterScriptRenderPass(name);
+        // A regular callback can replace a fullscreen pass even under the same owner.
+        const ScriptRenderPass *pass = FindScriptRenderPass(name);
+        const bool current = pass && pass->execute == it->second.registration.lock();
+        if (current)
+            UnregisterScriptRenderPass(name);
+
         RetirePass(it->second.pass);
         s_passes.erase(it);
-        return true;
+        return current;
     }
 
     void ClearFullscreenPasses(const void *owner)
@@ -164,7 +171,7 @@ namespace pe
 
             // Lua may have replaced this name without using the native cache.
             const ScriptRenderPass *pass = FindScriptRenderPass(it->first);
-            if (pass && pass->owner == owner)
+            if (pass && pass->owner == owner && pass->execute == it->second.registration.lock())
                 UnregisterScriptRenderPass(it->first);
 
             RetirePass(it->second.pass);

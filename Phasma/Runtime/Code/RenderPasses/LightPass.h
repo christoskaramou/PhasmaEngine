@@ -281,6 +281,7 @@ namespace pe
     class LightTransparentPass : public IRenderPassComponent
     {
     public:
+        void Composite(CommandBuffer *cmd, bool layer);
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;

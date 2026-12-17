@@ -1,23 +1,27 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
 
-static const int MAX_DATA_SIZE = 2048; // TODO: calculate on init
-#if defined(PE_DX12)
 struct EdgeConstants
 {
     float2 extent;
-    uint meshDataOffset;
-    uint color;
     float width;
-    uint cornerByteOffset;
+    uint padding;
+    // Matrix byte offset, packed color, corner byte offset, padding.
+#if defined(PE_DX12)
+    uint4 box0;
+    uint4 box1;
+    uint4 box2;
+    uint4 box3;
+    uint4 box4;
+    uint4 box5;
+    uint4 box6;
+#else
+    uint4 boxes[7];
+#endif
 };
 
 [[vk::push_constant]] EdgeConstants pc;
 [[vk::binding(1)]] ByteAddressBuffer corners;
-#else
-[[vk::push_constant]] PushConstants_AABB pc;
-#endif
-
 [[vk::binding(0)]] ByteAddressBuffer data;
 
 float4x4 LoadMatrix(uint offset)
@@ -31,9 +35,24 @@ float4x4 LoadMatrix(uint offset)
 }
 
 float4x4 GetViewProjection() { return LoadMatrix(0); }
-float4x4 GetMeshMatrix()     { return LoadMatrix(pc.meshDataOffset); }
+
 
 #if defined(PE_DX12)
+// Root constants require statically indexed loads.
+uint4 LoadBox(uint index)
+{
+    switch (index)
+    {
+    case 0: return pc.box0;
+    case 1: return pc.box1;
+    case 2: return pc.box2;
+    case 3: return pc.box3;
+    case 4: return pc.box4;
+    case 5: return pc.box5;
+    default: return pc.box6;
+    }
+}
+
 // Clip the centerline before perspective division, including reverse Z.
 bool ClipDepth(inout float4 a, inout float4 b, float da, float db)
 {
@@ -56,8 +75,9 @@ VS_OUTPUT_AABB mainVS(uint vertex : SV_VertexID, uint edge : SV_InstanceID)
         uint2(4,5), uint2(5,6), uint2(6,7), uint2(7,4),
         uint2(0,4), uint2(1,5), uint2(2,6), uint2(3,7)
     };
-    uint2 offsets = pc.cornerByteOffset + edges[edge] * 12;
-    float4x4 transform = mul(GetMeshMatrix(), GetViewProjection());
+    uint4 box = LoadBox(edge / 12);
+    uint2 offsets = box.z + edges[edge % 12] * 12;
+    float4x4 transform = mul(LoadMatrix(box.x), GetViewProjection());
     float4 a = mul(float4(asfloat(corners.Load3(offsets.x)), 1), transform);
     float4 b = mul(float4(asfloat(corners.Load3(offsets.y)), 1), transform);
 
@@ -79,16 +99,19 @@ VS_OUTPUT_AABB mainVS(uint vertex : SV_VertexID, uint edge : SV_InstanceID)
     position.xy += side * normal * pc.width * position.w / pc.extent;
 
     output.position = ApplyViewportYConvention(position);
-    output.color = UnpackColorRGBA(pc.color);
+    output.color = UnpackColorRGBA(box.y);
     return output;
 }
 #else
-VS_OUTPUT_AABB mainVS(VS_INPUT_Position input)
+VS_OUTPUT_AABB mainVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
 {
+    uint4 box = pc.boxes[instance];
+    float3 position = asfloat(corners.Load3(box.z + vertex * 12));
+
     VS_OUTPUT_AABB output;
     output.position = ApplyViewportYConvention(
-        mul(float4(input.position, 1.0f), mul(GetMeshMatrix(), GetViewProjection())));
-    output.color    = UnpackColorRGBA(pc.color);
+        mul(float4(position, 1.0f), mul(LoadMatrix(box.x), GetViewProjection())));
+    output.color    = UnpackColorRGBA(box.y);
     return output;
 }
 #endif

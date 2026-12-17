@@ -6,7 +6,7 @@
 
 float ReflectionFade(float roughness)
 {
-    return saturate((roughness - REFLECTION_FADE_START) / 0.1);
+    return smoothstep(REFLECTION_FADE_START, REFLECTION_MAX_ROUGHNESS, roughness);
 }
 
 // Negative frame counts mark traces without usable probes. Only lighting knows the actual environment BRDF.

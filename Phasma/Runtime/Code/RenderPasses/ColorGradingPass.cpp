@@ -22,7 +22,8 @@ namespace pe
         float intensity;
         float blend;
         float useMask;
-        float pad[3];
+        float lutBlend;
+        float pad[2];
     };
     static_assert(sizeof(ColorGradingPushConstants) == 80, "ColorGradingPushConstants must match HLSL PushConstants_ColorGrading");
 
@@ -74,6 +75,8 @@ namespace pe
             auto *DSet = m_passInfo->GetDescriptors(i)[0];
             DSet->SetImageView(0, m_frameImage->GetSRV(), m_frameImage->GetSampler());
             DSet->SetImageView(1, mask->GetSRV(), mask->GetSampler());
+            Image *lut = m_lutImage ? m_lutImage : m_frameImage;
+            DSet->SetImageView(2, lut->GetSRV(), lut->GetSampler());
             DSet->Update();
         }
     }
@@ -84,12 +87,18 @@ namespace pe
         // pulse a mask on/off per frame; only a different non-empty path pays a real load.
         const std::string &path = ActivePostProcessProfile().color_grading_mask;
         if (!path.empty() && path != m_maskPath)
-            LoadMask(path);
+            LoadMask(path, false);
+
+        const auto &lut = ActivePostProcessProfile().color_grading_lut;
+        if (!lut.empty() && lut != m_lutPath)
+            LoadMask(lut, true);
     }
 
-    void ColorGradingPass::LoadMask(const std::string &path)
+    void ColorGradingPass::LoadMask(const std::string &path, bool lut)
     {
-        m_maskPath = path;
+        auto &cached = lut ? m_lutPath : m_maskPath;
+        Image *&image = lut ? m_lutImage : m_maskImage;
+        cached = path;
 
         Queue *queue = RHII.GetMainQueue();
         if (!queue)
@@ -106,25 +115,46 @@ namespace pe
             queue->Submit(1, &cmd, nullptr, nullptr);
             cmd->Wait();
 
+            if (lut)
+            {
+                const auto n = mask->GetHeight();
+                if (n < 2 || mask->GetWidth() != n * n)
+                {
+                    PE_WARN("[ColorGrading] expected N*N by N LUT strip: %s", path.c_str());
+                    Image::Destroy(mask);
+                    mask = nullptr;
+                }
+            }
+        }
+
+        if (mask)
+        {
             // Screen masks must not interpolate with the opposite edge when magnified.
             Sampler *original = mask->GetSampler();
             SamplerDesc desc = original->GetDesc();
             desc.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             desc.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (lut)
+            {
+                desc.anisotropyEnable = false;
+                desc.mipLodBias = 0.f;
+                desc.maxLod = 0.f;
+            }
+
             mask->SetSampler(Sampler::Create(desc));
             Sampler::Destroy(original);
         }
         else
         {
-            PE_WARN("[ColorGrading] strength mask failed to load: %s", path.c_str());
+            PE_WARN("[ColorGrading] mask or LUT failed to load: %s", path.c_str());
         }
         cmd->Return();
 
         // Rare (a new mask path, usually once per scene): drain the GPU so no in-flight frame
         // still references the old binding, then rewrite all descriptor sets.
         RHII.WaitDeviceIdle();
-        Image::Destroy(m_maskImage);
-        m_maskImage = mask;
+        Image::Destroy(image);
+        image = mask;
         UpdateDescriptorSets();
     }
 
@@ -159,6 +189,9 @@ namespace pe
         pc.contrast = gSettings.color_grading_contrast;
         pc.intensity = gSettings.color_grading_intensity;
         pc.blend = ActivePostProcessBlend().color_grading;
+        if (m_lutImage && !gSettings.color_grading_lut.empty())
+            pc.lutBlend = gSettings.color_grading_lut_blend;
+
         pc.useMask = m_maskImage && !gSettings.color_grading_mask.empty() ? 1.0f : 0.0f;
 
         cmd->BeginPass(1, m_attachments.data(), "ColorGrading");
@@ -185,5 +218,7 @@ namespace pe
         Image::Destroy(m_frameImage);
         Image::Destroy(m_maskImage);
         m_maskPath.clear();
+        Image::Destroy(m_lutImage);
+        m_lutPath.clear();
     }
 } // namespace pe

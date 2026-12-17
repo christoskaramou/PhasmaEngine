@@ -28,7 +28,7 @@ struct GTAOUniforms
     float4 uvToView;        // uv -> view ray (perspective) or view xy (ortho)
     float4 params;          // x = radius, y = falloff, z = intensity * blend, w = power
     float4 misc;            // x = slices, y = steps, z = maxMip, w = isOrtho
-    float4 temporal;        // x = temporalIndex (0 when TAA off), y = bentNormalsEnabled
+    float4 temporal;        // x = temporalIndex (0 when TAA off), y = bentNormalsEnabled, z = clear depth
 };
 
 float PyramidDepth(float2 uv, float depth, float4x4 invProjection, bool isOrtho)
@@ -86,7 +86,7 @@ void mainCS(uint3 id : SV_DispatchThreadID)
     uint2 fullPixel = min(id.xy * 2u, fullMax);
 
     float depth = Depth.Load(int3(int2(fullPixel), 0));
-    if (depth <= 0.0f)
+    if (depth == cb.temporal.z)
     {
         CopyDstDepth[id.xy] = kSkyDepth;
         return;
@@ -346,9 +346,10 @@ void mainCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV
     GTAOUniforms cb;
 };
 
-groupshared float4 sUpAO[81];
-groupshared float sUpZ[81];
-groupshared float3 sUpN[81];
+groupshared float4 sUpAO[169];
+groupshared float4 sFiltered[81];
+groupshared float sUpZ[169];
+groupshared float3 sUpN[169];
 
 float4 PackGTAO(float4 upsampled, float3 centerN)
 {
@@ -380,9 +381,9 @@ void AccumulateTap(int ldsIdx,
     if (sampleZ >= kSkyDepth * 0.5f)
         return;
 
-    float4 sampleAO = sUpAO[ldsIdx];
+    float4 sampleAO = sFiltered[(ldsIdx / 13 - 2) * 9 + ldsIdx % 13 - 2];
     float dz = abs(sampleZ - centerZ);
-    if (dz < bestDist)
+    if (dz < bestDist && dz * dz * invSigmaSq < 9.0f)
     {
         bestDist = dz;
         bestTap = sampleAO;
@@ -397,7 +398,7 @@ void AccumulateTap(int ldsIdx,
             normalW = Pow8(saturate(dot(centerN, sampleN)));
     }
 
-    float w = depthW * normalW;
+    float w = dz * dz * invSigmaSq < 9.0f ? depthW * normalW : 0.0f;
     sum += sampleAO * w;
     weightSum += w;
 }
@@ -405,7 +406,7 @@ void AccumulateTap(int ldsIdx,
 void WriteBilateralPixel(uint2 fullPixel, int idx0, int idx1, int idx2, int idx3, int tapCount)
 {
     float rawDepth = UpsampleFullDepth.Load(int3(int2(fullPixel), 0));
-    if (rawDepth <= 0.0f)
+    if (rawDepth == cb.temporal.z)
     {
         UpsampleOutput[fullPixel] = float4(0.5f, 0.5f, 1.0f, 1.0f);
         return;
@@ -446,18 +447,47 @@ void mainCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV
     int2 tileOrigin = int2(gid.xy) * 8;
     uint flatTid = gtid.y * 8u + gtid.x;
 
-    // Cooperatively load the 9x9 half-res neighborhood once into LDS.
-    for (uint idx = flatTid; idx < 81u; idx += 64u)
+    // Cooperatively load the 9x9 half-res neighborhood with a two-texel halo once into LDS.
+    for (uint idx = flatTid; idx < 169u; idx += 64u)
     {
-        int ly = int(idx / 9u);
-        int lx = int(idx - uint(ly) * 9u);
-        int2 hp = clamp(tileOrigin + int2(lx, ly), int2(0, 0), halfMax);
+        int ly = int(idx / 13u);
+        int lx = int(idx - uint(ly) * 13u);
+        int2 hp = clamp(tileOrigin + int2(lx, ly) - 2, int2(0, 0), halfMax);
 
         sUpAO[idx] = UpsampleAO.Load(int3(hp, 0));
         sUpZ[idx] = UpsampleHalfDepth.Load(int3(hp, 0));
 
         float3 rn = UpsampleNormal.Load(int3(min(hp * 2, fullMax), 0)).xyz * 2.0f - 1.0f;
         sUpN[idx] = dot(rn, rn) >= 1e-8f ? normalize(rn) : float3(0.0f, 0.0f, 0.0f);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Average denoised contacts along continuous diagonals. Require both sides
+    // to agree with the center surface so a crease is not blurred across faces.
+    for (uint j = flatTid; j < 81u; j += 64u)
+    {
+        int center = (int(j / 9u) + 2) * 13 + int(j % 9u) + 2;
+        float3 n = sUpN[center];
+        float z = sUpZ[center];
+        float sigma = max(0.01f * z, 0.015f);
+        float4 sum = sUpAO[center];
+        float weight = 1.0f;
+
+        [unroll]
+        for (int i = 0; i < 4; ++i)
+        {
+            int stride = (i % 2 == 0 ? 12 : 14) * (1 + i / 2);
+            int a = center - stride;
+            int b = center + stride;
+            float alignment = min(dot(n, sUpN[a]), dot(n, sUpN[b]));
+            float dz = (sUpZ[a] + sUpZ[b] - 2.0f * z) / sigma;
+            float w = Pow8(saturate(alignment)) * (i < 2 ? 1.0f : 0.5f) / (1.0f + dz * dz);
+            sum += (sUpAO[a] + sUpAO[b]) * w;
+            weight += 2.0f * w;
+        }
+
+        sFiltered[j] = sum / weight;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -469,9 +499,9 @@ void mainCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV
     if (baseFull.x >= fullW || baseFull.y >= fullH)
         return;
 
-    int i00 = int(gtid.y) * 9 + int(gtid.x);
+    int i00 = (int(gtid.y) + 2) * 13 + int(gtid.x) + 2;
     int i10 = i00 + 1;
-    int i01 = i00 + 9;
+    int i01 = i00 + 13;
     int i11 = i01 + 1;
 
     // Even-even pixel matches the half-res sample directly (zero extra VRAM reads).
@@ -483,7 +513,7 @@ void mainCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV
     {
         float3 n00 = sUpN[i00];
         n00 = dot(n00, n00) > 0.5f ? n00 : float3(0.0f, 0.0f, 1.0f);
-        UpsampleOutput[baseFull] = PackGTAO(sUpAO[i00], n00);
+        UpsampleOutput[baseFull] = PackGTAO(sFiltered[flatTid + gtid.y], n00);
     }
 
     if (baseFull.x + 1u < fullW)
@@ -506,11 +536,20 @@ void mainCS(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV
     GTAOUniforms cb;
 };
 
+// Spread both R2 phases over short lines and 2x2 footprints for the High three-slice gather.
+// Keep Hilbert elsewhere: this order increased contact noise at two and four slices.
+static const uint kNoiseOrder4x4[16] = {
+    1u, 5u, 11u, 2u,
+    4u, 7u, 9u, 3u,
+    14u, 8u, 6u, 13u,
+    15u, 0u, 10u, 12u
+};
+
 static const uint kHilbert4x4[16] = {
     0u, 1u, 14u, 15u,
     3u, 2u, 13u, 12u,
-    4u, 7u,  8u, 11u,
-    5u, 6u,  9u, 10u
+    4u, 7u, 8u, 11u,
+    5u, 6u, 9u, 10u
 };
 
 // Eberly cubic polynomial acos approximation (max error < 0.00007 rad).
@@ -530,12 +569,13 @@ float3 ViewPosFromLinearZ(float2 uv, float viewZ)
 
 float2 SpatioTemporalNoise(uint2 pixel)
 {
-    uint idx = kHilbert4x4[((pixel.y & 3u) << 2u) | (pixel.x & 3u)];
+    uint cell = ((pixel.y & 3u) << 2u) | (pixel.x & 3u);
+    uint idx = cb.misc.x == 3.0f ? kNoiseOrder4x4[cell] : kHilbert4x4[cell];
     float2 r2 = float2(0.7548776662466927f, 0.5698402909980532f);
     float2 noise = frac((float(idx) + 0.5f) * r2);
 
     if (cb.temporal.x > 0.5f)
-        noise = frac(noise + cb.temporal.x * r2);
+        noise = frac(noise + float(uint(cb.temporal.x) & 7u) * float2(0.375f, 0.625f));
 
     return noise;
 }
@@ -621,7 +661,6 @@ float4 ComputeGTAO(uint2 pixel)
 
     float2 noise = SpatioTemporalNoise(pixel);
     float noiseSlice = noise.x;
-    float noiseSample = noise.y;
 
     float dirSignX = cb.uvToView.x >= 0.0f ? 1.0f : -1.0f;
     float dirSignY = cb.uvToView.y >= 0.0f ? 1.0f : -1.0f;
@@ -659,6 +698,8 @@ float4 ComputeGTAO(uint2 pixel)
 
         float maxHorizonCos1 = -1.0f;
         float maxHorizonCos2 = -1.0f;
+        // Stratify radii across slices so they do not all miss the same contact band.
+        float noiseSample = frac(noise.y + float(slice) / float(sliceCount));
         float invSteps = 1.0f / float(stepCount);
 
         [loop]
@@ -666,7 +707,7 @@ float4 ComputeGTAO(uint2 pixel)
         {
             float s = (float(stepIdx) + noiseSample) * invSteps;
             float sampleDistPx = max(1.0f, s * sqrt(s) * screenRadiusPx);
-            int mip = clamp(int(log2(sampleDistPx)) - 1, 0, maxMip);
+            int mip = clamp(int(log2(sampleDistPx)) - 2, 0, maxMip);
             float2 uvOffset = omega * (sampleDistPx * cb.framebuffer.zw);
 
             maxHorizonCos1 = SampleHorizonCos(uv + uvOffset,

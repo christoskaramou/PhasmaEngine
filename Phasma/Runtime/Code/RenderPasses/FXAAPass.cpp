@@ -6,6 +6,7 @@
 #include "API/RHI.h"
 #include "API/Shader.h"
 #include "Project/ProjectSelection.h"
+#include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
 
@@ -33,13 +34,16 @@ namespace pe
             return kFxaaPresetSteps[static_cast<int>(tier)];
         }
 
-        float EffectiveFxaaSubpixel(const PostProcessProfile &pp)
+        float EffectiveFxaaSubpixel(const PostProcessProfile &pp, bool stacked)
         {
             const QualityTier tier = ResolveQualityTier(pp.fxaa_quality);
             if (tier == QualityTier::Custom)
                 return std::clamp(pp.fxaa_subpixel, 0.0f, 1.0f);
 
-            return kFxaaPresetSubpixel[static_cast<int>(tier)];
+            // TAA already integrates subpixel coverage. Keep the preset edge search,
+            // but limit the second smoothing pass; explicit Custom values win.
+            const float preset = kFxaaPresetSubpixel[static_cast<int>(tier)];
+            return stacked ? std::min(preset, 0.5f) : preset;
         }
     } // namespace
 
@@ -48,13 +52,13 @@ namespace pe
         return m_compiledSteps == EffectiveFxaaSteps(profile);
     }
 
-    std::string FXAAQualityDetail(const PostProcessProfile &pp)
+    std::string FXAAQualityDetail(const PostProcessProfile &pp, bool stacked)
     {
         const int steps = EffectiveFxaaSteps(pp);
         if (!steps)
             return "Fast filter without edge search";
 
-        return std::to_string(steps) + " steps, subpixel " + std::to_string(EffectiveFxaaSubpixel(pp));
+        return std::to_string(steps) + " steps, subpixel " + std::to_string(EffectiveFxaaSubpixel(pp, stacked));
     }
 
     void FXAAPass::Init()
@@ -149,8 +153,10 @@ namespace pe
         cmd->ImageBarrier(barrier);
 
         FXAABlendPC pc{};
-        pc.blend = ActivePostProcessBlend().fxaa;
-        pc.subpixel = EffectiveFxaaSubpixel(ActivePostProcessProfile());
+        const auto &blend = ActivePostProcessBlend();
+        pc.blend = ActivePostProcessProfile().fxaa ? blend.fxaa : blend.taa;
+        const bool stacked = RequireActiveSceneRendererHost().IsPassEnabled(SceneRenderGraphPassId::TAA);
+        pc.subpixel = EffectiveFxaaSubpixel(ActivePostProcessProfile(), stacked);
 
         cmd->BeginPass(1, m_attachments.data(), "FXAA");
         cmd->BindPipeline(*m_passInfo);

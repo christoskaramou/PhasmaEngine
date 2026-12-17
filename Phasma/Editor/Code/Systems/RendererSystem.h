@@ -99,6 +99,7 @@ namespace pe
         Image *GetViewportRT() override { return m_sceneRenderer.GetViewportRT(); }
         Image *GetDepthStencilRT() override { return m_sceneRenderer.GetDepthStencilRT(); }
         Image *CreateFSSampledImage(Image *source) override;
+        void SetDynamicResolutionTarget(unsigned fps) override { m_sceneRenderer.SetDynamicResolutionTarget(fps); }
         uint64_t GetRenderedFrames() const override { return m_sceneRenderer.GetRenderedFrames(); }
         OpenPBRBuildProgress GetOpenPBRBuildProgress() const override { return m_sceneRenderer.GetOpenPBRBuildProgress(); }
         void Resize(uint32_t width, uint32_t height);

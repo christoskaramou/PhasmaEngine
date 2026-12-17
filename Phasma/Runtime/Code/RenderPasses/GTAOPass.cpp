@@ -410,7 +410,7 @@ namespace pe
         data.uvToView = ComputeUvToView(invProj, isOrtho);
         data.params = vec4(radius, falloff, intensity, power);
         data.misc = vec4(slices, steps, maxMip, isOrtho ? 1.0f : 0.0f);
-        data.temporal = vec4(temporalIndex, gSettings.gtao_bent_normals ? 1.0f : 0.0f, 0.0f, 0.0f);
+        data.temporal = vec4(temporalIndex, gSettings.gtao_bent_normals ? 1.0f : 0.0f, m_depth->GetClearColor().x, 0.0f);
 
         BufferRange range{};
         range.data = &data;

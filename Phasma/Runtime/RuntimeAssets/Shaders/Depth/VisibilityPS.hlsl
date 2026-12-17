@@ -6,6 +6,10 @@
 
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u;
 
+#ifndef PE_SUBJECT_DEPTH
+#include "SubjectDepth.hlsl"
+#endif
+
 [[vk::push_constant]] PushConstants_DepthPass pc;
 [[vk::binding(0, 1)]] StructuredBuffer<Mesh_Constants> constants : register(t0, space1);
 [[vk::binding(1, 1)]] SamplerState material_sampler : register(s1, space1);
@@ -21,12 +25,17 @@ float4 SampleArray(float2 uv, uint index)
 uint4 mainPS(PS_INPUT_Position_Uv_ID input) : SV_TARGET0
 {
     const uint id = input.id;
+#ifndef PE_SUBJECT_DEPTH
     if ((constants[id].editorFlags & PE_EDITOR_FLAG_CUTAWAY) != 0u)
     {
+        if (PeSubjectHole(input.position.xyz, pc.cutawayParams.z))
+            discard;
+
         const PeCutaway cut = {pc.cutawayA, pc.cutawayB, pc.cutawayParams};
         if (PeCutawayHole(cut, input.position.xy, PeCutawayCoverage(cut, input.position.xy, input.position.z)))
             discard;
     }
+#endif
 
     const uint e0 = GetAttributeAtVertex(input.visEligible, 0);
     const uint e1 = GetAttributeAtVertex(input.visEligible, 1);

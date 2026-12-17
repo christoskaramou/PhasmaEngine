@@ -243,8 +243,8 @@ struct ImGui_ImplVulkan_Texture
 // Helper structure we store in the void* RendererUserData field of each ImGuiViewport to easily retrieve our backend data.
 struct ImGui_ImplVulkan_ViewportData
 {
-    ImGui_ImplVulkanH_Window Window;                    // Used by secondary viewports only
-    ImGui_ImplVulkan_WindowRenderBuffers RenderBuffers; // Used by all viewports
+    ImGui_ImplVulkanH_Window Window;                      // Used by secondary viewports only
+    ImGui_ImplVulkan_WindowRenderBuffers RenderBuffers{}; // Used by all viewports
     bool WindowOwned;
     bool SwapChainNeedRebuild; // Flag when viewport swapchain resized in the middle of processing a frame
     bool SwapChainSuboptimal;  // Flag when VK_SUBOPTIMAL_KHR was returned.
@@ -252,7 +252,6 @@ struct ImGui_ImplVulkan_ViewportData
     ImGui_ImplVulkan_ViewportData()
     {
         WindowOwned = SwapChainNeedRebuild = SwapChainSuboptimal = false;
-        memset(&RenderBuffers, 0, sizeof(RenderBuffers));
     }
     ~ImGui_ImplVulkan_ViewportData() {}
 };
@@ -2027,7 +2026,8 @@ static void ImGui_ImplVulkan_RenderWindow(ImGuiViewport *viewport, void *)
             info.commandBufferCount = 1;
             info.pCommandBuffers = &fd->CommandBuffer;
             info.signalSemaphoreCount = 1;
-            info.pSignalSemaphores = &fsd->RenderCompleteSemaphore;
+            // Reacquisition proves presentation has consumed this image's previous signal.
+            info.pSignalSemaphores = &wd->FrameSemaphores[wd->FrameIndex].RenderCompleteSemaphore;
 
             err = vkEndCommandBuffer(fd->CommandBuffer);
             check_vk_result(err);
@@ -2052,7 +2052,7 @@ static void ImGui_ImplVulkan_SwapBuffers(ImGuiViewport *viewport, void *)
     VkResult err;
     uint32_t present_index = wd->FrameIndex;
 
-    ImGui_ImplVulkanH_FrameSemaphores *fsd = &wd->FrameSemaphores[wd->SemaphoreIndex];
+    ImGui_ImplVulkanH_FrameSemaphores *fsd = &wd->FrameSemaphores[present_index];
     VkPresentInfoKHR info = {};
     info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     info.waitSemaphoreCount = 1;

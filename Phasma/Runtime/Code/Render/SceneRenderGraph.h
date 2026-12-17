@@ -76,6 +76,7 @@ namespace pe
         BloomDown2,
         BloomDown3,
         BloomDown4,
+        Atmosphere,
         Count
     };
 
@@ -108,6 +109,7 @@ namespace pe
         IRenderPassComponent *rtDepthResolve = nullptr; // full RT depth stamp for overlay depth tests
         IRenderPassComponent *particleCompute = nullptr;
         IRenderPassComponent *particle = nullptr;
+        IRenderPassComponent *atmosphere = nullptr;
         IRenderPassComponent *ssr = nullptr;
         IRenderPassComponent *fxaa = nullptr;
         IRenderPassComponent *aabbs = nullptr;

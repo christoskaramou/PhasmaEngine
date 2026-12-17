@@ -179,9 +179,11 @@ namespace pe
         float color_grading_saturation = 1.0f;
         float color_grading_contrast = 1.0f;
         float color_grading_intensity = 1.0f;
+        float color_grading_lut_blend = 1.0f;
         // Single-channel strength mask (asset-relative path, e.g. a vignette): the pass scales the
         // whole effect per pixel by the texture's red channel. Empty = uniform full strength.
         std::string color_grading_mask{};
+        std::string color_grading_lut{};
         bool dof = false;
         float dof_blur_range = 32.0f; // largest blur radius in pixels; the lens itself is the camera's
         int dof_quality = static_cast<int>(QualityTier::High);
@@ -279,9 +281,10 @@ namespace pe
         bool lod_enabled = true;
         bool global_illumination = false;
         bool hdr = false;
-        bool linear_color = false;   // decode sRGB colour inputs, light in linear, encode once in Tonemap; forces HDR
-        bool openpbr = false;        // OpenPBR via MaterialX on the visibility buffer (desktop)
-        bool openpbr_debug = false;  // openpbr: write the visibility_debug reconstruction codes
+        bool linear_color = false;  // decode sRGB colour inputs, light in linear, encode once in Tonemap; forces HDR
+        bool openpbr = false;       // OpenPBR via MaterialX on the visibility buffer (desktop)
+        bool openpbr_debug = false; // openpbr: write the visibility_debug reconstruction codes
+        int openpbr_env_quality = static_cast<int>(QualityTier::Custom);
         int openpbr_env_samples = 8; // openpbr: filtered importance samples per specular lobe, clamped 1-512
         int screen_probes_quality = static_cast<int>(QualityTier::High);
         int screen_probe_spacing = 16;
@@ -290,6 +293,14 @@ namespace pe
         float gi_hysteresis = 0.999f;     // ceiling of the per-probe average; restarts on lighting changes
         bool gi_traced_visibility = true; // RT hits test each world probe with a ray: no thin-floor leaks, 8 rays per hit
         bool rt_reflections = true;       // with GI: traced reflections replace SSR; off keeps SSR and cubemap specular
+        bool rt_reflections_without_gi = false;
+
+        bool NeedsProbeTracing() const
+        {
+            const bool standalone = rt_reflections && rt_reflections_without_gi;
+            return global_illumination || (standalone && render_mode != RenderMode::RayTracing);
+        }
+
         int rt_reflections_quality = static_cast<int>(QualityTier::High);
         float rt_reflections_max_distance = 10000.f; // Custom, world units
         int rt_reflections_samples = 9;              // Custom spatial taps including centre, not rays
@@ -306,6 +317,8 @@ namespace pe
         bool shadows = true;
         bool virtual_shadow_maps = false;
         uint32_t shadow_map_size = 2048;
+        int vsm_quality = static_cast<int>(QualityTier::Custom);
+        uint32_t vsm_page_budget = 64;
         uint32_t num_cascades = 4;
         float shadow_distance = 250.0f;
         float shadow_cascade_lambda = 0.85f;
@@ -332,6 +345,16 @@ namespace pe
         // rg16f/rgba16f/rgba32f.
         std::string normal_format{};
         std::string velocity_format{};
+        bool atmosphere = false;
+        bool clouds = false;
+        bool shafts = false;
+        int atmosphere_quality = 2;
+        int clouds_quality = 2;
+        int shafts_quality = 2;
+        int atmosphere_steps = 12;
+        int clouds_steps = 12;
+        int shafts_steps = 12;
+        float cloud_coverage = 0.48f;
         // Distance haze: blends far opaque/transparent pixels toward the blurred skybox in the view
         // direction (exponential past fog_start, world units). Softens the horizon and masks far
         // voxel-LOD band transitions; no color knob — the haze color IS the sky behind the pixel.
@@ -407,6 +430,16 @@ namespace pe
         std::map<std::string, std::variant<bool, double, std::string>> pipeline_values;
     };
 
+    inline int EffectiveOpenPBREnvSamples(const SceneSettings &settings)
+    {
+        constexpr int samples[] = {2, 4, 8, 16};
+        const auto tier = ResolveQualityTier(settings.openpbr_env_quality);
+        if (tier == QualityTier::Custom)
+            return std::clamp(settings.openpbr_env_samples, 1, 512);
+
+        return samples[static_cast<int>(tier)];
+    }
+
     inline int EffectiveScreenProbeSpacing(const SceneSettings &settings)
     {
         switch (ResolveQualityTier(settings.screen_probes_quality))
@@ -421,6 +454,23 @@ namespace pe
             return ((std::clamp(settings.screen_probe_spacing, 8, 32) + 4) / 8) * 8;
         default:
             return 16;
+        }
+    }
+
+    inline uint32_t EffectiveVsmPageBudget(const SceneSettings &settings)
+    {
+        switch (ResolveQualityTier(settings.vsm_quality))
+        {
+        case QualityTier::Low:
+            return 8;
+        case QualityTier::Medium:
+            return 16;
+        case QualityTier::Ultra:
+            return 64;
+        case QualityTier::Custom:
+            return std::clamp(settings.vsm_page_budget, 1u, 64u);
+        default:
+            return 32;
         }
     }
 

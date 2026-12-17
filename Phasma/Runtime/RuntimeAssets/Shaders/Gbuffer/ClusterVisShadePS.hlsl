@@ -402,7 +402,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     if ((pc.shadow_debug_mode & 0x800u) != 0u)
     {
         float skyDepth = DepthAt(Depth, sampler_Depth, input.uv);
-        if (skyDepth == 0.0f)
+        if (skyDepth == cb_camForward.w)
         {
             float3 samplePos = cb_orthographicCamera != 0u
                                    ? OrthoSkyDirection(input.uv)
@@ -421,7 +421,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         if ((pc.shadow_debug_mode & 0x800u) != 0u)
         {
             float skyDepth = DepthAt(Depth, sampler_Depth, input.uv);
-            if (skyDepth == 0.0f)
+            if (skyDepth == cb_camForward.w)
             {
                 float3 samplePos = cb_orthographicCamera != 0u
                                        ? OrthoSkyDirection(input.uv)
@@ -662,7 +662,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     float3 diffuseOcclusion = ((cb_ssao & 4u) != 0u)
                                   ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
                                   : occlusion.xxx;
-    const float3 directOcclusion = (cb_ssao & 2u) != 0u ? materialAO.xxx : diffuseOcclusion;
+    const float3 directOcclusion = materialAO.xxx;
 
     float3 V = cb_orthographicCamera != 0u
                    ? normalize(-cb_camForward.xyz)
@@ -739,6 +739,10 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
             fragColor += DirectLight(LoadDirectionalLight(i), material, worldPos, V, normal, directOcclusion, 1.0f, energyCompensation);
     }
 
+    uint areaCount = cb_numAreaLights;
+    uint areaBase = 0u;
+    bool useAreaList = false;
+    uint slice = 0u;
     if (cb_forwardPlus == 0u)
     {
         for (uint i = 0u; i < cb_numPointLights; ++i)
@@ -747,11 +751,20 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         for (uint j = 0u; j < cb_numSpotLights; ++j)
             fragColor += ComputeSpotLight(j, material, worldPos, V, normal, directOcclusion, energyCompensation);
     }
-    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u)
+    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u || cb_numAreaLights != 0u)
     {
         uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
         uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
         uint4 forwardPlusTileData = ForwardPlusTileLightData[forwardPlusTileIndex];
+
+        slice = asuint(distance(cb_camPos.xyz, worldPos)) >> 23;
+        useAreaList = (forwardPlusTileData.z & 4u) == 0u;
+        if (useAreaList)
+        {
+            uint2 counts = ForwardPlusTileCounts();
+            areaBase = ForwardPlusListBase(counts.x * counts.y) + forwardPlusTileIndex * 32u;
+            areaCount = forwardPlusTileData.z >> 8;
+        }
 
         if ((forwardPlusTileData.z & 1u) != 0u)
         {
@@ -761,13 +774,19 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         else
         {
             for (uint i = 0u; i < forwardPlusTileData.x; ++i)
-                fragColor += ComputePointLight(ForwardPlusPointLightIndices[forwardPlusListBase + i],
+            {
+                uint entry = ForwardPlusPointLightIndices[forwardPlusListBase + i];
+                if (!ClusterContains(entry, slice))
+                    continue;
+
+                fragColor += ComputePointLight(entry & 65535u,
                                                material,
                                                worldPos,
                                                V,
                                                normal,
                                                directOcclusion,
                                                energyCompensation);
+            }
         }
 
         if ((forwardPlusTileData.z & 2u) != 0u)
@@ -778,18 +797,36 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
         else
         {
             for (uint j = 0u; j < forwardPlusTileData.y; ++j)
-                fragColor += ComputeSpotLight(ForwardPlusSpotLightIndices[forwardPlusListBase + j],
-                                              material,
-                                              worldPos,
-                                              V,
-                                              normal,
-                                              directOcclusion,
-                                              energyCompensation);
+            {
+                uint entry = ForwardPlusSpotLightIndices[forwardPlusListBase + j];
+                if (!ClusterContains(entry, slice))
+                    continue;
+
+                fragColor += ComputeSpotLight(entry & 65535u,
+                                               material,
+                                               worldPos,
+                                               V,
+                                               normal,
+                                               directOcclusion,
+                                               energyCompensation);
+            }
         }
     }
 
-    for (uint k = 0u; k < cb_numAreaLights; ++k)
-        fragColor += ComputeAreaLight(k, material, worldPos, V, normal, directOcclusion, energyCompensation);
+    for (uint k = 0u; k < areaCount; ++k)
+    {
+        uint index = k;
+        if (useAreaList)
+        {
+            uint entry = ForwardPlusSpotLightIndices[areaBase + k];
+            if (!ClusterContains(entry, slice))
+                continue;
+
+            index = entry & 65535u;
+        }
+
+        fragColor += ComputeAreaLight(index, material, worldPos, V, normal, directOcclusion, energyCompensation);
+    }
 
     float4 indirect = ProbeLighting(worldPos, normal);
     if (cb_screenProbes != 0u)

@@ -84,6 +84,25 @@ namespace pe
         hr = sc1.As(&m_swapchain);
         PE_ERROR_IF(FAILED(hr), "Dx12SwapchainImpl: IDXGISwapChain3 not available");
 
+        // Start with a working SDR chain. Keep it unless the output and presentation path both support scRGB.
+        if (m_owner->m_hdrPeakNits > 0.f)
+        {
+            constexpr auto linear = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            UINT support = 0;
+            const bool resized = SUCCEEDED(m_swapchain->ResizeBuffers(bbCount, sc.Width, sc.Height,
+                                                                      DXGI_FORMAT_R16G16B16A16_FLOAT, sc.Flags));
+            const bool supported = resized && SUCCEEDED(m_swapchain->CheckColorSpaceSupport(linear, &support)) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT);
+            if (!supported || FAILED(m_swapchain->SetColorSpace1(linear)))
+            {
+                m_owner->m_hdrPeakNits = 0.f;
+                if (resized)
+                {
+                    hr = m_swapchain->ResizeBuffers(bbCount, sc.Width, sc.Height, sc.Format, sc.Flags);
+                    PE_ERROR_IF(FAILED(hr), "DX12: restoring SDR swapchain failed");
+                }
+            }
+        }
+
         DXGI_SWAP_CHAIN_DESC1 actualDesc{};
         if (SUCCEEDED(m_swapchain->GetDesc1(&actualDesc)) && actualDesc.Format != DXGI_FORMAT_UNKNOWN)
             m_format = actualDesc.Format;
@@ -91,7 +110,7 @@ namespace pe
         PE_ERROR_IF(imageFormat == PE_FORMAT_UNDEFINED,
                     "Dx12SwapchainImpl: unsupported swapchain format %u",
                     static_cast<uint32_t>(m_format));
-        if (desc.surface)
+        if (desc.surface && m_owner->m_hdrPeakNits == 0.f)
             desc.surface->m_format = imageFormat;
 
         m_currentBackbuffer = m_swapchain->GetCurrentBackBufferIndex();

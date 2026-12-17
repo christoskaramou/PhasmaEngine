@@ -46,6 +46,8 @@ namespace pe
         uint32_t GetImageCount() const { return static_cast<uint32_t>(m_images.size()); }
         PePresentMode GetPresentMode() const { return m_presentMode; }
         const std::string &GetName() const { return m_name; }
+        bool DisplayChanged(SDL_Window *window) const;
+        float GetHdrPeakNits() const { return m_hdrPeakNits; }
         uint32_t GetWidth() const { return m_width; }
         uint32_t GetHeight() const { return m_height; }
 
@@ -63,6 +65,11 @@ namespace pe
         Impl *m_impl{};
         std::vector<Image *> m_images;
         PePresentMode m_presentMode{PE_PRESENT_MODE_FIFO};
+#if defined(PE_WIN32)
+        struct DisplayState;
+        std::unique_ptr<DisplayState> m_display;
+#endif
+        float m_hdrPeakNits = 0.f;
         uint32_t m_width{};
         uint32_t m_height{};
         std::string m_name;

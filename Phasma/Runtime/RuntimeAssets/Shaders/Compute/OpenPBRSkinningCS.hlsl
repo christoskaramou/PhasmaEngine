@@ -38,6 +38,10 @@ float4x4 PeSkinJoint(uint offset, uint joint, uint count)
 
 float4x4 PeSkinBlend(uint offset, uint4 joints, float4 weights, uint count)
 {
+    // Rigid bone attachments need only one palette fetch per pose.
+    if (all(weights == float4(1.0, 0.0, 0.0, 0.0)))
+        return PeSkinJoint(offset, joints.x, count);
+
     precise float4x4 blend = mul(PeSkinJoint(offset, joints.x, count), weights.x) +
                             mul(PeSkinJoint(offset, joints.y, count), weights.y) +
                             mul(PeSkinJoint(offset, joints.z, count), weights.z) +
@@ -93,7 +97,10 @@ bool PeSkinDrawn(Mesh_Constants mesh, uint node, uint dataBytes)
     if (pc.frustumCulling == 0u || PeUsesGeneratedMask(mesh) || !skinBounds)
         return true;
 
-    const float boundsPad = PeClusterDisplacementPad(mesh, frameData);
+    float boundsPad = PeClusterDisplacementPad(mesh, frameData);
+    if ((mesh.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
+        boundsPad += abs(mesh.wpoAmplitude);
+
     return PeAABBInFrustum(asfloat(frameData.Load3(visibility.y)) - boundsPad,
                            asfloat(frameData.Load3(visibility.y + 16u)) + boundsPad,
                            pc.frustumPlanes);

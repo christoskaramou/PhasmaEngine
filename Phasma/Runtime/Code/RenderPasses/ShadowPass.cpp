@@ -93,7 +93,7 @@ namespace pe
             desc.usage = PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
                          PE_IMAGE_USAGE_SAMPLED |
                          PE_IMAGE_USAGE_TRANSFER_DST;
-            desc.clearColor = vec4(Color::Depth, Color::Stencil, 0.0f, 1.0f);
+            desc.clearColor = vec4(0.0f, Color::Stencil, 0.0f, 1.0f);
             desc.name = local ? "LocalShadowAtlas" : "ShadowMap_" + std::to_string(index);
 
             Image *texture = Image::Create(desc);
@@ -121,10 +121,10 @@ namespace pe
         {
             ImageDesc desc{};
             desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
-            desc.width = std::max(1u, mapSize / 2u);
-            desc.height = local ? kLocalHeight / 2 : desc.width;
+            desc.width = local ? kLocalWidth : std::max(1u, mapSize / 2u);
+            desc.height = local ? kLocalHeight : desc.width;
             desc.usage = PE_IMAGE_USAGE_COLOR_ATTACHMENT | PE_IMAGE_USAGE_SAMPLED;
-            desc.clearColor = vec4(1.0f, 1.0f, 1.0f, Color::Depth);
+            desc.clearColor = vec4(1.0f, 1.0f, 1.0f, 0.0f);
             desc.name = local ? "LocalShadowTint" : "ShadowTint_" + std::to_string(index);
 
             Image *tint = Image::Create(desc);
@@ -364,6 +364,7 @@ namespace pe
         m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_DEPTH_BIAS};
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->depthFormat = RHII.GetDepthFormat();
+        m_passInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
         m_passInfo->depthBiasEnable = true;
         m_passInfo->depthBiasConstantFactor = Settings::Get<SceneSettings>().depth_bias[0];
         m_passInfo->depthBiasClamp = Settings::Get<SceneSettings>().depth_bias[1];
@@ -384,6 +385,7 @@ namespace pe
             m_clusterPullPassInfo->dynamicStates = m_passInfo->dynamicStates;
             m_clusterPullPassInfo->cullMode = m_passInfo->cullMode;
             m_clusterPullPassInfo->depthFormat = m_passInfo->depthFormat;
+            m_clusterPullPassInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
             m_clusterPullPassInfo->depthBiasEnable = m_passInfo->depthBiasEnable;
             m_clusterPullPassInfo->depthBiasConstantFactor = m_passInfo->depthBiasConstantFactor;
             m_clusterPullPassInfo->depthBiasClamp = m_passInfo->depthBiasClamp;
@@ -405,6 +407,7 @@ namespace pe
         m_voxelPassInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_DEPTH_BIAS};
         m_voxelPassInfo->cullMode = PE_CULL_MODE_NONE;
         m_voxelPassInfo->depthFormat = RHII.GetDepthFormat();
+        m_voxelPassInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
         m_voxelPassInfo->depthBiasEnable = true;
         m_voxelPassInfo->depthBiasConstantFactor = Settings::Get<SceneSettings>().depth_bias[0];
         m_voxelPassInfo->depthBiasClamp = Settings::Get<SceneSettings>().depth_bias[1];
@@ -426,6 +429,7 @@ namespace pe
                                               PE_DYNAMIC_STATE_DEPTH_BIAS};
             m_hingePassInfo->cullMode = PE_CULL_MODE_NONE;
             m_hingePassInfo->depthFormat = RHII.GetDepthFormat();
+            m_hingePassInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
             m_hingePassInfo->depthBiasEnable = true;
             m_hingePassInfo->depthBiasConstantFactor = Settings::Get<SceneSettings>().depth_bias[0];
             m_hingePassInfo->depthBiasClamp = Settings::Get<SceneSettings>().depth_bias[1];
@@ -575,7 +579,7 @@ namespace pe
         attachment.image = target;
         attachment.loadOp = clear ? PE_LOAD_OP_CLEAR : PE_LOAD_OP_LOAD;
         cmd->BeginPass(1, &attachment, "Tint_" + std::to_string(tile));
-        SetShadowTile(cmd, tile, target == m_localTint ? kLocalTile / 2 : target->GetWidth());
+        SetShadowTile(cmd, tile, target == m_localTint ? kLocalTile : target->GetWidth());
         cmd->BindPipeline(*m_tintPassInfo);
         cmd->SetConstants(pc);
         cmd->PushConstants();
@@ -583,7 +587,7 @@ namespace pe
         cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetPositionsOffset());
         m_scene->BindDrawIdBuffer(cmd);
 
-        // ShadowCullCS lists Transmission casters apart (counter 4); without the cull, the VS drops every other caster.
+        // ShadowCullCS lists tint casters apart (counter 4); without the cull, the VS drops every other caster.
         if (shadowCull && SceneUsesWebProfile())
         {
             m_scene->DrawWebShadowCasters(cmd, true);
@@ -1044,12 +1048,12 @@ namespace pe
         const bool desktop = !SceneUsesWebProfile() && RHII.GetApi() != PE_GRAPHICS_API_WEBGPU;
         const bool supported = enabled && scene && HasLiveResources() && desktop;
         m_localViews = {};
-        if (supported && Settings::Get<SceneSettings>().reverse_depth && scene->GetActiveCamera())
+        if (supported && scene->GetActiveCamera())
             BuildLocalShadowViews(*scene, scene->GetActiveCamera(), m_localViews);
 
         const uint32_t frames = RHII.GetFrameSlotCount();
-        const bool active = m_localViews.vsmEnabled == 2 && frames && MaxSupportedShadowMapSize() >= kLocalWidth;
-        const bool tint = active && scene->HasTransmissionMeshes() && scene->GetMeshCount();
+        const bool active = HasLocalViews() && frames && MaxSupportedShadowMapSize() >= kLocalWidth;
+        const bool tint = active && scene->HasTransparentMeshes() && scene->GetMeshCount();
         if (!active || tint != m_failedTintRequest)
             m_localAllocationFailed = false;
         if (m_localAllocationFailed)
@@ -1564,7 +1568,7 @@ namespace pe
 
                 // Lighting reads the tint maps only on frames they were drawn (PushConstants_Lighting::shadow_tint).
                 Image *tint = local ? m_localTint : m_tints[i];
-                if (tint && m_scene->HasTransmissionMeshes() && regularCount > 0)
+                if (tint && m_scene->HasTransparentMeshes() && regularCount > 0)
                     DrawTints(cmd, tint, tile, clear, pushConstants, shadowCull, regularCount);
             }
         }

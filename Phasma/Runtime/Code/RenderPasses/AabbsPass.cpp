@@ -15,8 +15,10 @@
 
 namespace pe
 {
-    // D3D12 raw SRVs require a 16-byte base, but packed scene indices only guarantee four.
-    static constexpr size_t RawViewAlignment = 16;
+    static size_t CornerAlignment()
+    {
+        return std::max<size_t>(16, RHII.GetGpuLimits().minStorageBufferOffsetAlignment);
+    }
 
     void AabbsPass::Init()
     {
@@ -71,17 +73,13 @@ namespace pe
 
         Descriptor *setUniforms = m_passInfo->GetDescriptors(frame)[0];
         setUniforms->SetBuffer(0, storage);
-        if (RHII.GetApi() == PE_GRAPHICS_API_DX12)
-        {
-            Buffer *geometry = scene.GetBuffer();
-            const size_t offset = scene.GetAabbVerticesOffset();
-            if (!geometry || offset >= geometry->Size())
-                return;
+        Buffer *geometry = scene.GetBuffer();
+        const size_t offset = scene.GetAabbVerticesOffset();
+        if (!geometry || offset >= geometry->Size())
+            return;
 
-            const size_t base = offset - offset % RawViewAlignment;
-            setUniforms->SetBuffer(1, geometry, base, geometry->Size() - base);
-        }
-
+        const size_t base = offset - offset % CornerAlignment();
+        setUniforms->SetBuffer(1, geometry, base, geometry->Size() - base);
         setUniforms->Update();
     }
 
@@ -110,11 +108,12 @@ namespace pe
         struct PushConstants_AABB
         {
             vec2 extent;
-            uint32_t meshDataOffset;
-            uint32_t color;
             float width;
-            uint32_t cornerByteOffset;
+            uint32_t padding;
+            uvec4 boxes[7];
         } constants{};
+        static_assert(sizeof(constants) == 128);
+
         constants.extent = vec2(m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
         constants.width = width;
 
@@ -129,15 +128,11 @@ namespace pe
 
         cmd->BeginDebugRegion("Aabbs");
 
-        if (expandEdges)
-        {
-            // Uploaded as vertex attributes, but the strip shader reads both endpoints through an SRV.
-            cmd->BufferBarrier({.buffer = geometry,
-                                .stageMask = PE_STAGE_VERTEX_SHADER,
-                                .accessMask = PE_ACCESS_SHADER_STORAGE_READ,
-                                .offset = verticesOffset,
-                                .size = vertexCount * sizeof(AabbVertex)});
-        }
+        cmd->BufferBarrier({.buffer = geometry,
+                            .stageMask = PE_STAGE_VERTEX_SHADER,
+                            .accessMask = PE_ACCESS_SHADER_STORAGE_READ,
+                            .offset = verticesOffset,
+                            .size = vertexCount * sizeof(AabbVertex)});
 
         cmd->BeginPass(2, m_attachments.data(), "AabbsPass");
         cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
@@ -148,10 +143,22 @@ namespace pe
         cmd->SetDepthWriteEnable(false);
         cmd->BindPipeline(*m_passInfo);
         if (!expandEdges)
-        {
             cmd->BindIndexBuffer(geometry, m_scene->GetAabbIndicesOffset());
-            cmd->BindVertexBuffer(geometry, verticesOffset);
-        }
+
+        const size_t firstCorner = verticesOffset % CornerAlignment();
+        uint32_t count = 0;
+        auto flush = [&]()
+        {
+            cmd->SetConstants(constants);
+            cmd->PushConstants();
+
+            if (expandEdges)
+                cmd->Draw(4, 12 * count, 0, 0);
+            else
+                cmd->DrawIndexed(24, count, 0, 0, 0);
+
+            count = 0;
+        };
 
         for (uint32_t i = 0; i < m_scene->GetNodeCount(); i++)
         {
@@ -166,7 +173,6 @@ namespace pe
             if (!m_scene->IsNodeHierarchyEnabled(node))
                 continue;
 
-            constants.meshDataOffset = static_cast<uint32_t>(rt.dataOffset);
             for (int meshIdx : m_scene->GetMeshRefs(node))
             {
                 if (!m_scene->IsValidMeshIndex(meshIdx))
@@ -176,25 +182,22 @@ namespace pe
                 if (!mesh.indexCount || mesh.aabbVertexOffset > vertexCount - 8 || mesh.aabbVertexOffset > INT32_MAX)
                     continue;
 
-                constants.color = SceneColorPacked(mesh.aabbColor);
-                if (expandEdges)
-                {
-                    const size_t offset = verticesOffset % RawViewAlignment + mesh.aabbVertexOffset * sizeof(AabbVertex);
-                    if (offset > UINT32_MAX - (8 * sizeof(AabbVertex) - 1))
-                        continue;
+                const size_t offset = firstCorner + mesh.aabbVertexOffset * sizeof(AabbVertex);
+                if (offset > UINT32_MAX - (8 * sizeof(AabbVertex) - 1))
+                    continue;
 
-                    constants.cornerByteOffset = static_cast<uint32_t>(offset);
-                }
+                constants.boxes[count++] = uvec4(static_cast<uint32_t>(rt.dataOffset),
+                                                 SceneColorPacked(mesh.aabbColor),
+                                                 static_cast<uint32_t>(offset),
+                                                 0);
 
-                cmd->SetConstants(constants);
-                cmd->PushConstants();
-
-                if (expandEdges)
-                    cmd->Draw(4, 12, 0, 0);
-                else
-                    cmd->DrawIndexed(24, 1, 0, static_cast<int>(mesh.aabbVertexOffset), 0);
+                if (count == std::size(constants.boxes))
+                    flush();
             }
         }
+
+        if (count)
+            flush();
 
         cmd->EndPass();
 

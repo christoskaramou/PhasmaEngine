@@ -71,6 +71,38 @@ namespace pe
         return baseColorImage && baseColorImage->HasZeroAlpha();
     }
 
+    bool Scene::HasShadowTintCasters() const
+    {
+        // Visibility and material edits need not rebuild the indirect list. Match ShadowCullCS per instance.
+        for (const auto &[node, index] : m_shadowTintCandidates)
+        {
+            if (!node.IsValid(*this) || !GetNodeRuntime(node.nodeId).gpuData.renderVisible || !IsValidMeshIndex(index))
+                continue;
+
+            const Mesh &mesh = m_meshes[index];
+            if (mesh.material && !mesh.material->castShadows)
+                continue;
+
+            if (mesh.renderType == RenderType::Transmission)
+                return true;
+
+            if (mesh.renderType != RenderType::AlphaBlend)
+                continue;
+
+            // ShadowCoverage.hlsl: alphaCut is only populated for AlphaCut draws.
+            float alpha = 1.f;
+            if (mesh.materialInstance)
+                alpha = mesh.materialInstance->GetBaseColorFactor().a;
+            else if (mesh.material)
+                alpha = mesh.material->baseColorFactor.a;
+
+            if (alpha > 0.f && alpha < 1.f && !BaseColorHasZeroAlpha(mesh))
+                return true;
+        }
+
+        return false;
+    }
+
     bool Scene::RefreshClusterMeshShaderMode()
     {
         const bool requested = HasClusterGeometry() &&
@@ -114,8 +146,40 @@ namespace pe
         return radius * std::sqrt(stretch2);
     }
 
+    bool Scene::SetCutawaySubject(NodeId *node, bool enabled)
+    {
+        if (!IsNodeAlive(node))
+            return false;
+
+        NodeRuntime &rt = GetNodeRuntime(node);
+        bool found = false;
+        for (int meshIndex : GetMeshRefs(node))
+        {
+            if (!IsValidMeshIndex(meshIndex))
+                continue;
+
+            const Mesh &mesh = m_meshes[meshIndex];
+            if (mesh.indexCount && IsRasterIndirectMesh(mesh))
+            {
+                found = true;
+                break;
+            }
+        }
+
+        if ((found || !enabled) && rt.cutawaySubject != enabled)
+        {
+            rt.cutawaySubject = enabled;
+            SetMaterialDirty(); // batch changed instance flags into the next sparse mesh-constant upload
+        }
+
+        for (NodeId *child : GetChildren(node))
+            found |= SetCutawaySubject(child, enabled);
+
+        return found;
+    }
+
     static uint32_t ComputeMeshEditorFlags(const Mesh &mesh,
-                                           const NodeGpuData &node,
+                                           const NodeRuntime &node,
                                            bool selected,
                                            bool isSprite,
                                            bool streamedClusterVertices,
@@ -125,6 +189,8 @@ namespace pe
 
         if (selected)
             flags |= 1u;
+        if (node.cutawaySubject)
+            flags |= 32768u; // per-instance silhouette depth
         if (mesh.material && mesh.material->doubleSided)
             flags |= 2u;
         if (mesh.material && !mesh.material->castShadows)
@@ -137,7 +203,7 @@ namespace pe
             flags |= 32u; // MaterialX material: the material passes shade its visibility pixels
         if (MeshUsesOpenPBRForward(mesh))
             flags |= 128u; // MaterialX alpha-blend/transmission: the forward pass shades it while OpenPBR is on
-        if (IsOpenPBRSkinningMesh(mesh, node))
+        if (IsOpenPBRSkinningMesh(mesh, node.gpuData))
             flags |= 64u; // draw-local pre-deformation when the visibility renderer is active
         if (BaseColorHasZeroAlpha(mesh))
             flags |= kBaseColorHasZeroAlpha;
@@ -360,7 +426,7 @@ namespace pe
 
                 const bool isSprite = m_nodeComponentCache[i].sprite != nullptr;
                 uint32_t flags = ComputeMeshEditorFlags(mesh,
-                                                        node.gpuData,
+                                                        node,
                                                         selected,
                                                         isSprite,
                                                         IsMeshClusterVertexStreamed(meshIdx),
@@ -2731,6 +2797,19 @@ namespace pe
             if (!m_meshConstants || indirectSlot == UINT32_MAX || indirectSlot >= m_meshCount)
                 return;
 
+            NodeRuntime &rt = m_nodeRuntime[nodeIndex];
+            if (rt.publishedCutawaySubject != rt.cutawaySubject)
+            {
+                rt.publishedCutawaySubject = rt.cutawaySubject;
+                if (rt.gpuData.renderVisible)
+                {
+                    if (rt.cutawaySubject)
+                        ++m_visibleCutawaySubjects;
+                    else
+                        --m_visibleCutawaySubjects;
+                }
+            }
+
             Mesh_Constants constants = ComputeMeshConstants(nodeIndex, meshIndex);
             const size_t slotOffset = static_cast<size_t>(indirectSlot) * sizeof(Mesh_Constants);
             if (!meshConstantsMapped)
@@ -2853,6 +2932,8 @@ namespace pe
                 continue;
             }
 
+            const NodeRuntime &rt = m_nodeRuntime[ni];
+            const bool subjectChanged = rt.cutawaySubject != rt.publishedCutawaySubject;
             const auto &meshRefs = m_nodeComponentCache[ni].meshRefs->meshRefs;
             bool refreshClusterBounds = false;
             for (uint32_t refSlot = 0; refSlot < meshRefs.size(); ++refSlot)
@@ -2866,10 +2947,11 @@ namespace pe
                 Material *parent = inst ? inst->GetParent() : mesh.material;
                 const bool instanceDirty = inst && inst->dirty;
                 const bool parentDirty = parent && parent->dirty;
-                if (!instanceDirty && !parentDirty)
+                const bool materialDirty = instanceDirty || parentDirty;
+                if (!materialDirty && !subjectChanged)
                     continue;
 
-                if (m_clustersEnabled && mesh.clusterBvhRootCount != 0u)
+                if (materialDirty && m_clustersEnabled && mesh.clusterBvhRootCount != 0u)
                 {
                     const bool hadPad = m_nodeRuntime[ni].gpuData.clusterDisplacementPad > 0.f;
                     refreshClusterBounds |= hadPad || std::abs(MeshDisplacementScale(mesh)) > 1e-6f;
@@ -2878,7 +2960,7 @@ namespace pe
                 if (mesh.indexCount > 0 && IsRasterIndirectMesh(mesh))
                     uploadMeshAlpha(ni, meshIdx, GetMeshRefIndirectSlot(m_nodeIds[ni], refSlot));
 
-                if (!inst)
+                if (!materialDirty || !inst)
                     continue;
 
                 const uint32_t materialGpuIndex = m_meshRuntimes[meshIdx].materialGpuIndex;
@@ -3096,6 +3178,7 @@ namespace pe
         size_t offset = 0;
         m_hasTransparentMeshes = false;
         m_mayHaveAlphaCutCasters = false;
+        m_shadowTintCandidates.clear();
         m_hasAlphaBlendMeshes = false;
         m_hasTransmissionMeshes = false;
         m_hasLinesMeshes = false;
@@ -3103,12 +3186,15 @@ namespace pe
         m_hasUnlitAlphaMeshes = false;
         m_alphaBlendMeshCount = 0;
         m_transmissionMeshCount = 0;
+        m_visibleCutawaySubjects = 0;
         m_slotPublishedBounds.assign(m_meshCount, AABB{vec3(FLT_MAX), vec3(-FLT_MAX)});
         uint32_t indirectSlot = 0u;
         m_meshConstants->Map();
         for (uint32_t i = 0; i < GetNodeCount(); i++)
         {
-            if (m_nodeRuntime[i].gpuPending || !IsNodeHierarchyEnabled(m_nodeIds[i]))
+            NodeRuntime &rt = m_nodeRuntime[i];
+            rt.publishedCutawaySubject = false;
+            if (rt.gpuPending || !IsNodeHierarchyEnabled(m_nodeIds[i]))
                 continue;
 
             if (refreshBounds && m_clustersEnabled)
@@ -3142,15 +3228,19 @@ namespace pe
                 {
                     m_hasAlphaBlendMeshes = true;
                     m_alphaBlendMeshCount++;
+                    m_shadowTintCandidates.emplace_back(MakeHandle(m_nodeIds[i]), meshIdx);
                 }
                 else if (mesh.renderType == RenderType::Transmission)
                 {
                     m_hasTransmissionMeshes = true;
                     m_transmissionMeshCount++;
+                    m_shadowTintCandidates.emplace_back(MakeHandle(m_nodeIds[i]), meshIdx);
                 }
+
                 m_hasTransparentMeshes = m_hasAlphaBlendMeshes || m_hasTransmissionMeshes;
 
                 Mesh_Constants constants = ComputeMeshConstants(i, meshIdx);
+                rt.publishedCutawaySubject = rt.cutawaySubject;
 
                 BufferRange range{};
                 range.data = &constants;
@@ -3168,6 +3258,9 @@ namespace pe
                 offset += sizeof(Mesh_Constants);
                 ++indirectSlot;
             }
+
+            if (rt.publishedCutawaySubject && rt.gpuData.renderVisible)
+                ++m_visibleCutawaySubjects;
         }
         m_meshConstants->Flush(offset, 0);
         m_meshConstants->Unmap();
@@ -4385,11 +4478,13 @@ namespace pe
         }
     }
 
-    std::vector<Scene::OpenPBRForwardDraw> Scene::GetOpenPBRForwardDraws(const Camera &camera) const
+    std::vector<Scene::OpenPBRForwardDraw> Scene::GetOpenPBRForwardDraws(const Camera &camera, bool includeLegacy) const
     {
         std::vector<OpenPBRForwardDraw> draws;
-        if (m_openpbrForwardModules.empty())
+        if (!includeLegacy && m_openpbrForwardModules.empty())
             return draws;
+
+        const bool useForward = SceneUsesOpenPBR();
 
         const vec3 position = camera.GetPosition();
         const bool orthographic = camera.IsOrthographic();
@@ -4411,15 +4506,17 @@ namespace pe
                     continue;
 
                 const Mesh &mesh = m_meshes[meshIdx];
-                if (mesh.indexCount == 0 || !MeshUsesOpenPBRForward(mesh))
+                const bool forwardMesh = useForward && MeshUsesOpenPBRForward(mesh);
+                const bool blended = mesh.renderType == RenderType::AlphaBlend || mesh.renderType == RenderType::Transmission;
+                if (mesh.indexCount == 0 || !blended || (!forwardMesh && !includeLegacy))
                     continue;
 
                 // Hybrid traces Transmission meshes (SetOpenPBRForwardRaster): shaded here too, they would cover the trace,
                 // so the forward pass only gives depth of field their depth.
                 const bool dofOnly = m_openpbrTraceTransmission && mesh.renderType == RenderType::Transmission;
 
-                const uint32_t module = mesh.materialInstance->gpuOpenPBRModule;
-                if (module == UINT32_MAX) // not packed yet: the byte rebuild that follows the assignment packs it
+                const uint32_t module = forwardMesh ? mesh.materialInstance->gpuOpenPBRModule : UINT32_MAX;
+                if (forwardMesh && module == UINT32_MAX) // not packed yet: the byte rebuild that follows the assignment packs it
                     continue;
 
                 const vec3 localCentre = (mesh.boundingBox.min + mesh.boundingBox.max) * 0.5f;
@@ -4432,6 +4529,7 @@ namespace pe
                                  mesh.indexOffset,
                                  static_cast<int32_t>(mesh.vertexOffset),
                                  distance,
+                                 mesh.renderType == RenderType::Transmission,
                                  dofOnly});
             }
         }
@@ -4610,7 +4708,7 @@ namespace pe
 
         const bool streamedClusterVerts = IsMeshClusterVertexStreamed(meshIndex);
         const uint32_t flags = ComputeMeshEditorFlags(mesh,
-                                                      m_nodeRuntime[nodeIndex].gpuData,
+                                                      m_nodeRuntime[nodeIndex],
                                                       IsSelectedInHierarchy(m_nodeIds[nodeIndex]),
                                                       m_nodeComponentCache[nodeIndex].sprite != nullptr,
                                                       streamedClusterVerts,

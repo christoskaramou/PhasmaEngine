@@ -1548,6 +1548,8 @@ namespace pe
         // =============================================
 
         // === Debugging (debug_utils always enabled — needed for GPU timers in profiler) ===
+        if (RHII.IsInstanceExtensionValid(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+            instanceExtensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         if (RHII.IsInstanceExtensionValid("VK_EXT_debug_utils"))
             instanceExtensions.push_back("VK_EXT_debug_utils");
         if (RHII.IsInstanceExtensionValid(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))

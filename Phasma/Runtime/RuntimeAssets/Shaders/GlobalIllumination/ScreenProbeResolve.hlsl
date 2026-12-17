@@ -97,6 +97,22 @@ void main(uint3 id : SV_DispatchThreadID)
     const float3 position = GetPosFromUV((float2(pixel) + 0.5) / size, depth, sp_invViewProj);
     const float3 normal = normalize(sp_resolveNormal.Load(int3(pixel, 0)).xyz * 2.0 - 1.0);
     const float viewDistance = ScreenProbeScale(position);
+    float historyDepth = viewDistance;
+    if (ScreenProbeOrthographic())
+    {
+        // Preserve sign and extend half storage beyond 65504 world units.
+        const float axial = -dot(position - sp_camPos.xyz, normalize(sp_invViewProj[2].xyz));
+        historyDepth = sign(axial) * sqrt(abs(axial));
+    }
+
+    // Reflection-only frames still publish geometry for per-tap history rejection.
+    if (sp_camPos.w == 0.0)
+    {
+        sp_geometryOut[pixel] = ScreenProbePackGeometry(normal, historyDepth, 1u);
+        sp_irradianceOut[pixel] = 0.0.xxxx;
+        return;
+    }
+
     const float pixelSize = ScreenProbePixelSize(pixel, size, depth, position);
 
     // The nearby screen probes' SH (ScreenProbeGatherSH), evaluated for the short-range bent normal and scaled by the
@@ -146,17 +162,10 @@ void main(uint3 id : SV_DispatchThreadID)
     if (historyWeight > 0.01)
     {
         count = min(frames / historyWeight + 1.0, 32.0);
+        count = lerp(1.0, count, saturate(historyWeight));
         result = lerp(history / historyWeight, current, 1.0 / count);
     }
     sp_irradianceOut[pixel] = result;
-
-    float historyDepth = viewDistance;
-    if (ScreenProbeOrthographic())
-    {
-        // Preserve sign and extend half storage beyond 65504 world units.
-        const float axial = -dot(position - sp_camPos.xyz, normalize(sp_invViewProj[2].xyz));
-        historyDepth = sign(axial) * sqrt(abs(axial));
-    }
 
     sp_geometryOut[pixel] = ScreenProbePackGeometry(normal, historyDepth, uint(count + 0.5));
 }

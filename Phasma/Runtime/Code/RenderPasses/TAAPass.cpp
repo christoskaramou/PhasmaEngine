@@ -159,6 +159,7 @@ namespace pe
             desc.sourcePath = Path::RuntimeAssets + "Shaders/TAA/TAA.hlsl";
             desc.entryPoint = "main";
             desc.stage = PE_SHADER_STAGE_COMPUTE;
+            desc.defines.push_back({"TAA_DEPTH_JITTER", "1"});
             desc.defines.push_back({"TAA_FLAGS", std::to_string(flags) + "u"});
             if (hdr)
                 desc.defines.push_back({"HDR_SCENE", "1"});
@@ -168,7 +169,7 @@ namespace pe
 
             return Shader::Create(desc);
         };
-        const bool hdr = SceneUsesHDR();
+        const bool hdr = m_displayRT->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT;
 
 #if !defined(PE_WEB)
         // The browser cannot compile Custom combinations or a different output format at run time.
@@ -312,6 +313,7 @@ namespace pe
             float historyValid;
             float orthoNearOrigin;
             mat4 skyReprojection;
+            vec2 previousDepthOffset;
         };
 
         // The quality tier is compiled into the shader, so a tier change swaps the pipeline here.
@@ -335,6 +337,7 @@ namespace pe
 
         pc.historyValid = ConsumeHistoryValid(*camera) ? 1.0f : 0.0f;
         pc.skyReprojection = camera->GetSkyReprojection();
+        pc.previousDepthOffset = camera->GetPrevProjJitter() * 0.5f;
 
         cmd->BeginDebugRegion("TAA");
 

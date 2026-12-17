@@ -135,6 +135,34 @@ fn apply_binding_rule(module: &mut naga::Module, push: &HashSet<GlobalHandle>) {
     }
 }
 
+// DXC extracts .x from an image fetch even when comparison sampling makes the image a depth
+// texture. WGSL textureLoad on depth already returns f32. Preserve the load and its use site.
+fn scalarize_depth_loads(module: &mut naga::Module) {
+    let functions = module.functions.iter_mut().map(|(_, f)| f);
+    let entries = module.entry_points.iter_mut().map(|e| &mut e.function);
+    for f in functions.chain(entries) {
+        for handle in f.expressions.range_from(0) {
+            let Expression::AccessIndex { base, index: 0 } = f.expressions[handle] else {
+                continue;
+            };
+            let Expression::ImageLoad { image, .. } = f.expressions[base] else {
+                continue;
+            };
+            let Some(global) = global_of(f, image) else {
+                continue;
+            };
+            let ty = module.global_variables[global].ty;
+            if let TypeInner::Image { class: ImageClass::Depth { .. }, .. } = module.types[ty].inner {
+                f.expressions[handle] = Expression::As {
+                    expr: base,
+                    kind: ScalarKind::Float,
+                    convert: Some(4),
+                };
+            }
+        }
+    }
+}
+
 // Storage textures are write-only unless the shader loads them: core WebGPU allows read-write only for r32 formats.
 fn narrow_storage_access(module: &mut naga::Module, uses: &HashMap<GlobalHandle, Use>) {
     let handles: Vec<GlobalHandle> = module.global_variables.iter().map(|(h, _)| h).collect();
@@ -439,6 +467,7 @@ fn main() {
     pass_compute_builtins(&mut module);
     let push = rewrite_push_constants(&mut module);
     apply_binding_rule(&mut module, &push);
+    scalarize_depth_loads(&mut module);
     let uses = collect_uses(&module);
     narrow_storage_access(&mut module, &uses);
     narrow_buffer_access(&mut module);

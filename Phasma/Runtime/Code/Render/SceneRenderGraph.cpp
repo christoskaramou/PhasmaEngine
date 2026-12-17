@@ -38,6 +38,7 @@
 #include "RenderPasses/ScreenProbePass.h"
 #include "RenderPasses/SelectionOutlinePass.h"
 #include "RenderPasses/SSAOPass.h"
+#include "RenderPasses/AtmospherePass.h"
 #include "RenderPasses/SSRPass.h"
 #include "RenderPasses/ShadowPass.h"
 #include "RenderPasses/SharpenPass.h"
@@ -96,6 +97,7 @@ namespace pe
              &SceneRenderGraphPassComponents::lightTransparent},
             // Replace deferred specular before Hybrid and forward glass composite over it
             // and before forward coverage changes the deferred transparency mask.
+            {SceneRenderGraphPassId::Atmosphere, 820, "Atmosphere", &SceneRenderGraphPassComponents::atmosphere},
             {SceneRenderGraphPassId::SSR, 750, "SSR", &SceneRenderGraphPassComponents::ssr},
             {SceneRenderGraphPassId::OpenPBRForward, 805, "OpenPBRForward",
              &SceneRenderGraphPassComponents::openpbrForward},
@@ -165,6 +167,7 @@ namespace pe
             case SceneRenderGraphPassId::Shadow:
             case SceneRenderGraphPassId::SSAO:
             case SceneRenderGraphPassId::GTAO:
+            case SceneRenderGraphPassId::Atmosphere:
             case SceneRenderGraphPassId::SSR:
             case SceneRenderGraphPassId::FXAA:
             case SceneRenderGraphPassId::TAA:
@@ -262,6 +265,8 @@ namespace pe
             if (component == components.particleCompute || component == components.particle)
                 return isPassEnabled(SceneRenderGraphPassId::ParticleCompute) ||
                        isPassEnabled(SceneRenderGraphPassId::Particle);
+            if (component == components.atmosphere)
+                return isPassEnabled(SceneRenderGraphPassId::Atmosphere);
             if (component == components.ssr)
                 return isPassEnabled(SceneRenderGraphPassId::SSR);
             if (component == components.fxaa)
@@ -460,6 +465,7 @@ namespace pe
         CreateSceneRenderGraphPassComponent<LinesPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<ParticleComputePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<ParticlePass>(renderPassComponents);
+        CreateSceneRenderGraphPassComponent<AtmospherePass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<SSRPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<FXAAPass>(renderPassComponents);
         CreateSceneRenderGraphPassComponent<AabbsPass>(renderPassComponents);
@@ -670,6 +676,7 @@ namespace pe
         scenePasses.rtDepthResolve = GetGlobalComponent<RTDepthResolvePass>();
         scenePasses.particleCompute = GetGlobalComponent<ParticleComputePass>();
         scenePasses.particle = GetGlobalComponent<ParticlePass>();
+        scenePasses.atmosphere = GetGlobalComponent<AtmospherePass>();
         scenePasses.ssr = GetGlobalComponent<SSRPass>();
         scenePasses.fxaa = GetGlobalComponent<FXAAPass>();
         scenePasses.aabbs = GetGlobalComponent<AabbsPass>();
@@ -707,6 +714,16 @@ namespace pe
                 return "Invalid (" + std::to_string(tier) + ")";
 
             return names[tier];
+        }
+
+        const char *BloomGate(const PostProcessProfile &profile)
+        {
+            if (profile.bloom_strength == 0.f)
+                return "Zero bloom strength";
+            if (ActivePostProcessBlend().bloom <= 0.f)
+                return "Zero bloom volume blend";
+
+            return nullptr;
         }
 
         struct QualityReport
@@ -893,7 +910,14 @@ namespace pe
                         rows.back().reason = taaGate;
 
                     auto *pass = GetGlobalComponent<UpsamplePass>();
-                    if (pass && pass->UsesCopy())
+                    if (pass && pass->BypassesCopy())
+                    {
+                        auto &row = rows.back();
+                        row.effective = "Bypass";
+                        row.reason = "Native LDR; Sharpen reads the viewport directly";
+                        row.detail = "No copy";
+                    }
+                    else if (pass && pass->UsesCopy())
                     {
                         auto &row = rows.back();
                         row.effective = "Copy";
@@ -912,11 +936,14 @@ namespace pe
                         CheckVariant<UpsamplePass>(Pass::Upsample);
                 }
 
-                auto fxaa = FXAAQualityDetail(pp);
+                auto fxaa = FXAAQualityDetail(pp, Scheduled(Pass::TAA));
                 if (Scheduled(Pass::TAA))
                     fxaa += " stacked with TAA";
 
                 Post("fxaa", Pass::FXAA, gs.fxaa, pp.fxaa, nullptr, fxaa, gs.fxaa_quality, pp.fxaa_quality);
+                if (!pp.fxaa && pp.taa && Scheduled(Pass::FXAA) && IsSceneRenderGraphPassUnavailable(Pass::TAA))
+                    rows.back().reason = "TAA unavailable; spatial anti-aliasing";
+
                 CheckVariant<FXAAPass>(Pass::FXAA);
                 Post("cas_sharpening", Pass::Sharpen, gs.cas_sharpening, pp.cas_sharpening, nullptr,
                      "CAS after reconstruction", 0, 0, false);
@@ -938,7 +965,7 @@ namespace pe
                     }
                 }
 
-                Post("bloom", bloom, gs.bloom, pp.bloom, nullptr,
+                Post("bloom", bloom, gs.bloom, pp.bloom, BloomGate(pp),
                      std::to_string(levels) + " levels", gs.bloom_quality, pp.bloom_quality);
                 CheckVariant<BloomStage<4>>(bloom);
                 Post("dof", Pass::DOF, gs.dof, pp.dof, nullptr, DOFQualityDetail(pp), gs.dof_quality, pp.dof_quality);
@@ -949,16 +976,18 @@ namespace pe
                     rows.back().detail += "; traced primary-hit velocity and depth";
 
 #if defined(PE_ANDROID)
-                const char *aoGate = "AO disabled on Android";
+                const char *aoGate = rasterGate ? rasterGate : "GTAO uses SSAO on Android";
+                Post("ssao", Pass::SSAO, gs.ssao || gs.gtao, pp.ssao || pp.gtao, rasterGate, SSAOQualityDetail(pp),
+                     gs.ssao_quality, pp.ssao_quality);
 #else
                 const char *aoGate = rasterGate;
-#endif
                 const char *ssaoGate = aoGate;
                 if (!aoGate && pp.gtao)
                     ssaoGate = Scheduled(Pass::GTAO) ? "GTAO takes priority" : "GTAO selected but unavailable";
 
                 Post("ssao", Pass::SSAO, gs.ssao, pp.ssao, ssaoGate, SSAOQualityDetail(pp),
                      gs.ssao_quality, pp.ssao_quality);
+#endif
                 Post("gtao", Pass::GTAO, gs.gtao, pp.gtao, aoGate, GTAOQualityDetail(pp),
                      gs.gtao_quality, pp.gtao_quality);
             }
@@ -973,13 +1002,16 @@ namespace pe
 
                 auto &row = rows.back();
                 row.requested = TierLabel(gs.ssr_quality);
-                if (!Scheduled(Pass::SSR))
+                if (!pp.ssr || !Scheduled(Pass::SSR))
                 {
                     if (row.reason.empty())
                         row.reason = "SSR disabled";
 
                     return;
                 }
+
+                if (ResolveQualityTier(pp.ssr_quality) == QualityTier::Ultra && Scheduled(Pass::TAA))
+                    row.detail += ", stochastic GGX with TAA";
 
                 const bool custom = pp.ssr_quality == static_cast<int>(QualityTier::Custom);
                 const bool stepsOverride = custom && gs.ssr_max_steps != pp.ssr_max_steps;
@@ -1031,6 +1063,9 @@ namespace pe
                 row.effective = TierLabel(static_cast<int>(tier));
                 row.detail = std::to_string(spacing) + " px, " + std::to_string(grid.tilesX) + " x " +
                              std::to_string(grid.tilesY) + " tiles, " + std::to_string(grid.adaptiveRows) + " adaptive rows";
+                if (const auto *volume = GetGlobalComponent<GlobalIlluminationPass>())
+                    row.detail += ", " + std::to_string(volume->GetProbeData().rayCount) + " rays/world probe";
+
                 if (spacing != EffectiveScreenProbeSpacing(gs))
                 {
                     row.effective = TierLabel(static_cast<int>(QualityTier::Custom));
@@ -1069,6 +1104,67 @@ namespace pe
                 }
             }
 
+            void OpenPBRQuality()
+            {
+                if (!gs.openpbr)
+                    return;
+
+                auto &row = rows.emplace_back();
+                row.feature = "openpbr_env_quality";
+                row.requested = TierLabel(gs.openpbr_env_quality);
+                row.effective = "Off";
+                if (!scene || !SceneUsesOpenPBR())
+                {
+                    row.reason = scene ? "Legacy materials: desktop barycentrics, quad derivatives and seven attachments required"
+                                       : Missing(Pass::MaterialShade, nullptr);
+                    return;
+                }
+
+                const bool shading = Scheduled(Pass::MaterialShade) || Scheduled(Pass::OpenPBRForward);
+                if (!shading && !Scheduled(Pass::RayTracing))
+                {
+                    row.reason = "No active OpenPBR shading pass";
+                    return;
+                }
+
+                const auto tier = ResolveQualityTier(gs.openpbr_env_quality);
+                const int samples = EffectiveOpenPBREnvSamples(gs);
+                row.effective = TierLabel(static_cast<int>(tier));
+                row.detail = std::to_string(samples) + " environment samples per lobe";
+                if (row.requested != row.effective)
+                    row.reason = "Invalid tier defaults to High";
+                else if (tier == QualityTier::Custom && samples != gs.openpbr_env_samples)
+                    row.reason = "Custom samples limited to 1-512";
+            }
+
+            void SkyQuality(const char *key, bool enabled, int tier, int custom, const char *singleStep)
+            {
+                // One scheduled pass serves three independently enabled effects.
+                if (!enabled)
+                {
+                    rows.push_back({key, "Off", "Off", {}, {}});
+                    return;
+                }
+
+                const int steps = AtmospherePass::StepCount(tier, custom);
+                const char *gate = SceneSettingsActive() ? nullptr : "Scene Settings inactive";
+                const std::string detail = steps == 1 ? singleStep : std::to_string(steps) + " steps";
+                Post(key, Pass::Atmosphere, true, true, gate, detail, tier, tier);
+                if (!Scheduled(Pass::Atmosphere))
+                    return;
+
+                auto &row = rows.back();
+                if (tier == static_cast<int>(QualityTier::Custom) && custom != steps)
+                    row.reason = "Custom steps limited to 1-32";
+
+                if (row.feature == "atmosphere" && steps >= 10 && !Scheduled(Pass::Shadow))
+                {
+                    if (!row.reason.empty())
+                        row.reason += "; ";
+                    row.reason += "No cascade map; unshadowed air";
+                }
+            }
+
             void Lighting(bool raster, bool rt, const char *rasterGate)
             {
                 const char *rtGate = nullptr;
@@ -1101,6 +1197,12 @@ namespace pe
                 auto &gi = Add("global_illumination", Pass::GlobalIllumination, gs.global_illumination, rtGate,
                                Scheduled(Pass::ScreenProbes) ? "GI with screen probes" : "GI without screen probes");
 
+                if (!gs.global_illumination && Scheduled(Pass::GlobalIllumination))
+                {
+                    gi.effective = "Off";
+                    gi.detail = "Probes serve specular only";
+                }
+
                 if (raster && gs.global_illumination && !Scheduled(Pass::GlobalIllumination))
                 {
                     auto *opaque = GetGlobalComponent<LightOpaquePass>();
@@ -1109,25 +1211,42 @@ namespace pe
                         gi.effective = "Baked";
                         gi.detail = "Static irradiance and distance probes";
                     }
+                    else if (Scheduled(Pass::SSR) && SSRPass::NeedsScreenBounce())
+                    {
+                        gi.effective = "Screen bounce";
+                        gi.detail = "Visible diffuse receivers only";
+                    }
                     else
                         gi.reason += "; no usable scene bake";
                 }
 
-                const char *reflectionGate = gs.global_illumination ? rtGate : "Global illumination off";
+                const char *reflectionGate = gs.NeedsProbeTracing() ? rtGate : "GI and standalone tracing off";
                 ScreenProbeQuality(rasterGate ? rasterGate : reflectionGate);
-                Add("rt_reflections", Pass::Reflections, gs.rt_reflections,
-                    rasterGate ? rasterGate : reflectionGate, "GI reflections");
+                auto &specular = Add("rt_reflections", Pass::Reflections, gs.rt_reflections,
+                                     rasterGate ? rasterGate : reflectionGate, "Traced reflections");
+                if (raster && gs.rt_reflections && reflectionGate)
+                    specular.detail = pp.ssr && Scheduled(Pass::SSR) ? "Screen-space fallback" : "Environment fallback";
+
                 ReflectionQuality(rasterGate ? rasterGate : reflectionGate);
 
                 const char *ssrGate = rasterGate;
                 if (raster && !reflectionGate && gs.rt_reflections)
                 {
-                    ssrGate = Scheduled(Pass::Reflections) ? "GI reflections replace SSR"
-                                                           : "GI reflections selected but unavailable";
+                    ssrGate = Scheduled(Pass::Reflections) ? "Traced reflections replace SSR"
+                                                           : "Traced reflections selected but unavailable";
                 }
 
                 Post("ssr", Pass::SSR, gs.ssr, pp.ssr, ssrGate, "Screen space", 0, 0, false);
+                if (!pp.ssr)
+                    rows.back().effective = "Off";
+
                 SSRQuality(ssrGate);
+                if (!pp.ssr)
+                    rows.back().effective = "Off";
+
+                SkyQuality("atmosphere", gs.atmosphere, gs.atmosphere_quality, gs.atmosphere_steps, "Analytic haze");
+                SkyQuality("clouds", gs.clouds, gs.clouds_quality, gs.clouds_steps, "Single cloud layer");
+                SkyQuality("shafts", gs.shafts, gs.shafts_quality, gs.shafts_steps, "1 occlusion sample");
 
                 const char *vsmGate = scene ? VirtualShadowMapsOffReason() : nullptr;
                 if (!SceneSettingsActive())
@@ -1137,6 +1256,11 @@ namespace pe
                                 rasterGate ? rasterGate : vsmGate, "Virtual shadow pages");
                 if (gs.virtual_shadow_maps && Scheduled(Pass::Shadow) && !Scheduled(Pass::VirtualShadowMap))
                     vsm.effective = "Shadow maps";
+
+                const auto pages = EffectiveVsmPageBudget(gs);
+                Post("vsm_quality", Pass::VirtualShadowMap, gs.virtual_shadow_maps, gs.virtual_shadow_maps,
+                     rasterGate ? rasterGate : vsmGate, std::to_string(pages) + " new static pages/frame",
+                     gs.vsm_quality, gs.vsm_quality);
             }
         };
     } // namespace
@@ -1150,6 +1274,7 @@ namespace pe
 
         report.ResolveAA();
         report.Effects(rasterGate);
+        report.OpenPBRQuality();
         report.Lighting(raster, rt, rasterGate);
         return std::move(report.rows);
     }
@@ -1182,17 +1307,18 @@ namespace pe
         const auto &gs = Settings::Get<SceneSettings>();
         const auto &pp = ActivePostProcessProfile();
 
+        hasRayTracingGeometry = hasRayTracingGeometry && RHII.GetCaps().rayTracing;
         const bool renderRaster = (gs.render_mode != RenderMode::RayTracing) || !hasRayTracingGeometry;
         const bool renderRayTracing = (gs.render_mode != RenderMode::Raster) && hasRayTracingGeometry;
-        const bool traceSkins = renderRayTracing || (gs.global_illumination && hasRayTracingGeometry);
-        const bool renderSSR = pp.ssr && renderRaster;
+        const bool traceSkins = renderRayTracing || (gs.NeedsProbeTracing() && hasRayTracingGeometry);
+        const bool bounce = !hasRayTracingGeometry && SSRPass::NeedsScreenBounce();
+        const bool renderSSR = (pp.ssr || bounce) && renderRaster;
         // As in Unreal, Lumen reflections (ReflectionPass, on with GI unless rt_reflections is off) replace
         // screen-space reflections. Off, lighting keeps its cubemap specular (LightPass ActiveReflections).
-        const bool lumenReflections = gs.global_illumination && gs.rt_reflections && hasRayTracingGeometry;
+        const bool lumenReflections = gs.NeedsProbeTracing() && gs.rt_reflections && hasRayTracingGeometry;
 #if defined(PE_ANDROID)
-        // LightPass forces m_ubo.ssao = 0 on Android until native AO passes are validated there; skip the AO compute too.
         const bool gtaoEnabled = false;
-        const bool ssaoEnabled = false;
+        const bool ssaoEnabled = pp.ssao || pp.gtao;
 #else
         const bool gtaoEnabled = pp.gtao;
         const bool ssaoEnabled = pp.ssao && !gtaoEnabled;
@@ -1206,7 +1332,25 @@ namespace pe
         const bool needGBuffer = renderRaster || pp.taa;
         const bool needDepth = needGBuffer || pp.dof || editorOverlays;
 
-        const bool useVsm = SceneUsesVirtualShadowMaps() && settingsActive;
+        const bool sky = settingsActive && (gs.atmosphere || gs.clouds || gs.shafts);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Atmosphere, sky);
+
+        const bool bloom = pp.bloom && !BloomGate(pp);
+        const int levels = EffectiveBloomLevels(pp);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, bloom && levels >= 3);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, bloom && levels >= 4);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, bloom);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, bloom);
+
+        const bool wantsVsm = settingsActive && renderRaster && gs.shadows && gs.virtual_shadow_maps;
+        bool useVsm = false;
+        if (wantsVsm)
+        {
+            const auto *vsm = GetGlobalComponent<VirtualShadowMapPass>();
+            useVsm = PrepareVirtualShadowMaps(kVsmAtlasSize, vsm && vsm->GetPhysicalAtlas());
+        }
 
         if (UsesDx12RenderOrchestration())
         {
@@ -1241,8 +1385,8 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
                            gs.forward_plus && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.global_illumination && hasRayTracingGeometry);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.global_illumination && hasRayTracingGeometry && dx12RenderRaster);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.NeedsProbeTracing() && hasRayTracingGeometry);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.NeedsProbeTracing() && hasRayTracingGeometry && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, dx12RenderRaster);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, dx12RenderRaster);
@@ -1251,7 +1395,7 @@ namespace pe
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::RTDepthResolve, dx12RtOnly);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ParticleCompute, true);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Particle, true);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, pp.ssr && dx12RenderRaster && !lumenReflections);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, renderSSR && dx12RenderRaster && !lumenReflections);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Aabbs, gs.draw_aabbs);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, dx12RenderTAA);
@@ -1262,12 +1406,6 @@ namespace pe
                            (!pp.taa && dx12RenderRaster) || (dx12RtOnly && !dx12RenderTAA));
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && EffectiveBloomLevels(pp) >= 3);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && EffectiveBloomLevels(pp) >= 4);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
@@ -1308,8 +1446,8 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling, gs.forward_plus && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.global_illumination && hasRayTracingGeometry);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.global_illumination && hasRayTracingGeometry && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.NeedsProbeTracing() && hasRayTracingGeometry);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.NeedsProbeTracing() && hasRayTracingGeometry && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, renderRaster);
@@ -1329,12 +1467,6 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Upsample, !pp.taa);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomBF, pp.bloom);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown2, pp.bloom);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown3, pp.bloom && EffectiveBloomLevels(pp) >= 3);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomDown4, pp.bloom && EffectiveBloomLevels(pp) >= 4);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomH, pp.bloom);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::BloomV, pp.bloom);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);

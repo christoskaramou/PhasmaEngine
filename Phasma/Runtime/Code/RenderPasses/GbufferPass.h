@@ -88,6 +88,11 @@ namespace pe
     class GbufferTransparentPass : public IRenderPassComponent
     {
     public:
+        uint32_t WaterDrawCount() const { return m_waterDrawCount; }
+        static bool CaptureTransmission(CommandBuffer *cmd);
+        static bool OrderedLayers(const Scene &scene);
+        void DrawLayer(CommandBuffer *cmd, Scene &scene, uint32_t slot, uint32_t count,
+                       uint32_t firstIndex, int32_t vertexOffset, bool transmission);
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override {};
@@ -100,6 +105,8 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
+            if (m_weighted)
+                passInfos.push_back(m_weighted.get());
             if (m_voxelPassInfo)
                 passInfos.push_back(m_voxelPassInfo.get());
             return passInfos;
@@ -112,6 +119,11 @@ namespace pe
     private:
         void PassBarriers(CommandBuffer *cmd);
 
+        void DrawWeighted(CommandBuffer *cmd, const PushConstants_GBuffer &constants);
+        std::shared_ptr<PassInfo> m_weighted;
+        Image *m_weightedColor = nullptr;
+        Image *m_weightedEmission = nullptr;
+        std::atomic<uint32_t> m_waterDrawCount{0};
         std::shared_ptr<PassInfo> m_voxelPassInfo; // voxel water (transparent variant of voxel_gbuffer)
         ResourceHandle<PassInfoAsset> m_passAsset;
         ResourceHandle<PassInfoAsset> m_voxelPassAsset;

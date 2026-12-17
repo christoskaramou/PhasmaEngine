@@ -189,7 +189,8 @@ float3 FXAAQuality(Texture2D uInput, SamplerState sampler_uInput, float2 uv, uin
     const float totalLength = max(distancePositive + distanceNegative, 0.0001);
     const float edgeBlend = mSide != endSide ? 0.5 - nearest / totalLength : 0.0;
 
-    const float blend = max(edgeBlend, subpixelBlend);
+    // Do not sample beyond the edge midpoint and invert a thin line's contrast.
+    const float blend = max(edgeBlend, min(subpixelBlend, 0.5));
     return FxaaTap(uInput, sampler_uInput, uv + across * (blend * pixelStep), t);
 }
 

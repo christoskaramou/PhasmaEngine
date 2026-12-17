@@ -100,6 +100,7 @@ namespace pe
         bool UpdatesFrame(uint32_t frame) const { return m_descriptorFrame == UINT32_MAX || frame == m_descriptorFrame; }
         uint32_t m_descriptorFrame = UINT32_MAX; // the one frame UpdateDescriptorSets writes; UINT32_MAX: all (idle GPU)
         uint32_t m_staleDescriptorFrames = ~0u;
+        uint32_t m_traceWidth = 0;  // zero uses the full target width
         uint32_t m_traceHeight = 0; // rays traced per column; 0: the display image's height
         Buffer *m_giFallbackUniform = nullptr;
         Scene *m_scene = nullptr;

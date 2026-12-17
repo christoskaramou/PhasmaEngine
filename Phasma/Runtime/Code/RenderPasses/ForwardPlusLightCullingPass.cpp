@@ -118,7 +118,7 @@ namespace pe
 
         Camera *camera = scene.GetActiveCamera();
         m_ubo.viewProj = camera->GetViewProjection();
-        m_ubo.cameraRight = vec4(camera->GetRight(), 0.0f);
+        m_ubo.cameraPosition = vec4(camera->GetPosition(), 0.0f);
         m_ubo.cameraUp = vec4(camera->GetUp(), 0.0f);
         m_ubo.framebufferAndTiles = vec4(m_viewportRT->GetWidth_f(),
                                          m_viewportRT->GetHeight_f(),
@@ -284,7 +284,7 @@ namespace pe
 
         m_tileLightData = createBufferVec("forward_plus_tile_light_data_", tileDataSize);
         m_pointLightIndices = createBufferVec("forward_plus_point_light_indices_", lightIndexSize);
-        m_spotLightIndices = createBufferVec("forward_plus_spot_light_indices_", lightIndexSize);
+        m_spotLightIndices = createBufferVec("forward_plus_spot_light_indices_", lightIndexSize + tileCount * 32u * sizeof(uint32_t));
     }
 
     void ForwardPlusLightCullingPass::DestroyBuffers()

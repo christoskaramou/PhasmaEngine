@@ -542,6 +542,7 @@ namespace pe
 
             for (auto &attachment : colorBlendAttachments)
             {
+                m_hash.Combine(attachment.blendEnable);
                 m_hash.Combine(static_cast<uint64_t>(attachment.srcColorBlendFactor));
                 m_hash.Combine(static_cast<uint64_t>(attachment.dstColorBlendFactor));
                 m_hash.Combine(static_cast<uint64_t>(attachment.colorBlendOp));

@@ -634,7 +634,7 @@ namespace pe
             ubo.ibl_intensity = 0.f;
         ubo.orthographicCamera = camera->IsOrthographic() ? 1u : 0u;
         ubo.linear_color = SceneUsesLinearColor() ? 1u : 0u;
-        ubo.env_samples = static_cast<uint32_t>(std::clamp(gSettings.openpbr_env_samples, 1, 512));
+        ubo.env_samples = static_cast<uint32_t>(EffectiveOpenPBREnvSamples(gSettings));
         ubo.frame = static_cast<uint32_t>(RHII.GetFrameCounter());
 
         const float sunDiameter = std::isfinite(gSettings.sun_angular_diameter)
@@ -807,6 +807,14 @@ namespace pe
         // Update TLAS if any transform changed
         m_scene->UpdateTLASTransformations(cmd);
 
+        // A hybrid miss leaves raster colour untouched. Check the actual mask after any visibility refit.
+        if (!m_probeTracing && Settings::Get<SceneSettings>().render_mode == RenderMode::Hybrid &&
+            !m_scene->HasHybridInstances())
+        {
+            m_scene = nullptr;
+            return;
+        }
+
         cmd->BeginDebugRegion("RayTracingPass");
         cmd->BindPipeline(*m_passInfo);
         Scene &scene = *GetActiveScene();
@@ -838,7 +846,9 @@ namespace pe
         if (!readBarriers.empty())
             cmd->BufferBarriers(readBarriers);
 
-        cmd->TraceRays(m_display->GetWidth(), m_traceHeight ? m_traceHeight : m_display->GetHeight(), 1);
+        const uint32_t width = m_traceWidth ? m_traceWidth : m_display->GetWidth();
+        const uint32_t height = m_traceHeight ? m_traceHeight : m_display->GetHeight();
+        cmd->TraceRays(width, height, 1);
         cmd->EndDebugRegion();
 
         m_scene = nullptr;

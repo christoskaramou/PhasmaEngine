@@ -6,6 +6,7 @@
 #endif
 #if defined(PE_WIN32)
 #include "API/DX12/Dx12SwapchainImpl.h"
+#include "SDL_syswm.h"
 #endif
 #if defined(PE_WEB)
 #include "API/WebGPU/WebGpuSwapchainImpl.h"
@@ -80,12 +81,79 @@ namespace pe
 #endif
     }
 
+#if defined(PE_WIN32)
+    struct Swapchain::DisplayState
+    {
+        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+        HMONITOR monitor = nullptr;
+    };
+
+    static HMONITOR WindowMonitor(SDL_Window *window)
+    {
+        if (!window || !SDL_GetWindowData(window, "pe.hdr"))
+            return nullptr;
+
+        SDL_SysWMinfo info{};
+        SDL_VERSION(&info.version);
+        if (!SDL_GetWindowWMInfo(window, &info))
+            return nullptr;
+
+        return MonitorFromWindow(info.info.win.window, MONITOR_DEFAULTTONEAREST);
+    }
+
+    static float RequestedHdrPeak(IDXGIFactory1 *factory, HMONITOR monitor)
+    {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT i = 0; SUCCEEDED(factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf())); ++i)
+        {
+            ComPtr<IDXGIOutput> output;
+            for (UINT j = 0; SUCCEEDED(adapter->EnumOutputs(j, output.ReleaseAndGetAddressOf())); ++j)
+            {
+                ComPtr<IDXGIOutput6> advanced;
+                DXGI_OUTPUT_DESC1 desc{};
+                if (FAILED(output.As(&advanced)) || FAILED(advanced->GetDesc1(&desc)) || desc.Monitor != monitor)
+                    continue;
+
+                if (desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 && desc.MaxLuminance > 203.f)
+                    return std::min(desc.MaxLuminance, 10000.f);
+
+                return 0.f;
+            }
+        }
+
+        return 0.f;
+    }
+#endif
+
+    bool Swapchain::DisplayChanged(SDL_Window *window) const
+    {
+#if defined(PE_WIN32)
+        // DXGI invalidates the factory on display reconfiguration, including changes on the same output.
+        return m_display && (m_display->monitor != WindowMonitor(window) || !m_display->factory->IsCurrent());
+#else
+        return false;
+#endif
+    }
+
     Swapchain::Swapchain(const SwapchainDesc &desc)
         : m_presentMode{desc.presentMode},
           m_width{desc.width},
           m_height{desc.height},
           m_name{desc.name}
     {
+#if defined(PE_WIN32)
+        if (auto monitor = WindowMonitor(desc.window))
+        {
+            auto state = std::make_unique<DisplayState>();
+            state->monitor = monitor;
+            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&state->factory))))
+            {
+                m_hdrPeakNits = RequestedHdrPeak(state->factory.Get(), monitor);
+                m_display = std::move(state);
+            }
+        }
+#endif
         m_impl = CreateSwapchainImpl(this, desc);
         PE_ERROR_IF(!m_impl, "Swapchain: backend returned null Impl from CreateSwapchainImpl");
     }

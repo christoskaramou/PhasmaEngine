@@ -428,6 +428,9 @@ namespace pe
 
         m_nodeIds.pop_back();
         m_nodeComponentCache.pop_back();
+        const NodeRuntime &removed = m_nodeRuntime.back();
+        if (removed.publishedCutawaySubject && removed.gpuData.renderVisible)
+            --m_visibleCutawaySubjects;
         m_nodeRuntime.pop_back();
     }
 
@@ -548,6 +551,14 @@ namespace pe
         {
             ++m_transformVersion;
             RecordDirtyShadowBounds(rt.worldAABB);
+            if (rt.publishedCutawaySubject)
+            {
+                if (nextVisible)
+                    ++m_visibleCutawaySubjects;
+                else
+                    --m_visibleCutawaySubjects;
+            }
+
             const bool hidMesh = !nextVisible && rt.hasUniformData && rt.worldMatrixInitialized;
             if (hidMesh && HasArenaVoxels())
                 m_pendingVoxelDamage.Add(rt.worldAABB);
@@ -907,7 +918,8 @@ namespace pe
             &PostProcessProfile::color_grading_gamma_b, &PostProcessProfile::color_grading_gain_r,
             &PostProcessProfile::color_grading_gain_g, &PostProcessProfile::color_grading_gain_b,
             &PostProcessProfile::color_grading_saturation, &PostProcessProfile::color_grading_contrast,
-            &PostProcessProfile::color_grading_intensity, &PostProcessProfile::dof_blur_range,
+            &PostProcessProfile::color_grading_intensity, &PostProcessProfile::color_grading_lut_blend,
+            &PostProcessProfile::dof_blur_range,
             &PostProcessProfile::bloom_strength,
             &PostProcessProfile::bloom_range, &PostProcessProfile::motion_blur_strength,
             &PostProcessProfile::IBL_intensity};
@@ -960,6 +972,8 @@ namespace pe
         // the bool either-side-wants-it rule above).
         if (!src.color_grading_mask.empty())
             dst.color_grading_mask = src.color_grading_mask;
+        if (!src.color_grading_lut.empty())
+            dst.color_grading_lut = src.color_grading_lut;
     }
 
     // Per-effect blend factor (0..1): how visible each effect is this frame. Seeded from the base

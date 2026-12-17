@@ -91,6 +91,14 @@ namespace pe
     void BloomPass::Init()
     {
         Image *scene = RequireActiveSceneRendererHost().GetRenderTarget("hdrDisplay");
+        // Allocate optional scales only on first use; keep them until resize for in-flight descriptors.
+        const bool optional = m_stage == 2 || m_stage == 3;
+        if (optional && int(m_stage) >= EffectiveBloomLevels(ActivePostProcessProfile()))
+        {
+            m_attachments.clear();
+            return;
+        }
+
         if (m_stage == resolve)
         {
             m_failedVariant = {};
@@ -150,7 +158,8 @@ namespace pe
         m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->blendEnable = m_stage == composite;
         m_passInfo->colorBlendAttachments = {m_stage == composite ? BlendState::AdditiveColor : BlendState::Default};
-        m_passInfo->colorFormats = {m_output->GetFormat()};
+        Image *formatSource = m_output ? m_output : RequireActiveSceneRendererHost().GetRenderTarget("hdrDisplay");
+        m_passInfo->colorFormats = {formatSource->GetFormat()};
         m_passInfo->depthTestEnable = false;
         m_passInfo->depthWriteEnable = false;
         m_passInfo->stencilTestEnable = false;
@@ -183,6 +192,15 @@ namespace pe
 
     void BloomPass::DeclareInputs(RGBuilder &builder)
     {
+        if (!m_output && (m_stage == 2 || m_stage == 3))
+        {
+            Init();
+            if (!m_output)
+                return;
+
+            UpdateDescriptorSets();
+        }
+
         // A tier change swaps Resolve's pipeline and inputs here, before its reads are declared and barriered.
         if (m_stage == resolve)
         {
@@ -217,6 +235,12 @@ namespace pe
 
     void BloomPass::ExecutePass(CommandBuffer *cmd)
     {
+        if (m_stage == composite &&
+            (ActivePostProcessProfile().bloom_strength == 0.f || ActivePostProcessBlend().bloom <= 0.f))
+        {
+            return;
+        }
+
         cmd->BeginPass(1, m_attachments.data(), names[m_stage]);
         if (m_stage == resolve && m_inputs.empty())
         {
@@ -235,7 +259,9 @@ namespace pe
             const float blend = std::clamp(ActivePostProcessBlend().bloom, 0.0f, 1.0f);
             const float threshold = SceneUsesHDR() ? 1.f : 0.75f;
             cmd->SetConstantAt(0, m_stage == 0 ? threshold : profile.bloom_range);
-            cmd->SetConstantAt(1, profile.bloom_strength * blend);
+            const bool ultra = ResolveQualityTier(profile.bloom_quality) == QualityTier::Ultra;
+            const float control = m_stage == composite ? profile.bloom_strength * blend : float(ultra);
+            cmd->SetConstantAt(1, control);
             cmd->PushConstants();
         }
 
@@ -252,7 +278,7 @@ namespace pe
 
     void BloomPass::Destroy()
     {
-        if (m_stage != composite)
+        if (m_stage != composite && m_output)
             DestroySceneRenderTarget(m_output);
         m_output = nullptr;
         m_inputs.clear();

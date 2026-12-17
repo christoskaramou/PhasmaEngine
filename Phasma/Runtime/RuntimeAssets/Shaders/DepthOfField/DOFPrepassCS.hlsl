@@ -37,6 +37,32 @@ float InverseDepth(uint2 pixel, float2 frameSize)
     return d / pc.nearPlane;
 }
 
+// A reconstructed colour can include foreground that the nearest depth texel misses.
+// Check the adjacent display samples towards the other side of the depth footprint.
+// Keep the original focus sample and never expand an in-focus silhouette.
+float ResolveNearDepth(uint2 pixel, uint2 size, float depth, float focus, float scale)
+{
+    uint width, height;
+    Depth.GetDimensions(width, height);
+    if (width >= size.x && height >= size.y)
+        return depth;
+
+    if (depth > focus || all(pixel == size / 2))
+        return depth;
+
+    float2 st = (float2(pixel) + 0.5) * float2(width, height) / float2(size);
+    int2 stepDir = int2(sign(frac(st) - 0.5));
+    uint2 adjacent = uint2(clamp(int2(pixel) + stepDir, 0, int2(size) - 1));
+    float nearDepth = max(InverseDepth(uint2(adjacent.x, pixel.y), float2(size)),
+                          InverseDepth(uint2(pixel.x, adjacent.y), float2(size)));
+    nearDepth = max(nearDepth, InverseDepth(adjacent, float2(size)));
+
+    if (nearDepth > focus && BlurRadius(nearDepth, focus, scale, pc) >= 2.0)
+        return nearDepth;
+
+    return depth;
+}
+
 [numthreads(DOF_TILE, DOF_TILE, 1)] void mainCS(uint3 pixel : SV_DispatchThreadID,
                                                 uint3 tile : SV_GroupID,
                                                 uint index : SV_GroupIndex)
@@ -52,15 +78,18 @@ float InverseDepth(uint2 pixel, float2 frameSize)
 
     if (pixel.x < width && pixel.y < height)
     {
-        const float inverseDepth = InverseDepth(pixel.xy, frameSize);
-        Packed[pixel.xy] = float4(Frame.Load(int3(pixel.xy, 0)).rgb, inverseDepth);
+        float inverseDepth = InverseDepth(pixel.xy, frameSize);
 
         if ((pc.flags & DOF_PERSPECTIVE) != 0u)
         {
             const float inverseFocus = InverseFocus(InverseDepth(uint2(width, height) / 2, frameSize), pc);
-            const float radius = BlurRadius(inverseDepth, inverseFocus, BlurPerInverseDepth(inverseFocus, pc), pc);
+            const float scale = BlurPerInverseDepth(inverseFocus, pc);
+            inverseDepth = ResolveNearDepth(pixel.xy, uint2(width, height), inverseDepth, inverseFocus, scale);
+            const float radius = BlurRadius(inverseDepth, inverseFocus, scale, pc);
             InterlockedMax(g_tileRadius, asuint(radius)); // non-negative floats order like their bits
         }
+
+        Packed[pixel.xy] = float4(Frame.Load(int3(pixel.xy, 0)).rgb, inverseDepth);
     }
 
     GroupMemoryBarrierWithGroupSync();

@@ -164,11 +164,20 @@ void mainCS(uint3 DTid : SV_DispatchThreadID)
         particles[index].velocity.xyz += gravity * pc.deltaTime;
         
         // Apply Drag
-        particles[index].velocity.xyz *= (1.0 - drag * pc.deltaTime);
+        particles[index].velocity.xyz *= max(0.0, 1.0 - drag * pc.deltaTime);
         
         // Update Position
         particles[index].position.xyz += particles[index].velocity.xyz * pc.deltaTime;
         
+        // Optional world-space ground plane: at most one vertical contact per step.
+        const float restitution = emitter.gravity.w;
+        const float floorY = 0.0;
+        if (restitution > 0.0 && particles[index].position.y < floorY && particles[index].velocity.y < 0.0)
+        {
+            particles[index].position.y = floorY;
+            particles[index].velocity.y *= -saturate(restitution);
+        }
+
         // --- Visuals ---
         // Color Interpolation
         particles[index].color = lerp(emitter.colorStart, emitter.colorEnd, lifeRatio);

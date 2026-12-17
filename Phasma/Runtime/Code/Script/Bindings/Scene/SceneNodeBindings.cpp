@@ -282,6 +282,12 @@ namespace pe
                         }
                     }
                     if (key == "color_grading_mask") { p.color_grading_mask = value.is<std::string>() ? value.as<std::string>() : std::string{}; s->MarkDirty(); return; }
+                    if (key == "color_grading_lut")
+                    {
+                        p.color_grading_lut = value.is<std::string>() ? value.as<std::string>() : std::string{};
+                        s->MarkDirty();
+                        return;
+                    }
                     static const std::unordered_map<std::string_view, bool PostProcessProfile::*> B = {
                         {"ssao", &PostProcessProfile::ssao}, {"gtao", &PostProcessProfile::gtao},
                         {"gtao_multi_bounce", &PostProcessProfile::gtao_multi_bounce},
@@ -324,6 +330,7 @@ namespace pe
                         {"color_grading_saturation", &PostProcessProfile::color_grading_saturation},
                         {"color_grading_contrast", &PostProcessProfile::color_grading_contrast},
                         {"color_grading_intensity", &PostProcessProfile::color_grading_intensity},
+                        {"color_grading_lut_blend", &PostProcessProfile::color_grading_lut_blend},
                         {"dof_blur_range", &PostProcessProfile::dof_blur_range},
                         {"bloom_strength", &PostProcessProfile::bloom_strength},
                         {"bloom_range", &PostProcessProfile::bloom_range},

@@ -7,6 +7,8 @@
 // receive the same constants (vec4 2 to 4) and call the same functions to tell a hole from the mesh left around it.
 static const uint PE_EDITOR_FLAG_CUTAWAY = 512u; // Mesh_Constants.editorFlags: the cutaway may open this mesh
 
+static const uint PE_EDITOR_FLAG_CUTAWAY_SUBJECT = 32768u;
+
 struct PeCutaway
 {
     float4 a;      // one end: pixel xy, the depth in front of it, radius in pixels (0: no cutaway)

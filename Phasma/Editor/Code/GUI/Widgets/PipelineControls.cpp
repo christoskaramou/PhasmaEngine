@@ -100,13 +100,15 @@ namespace pe
             // Shadows
             {"shadows", "Enable directional sun shadow mapping (cascaded shadow maps or virtual shadow maps)."},
             {"virtual_shadow_maps", "Cached Virtual Shadow Maps (6 clipmaps, 8192x8192 virtual, 2048x2048 physical atlas). Only renders dirty pages; falls back to CSM when OpenPBR, transmission, or hinge shadows are active."},
+            {"vsm_quality", "New static pages per frame: 8 / 16 / 32 / 64 / Custom."},
+            {"vsm_page_budget", "Maximum new static virtual shadow pages rendered per frame (1-64)."},
             {"shadow_map_size", "Resolution in pixels of each cascaded shadow map texture (e.g. 1024, 2048, 4096)."},
             {"num_cascades", "Number of directional shadow cascades splitting the camera view frustum (1 to 4)."},
             {"shadow_distance", "Maximum world-unit distance from the camera that receives directional shadows."},
             {"shadow_cascade_lambda", "Split distribution between linear (0.0) and logarithmic (1.0) cascade spacing."},
             {"shadow_normal_bias", "Offset shadow receivers along their surface normal (in shadow texels) to suppress shadow acne."},
             {"shadow_fade_fraction", "Fraction of the farthest shadow distance over which shadows fade out smoothly."},
-            {"shadow_filter_radius", "PCF filter kernel radius in shadow texels for softer directional shadow edges."},
+            {"shadow_filter_radius", "Directional shadow radius in texels. Above 2, conventional shadows search for blockers to vary softness."},
             {"sun_angular_diameter", "Apparent angular diameter of the sun in degrees used for soft shadow penumbra estimation."},
             {"shadow_lod_bias", "Cluster/mesh LOD error multiplier for shadow casters (>1 renders coarser shadow geometry for speed)."},
             {"shadow_debug_mode", "Shadow debug overlay: Off, Cascades / VSM Clipmaps (with page grid), Raw Shadow Visibility, or VSM Page Grid & Residency (physical atlas slots + coarse fallback)."},
@@ -121,13 +123,15 @@ namespace pe
             {"IBL", "Image-based ambient lighting and reflections sampled from the active sky environment."},
             {"IBL_intensity", "Multiplier on sky image-based lighting contribution."},
             {"global_illumination", "Hardware ray-traced diffuse GI and screen-space probe bounce lighting (requires RT support; forces HDR)."},
-            {"screen_probes_quality", "Screen probe spacing in render pixels: Low 32, Medium 24, High 16, Ultra 8. Custom: spacing below."},
+            {"openpbr_env_quality", "OpenPBR environment samples per lobe: 2, 4, 8, 16 or Custom (1-512)."},
+            {"screen_probes_quality", "Screen probe spacing in render pixels: Low 32, Medium 24, High 16, Ultra 8. Custom: spacing below. World probe rays: Low 96, Medium 160, otherwise 256."},
             {"screen_probe_spacing", "Custom tier only: 8 to 32 render pixels, rounded to the nearest multiple of 8 (ties up)."},
             {"gi_probe_spacing", "World-unit spacing between irradiance probes in the GI volume."},
             {"gi_intensity", "Multiplier on indirect global illumination bounce radiance."},
             {"gi_hysteresis", "Temporal blend weight for GI probe history (higher = smoother and less noise, slower to react to light changes)."},
             {"gi_traced_visibility", "Trace shadow rays during GI probe updates for accurate indirect occlusion."},
-            {"rt_reflections", "Ray-traced reflections with GI (replace SSR). Off: SSR, if enabled, and sky/cubemap specular."},
+            {"rt_reflections", "Traced reflections replace SSR when GI or standalone tracing is enabled. Off: SSR, if enabled, and sky/cubemap specular."},
+            {"rt_reflections_without_gi", "Allow reflection probes and traced specular without diffuse GI."},
             {"rt_reflections_quality", "GI reflection distance (world units) / spatial taps: Low 50/5, Medium 250/7, High 10000/9, "
                                        "Ultra 10000/17. Custom uses the values below. At most one reflection ray per eligible pixel."},
             {"rt_reflections_max_distance", "Custom tier only: maximum trace distance in world units (1 to 10000)."},
@@ -150,7 +154,7 @@ namespace pe
             {"gtao_multi_bounce", "Approximate colored multi-bounce inter-reflections using surface albedo (Jimenez et al.)."},
             {"gtao_bent_normals", "Use the unoccluded horizon direction to steer diffuse IBL and specular occlusion."},
             {"ssr", "Screen-Space Reflections for glossy surfaces (disabled automatically when GI's ray-traced reflections are on)."},
-            {"ssr_quality", "Maximum march steps: Low 14, Medium 22, High 30, Ultra 48. Custom uses the step limit below."},
+            {"ssr_quality", "Maximum march steps: Low 14, Medium 22, High 30, Ultra 48 (stochastic GGX with TAA). Custom uses the step limit below."},
             {"ssr_max_steps", "Custom only: 5 to 64 march steps. Ray angle determines the budget from 5 to this maximum."},
             {"ssr_thickness", "All tiers: hit tolerance = coefficient (0.0001 to 0.01) times (1 + scale). "
                               "Scale is absolute view depth in perspective or half the view height in orthographic projection."},
@@ -289,8 +293,20 @@ namespace pe
                 return fallback;
             };
 
+            if (var.name == "vsm_page_budget" && sibling("vsm_quality", 4.0) != 4.0)
+                return;
+
             if (var.name == "auto_exposure_stride" && sibling("auto_exposure_quality", 4.0) != 4.0)
                 return;
+
+            if (var.name == "openpbr_env_samples" && sibling("openpbr_env_quality", 4.0) != 4.0)
+                return;
+
+            if (var.name == "atmosphere_steps" || var.name == "clouds_steps" || var.name == "shafts_steps")
+            {
+                if (sibling(var.name.substr(0, var.name.size() - 6) + "_quality", 4.0) != 4.0)
+                    return;
+            }
 
             const sol::object value = get(var);
             const std::string label = ui::ExposedLabel(var.name);
@@ -353,6 +369,13 @@ namespace pe
                     if (ImGui::Combo(ui::LabelLeft(label.c_str(), 11.f), &tier, kQualityTierNames,
                                      IM_ARRAYSIZE(kQualityTierNames)))
                         edited = sol::make_object(L, static_cast<double>(tier));
+                }
+                else if (var.name == "vsm_page_budget")
+                {
+                    const double number = value.is<double>() ? value.as<double>() : 64.0;
+                    int pages = std::isfinite(number) ? static_cast<int>(std::clamp(number, 1.0, 64.0)) : 64;
+                    if (ImGui::SliderInt(ui::LabelLeft(label.c_str()), &pages, 1, 64, "%d", ImGuiSliderFlags_AlwaysClamp))
+                        edited = sol::make_object(L, static_cast<double>(pages));
                 }
                 else if (var.name == "auto_exposure_stride")
                 {

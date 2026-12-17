@@ -47,6 +47,7 @@ namespace pe
         {"lod_enabled", &SceneSettings::lod_enabled},
         {"global_illumination", &SceneSettings::global_illumination},
         {"gi_traced_visibility", &SceneSettings::gi_traced_visibility},
+        {"rt_reflections_without_gi", &SceneSettings::rt_reflections_without_gi},
         {"rt_reflections", &SceneSettings::rt_reflections},
         {"hdr", &SceneSettings::hdr},
         {"linear_color", &SceneSettings::linear_color},
@@ -63,6 +64,9 @@ namespace pe
         {"aabbs_depth_aware", &SceneSettings::aabbs_depth_aware},
         {"selection_outline", &SceneSettings::selection_outline},
         {"dynamic_rendering", &SceneSettings::dynamic_rendering},
+        {"atmosphere", &SceneSettings::atmosphere},
+        {"clouds", &SceneSettings::clouds},
+        {"shafts", &SceneSettings::shafts},
         {"fog", &SceneSettings::fog},
     };
 
@@ -117,6 +121,7 @@ namespace pe
         {"color_grading_saturation", &SceneSettings::color_grading_saturation},
         {"color_grading_contrast", &SceneSettings::color_grading_contrast},
         {"color_grading_intensity", &SceneSettings::color_grading_intensity},
+        {"color_grading_lut_blend", &SceneSettings::color_grading_lut_blend},
         {"IBL_intensity", &SceneSettings::IBL_intensity},
         {"time_scale", &SceneSettings::time_scale},
         {"shadow_distance", &SceneSettings::shadow_distance},
@@ -129,6 +134,7 @@ namespace pe
         {"shadow_bounds_radius", &SceneSettings::shadow_bounds_radius},
         {"shadow_filter_radius", &SceneSettings::shadow_filter_radius},
         {"sun_angular_diameter", &SceneSettings::sun_angular_diameter},
+        {"cloud_coverage", &SceneSettings::cloud_coverage},
         {"fog_density", &SceneSettings::fog_density},
         {"fog_start", &SceneSettings::fog_start},
         {"nav_agent_radius", &SceneSettings::nav_agent_radius},
@@ -140,10 +146,18 @@ namespace pe
     };
 
     static const std::unordered_map<std::string_view, int SceneSettings::*> s_intSettings = {
+        {"openpbr_env_quality", &SceneSettings::openpbr_env_quality},
         {"openpbr_env_samples", &SceneSettings::openpbr_env_samples},
         {"motion_blur_samples", &SceneSettings::motion_blur_samples},
         {"taa_quality", &SceneSettings::taa_quality},
         {"fxaa_quality", &SceneSettings::fxaa_quality},
+        {"vsm_quality", &SceneSettings::vsm_quality},
+        {"atmosphere_quality", &SceneSettings::atmosphere_quality},
+        {"clouds_quality", &SceneSettings::clouds_quality},
+        {"shafts_quality", &SceneSettings::shafts_quality},
+        {"atmosphere_steps", &SceneSettings::atmosphere_steps},
+        {"clouds_steps", &SceneSettings::clouds_steps},
+        {"shafts_steps", &SceneSettings::shafts_steps},
         {"ssr_quality", &SceneSettings::ssr_quality},
         {"auto_exposure_quality", &SceneSettings::auto_exposure_quality},
         {"auto_exposure_stride", &SceneSettings::auto_exposure_stride},
@@ -170,6 +184,7 @@ namespace pe
     };
 
     static const std::unordered_map<std::string_view, uint32_t SceneSettings::*> s_uint32Settings = {
+        {"vsm_page_budget", &SceneSettings::vsm_page_budget},
         {"shadow_map_size", &SceneSettings::shadow_map_size},
         {"num_cascades", &SceneSettings::num_cascades},
         {"lod_count", &SceneSettings::lod_count},
@@ -250,6 +265,8 @@ namespace pe
             return &gs.velocity_format;
         if (name == "color_grading_mask")
             return &gs.color_grading_mask;
+        if (name == "color_grading_lut")
+            return &gs.color_grading_lut;
         return nullptr;
     }
 
@@ -330,6 +347,8 @@ namespace pe
             uint32_t uintVal = static_cast<uint32_t>(clamped);
             if (name == "cluster_page_pool_mb")
                 uintVal = std::clamp(uintVal, 1u, 1024u);
+            else if (name == "vsm_page_budget")
+                uintVal = std::clamp(uintVal, 1u, 64u);
             else if (name == "shadow_map_size")
                 uintVal = std::clamp(uintVal, 1u, MaxShadowMapSize());
             else if (name == "num_cascades")
@@ -481,6 +500,8 @@ namespace pe
                         return sol::make_object(lua, gs.velocity_format);
                     if (name == "color_grading_mask")
                         return sol::make_object(lua, gs.color_grading_mask);
+                    if (name == "color_grading_lut")
+                        return sol::make_object(lua, gs.color_grading_lut);
                     PE_WARN("[Lua] settings.get: unknown setting '%s'", name.c_str());
                     return sol::nil;
                 });
@@ -504,6 +525,8 @@ namespace pe
                             gs.velocity_format = s;
                         else if (name == "color_grading_mask")
                             gs.color_grading_mask = s;
+                        else if (name == "color_grading_lut")
+                            gs.color_grading_lut = s;
                         else
                             PE_WARN("[Lua] settings.set: unknown string setting '%s'", name.c_str());
                     }

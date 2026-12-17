@@ -61,7 +61,7 @@ namespace pe
         m_viewportRT = rs->GetViewportRT();
         m_usesHdr = SceneUsesHDR();
 
-        if (!m_usesHdr && !m_resolved)
+        if (!m_usesHdr && !m_resolved && !CopiesInput(rs->GetDisplayRT()))
         {
             Image *display = rs->GetDisplayRT();
 
@@ -162,11 +162,16 @@ namespace pe
         if (m_usesHdr)
             return rs.GetRenderTarget("hdrDisplay");
 
-        if (m_resolved && rs.IsPassEnabled(SceneRenderGraphPassId::Sharpen))
-            return m_resolved;
+        if (rs.IsPassEnabled(SceneRenderGraphPassId::Sharpen))
+            return GetResolvedImage();
 
         // Looked up per frame: the Player may alias display to the swapchain image for one frame.
         return rs.GetDisplayRT();
+    }
+
+    bool UpsamplePass::BypassesCopy()
+    {
+        return m_viewportRT && OutputImage() == m_viewportRT;
     }
 
     // Render size equals display size: a copy, no filtering.
@@ -179,6 +184,9 @@ namespace pe
 
     void UpsamplePass::DeclareInputs(RGBuilder &builder)
     {
+        if (BypassesCopy())
+            return;
+
         if (CopiesInput(OutputImage()))
             builder.Barrier(m_viewportRT, PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ);
         else
@@ -188,6 +196,9 @@ namespace pe
     void UpsamplePass::DeclareOutputs(RGBuilder &builder)
     {
         Image *output = OutputImage();
+        if (output == m_viewportRT)
+            return;
+
         m_attachments[0].image = output;
 
         if (CopiesInput(output))
@@ -202,6 +213,9 @@ namespace pe
     void UpsamplePass::ExecutePass(CommandBuffer *cmd)
     {
         Image *output = OutputImage();
+        if (output == m_viewportRT)
+            return;
+
         m_attachments[0].image = output;
 
         if (CopiesInput(output))

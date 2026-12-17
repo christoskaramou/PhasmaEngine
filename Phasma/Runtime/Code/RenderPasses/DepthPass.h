@@ -8,6 +8,7 @@
 namespace pe
 {
     class Image;
+    class Descriptor;
     class CommandBuffer;
     class PassInfo;
     class Scene;
@@ -48,6 +49,8 @@ namespace pe
     // What DepthPass and DepthLatePass push: the joint count and the cutaway for that depth target.
     PushConstants_DepthPass MakeDepthPassConstants(const Scene &scene, const Image &depth);
 
+    void BindSubjectDepth(Descriptor &set);
+
     class DepthPass : public IRenderPassComponent
     {
     public:
@@ -65,6 +68,10 @@ namespace pe
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
             if (m_passInfoDS)
                 passInfos.push_back(m_passInfoDS.get());
+            if (m_subjectSS)
+                passInfos.push_back(m_subjectSS.get());
+            if (m_subjectDS)
+                passInfos.push_back(m_subjectDS.get());
             if (m_clusterPullPassInfo)
                 passInfos.push_back(m_clusterPullPassInfo.get());
             if (m_clusterPullPassInfoDS)
@@ -85,15 +92,25 @@ namespace pe
         OpenPBRMask &GetMasks() { return m_masks; }
         void SyncMaskModules(Scene &scene, bool enabled)
         {
+            if (enabled)
+                SyncSubjectDepth(scene);
+
             // Mask pipelines write the visibility target: build them only while this pass has it.
             if (enabled && m_visibility)
                 m_masks.Sync(scene);
             else
                 m_masks.Clear();
         }
+        Image *GetSubjectDepth() const { return m_subjectDepth; }
         void ClearDepthStencil(CommandBuffer *cmd);
 
     private:
+        void SyncSubjectDepth(const Scene &scene);
+        void ConfigurePasses(bool subjectsOnly);
+
+        std::shared_ptr<PassInfo> m_subjectSS;
+        std::shared_ptr<PassInfo> m_subjectDS;
+        Image *m_subjectDepth = nullptr;
         OpenPBRMask m_masks;
         std::shared_ptr<PassInfo> m_passInfoDS;
         std::shared_ptr<PassInfo> m_clusterPullPassInfo;

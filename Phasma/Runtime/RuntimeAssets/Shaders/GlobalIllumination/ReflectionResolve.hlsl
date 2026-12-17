@@ -148,6 +148,10 @@ void main(uint3 id : SV_DispatchThreadID)
                 continue;
 
             float4 old = lr_history.Load(int3(texel, 0));
+            // The sign encodes the probe/environment handoff, not just sample count.
+            if ((old.a > 0) != hasProbes && roughness > REFLECTION_FADE_START)
+                continue;
+
             old.a = abs(old.a);
             if (old.a == 0.0)
                 continue;
@@ -165,6 +169,8 @@ void main(uint3 id : SV_DispatchThreadID)
         if (hasTraced && roughness < 0.15)
             previous = clamp(previous, low, high);
         count = min(history.a + 1.0, lerp(24.0, 32.0, hasTraced ? fade : 1.0));
+        // A sliver of valid history at a disocclusion is not a full footprint.
+        count = lerp(1.0, count, saturate(historyWeight));
         result = lerp(previous, current, 1.0 / count);
     }
 

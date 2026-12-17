@@ -14,7 +14,7 @@ namespace phasma
     // and ScriptModule layouts are frozen. Modules accept any host ScriptApi with version >= their
     // ScriptAbiVersion and size >= their sizeof(ScriptApi); PhasmaGetScriptModule(hostVersion) returns
     // the module when hostVersion >= its ScriptAbiVersion; hosts accept [ScriptAbiMinVersion, ScriptAbiVersion].
-    inline constexpr uint32_t ScriptAbiVersion = 33;
+    inline constexpr uint32_t ScriptAbiVersion = 34;
     inline constexpr uint32_t ScriptAbiMinVersion = 5; // v4 modules demand an exact host match
     using Node = uint64_t;
     struct Vec3
@@ -445,6 +445,10 @@ namespace phasma
         // v33: active game controller state and dual-motor rumble (low/high in [0, 1], ms in [0, 5000]).
         uint32_t (*getGamepad)(void *, GamepadState *out) noexcept;
         uint32_t (*rumble)(void *, float lowFreq, float highFreq, int32_t ms) noexcept;
+
+        // v34: mark current raster mesh instances in this subtree, not their shared meshes or materials.
+        // Returns zero for a stale node or a subtree without raster meshes.
+        uint32_t (*setCutawaySubject)(void *, Node, uint32_t enabled) noexcept;
     };
     struct ScriptDesc
     {
@@ -671,6 +675,10 @@ namespace phasma
             return m_api.setCastShadows(m_api.context, node, castShadows) != 0;
         }
         bool SetCutaway(Node node, bool cutaway) const { return m_api.setCutaway(m_api.context, node, cutaway) != 0; }
+        bool SetCutawaySubject(Node node, bool enabled) const
+        {
+            return m_api.setCutawaySubject(m_api.context, node, enabled) != 0;
+        }
         bool SetCutawayVolume(Vec3 a, float radiusA, Vec3 b, float radiusB, float feather) const
         {
             return m_api.setCutawayVolume(m_api.context, a, radiusA, b, radiusB, feather) != 0;

@@ -23,6 +23,7 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         void SetScene(Scene *scene) { m_scene = scene; }
 
@@ -30,6 +31,10 @@ namespace pe
 
     private:
         bool UsesEmissionTarget() const;
+        void ResolveEmission(CommandBuffer *cmd, Image *depth, const vec2 &jitter);
+
+        Image *m_reduced = nullptr;
+        std::shared_ptr<PassInfo> m_resolveInfo;
 
         const RenderGraph *m_orderGraph = nullptr;
         bool m_emission = false;

@@ -1,5 +1,6 @@
 #include "Script/ScriptSystem.h"
 #include "Script/Bindings/Settings/SettingsBindings.h"
+#include "Render/SceneRendererHost.h"
 #include "API/Descriptor.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
@@ -147,6 +148,15 @@ namespace pe
                 rhi.set_function("set_present_mode", [](const std::string &mode) -> std::string {
                     const std::optional<PePresentMode> parsed = ParsePresentModeToken(mode);
                     return parsed ? RequestPresentModeToken(*parsed) : "unknown";
+                });
+
+                rhi.set_function("set_dynamic_resolution_target", [](int fps) {
+                    auto *host = GetActiveSceneRendererHost();
+                    if (!host || fps < 0)
+                        return false;
+
+                    host->SetDynamicResolutionTarget(static_cast<unsigned>(fps));
+                    return true;
                 });
 
                 // SetRenderScale — scene renderers detect the change and rebuild only their scaled targets.

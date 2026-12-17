@@ -38,6 +38,8 @@ namespace pe
         Image *m_opaqueDepth = nullptr;
         Image *m_packed = nullptr;
         Image *m_tiles = nullptr;
+        std::shared_ptr<PassInfo> m_gatherInfo;
+        Image *m_halfGather = nullptr;
         Image *m_reach = nullptr;
     };
 } // namespace pe

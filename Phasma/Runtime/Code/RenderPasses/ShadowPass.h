@@ -75,6 +75,7 @@ namespace pe
         OpenPBRMask &GetMasks() { return m_masks; }
         void SyncMaskModules(Scene &scene, bool enabled);
         void SyncLocalTargets(bool enabled);
+        bool HasLocalViews() const { return m_localViews.vsmEnabled == 2u; }
         Image *GetLocalAtlas() const { return m_localAtlas; }
         Image *GetLocalTint() const { return m_localTint; }
         Buffer *GetLocalUniform(uint32_t frame) const;

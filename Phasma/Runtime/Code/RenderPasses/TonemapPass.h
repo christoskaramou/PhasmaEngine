@@ -4,6 +4,10 @@ namespace pe
 {
     class Image;
     class CommandBuffer;
+    class PassInfo;
+    void DrawDisplayOutput(std::shared_ptr<PassInfo> &pipeline, CommandBuffer *cmd,
+                           Image *source, Image *target, float peakNits);
+
     // Tonemap pass
     class TonemapPass : public IRenderPassComponent
     {

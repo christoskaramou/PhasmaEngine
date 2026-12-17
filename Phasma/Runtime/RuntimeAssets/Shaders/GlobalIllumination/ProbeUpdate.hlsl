@@ -34,6 +34,16 @@ void main(uint3 dispatch : SV_DispatchThreadID)
     uint probe = tile.x + tile.y * gi_gridSize;
     if (probe >= ProbeCount())
         return;
+    if (ProbeReuseRow(probe))
+    {
+        probeIrradiance[dispatch.xy] = gi_irradiance.Load(int3(dispatch.xy, 0));
+        probeDistance[dispatch.xy] = gi_distance.Load(int3(dispatch.xy, 0));
+        if (all(dispatch.xy % 8 == 0))
+            probeIrradiance[ProbeOffsetTexel(probe)] = float4(ProbeOffset(probe), 0);
+
+        return;
+    }
+
     int2 texel = int2(dispatch.xy % 8);
     // Mirror octahedral seams into the border; each thread writes its own texel.
     if (texel.x == 0 || texel.x == 7)
@@ -156,6 +166,16 @@ void main(uint3 dispatch : SV_DispatchThreadID)
             previous = min(previous, clamp(1.0 / max(1.0 - gi_hysteresis, 0.001), 4.0, 49.0));
         if ((gi_reset & 2u) != 0)
             previous = min(previous, 200.0);
+        // Two consecutive visibility outliers: discard the old distance distribution
+        // as well as the stale radiance, rather than leaking through a new wall.
+        if (visibilityChanged && outside && oldDistance.w < 0.0)
+        {
+            previous = 0.0;
+            oldVariance = 0.0;
+            outside = false;
+            difference = 0.0;
+        }
+
         pending = outside;
         samples = min(previous + 1.0, 1000.0);
         float history = 1.0 - 1.0 / samples;

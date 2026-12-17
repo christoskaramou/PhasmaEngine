@@ -151,6 +151,21 @@ uint ProbeCascade(uint probe)
     return probe / ProbeCascadeProbes();
 }
 
+// Whole rows only: keep the complete importance distribution and fixed relocation set.
+// Only unchanged outer cascades at Low/Medium can coast; never defer scrolling, baking or resets.
+bool ProbeReuseRow(uint probe)
+{
+    if (gi_reset != 0 || gi_rayCount >= 256 || gi_rayCount == 0)
+        return false;
+
+    uint cascade = ProbeCascade(probe);
+    if (cascade < 2 || any(gi_originSpacing[cascade].xyz != gi_historyOriginSpacing[cascade].xyz))
+        return false;
+
+    uint period = gi_rayCount == 96 && cascade == 3 ? 4 : 2;
+    return (gi_frame + probe) % period != 0;
+}
+
 uint3 ProbeCell(uint probe)
 {
     uint local = probe % ProbeCascadeProbes();
@@ -302,20 +317,7 @@ float3 ProbeOctPoint(float2 uv)
     return p;
 }
 
-uint ProbeHash(uint x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-
-float ProbeRandom(uint seed)
-{
-    return float(ProbeHash(seed) >> 8) / 16777216.0;
-}
+#include "ProbeRandom.hlsl"
 
 float3 ProbeOctDecode(float2 uv)
 {

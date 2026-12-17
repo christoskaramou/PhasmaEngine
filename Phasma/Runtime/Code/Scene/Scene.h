@@ -208,6 +208,8 @@ namespace pe
         // set_enabled remains the structural path.
         void SetNodeRenderVisible(NodeId *node, bool visible);
         bool IsNodeRenderVisible(const NodeId *node) const;
+        bool SetCutawaySubject(NodeId *node, bool enabled);
+        bool HasCutawaySubjects() const { return m_visibleCutawaySubjects != 0; }
         // The off-screen animation cull (SceneSettings::cull_offscreen_animation), kept apart from the script's choice.
         void SetNodeViewCulled(NodeId *node, bool culled);
         bool IsNodeViewCulled(const NodeId *node) const;
@@ -550,11 +552,15 @@ namespace pe
         Buffer *GetVoxelIndexBuffer() { return m_voxelIndexBuf; }
         Buffer *GetLightUniform(uint32_t frame) { return m_lightUniforms[frame]; }
         Buffer *GetLightStorage(uint32_t frame) { return m_lightStorageBuffers[frame]; }
-        bool HasForwardPlusLights() const { return m_lightsUBO.numPointLights || m_lightsUBO.numSpotLights; }
+        bool HasForwardPlusLights() const
+        {
+            return m_lightsUBO.numPointLights || m_lightsUBO.numSpotLights || m_lightsUBO.numAreaLights;
+        }
         std::vector<SceneDirectionalLight> &GetDirectionalLights() { return m_directionalLights; }
         std::vector<ScenePointLight> &GetPointLights() { return m_pointLights; }
         std::vector<SceneSpotLight> &GetSpotLights() { return m_spotLights; }
         std::vector<SceneAreaLight> &GetAreaLights() { return m_areaLights; }
+        bool HasHybridInstances() const { return m_hasHybridInstances; }
         AccelerationStructure *GetTLAS() { return m_tlas; }
         Buffer *GetInstanceBuffer() { return m_instanceBuffer; }
         Buffer *GetMeshInfoBuffer() { return m_meshInfoBuffer; }
@@ -670,7 +676,16 @@ namespace pe
         Buffer *GetVisibilityBuffer() const { return m_visibility; }
         bool HasTransparentMeshes() const { return m_hasTransparentMeshes; }
         bool MayHaveAlphaCutCasters() const { return m_mayHaveAlphaCutCasters; }
+        bool HasShadowTintCasters() const;
         bool HasAlphaBlendMeshes() const { return m_hasAlphaBlendMeshes; }
+        bool HasMultiplePanes() const { return m_alphaBlendMeshCount + m_transmissionMeshCount > 1; }
+
+        bool NeedsWeightedBlend() const
+        {
+            return m_alphaBlendMeshCount > 1 && !m_hasTransmissionMeshes &&
+                   !HasTransparentArenaVoxels() && m_openpbrForwardModules.empty();
+        }
+
         bool HasTransmissionMeshes() const { return m_hasTransmissionMeshes; }
         bool HasLinesMeshes() const { return m_hasLinesMeshes; }
         bool HasAdditiveMeshes() const { return m_hasAdditiveMeshes; }
@@ -687,11 +702,12 @@ namespace pe
             uint32_t firstIndex;
             int32_t vertexOffset;
             float distance;
+            bool transmission;
             bool dofOnly; // Hybrid traces this Transmission mesh: draw only its depth-of-field depth, no colour
         };
 
         // Match CullingCS: sort bounds centres far to near by signed orthographic depth or perspective distance.
-        std::vector<OpenPBRForwardDraw> GetOpenPBRForwardDraws(const Camera &camera) const;
+        std::vector<OpenPBRForwardDraw> GetOpenPBRForwardDraws(const Camera &camera, bool includeLegacy = false) const;
 
         // While OpenPBR is effective, forward meshes leave the TLAS transparent mask (0x80): Hybrid's transparent-only
         // primary trace would paint their legacy hit over the forward pass. Other rays (0xFF) still hit them.
@@ -1020,6 +1036,7 @@ namespace pe
         void RetireTLASUpdateInstanceBuffers();
         size_t RTInstanceDescSize() const;
         Buffer *CreateRTInstanceBuffer(const std::string &name) const;
+        bool m_hasHybridInstances = false;
         bool WriteRTInstances(Buffer *buffer);
 
         // Node graph internals (SceneNode.cpp)
@@ -1142,6 +1159,7 @@ namespace pe
         uint32_t m_meshIndirectCapacity = 1;
         bool m_hasTransparentMeshes = false;
         bool m_mayHaveAlphaCutCasters = false;
+        std::vector<std::pair<SceneNodeHandle, int>> m_shadowTintCandidates;
         bool m_hasAlphaBlendMeshes = false;
 
         // Web profile: each cull bucket's meshes this frame, the transparent ones back to front (BuildWebDraws).
@@ -1239,6 +1257,7 @@ namespace pe
         // The last UpdateMeshSelectionFlags pass found nothing selected: with nothing selected since, the
         // per-mesh flags are already right and the pass is skipped (a geometry rebuild clears it).
         bool m_meshSelectionClean = false;
+        uint32_t m_visibleCutawaySubjects = 0;
         Buffer *m_materialTable = nullptr;
         Buffer *m_materialByteBuffer = nullptr; // ByteAddressBuffer for shader-driven materials
         uint32_t m_materialByteBufferUsed = 0;  // current byte offset (append-only)

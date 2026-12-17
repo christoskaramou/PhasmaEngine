@@ -18,8 +18,7 @@ vec3 mx_environment_radiance(vec3 N, vec3 V, vec3 X, vec2 alpha, int distributio
 #endif
     }
 
-#ifdef PE_MATERIAL_HIT
-    // RT hits refract the scene, not only the environment (MaterialHitHead.slang's seam; module ABI 9).
+#if defined(PE_MATERIAL_HIT) || defined(PE_FORWARD)
     if (fd.refraction && pe_traced_refraction(mx_forward_facing_normal(N, V), V, fd.ior.x, traced))
     {
         N = mx_forward_facing_normal(N, V);

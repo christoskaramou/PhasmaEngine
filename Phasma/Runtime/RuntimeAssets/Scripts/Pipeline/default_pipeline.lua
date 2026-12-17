@@ -26,6 +26,8 @@ exposed {
     shadows = true,
     virtual_shadow_maps = false,
     shadow_map_size = 2048,
+    vsm_quality = 4, -- 8/16/32/64 new static pages per frame or Custom
+    vsm_page_budget = 64,
     num_cascades = 4,
     shadow_distance = 250.0,
     shadow_cascade_lambda = 0.85,
@@ -45,6 +47,18 @@ exposed {
     forward_plus = true,
     IBL = true,
     IBL_intensity = 1.0,
+    openpbr_env_quality = 4,
+    openpbr_env_samples = 8,
+    atmosphere = false,
+    atmosphere_quality = 2,
+    atmosphere_steps = 12,
+    clouds = false,
+    clouds_quality = 2,
+    clouds_steps = 12,
+    cloud_coverage = 0.48,
+    shafts = false,
+    shafts_quality = 2,
+    shafts_steps = 12,
     global_illumination = false,
     screen_probes_quality = 2,
     screen_probe_spacing = 16,
@@ -53,6 +67,7 @@ exposed {
     gi_hysteresis = 0.999,
     gi_traced_visibility = true,
     rt_reflections = true,
+    rt_reflections_without_gi = false,
     rt_reflections_quality = 2,
     rt_reflections_max_distance = 10000.0,
     rt_reflections_samples = 9,
@@ -131,6 +146,8 @@ exposed {
     color_grading_contrast = 1.0,
     color_grading_intensity = 1.0,
     color_grading_mask = "",
+    color_grading_lut = "",
+    color_grading_lut_blend = 1.0,
 
     -- G-buffer formats ("" = the engine's)
     normal_format = "",
@@ -147,13 +164,17 @@ end
 under("occlusion_culling", {"occlusion_culling_bias"})
 under("cluster_geometry", {"cluster_error_pixels", "cluster_streaming", "cluster_page_pool_mb", "cluster_debug_mode"})
 under("lod_enabled", {"lod_count", "lod_bias", "lod_distance_1", "lod_distance_2", "lod_distance_3"})
+under("virtual_shadow_maps", {"vsm_quality", "vsm_page_budget"})
 under("shadows", {"virtual_shadow_maps", "shadow_map_size", "num_cascades", "shadow_distance", "shadow_cascade_lambda",
                   "shadow_normal_bias", "shadow_fade_fraction", "shadow_filter_radius", "sun_angular_diameter",
                   "shadow_lod_bias", "shadow_debug_mode", "depth_bias_constant", "depth_bias_clamp", "depth_bias_slope"})
 under("IBL", {"IBL_intensity"})
-under("global_illumination", {"screen_probes_quality", "screen_probe_spacing",
-                              "gi_probe_spacing", "gi_intensity", "gi_hysteresis", "gi_traced_visibility", "rt_reflections"})
-under("rt_reflections", {"rt_reflections_quality", "rt_reflections_max_distance", "rt_reflections_samples"})
+under("atmosphere", {"atmosphere_quality", "atmosphere_steps"})
+under("clouds", {"clouds_quality", "clouds_steps", "cloud_coverage"})
+under("shafts", {"shafts_quality", "shafts_steps"})
+under("global_illumination", {
+                              "gi_probe_spacing", "gi_intensity", "gi_hysteresis", "gi_traced_visibility"})
+under("rt_reflections", {"rt_reflections_without_gi", "rt_reflections_quality", "rt_reflections_max_distance", "rt_reflections_samples"})
 under("ssao", {"ssao_radius", "ssao_bias", "ssao_intensity", "ssao_power", "ssao_quality", "ssao_samples"})
 under("gtao", {"gtao_radius", "gtao_falloff", "gtao_intensity", "gtao_power", "gtao_quality", "gtao_slices", "gtao_steps",
                "gtao_multi_bounce", "gtao_bent_normals"})
@@ -171,4 +192,4 @@ under("motion_blur", {"motion_blur_strength", "motion_blur_quality", "motion_blu
 under("color_grading", {"color_grading_lift_r", "color_grading_lift_g", "color_grading_lift_b", "color_grading_gamma_r",
                         "color_grading_gamma_g", "color_grading_gamma_b", "color_grading_gain_r", "color_grading_gain_g",
                         "color_grading_gain_b", "color_grading_saturation", "color_grading_contrast",
-                        "color_grading_intensity", "color_grading_mask"})
+                        "color_grading_intensity", "color_grading_mask", "color_grading_lut", "color_grading_lut_blend"})

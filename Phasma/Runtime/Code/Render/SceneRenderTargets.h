@@ -33,6 +33,7 @@ namespace pe
     bool SceneUsesClusterVisBuffer();
     // Direct visibility-buffer material shading skips fat G-buffer MRT writes and shades clustered pixels in LightOpaque.
     bool SceneUsesClusterDirectShading();
+    bool PrepareVirtualShadowMaps(uint32_t atlasSize, bool resident);
     bool SceneUsesVirtualShadowMaps();
     // Why SceneUsesVirtualShadowMaps() is false (a short phrase for logs), or nullptr while it is true.
     const char *VirtualShadowMapsOffReason();

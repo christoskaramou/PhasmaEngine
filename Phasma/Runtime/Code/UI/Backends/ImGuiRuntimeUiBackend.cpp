@@ -297,6 +297,15 @@ namespace pe
                 return true;
             }
 
+            void DisplayFormatChanged(Image *display) override
+            {
+                ScopedImGuiContext contextScope(m_context);
+                ShutdownRenderer();
+                PE_ERROR_IF(!InitRenderer(display), "RuntimeUI: display format change failed");
+                CreateFontsTexture();
+                RHII.GetMainQueue()->WaitIdle();
+            }
+
             void Shutdown() override
             {
                 if (!m_context)
@@ -304,21 +313,8 @@ namespace pe
 
                 ImGuiContext *previousContext = ImGui::GetCurrentContext();
                 ImGui::SetCurrentContext(m_context);
-                ReleaseImageTextures();
-                if (m_rendererInitialized)
-                {
-#if defined(PE_WEB)
-                    ImGui_ImplWebGpu_Shutdown();
-#elif defined(PE_WIN32)
-                    if (m_api == PE_GRAPHICS_API_DX12)
-                        ImGui_ImplDX12_Shutdown();
-                    else
-                        ImGui_ImplVulkan_Shutdown();
-#elif defined(PE_VULKAN)
-                    ImGui_ImplVulkan_Shutdown();
-#endif
-                    m_rendererInitialized = false;
-                }
+                ShutdownRenderer();
+
                 if (m_platformInitialized)
                 {
                     ImGui_ImplSDL2_Shutdown();
@@ -1790,13 +1786,13 @@ namespace pe
                 SDL_Event mapped = event;
                 if (mapped.type == SDL_MOUSEMOTION)
                 {
-                    mapped.motion.x = static_cast<int>(MapXToSurface(static_cast<float>(event.motion.x)));
-                    mapped.motion.y = static_cast<int>(MapYToSurface(static_cast<float>(event.motion.y)));
+                    mapped.motion.x = static_cast<int>(std::floor(MapXToSurface(static_cast<float>(event.motion.x))));
+                    mapped.motion.y = static_cast<int>(std::floor(MapYToSurface(static_cast<float>(event.motion.y))));
                 }
                 else if (mapped.type == SDL_MOUSEBUTTONDOWN || mapped.type == SDL_MOUSEBUTTONUP)
                 {
-                    mapped.button.x = static_cast<int>(MapXToSurface(static_cast<float>(event.button.x)));
-                    mapped.button.y = static_cast<int>(MapYToSurface(static_cast<float>(event.button.y)));
+                    mapped.button.x = static_cast<int>(std::floor(MapXToSurface(static_cast<float>(event.button.x))));
+                    mapped.button.y = static_cast<int>(std::floor(MapYToSurface(static_cast<float>(event.button.y))));
                 }
                 // SDL mouse-wheel events have no cursor coordinates; ImGui applies them at its cached mouse position.
 
@@ -1825,6 +1821,25 @@ namespace pe
                 SDL_GetMouseState(&mouseX, &mouseY);
                 io.AddMousePosEvent(MapXToSurface(static_cast<float>(mouseX)),
                                     MapYToSurface(static_cast<float>(mouseY)));
+            }
+
+            void ShutdownRenderer()
+            {
+                ReleaseImageTextures();
+                if (m_rendererInitialized)
+                {
+#if defined(PE_WEB)
+                    ImGui_ImplWebGpu_Shutdown();
+#elif defined(PE_WIN32)
+                    if (m_api == PE_GRAPHICS_API_DX12)
+                        ImGui_ImplDX12_Shutdown();
+                    else
+                        ImGui_ImplVulkan_Shutdown();
+#elif defined(PE_VULKAN)
+                    ImGui_ImplVulkan_Shutdown();
+#endif
+                    m_rendererInitialized = false;
+                }
             }
 
             bool InitRenderer(Image *renderTarget)

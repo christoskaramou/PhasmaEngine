@@ -132,6 +132,8 @@ namespace pe
         // gpuData.renderVisible = !hidden && !viewCulled: a script's choice and the off-screen animation cull.
         bool hidden = false;
         bool viewCulled = false;
+        bool cutawaySubject = false;
+        bool publishedCutawaySubject = false; // has a raster slot with the subject bit, even while hidden
 
         std::vector<mat4> jointMatrices;
         // The pose the previous rendered frame showed, and the pose last uploaded (rolled into it on

@@ -18,3 +18,21 @@ CubeSamplerDecl(6, 3, pe_fogCube)
 [[vk::binding(10, 3)]] Texture2D<float4> pe_envIrradiance;
 
 #include "PePrelude.slang"
+
+#include "../Gbuffer/Transmission.hlsl"
+static float pe_surfaceDepth;
+
+bool pe_traced_refraction(float3 N, float3 V, float ior, out float3 radiance)
+{
+    radiance = 0.0;
+    if (pc.depth_only != 3u)
+        return false;
+
+    if (!TransmissionSample(pe_pixel, pe_surfaceDepth, pe_P, N, V, ior, radiance))
+        return false;
+
+    if (cb_linearColor == 0u)
+        radiance = SrgbToLinear(radiance);
+
+    return true;
+}

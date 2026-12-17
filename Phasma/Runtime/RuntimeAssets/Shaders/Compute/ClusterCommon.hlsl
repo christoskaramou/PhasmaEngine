@@ -315,10 +315,10 @@ float PeClusterScaledError(float error, float scale, float projScale)
 }
 
 float PeClusterProjectedError(float4 bounds, float error, float4x4 world, float scale,
-                              float3 camPos, float projScale, uint orthographic)
+                              float3 camPos, float projScale, uint orthographic, float boundsPad)
 {
     float3 center = mul(float4(bounds.xyz, 1.0), world).xyz;
-    float radius = bounds.w * scale;
+    float radius = bounds.w * scale + boundsPad;
     float dist = orthographic != 0u ? 1.0 : max(distance(center, camPos) - radius, 0.01);
     return PeClusterScaledError(error, scale, projScale) / dist;
 }

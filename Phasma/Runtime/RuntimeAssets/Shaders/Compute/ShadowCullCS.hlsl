@@ -1,4 +1,5 @@
 #include "../Common/Structures.hlsl"
+#include "../Shadows/ShadowCoverage.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
 
@@ -185,7 +186,7 @@ uint WaveAppend(uint counterIndex, bool emit)
 
     const bool isVoxel = idx >= pc.arenaSlotBase;
     const bool isMask = !isVoxel && (pc.generatedMasks & 1u) != 0u && PeUsesGeneratedMask(constants);
-    const bool isTint = !isVoxel && constants.renderType == 4u; // RenderType::Transmission
+    const bool isTint = !isVoxel && PeCastsTint(constants);
 #ifdef VSM_ALPHA_CUT
     const bool isAlphaCut = !isVoxel && !isTint &&
                             (constants.renderType == 2u ||

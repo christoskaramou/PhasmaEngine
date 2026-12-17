@@ -2,6 +2,9 @@
 
 namespace pe
 {
+    class Descriptor;
+    class Camera;
+    class Scene;
     class Image;
     class Buffer;
     class CommandBuffer;
@@ -9,6 +12,9 @@ namespace pe
     class SSRPass : public IRenderPassComponent
     {
     public:
+        static bool NeedsScreenBounce();
+
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
         void Init() override;
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
@@ -29,7 +35,33 @@ namespace pe
 
         bool BindEnvironment(uint32_t frame);
 
-        mat4 m_reflectionInput[4];
+        void SetupGraphics(PassInfo &pass, bool ultra);
+        void BindInputs(Descriptor *set, uint32_t frame);
+        void AllocateUltra();
+        void ReleaseUltra(bool defer);
+        void BuildHierarchy(CommandBuffer *cmd);
+        float BindUltra(uint32_t frame);
+        bool AdvanceHistory();
+
+        std::shared_ptr<PassInfo> m_ultraPass;
+        std::shared_ptr<PassInfo> m_reducePass;
+        Image *m_velocity = nullptr;
+        Image *m_near4 = nullptr;
+        Image *m_near16 = nullptr;
+        Image *m_near64 = nullptr;
+        Image *m_radiance[2]{};
+        Image *m_surface[2]{};
+        uint32_t m_write = 0;
+        bool m_ultra = false;
+        const Camera *m_camera = nullptr;
+        const Scene *m_scene = nullptr;
+        uint32_t m_generation = 0;
+        uint64_t m_lastFrame = 0;
+        vec3 m_front{};
+        vec3 m_position{};
+        mat4 m_projection{};
+        mat4 m_view{1.f};
+        mat4 m_reflectionInput[5];
         std::vector<Buffer *> m_reflectionUBs;
         Image *m_viewportRT = nullptr;
         Image *m_normalRT = nullptr;

@@ -80,20 +80,47 @@ struct ParticleDepthInput
     nointerpolation float2 depthJitter : TEXCOORD5;
 };
 
+float Visibility(float z, float surface, float4 parameters)
+{
+    float gap = parameters.x < 0.0
+                    ? (z - surface) * parameters.z
+                    : parameters.z / max(surface, 1e-8) - parameters.z / max(z, 1e-8);
+    return saturate(gap / 0.10);
+}
+
+float CurrentCoverage(ParticleDepthInput input)
+{
+    uint width, height;
+    sceneDepth.GetDimensions(width, height);
+    float2 uv = input.pos.xy / abs(input.depthParameters.xy) + input.depthJitter;
+    float2 position = uv * float2(width, height);
+    int2 last = int2(width, height) - 1;
+    int2 centre = clamp(int2(position), int2(0, 0), last);
+    float z = sceneDepth.Load(int3(centre, 0));
+    float visibility = Visibility(input.pos.z, z, input.depthParameters);
+    if (all(input.depthJitter == 0.0) || visibility == 0.0)
+        return visibility;
+
+    // Filter visibility, never raw depth. Keep opaque centre samples closed on reveals.
+    float2 fraction = frac(position - 0.5);
+    float coverage = 0.0;
+    for (int i = 0; i < 4; ++i)
+    {
+        int2 delta = int2(i & 1, i >> 1);
+        int2 at = clamp(int2(floor(position - 0.5)) + delta, int2(0, 0), last);
+        float2 w = lerp(1.0 - fraction, fraction, float2(delta));
+        float surface = sceneDepth.Load(int3(at, 0));
+        coverage += w.x * w.y * Visibility(input.pos.z, surface, input.depthParameters);
+    }
+
+    return min(coverage, visibility);
+}
+
 PS_OUTPUT_Particle mainPS(ParticleDepthInput input)
 {
     PS_OUTPUT_Particle output;
-
-    uint depthWidth, depthHeight;
-    sceneDepth.GetDimensions(depthWidth, depthHeight);
-    float2 depthUV = input.pos.xy / abs(input.depthParameters.xy) + input.depthJitter;
-    int2 depthPixel = clamp(int2(depthUV * float2(depthWidth, depthHeight)),
-                           int2(0, 0), int2(depthWidth, depthHeight) - 1);
-    float surfaceDepth = sceneDepth.Load(int3(depthPixel, 0));
-    float gap = input.depthParameters.x < 0.0
-                    ? (input.pos.z - surfaceDepth) * input.depthParameters.z
-                    : input.depthParameters.z / max(surfaceDepth, 1e-8) - input.depthParameters.z / max(input.pos.z, 1e-8);
-    if (gap <= 0.0)
+    float fade = CurrentCoverage(input);
+    if (fade <= 0.0)
         discard;
 
     // Sample Texture
@@ -108,7 +135,6 @@ PS_OUTPUT_Particle mainPS(ParticleDepthInput input)
     
     // Combine with particle color
     output.color = input.color * texColor;
-    float fade = saturate(gap / 0.10);
     if (input.depthParameters.y < 0.0)
     {
         // SRC_ALPHA + ONE applies coverage once and leaves the scene alpha intact.

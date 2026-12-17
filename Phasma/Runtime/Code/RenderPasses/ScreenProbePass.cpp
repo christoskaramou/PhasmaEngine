@@ -366,10 +366,11 @@ namespace pe
                            RequireActiveSceneRendererHost().GetRenderedFrames() > m_lastUpdate;
         m_data.invViewProj = camera->GetInvViewProjection();
         m_data.prevViewProj = m_viewProj;
-        m_data.camPos = vec4(camera->GetPosition(), 1.f);
+        const bool diffuse = Settings::Get<SceneSettings>().global_illumination;
+        m_data.camPos = vec4(camera->GetPosition(), diffuse ? 1.f : 0.f);
         m_data.prevCamPos = vec4(vec3(m_camPos), m_data.prevCamPos.w);
         m_data.frame = static_cast<uint32_t>(RHII.GetFrameCounter());
-        m_data.reset = reset ? 1u : 0u;
+        m_data.reset = reset || m_data.camPos.w != m_camPos.w ? 1u : 0u;
         m_data.viewProj = camera->GetProjectionNoJitter() * camera->GetView();
         m_pendingViewProj = m_data.viewProj;
         m_pendingCamPos = m_data.camPos;

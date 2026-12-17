@@ -83,6 +83,9 @@ namespace pe
 
     double VulkanGpuTimerImpl::GetStartTimeMs() const
     {
+        if (!m_resultsReady)
+            return 0.0;
+
         return static_cast<double>(m_queries[0]) * static_cast<double>(m_timestampPeriod) * 1e-6;
     }
 } // namespace pe

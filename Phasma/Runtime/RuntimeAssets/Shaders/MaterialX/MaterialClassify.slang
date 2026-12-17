@@ -57,8 +57,9 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint index
 
     // The first thread holding a bin appends the tile to it once (wave-size independent).
     bool first = slot < pc.slotCount;
-    for (uint i = 0u; i < index && first; ++i)
-        first = gs_slots[i] != slot;
+    // Search adjacent pixels first so a contiguous run needs only one comparison per follower.
+    for (uint i = index; i > 0u && first; --i)
+        first = gs_slots[i - 1u] != slot;
 
     if (!first)
         return;
