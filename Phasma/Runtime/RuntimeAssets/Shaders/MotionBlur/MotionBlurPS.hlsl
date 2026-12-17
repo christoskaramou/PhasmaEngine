@@ -208,8 +208,13 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
             low = mid;
     }
 
-    // Stay one search interval inside the revealed surface, within the half shutter.
-    float2 reveal = surface + cap * (high + 0.0625f);
+    // A receding borrowed sample can still filter the occluder at the boundary.
+    // Keep the reveal at least a quarter sweep from the tap while it straddles the cap.
+    float inset = 0.0625f;
+    if (borrow && offset < 0.0f)
+        inset = max(inset, 0.25f - high);
+
+    float2 reveal = surface + cap * (high + inset);
     if (high == 1.0f || any(reveal <= 0.0f) || any(reveal >= 1.0f))
         return;
 
@@ -225,6 +230,8 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
                 // Remaining integral of the triangular half-shutter. Keep the cap's rejection footprint.
                 float remaining = 1.0f - high;
                 float weight = remaining * remaining * (1.0f - abs(offset) * 2.0f);
+                // Approximate half a rejected neighbour, weighted by the same exposed fraction.
+                weight *= 1.0f + 0.5f * remaining * remaining;
                 float3 uncovered = frameTex.SampleLevel(sampler_frameTex, reveal, 0).rgb;
                 revealed = float4(uncovered, 1.0f) * weight;
             }
