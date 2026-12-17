@@ -162,6 +162,15 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
         if (straddles || neighborDepth > tapDepth * 1.02f)
         {
             sweep = local;
+
+            // The receding owner can still contain the transverse cap in reconstructed colour.
+            if (borrow && offset < 0.0f)
+            {
+                float2 inside = clamp(surface + stepUV * 2.0f, inset, 1.0f - inset);
+                if (abs(DepthAt(depthTex, sampler_depthTex, inside) - ownerDepth) <= ownerDepth * 0.02f)
+                    surface = inside;
+            }
+
             color = frameTex.SampleLevel(sampler_frameTex, surface, 0);
 
             // Scaled reconstruction already mixes adjacent render texels. Only restore uncovered
@@ -536,8 +545,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             if (receding && dot(sweep, direction) > 0.0f)
             {
                 float2 owner = (floor(cell / depthTexel) + 0.5f) * depthTexel;
-                float left = DepthAt(depthTex, sampler_depthTex, clamp(owner - side, uvMin, uvMax));
-                float right = DepthAt(depthTex, sampler_depthTex, clamp(owner + side, uvMin, uvMax));
+                float left = DepthAt(depthTex, sampler_depthTex, clamp(cell - side, uvMin, uvMax));
+                float right = DepthAt(depthTex, sampler_depthTex, clamp(cell + side, uvMin, uvMax));
                 if (max(left, right) > tapDepth * 1.02f && abs(min(left, right) - tapDepth) <= tolerance)
                 {
                     float2 away = left > right ? side : -side;
