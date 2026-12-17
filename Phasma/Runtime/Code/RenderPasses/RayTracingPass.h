@@ -4,6 +4,7 @@
 
 namespace pe
 {
+    class Camera;
     class Scene;
     class Image;
     class ImageView;
@@ -20,7 +21,7 @@ namespace pe
         uint32_t use_Disney_PBR;
         float ibl_intensity;
         uint32_t IBL;
-        uint32_t renderMode; // 0=Raster, 1=Hybrid, 2=RayTracing
+        uint32_t renderMode; // 0=Raster, 1=Hybrid, 2=RayTracing, 3=PathTracing, 4=LivePathTracing
         uint32_t orthographicCamera;
         uint32_t linear_color;    // decode authored colours at hits
         uint32_t env_samples;     // MaterialX hits: openpbr_env_samples (RTCommon cb_envSamples)
@@ -28,6 +29,7 @@ namespace pe
         float sunTanHalfAngle;    // tan of half sun_angular_diameter (RTCommon TraceSunShadow; 0 = hard)
         uint32_t physicalFalloff; // physical_point_falloff (RTCommon cb_physicalFalloff)
         uint32_t shadowMaps;      // RTCommon cb_shadowMaps: ReflectionPass shadows the sun from the cascaded maps
+        vec4 lens;                // aperture radius and focus distance in metres; zero distance selects centre autofocus
         vec4 camForward;
         vec4 cascadeViewZ;
         vec4 cascadeTexel;
@@ -35,7 +37,12 @@ namespace pe
         mat4 shadowCascades[4];
         vec2 jitterDelta;
         uint32_t primaryMotion;
+        uint32_t pathSample;
     };
+
+    static_assert(offsetof(RayTracingPassUBO, lens) == 256);
+    static_assert(offsetof(RayTracingPassUBO, pathSample) == 604);
+    static_assert(sizeof(RayTracingPassUBO) == 608);
 
     class RayTracingPass : public IRenderPassComponent
     {
@@ -50,6 +57,10 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
+
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
+        void SyncPathTracingMode();
+        uint32_t GetPathSampleCount() const;
 
         void SetScene(Scene *scene) { m_scene = scene; }
 
@@ -124,5 +135,55 @@ namespace pe
         uint64_t m_hitGeneration = 0;           // bumped by every rebuild and release: older prepared builds are stale
         Buffer *m_boundMaterialBytes = nullptr; // the hit groups' bindings follow a repacked buffer or a rebuilt sky
         Image *m_boundEnvRadiance = nullptr;
+
+    private:
+        void CreatePathHistory();
+        void ReleasePathHistory();
+        void BuildLiveResolve();
+        void UpdateLiveResolve();
+        void ResolveLivePath(CommandBuffer *cmd);
+        bool LiveCameraCut(Scene &scene, const RayTracingPassUBO &ubo);
+
+        std::shared_ptr<PassInfo> m_liveResolve;
+        Image *m_guides[3]{};
+        Image *m_colors[2]{};
+        Image *m_geometry[2]{};
+        Image *m_reservoirs[2]{};
+        uint32_t m_livePanelCount = 0;
+        uint32_t m_nextHistory = 0;
+        uint32_t m_linearColor = 0;
+        uint64_t m_liveGeometryId = 0;
+        uint32_t m_liveMeshCount = 0;
+        const Camera *m_pathCamera = nullptr;
+        mat4 m_pathProjection{};
+        mat4 m_pathView{};
+        vec4 m_pathLens{};
+
+        void UpdatePathHistory(Scene &scene, RayTracingPassUBO &ubo);
+
+        struct PathInputs
+        {
+            Scene *scene;
+            uint32_t generation;
+            uint64_t geometry;
+            uint64_t transforms;
+            uint64_t meshConstants;
+            uint64_t gi;
+            bool openPBR;
+            bool ibl;
+            bool shadows;
+            bool disney;
+            uint64_t sky;
+            uint64_t radiance;
+            uint64_t irradiance;
+            uint64_t cameraAndShading;
+
+            bool operator==(const PathInputs &) const = default;
+        };
+
+        Image *m_pathHistory = nullptr;
+        PathInputs m_pathInputs{};
+        uint32_t m_pathSamples = 0;
+        uint32_t m_pathFrame = 0;
     };
 } // namespace pe

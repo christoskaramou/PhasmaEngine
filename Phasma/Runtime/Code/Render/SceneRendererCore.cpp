@@ -128,6 +128,7 @@ namespace pe
     {
         m_targetFps = fps;
         m_sampleSeconds = 0;
+        m_cappedSeconds = 0;
         m_sampleCount = 0;
         m_lastSampleFrame = m_renderedFrames;
     }
@@ -148,7 +149,7 @@ namespace pe
         const auto &timer = FrameTimer::Instance();
         const double seconds = timer.GetDelta();
         const bool background = timer.GetBackgroundCap() && !SDL_GetKeyboardFocus();
-        if (background || !(seconds > 0 && seconds < 0.25))
+        if (background || !std::isfinite(seconds) || seconds <= 0)
         {
             SetDynamicResolutionTarget(m_targetFps);
             return false;
@@ -158,11 +159,13 @@ namespace pe
         if (++m_sampleCount <= 8)
             return false;
 
+        // Cap a stall's influence on load, not the elapsed time of the sampling window.
         m_sampleSeconds += seconds;
+        m_cappedSeconds += std::min(seconds, 2.0 / m_targetFps);
         if (m_sampleSeconds < 1.0 || m_sampleCount < 24)
             return false;
 
-        const double load = m_sampleSeconds * m_targetFps / (m_sampleCount - 8);
+        const double load = m_cappedSeconds * m_targetFps / (m_sampleCount - 8);
         SetDynamicResolutionTarget(m_targetFps);
         if (load > 1.1 && scale > 0.5f)
             scale = std::max(0.5f, scale - 0.0625f);
@@ -322,6 +325,10 @@ namespace pe
         }
 
         SyncModulePipelines();
+        // Change the primary variant before adopting asynchronous hit builds from the previous mode.
+        if (m_renderGraphPassInitialized[static_cast<size_t>(SceneRenderGraphPassId::RayTracing)])
+            static_cast<RayTracingPass *>(m_scenePasses.rayTracing)->SyncPathTracingMode();
+
         SyncRTHitModules();
     }
 

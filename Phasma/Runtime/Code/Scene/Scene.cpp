@@ -327,6 +327,17 @@ namespace pe
         SetSceneSettingsActive(settingsNode && IsNodeHierarchyEnabled(settingsNode));
         Camera *cam = GetActiveCamera();
         SetActivePostProcessProfile(cam ? ResolvePostProcessProfile(cam->GetPosition()) : nullptr);
+
+        // Mask the resolved profile, never the saved scene or volume settings.
+        if (GetTLAS() && IsPathTracing(Settings::Get<SceneSettings>().render_mode) &&
+            &ActivePostProcessProfile() != &DisabledPostProcessProfile())
+        {
+            m_resolvedPostProcessProfile = ActivePostProcessProfile();
+            m_resolvedPostProcessProfile.taa = false;
+            m_resolvedPostProcessProfile.motion_blur = false;
+            m_resolvedPostProcessProfile.ssr = false;
+            SetActivePostProcessProfile(&m_resolvedPostProcessProfile);
+        }
     }
 
     void Scene::UpdateCameras(bool markDocumentDirty)

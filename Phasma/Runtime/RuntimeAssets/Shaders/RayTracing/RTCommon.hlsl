@@ -99,6 +99,7 @@ struct Vertex
     float cb_sunTanHalfAngle; // tan(sun_angular_diameter / 2); 0 = hard sun shadows
     uint cb_physicalFalloff;  // physical_point_falloff: local lights fall off by inverse square (RT_DistanceFalloff)
     uint cb_shadowMaps;       // raster/Hybrid ReflectionPass: sun shadow from the cascaded maps (RT_MappedSunShadow)
+    float4 cb_lens; // xy: aperture radius, focus distance (metres)
     float4 cb_camForward;     // the camera's forward axis: cascade selection, as LightingPS's viewDepth
     float4 cb_cascadeViewZ;   // each cascade's far distance along it (ShadowPass::GetCascadeViewZ)
     float4 cb_cascadeTexel;   // each cascade's world-space texel size (normal bias)
@@ -106,6 +107,7 @@ struct Vertex
     float4x4 cb_shadowCascades[4];
     float2 cb_jitterDelta;
     uint cb_primaryMotion;
+    uint cb_pathSample;
 };
 
 // Set 2
@@ -330,27 +332,61 @@ void RT_LoadPose(uint base, uint index, out float3 position, out float3 normal, 
     tangent = asfloat(rtDeformed.Load4(offset + 64u));
 }
 
+#ifdef LIVE_PATH_TRACING
+// Ortho W is constant. Store NDC.xy and distance from the near plane (which can be negative).
+// Reserve zero for misses and invalid reprojections. Projection changes invalidate history.
+float3 PtProjection(float4 clip)
+{
+    if (cb_orthographicCamera == 0)
+        return clip.xyw;
+
+    if (!(clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w))
+        return 0.0.xxx;
+
+    float3 ndc = clip.xyz / clip.w;
+    float scale = cb_invProj[2][2];
+    float distanceFromNear = (scale > 0.0 ? ndc.z : 1.0 - ndc.z) * abs(scale);
+    return float3(ndc.xy, distanceFromNear + 0.001);
+}
+#endif
+
+float2 RT_PreviousNdc(float3 previous)
+{
+#ifdef LIVE_PATH_TRACING
+    if (cb_orthographicCamera != 0)
+        return previous.xy;
+#endif
+    return previous.xy / previous.z;
+}
+
 void RT_PrimaryMotion(inout HitPayload payload, uint instanceId, uint3 indices, float3 bary)
 {
-#if defined(GI_SHADING) && !defined(REFLECTIONS)
+#if defined(LIVE_PATH_TRACING) || (defined(GI_SHADING) && !defined(REFLECTIONS))
     if (cb_primaryMotion != 0 && payload.depth == 0 && payload.rayType == 0)
     {
         const MeshInfoGPU mesh = meshInfos[instanceId];
+        float4 clip;
         if (mesh.deformedOffset != 0u)
         {
             // Ray barycentrics are already perspective-correct. Divide only after interpolation in raygen.
             const uint3 offsets = mesh.deformedOffset + indices * PE_DEFORMED_VERTEX_SIZE + 16u;
-            payload.previousXYW = asfloat(rtDeformed.Load4(offsets.x)).xyw * bary.x
-                                + asfloat(rtDeformed.Load4(offsets.y)).xyw * bary.y
-                                + asfloat(rtDeformed.Load4(offsets.z)).xyw * bary.z;
-            return;
+            clip = asfloat(rtDeformed.Load4(offsets.x)) * bary.x
+                 + asfloat(rtDeformed.Load4(offsets.y)) * bary.y
+                 + asfloat(rtDeformed.Load4(offsets.z)) * bary.z;
+        }
+        else
+        {
+            // Rigid LOD and cluster proxies need the BLAS-space intersection, not the shading triangle.
+            float3 localHit = ObjectRayOrigin() + ObjectRayDirection() * RayTCurrent();
+            float4 previous = mul(float4(localHit, 1.0), GetMeshPreviousMatrix(mesh.constantsIndex));
+            clip = mul(previous, GetPreviousViewProjection());
         }
 
-        // Rigid LOD and cluster proxies need the BLAS-space intersection, not the shading triangle.
-        float3 localHit = ObjectRayOrigin() + ObjectRayDirection() * RayTCurrent();
-        float4 previous = mul(float4(localHit, 1.0), GetMeshPreviousMatrix(mesh.constantsIndex));
-        float4 clip = mul(previous, GetPreviousViewProjection());
+#ifdef LIVE_PATH_TRACING
+        payload.previousXYW = PtProjection(clip);
+#else
         payload.previousXYW = clip.xyw;
+#endif
     }
 #endif
 }
@@ -546,6 +582,12 @@ bool RT_MappedSunShadow(float3 P, float3 N, float3 L, out float3 visibility)
 }
 #endif
 
+#ifdef PATH_TRACING
+float2 PtCameraPair(uint pairIndex);
+float PtPanel(AreaLight light, float3 P, float3 N, float3 V, float3 forward,
+              float roughness, float2 u, out float3 target);
+#endif
+
 float3 TraceSunShadow(float3 origin, float3 L, float3 N)
 {
 #ifdef REFLECTIONS
@@ -557,10 +599,15 @@ float3 TraceSunShadow(float3 origin, float3 L, float3 N)
     float3 dir = L;
     if (cb_sunTanHalfAngle > 0.0)
     {
+#ifdef PATH_TRACING
+        // Pairs 0..13 belong to the camera and four path vertices. Restart with the path history.
+        float2 u = PtCameraPair(14u);
+#else
         uint2 pixel = DispatchRaysIndex().xy;
         uint seed = pixel.x + 65536u * pixel.y;
         float2 offset = float2(ProbeRandom(seed), ProbeRandom(seed ^ 0x9E3779B9u));
         float2 u = frac(offset + float(cb_frame % 4096u) * float2(0.7548776662, 0.5698402910));
+#endif
 
         float3 helper = abs(L.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
         float3 tangent = normalize(cross(helper, L));
@@ -753,7 +800,8 @@ float3 RT_ComputeSpotLight(int index, float3 worldPos, float3 shadowOrigin, floa
     return diffuseLight + specRef;
 }
 
-float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 energyCompensation)
+float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 energyCompensation,
+                           bool candidate = false, float3 panelPoint = 0.0.xxx)
 {
     roughness = max(roughness, 0.04);
 
@@ -765,6 +813,17 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
 
     // Light Vectors using Quaternion
     float3 lightForward = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
+#ifdef PATH_TRACING
+    float3 N = materialNormal;
+    float3 targetPoint = panelPoint;
+    float weight = 1.0;
+    if (!candidate)
+        weight = PtPanel(light, worldPos, N, V, lightForward, roughness,
+                           PtCameraPair(15u + uint(index)), targetPoint);
+    float closestDist = distance(worldPos, targetPoint);
+    if (closestDist >= range || closestDist <= 0.001)
+        return 0.0.xxx;
+#else
     float3 lightRight = normalize(cross(lightForward, float3(0, 1, 0)));
     float3 lightUp    = normalize(cross(lightRight, lightForward));
 
@@ -811,6 +870,7 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
             targetPoint = lightPos + lightRight * u_spec + lightUp * v_spec;
         }
     }
+#endif
 
     // Use targetPoint for lighting vector L
     float3 L_vec = targetPoint - worldPos;
@@ -832,7 +892,20 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
     if (lightOutputCos <= 0.0) return 0.0;
 
     // Shadow (using L to target point)
+#ifdef PATH_TRACING
+    if (dot(N, L) <= 0.0)
+        return 0.0.xxx;
+
+    // Engine intensity is total output, averaged over the rectangle.
+    if (weight <= 0.0)
+        return 0.0.xxx;
+
+    float3 shadow = 1.0.xxx;
+    if (!candidate)
+        shadow = weight * TraceAreaShadow(shadowOrigin, targetPoint);
+#else
     float3 shadow = TraceAreaShadow(shadowOrigin, lightPos);
+#endif
 
     float3 areaColor = light.color.xyz * light.color.w * attenuation * lightOutputCos;
 
@@ -904,9 +977,11 @@ float3 RT_LightOpaque(float3 P,
                       float3 F0,
                       float occlusion,
                       float2 envBRDF,
-                      float3 energyCompensation)
+                      float3 energyCompensation,
+                      bool skipArea = false)
 {
     float3 lighting = 0.0.xxx;
+#ifndef PATH_TRACING
     float diffuseIBL = 1.0;
 #if defined(GI_PROBES) || defined(GI_SHADING)
     float4 indirect = ProbeLighting(P, N);
@@ -924,8 +999,22 @@ float3 RT_LightOpaque(float3 P,
     if (cb_IBL != 0)
         lighting += ComputeIBL(N, V, albedo, metallic, roughness, F0, envBRDF, diffuseIBL) * cb_iblIntensity;
     lighting *= occlusion;
+#endif
 
     // Direct Lighting
+#ifdef PATH_TRACING
+    for (uint i = 0; i < cb_numDirectionalLights; i++)
+    {
+        DirectionalLight sun = LoadDirectionalLight(i);
+        float3 L = normalize(RotateVectorByQuat(float3(0, 0, 1), sun.rotation));
+        if (dot(N, L) <= 0.0 || sun.color.w <= 0.0)
+            continue;
+
+        float3 visibility = TraceSunShadow(shadowOrigin, L, N);
+        lighting += RT_DirectLight(sun, P, N, V, albedo, metallic, roughness, F0, occlusion,
+                                   visibility, energyCompensation);
+    }
+#else
     // Assuming single sun for now, or loop for multiple
     DirectionalLight sun = LoadDirectionalLight(0);
     float3 sunDir = normalize(RotateVectorByQuat(float3(0, 0, -1), sun.rotation));
@@ -938,6 +1027,7 @@ float3 RT_LightOpaque(float3 P,
         lighting += RT_DirectLight(LoadDirectionalLight(i), P, N, V, albedo, metallic, roughness, F0, occlusion, s,
                                    energyCompensation);
     }
+#endif
 
     // Point Lights
     for (uint p = 0; p < cb_numPointLights; p++)
@@ -961,6 +1051,9 @@ float3 RT_LightOpaque(float3 P,
                                             energyCompensation);
     }
 
+    if (skipArea)
+        return lighting;
+
     // Area Lights
     for (uint k = 0; k < cb_numAreaLights; k++)
     {
@@ -971,3 +1064,7 @@ float3 RT_LightOpaque(float3 P,
 
     return lighting;
 }
+
+#ifdef PATH_TRACING
+#include "PathTracing.hlsl"
+#endif

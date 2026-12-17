@@ -8,6 +8,49 @@
 [[vk::image_format("rgba32f")]][[vk::binding(14, 1)]] RWTexture2D<float4> rtVelocity;
 #endif
 
+#ifdef PATH_TRACING
+[[vk::binding(16, 1)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> ptHistory;
+
+#ifdef LIVE_PATH_TRACING
+[[vk::binding(18, 1)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> ptMotionDepth;
+
+float4 PtMotionDepth(uint2 pixel, float3 previousXYW, float currentDepth)
+{
+    if (!(currentDepth > 0.0 && currentDepth <= 65504.0))
+        return 0.0.xxxx;
+
+    // The inverse projection in raygen uses top-left UV directly on both APIs. Reproject the sampled
+    // surface to the previous image relative to this texel's center, not the jittered ray.
+    float2 center = (float2(pixel) + 0.5) / float2(DispatchRaysDimensions().xy);
+    if (previousXYW.z > 0.0 && previousXYW.z <= 65504.0)
+    {
+        float2 motion = RT_PreviousNdc(previousXYW) * 0.5 + 0.5 - center;
+        if (all(abs(motion) <= 65504.0))
+            return float4(motion, previousXYW.z, currentDepth);
+    }
+
+    return float4(0.0, 0.0, 0.0, currentDepth);
+}
+#endif
+
+float PtCentreInverseDepth(float3 forward, float spread)
+{
+    RayDesc ray;
+    ray.Origin = cb_camPos.xyz;
+    ray.Direction = normalize(forward);
+    ray.TMin = cb_camPos.w;
+    ray.TMax = 3.402823466e+38f;
+
+    HitPayload focus = (HitPayload)0;
+    focus.t = -1.0;
+    focus.coneSpread = spread;
+    focus.opaqueTMax = ray.TMax;
+    focus.rayType = 2u;
+    TraceRay(tlas, RAY_FLAG_NONE, 0xFF, 0, 0, 0, ray, focus);
+    return focus.t > 0.0 ? rcp(focus.t) : 0.0;
+}
+#endif
+
 [shader("raygeneration")]
 void raygeneration()
 {
@@ -147,8 +190,11 @@ void raygeneration()
     uint3 launchIndex = DispatchRaysIndex();
     uint3 launchDim   = DispatchRaysDimensions();
 
-    // Pixel center in NDC (-1..1)
+    // Sample in internal pixel coordinates before unprojecting either camera type.
     float2 pixelCenter = (float2)launchIndex.xy + 0.5.xx;
+#if defined(PATH_TRACING) && !defined(LIVE_PATH_TRACING)
+    pixelCenter += PtCameraPair(0u) - 0.5;
+#endif
     float2 uv          = pixelCenter / (float2)launchDim.xy;
     float2 ndc         = uv * 2.0 - 1.0;
 
@@ -169,14 +215,42 @@ void raygeneration()
         dirView = float3(0.0, 0.0, 1.0);
     }
 
-    // Transform ray to world space.
-    float3 originWorld = mul(float4(originView, 1.0), invView).xyz;
-    float3 dirWorld = normalize(mul(dirView, (float3x3)invView));
-
     // The ray cone of one pixel.
     float coneWidth;
     float coneSpread;
     RT_PixelCone(float(launchDim.y), coneWidth, coneSpread);
+
+#ifdef PATH_TRACING
+#ifndef LIVE_PATH_TRACING
+    float4 history = 0.0.xxxx;
+    if (cb_pathSample != 0u)
+        history = ptHistory[launchIndex.xy];
+#endif
+
+    float inverseFocus = 0.0;
+    if (cb_lens.x > 0.0 && cb_orthographicCamera == 0)
+    {
+        if (cb_lens.y > 0.0)
+            inverseFocus = rcp(cb_lens.y);
+#ifndef LIVE_PATH_TRACING
+        // Only stationary accumulation can reuse the previous focus distance.
+        else if (cb_pathSample != 0u)
+            inverseFocus = history.a;
+#endif
+        else
+            inverseFocus = PtCentreInverseDepth(invView[2].xyz, coneSpread);
+
+        float2 u = PtCameraPair(1u);
+        float angle = 2.0 * PI * u.y;
+        originView.xy = cb_lens.x * sqrt(u.x) * float2(cos(angle), sin(angle));
+        // Aim at the original ray's focal-plane intersection, scaled to unit Z (zero inverse = infinity).
+        dirView = normalize(pView.xyz / pView.z - originView * inverseFocus);
+    }
+#endif
+
+    // Transform ray to world space.
+    float3 originWorld = mul(float4(originView, 1.0), invView).xyz;
+    float3 dirWorld = normalize(mul(dirView, (float3x3)invView));
 
     // MODE-BASED CONFIGURATION
     // 0 = Raster
@@ -243,6 +317,28 @@ void raygeneration()
         payload
     );
 
+#ifdef PATH_TRACING
+    float3 mean = all(isfinite(payload.radiance)) ? payload.radiance : 0.0.xxx;
+#ifdef LIVE_PATH_TRACING
+    ptHistory[launchIndex.xy] = float4(mean, inverseFocus);
+    if (payload.t < 0.0)
+    {
+        PtStoreReservoir(launchIndex.xy, 0u.xxxx);
+        ptNormalRough[launchIndex.xy] = 0.0.xxxx;
+        ptAlbedoReactive[launchIndex.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        ptMotionDepth[launchIndex.xy] = 0.0.xxxx;
+    }
+#else
+    if (cb_pathSample != 0u)
+    {
+        float3 previous = history.rgb;
+        mean = previous + (mean - previous) / (float(cb_pathSample) + 1.0);
+    }
+
+    ptHistory[launchIndex.xy] = float4(mean, inverseFocus);
+    output[launchIndex.xy] = float4(cb_linearColor != 0 ? mean : LinearToSrgb(mean), 1.0);
+#endif
+#else
     if (payload.t != -1.0)
     {
         output[launchIndex.xy] = float4(payload.radiance, payload.alpha);
@@ -253,15 +349,20 @@ void raygeneration()
         output[launchIndex.xy] = float4(skybox.SampleLevel(material_sampler, direction, 0).rgb, 1.0);
     }
 
+#endif
+
     // Full RT: store the primary hit's device depth for RTDepthResolvePass, which stamps it into
     // the depth buffer so depth-testing overlays (grid, lines, selection outline) keep working.
-    if (cb_renderMode == 2)
+    if (cb_renderMode >= 2)
     {
         float deviceZ = forwardDepth ? 1.0 : 0.0;
         if (payload.t >= 0.0)
         {
             float3 hitWorld = originWorld + dirWorld * payload.t;
             float4 clip = mul(float4(hitWorld, 1.0), GetViewProjection());
+#ifdef LIVE_PATH_TRACING
+            ptMotionDepth[launchIndex.xy] = PtMotionDepth(launchIndex.xy, payload.previousXYW, PtProjection(clip).z);
+#endif
             deviceZ = clip.w > 0.0 ? saturate(clip.z / clip.w) : deviceZ;
         }
         rtDepth[launchIndex.xy] = deviceZ;
@@ -270,7 +371,7 @@ void raygeneration()
         // The primary ray goes through this jittered pixel center. Sky uses the consumers' own reprojection.
         float2 motion = 0.0.xx;
         if (payload.t >= 0.0 && payload.previousXYW.z != 0.0)
-            motion = payload.previousXYW.xy / payload.previousXYW.z - ndc + cb_jitterDelta;
+            motion = RT_PreviousNdc(payload.previousXYW) - ndc + cb_jitterDelta;
 
 #if RT_MOTION == 1
         rtVelocity[launchIndex.xy] = motion;
@@ -350,6 +451,14 @@ void anyhit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes a
 [shader("closesthit")]
 void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes attr)
 {
+#ifdef PATH_TRACING
+    if (payload.rayType == 2u)
+    {
+        payload.t = RayTCurrent();
+        return;
+    }
+#endif
+
     uint instanceId = InstanceID();
     uint constantsId = meshInfos[instanceId].constantsIndex;
     uint primitiveId = PrimitiveIndex();
@@ -402,11 +511,22 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 
     // 1. Base Color
     float4 combinedColor = color * mat.baseColorFactor;
-    if (cb_linearColor != 0) // vertex colour and factor are each sRGB-authored
+#ifdef PATH_TRACING
+    const bool decodeFactors = true;
+#else
+    const bool decodeFactors = cb_linearColor != 0;
+#endif
+    if (decodeFactors) // vertex colour and factor are each sRGB-authored
         combinedColor.rgb = SrgbToLinear(color.rgb) * SrgbToLinear(mat.baseColorFactor.rgb);
     if (HasTexture(textureMask, TEX_BASE_COLOR_BIT))
     {
-        combinedColor *= GetBaseColor(constantsId, uv, lod);
+        float4 texel = GetBaseColor(constantsId, uv, lod);
+#ifdef PATH_TRACING
+        // SceneBuffers binds raw colour views in authored-space scenes.
+        if (cb_linearColor == 0)
+            texel.rgb = SrgbToLinear(texel.rgb);
+#endif
+        combinedColor *= texel;
     }
     combinedColor = saturate(combinedColor);
 
@@ -430,10 +550,16 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         occlusion = lerp(1.0f, occlusionSample, metRoughAlphacutOcl.w);
     }
 
-    float3 emissive = cb_linearColor != 0 ? SrgbToLinearHdr(mat.emissiveTransmission.xyz) : mat.emissiveTransmission.xyz;
+    float3 emissive = decodeFactors ? SrgbToLinearHdr(mat.emissiveTransmission.xyz) : mat.emissiveTransmission.xyz;
     if (HasTexture(textureMask, TEX_EMISSIVE_BIT))
     {
-        emissive *= GetEmissive(constantsId, uv, lod).xyz;
+        float4 texel = GetEmissive(constantsId, uv, lod);
+#ifdef PATH_TRACING
+        // SceneBuffers binds raw colour views in authored-space scenes.
+        if (cb_linearColor == 0)
+            texel.rgb = SrgbToLinear(texel.rgb);
+#endif
+        emissive *= texel.rgb;
     }
     emissive = max(emissive, 0.0);
     // Opaque emitters still receive surface lighting.
@@ -468,6 +594,32 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     }
 #endif
 
+#ifdef PATH_TRACING
+    PtSurface surface = (PtSurface)0;
+    surface.P = positionWorld;
+    surface.origin = shadowOrigin;
+    surface.N = N;
+    surface.V = V;
+    surface.albedo = combinedColor.rgb;
+    surface.F0 = F0;
+    surface.metallic = metallic;
+    surface.roughness = roughness;
+    surface.transmission = isTransmissive ? saturate(mat.emissiveTransmission.w) : 0.0;
+    surface.ior = max(mat.transmissionVolume.z, 1.0);
+    surface.tint = combinedColor.rgb;
+    surface.thickness = mat.transmissionVolume.x;
+    float absorptionDistance = mat.transmissionVolume.y;
+    if (absorptionDistance > 0.0 && absorptionDistance < 10000.0)
+        surface.absorption = -log(clamp(mat.attenuationColor.rgb, 1e-8, 1.0)) / absorptionDistance;
+
+    surface.exiting = isTransmissive && dot(V, normalWorld) < 0.0;
+    surface.emission = selfLitMaterial && !isAlphaBlendMaterial ? combinedColor.rgb : emissive;
+    surface.coverage = isAlphaBlendMaterial ? combinedColor.a : 1.0;
+    surface.unlit = selfLitMaterial;
+
+    RT_PrimaryMotion(payload, instanceId, indices, barycentricCoords);
+    float3 lighting = PtShade(surface, payload, renderType);
+#else
     // Energy Compensation
     float NdV = clamp(dot(N, V), 0.001, 1.0);
     float2 envBRDF = LutIBL.SampleLevel(material_sampler, float2(NdV, roughness), 0).xy;
@@ -669,7 +821,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         if (isTransmissive)
         {
             // Front faces: Fresnel-weighted mix keeps the surface reflection. Interior exit hits:
-            // pure transmission — NdV clamps to 0.001 there, driving Fresnel to ~1 and returning
+            // pure transmission â€” NdV clamps to 0.001 there, driving Fresnel to ~1 and returning
             // the backface's near-black surface lighting; TIR is handled by the refract branch above.
             float3 glass = exitingSurface ? transColor : lerp(transColor, lighting, Fresnel(F0, NdV));
             lighting = lerp(lighting, glass, transmissionFactor);
@@ -701,8 +853,11 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     // transmission lerp. Mixed into the surface term above, a transmission factor of 1 cut the glow to the Fresnel weight.
     if (isTransmissive && dot(WorldRayDirection(), normalWorld) <= 0.0)
         lighting += emissive;
+#endif
 
+#ifndef PATH_TRACING
     RT_PrimaryMotion(payload, instanceId, indices, barycentricCoords);
+#endif
     payload.radiance = lighting;
     payload.t        = RayTCurrent();
     payload.hitKind  = HitKind();
@@ -732,6 +887,12 @@ void miss(inout HitPayload payload)
 
     float3 direction = WorldRayDirection();
     payload.radiance = skybox.SampleLevel(material_sampler, direction, 0).rgb * cb_iblIntensity;
+#ifdef PATH_TRACING
+    if (payload.depth == 0u || payload.rayType == 3u)
+        payload.radiance = skybox.SampleLevel(material_sampler, direction, 0).rgb;
+    else if (cb_IBL == 0u)
+        payload.radiance = 0.0.xxx;
+#endif
     payload.t = -1.0;
     payload.alpha = 0.0;
 }

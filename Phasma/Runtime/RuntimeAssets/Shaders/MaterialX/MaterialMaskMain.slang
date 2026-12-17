@@ -1,3 +1,7 @@
+#if !defined(PE_MASK_SHADOW) && !defined(PE_SUBJECT_DEPTH)
+#include "../Depth/SubjectDepth.hlsl"
+#endif
+
 float PeMaskTangentSign(uint3 vertices)
 {
     const PeVertex v0 = PeLoadVertex(pe_geometry, pc.verticesOffset, vertices.x);
@@ -37,11 +41,19 @@ float PeShadowThreshold(float alphaCut, float2 texel)
     return (float(kPeShadowDither[cell.y * 4u + cell.x]) + 0.5) / 16.0;
 }
 
+#endif
+
+#if defined(PE_MASK_SHADOW) || defined(PE_SUBJECT_DEPTH)
 void mainPS(VS_OUTPUT_OpenPBRMask input)
 #else
 uint4 mainPS(VS_OUTPUT_OpenPBRMask input) : SV_TARGET0
 #endif
 {
+#ifdef PE_SUBJECT_DEPTH
+    if ((constants[input.id].editorFlags & PE_EDITOR_FLAG_CUTAWAY_SUBJECT) == 0u)
+        discard;
+#endif
+
     const uint e0 = GetAttributeAtVertex(input.maskEligible, 0);
     const uint e1 = GetAttributeAtVertex(input.maskEligible, 1);
     const uint e2 = GetAttributeAtVertex(input.maskEligible, 2);
@@ -62,9 +74,13 @@ uint4 mainPS(VS_OUTPUT_OpenPBRMask input) : SV_TARGET0
     if (!(opacity > 0.0 && opacity >= cut))
         discard;
 
+#ifndef PE_SUBJECT_DEPTH
 #ifndef PE_MASK_SHADOW
     if ((constants[input.id].editorFlags & PE_EDITOR_FLAG_CUTAWAY) != 0u)
     {
+        if (PeSubjectHole(input.position.xyz, pc.cutawayParams.z))
+            discard;
+
         const PeCutaway capsule = {pc.cutawayA, pc.cutawayB, pc.cutawayParams};
         const float coverage = PeCutawayCoverage(capsule, input.position.xy, input.position.z);
         if (PeCutawayHole(capsule, input.position.xy, coverage))
@@ -72,5 +88,6 @@ uint4 mainPS(VS_OUTPUT_OpenPBRMask input) : SV_TARGET0
     }
 
     return uint4(input.id + 1u, vertices);
+#endif
 #endif
 }

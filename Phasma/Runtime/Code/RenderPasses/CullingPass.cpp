@@ -129,7 +129,7 @@ namespace pe
             return false;
 
         const auto &gs = Settings::Get<SceneSettings>();
-        if (!gs.occlusion_culling || gs.render_mode == RenderMode::RayTracing)
+        if (!gs.occlusion_culling || IsFullRayTracing(gs.render_mode))
             return false;
 
         const auto *voxelHiZ = GetGlobalComponent<VoxelHiZPyramidPass>();

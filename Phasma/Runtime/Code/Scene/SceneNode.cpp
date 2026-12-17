@@ -918,7 +918,7 @@ namespace pe
             &PostProcessProfile::color_grading_gamma_b, &PostProcessProfile::color_grading_gain_r,
             &PostProcessProfile::color_grading_gain_g, &PostProcessProfile::color_grading_gain_b,
             &PostProcessProfile::color_grading_saturation, &PostProcessProfile::color_grading_contrast,
-            &PostProcessProfile::color_grading_intensity, &PostProcessProfile::color_grading_lut_blend,
+            &PostProcessProfile::color_grading_intensity,
             &PostProcessProfile::dof_blur_range,
             &PostProcessProfile::bloom_strength,
             &PostProcessProfile::bloom_range, &PostProcessProfile::motion_blur_strength,
@@ -972,8 +972,52 @@ namespace pe
         // the bool either-side-wants-it rule above).
         if (!src.color_grading_mask.empty())
             dst.color_grading_mask = src.color_grading_mask;
-        if (!src.color_grading_lut.empty())
-            dst.color_grading_lut = src.color_grading_lut;
+    }
+
+    static void BlendGradingLuts(PostProcessProfile &dst, PostProcessBlend &blend,
+                                 const PostProcessProfile &src, float t)
+    {
+        // Condition on grading being visible: the shader applies the whole-effect fade once.
+        const float previous = blend.color_grading * (1.0f - t);
+        const float incoming = src.color_grading ? t : 0.0f;
+        if (previous == 0.0f)
+        {
+            dst.color_grading_lut.clear();
+            blend.secondaryLut.clear();
+            blend.secondaryLutBlend = 0.0f;
+        }
+
+        if (incoming == 0.0f)
+            return;
+
+        const float total = previous + incoming;
+        auto &path = dst.color_grading_lut;
+        auto &weight = dst.color_grading_lut_blend;
+        weight = path.empty() ? 0.0f : std::clamp(weight, 0.0f, 1.0f) * previous / total;
+        blend.secondaryLutBlend *= previous / total;
+
+        if (src.color_grading_lut.empty())
+            return;
+
+        const float add = std::clamp(src.color_grading_lut_blend, 0.0f, 1.0f) * incoming / total;
+        if (src.color_grading_lut == path)
+            weight += add;
+        else if (src.color_grading_lut == blend.secondaryLut)
+            blend.secondaryLutBlend += add;
+        else if (add > std::min(weight, blend.secondaryLutBlend))
+        {
+            // Keep the two strongest contributions; omitted weight stays identity.
+            if (weight <= blend.secondaryLutBlend)
+            {
+                path = src.color_grading_lut;
+                weight = add;
+            }
+            else
+            {
+                blend.secondaryLut = src.color_grading_lut;
+                blend.secondaryLutBlend = add;
+            }
+        }
     }
 
     // Per-effect blend factor (0..1): how visible each effect is this frame. Seeded from the base
@@ -1073,6 +1117,7 @@ namespace pe
         SeedBlendFactors(blend, m_resolvedPostProcessProfile);
         for (const Layer &l : layers)
         {
+            BlendGradingLuts(m_resolvedPostProcessProfile, blend, *l.profile, l.weight);
             BlendFactorsToward(blend, *l.profile, l.weight);
             BlendPostProcessInto(m_resolvedPostProcessProfile, *l.profile, l.weight);
         }

@@ -180,6 +180,7 @@ namespace pe
         unsigned m_targetFps = 0;
         unsigned m_sampleCount = 0;
         double m_sampleSeconds = 0;
+        double m_cappedSeconds = 0;
         uint64_t m_lastSampleFrame = 0;
         bool m_hdr = false;
         bool m_colorFormatChanged = false;

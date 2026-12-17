@@ -111,7 +111,7 @@ namespace pe
         std::shared_ptr<PassInfo> m_subjectSS;
         std::shared_ptr<PassInfo> m_subjectDS;
         Image *m_subjectDepth = nullptr;
-        OpenPBRMask m_masks;
+        OpenPBRMask m_masks{true}; // Early depth also replays generated subject silhouettes.
         std::shared_ptr<PassInfo> m_passInfoDS;
         std::shared_ptr<PassInfo> m_clusterPullPassInfo;
         std::shared_ptr<PassInfo> m_clusterPullPassInfoDS;

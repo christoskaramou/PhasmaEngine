@@ -37,10 +37,22 @@ namespace pe
 
     enum class RenderMode : uint32_t
     {
-        Raster = 0,    // Rasterization only
-        Hybrid = 1,    // Raster opaque + RT transparent
-        RayTracing = 2 // Full Ray Tracing
+        Raster = 0, // Rasterization only
+        Hybrid = 1, // Raster opaque + RT transparent
+        RayTracing = 2,
+        PathTracing = 3,
+        LivePathTracing = 4
     };
+
+    constexpr bool IsPathTracing(RenderMode mode)
+    {
+        return mode == RenderMode::PathTracing || mode == RenderMode::LivePathTracing;
+    }
+
+    constexpr bool IsFullRayTracing(RenderMode mode)
+    {
+        return mode == RenderMode::RayTracing || IsPathTracing(mode);
+    }
 
     enum class SceneViewAspectMode : int
     {
@@ -60,6 +72,8 @@ namespace pe
             return RenderMode::Raster;
         case RenderMode::Hybrid:
         case RenderMode::RayTracing:
+        case RenderMode::PathTracing:
+        case RenderMode::LivePathTracing:
             return rayTracingSupported ? mode : RenderMode::Raster;
         default:
             return rayTracingSupported ? RenderMode::Hybrid : RenderMode::Raster;
@@ -298,7 +312,8 @@ namespace pe
         bool NeedsProbeTracing() const
         {
             const bool standalone = rt_reflections && rt_reflections_without_gi;
-            return global_illumination || (standalone && render_mode != RenderMode::RayTracing);
+            return !IsPathTracing(render_mode) &&
+                   (global_illumination || (standalone && !IsFullRayTracing(render_mode)));
         }
 
         int rt_reflections_quality = static_cast<int>(QualityTier::High);
@@ -533,6 +548,8 @@ namespace pe
         float bloom = 1.0f;
         float motion_blur = 1.0f;
         float IBL = 1.0f;
+        std::string secondaryLut;
+        float secondaryLutBlend = 0.0f;
     };
     PostProcessBlend &ActivePostProcessBlend();
     void SetActivePostProcessBlend(const PostProcessBlend &blend);

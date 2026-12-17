@@ -35,16 +35,23 @@ namespace pe
                                 bool probeTracing,
                                 bool screenProbes,
                                 bool reflections,
+                                bool pathTracing,
+                                bool live,
                                 ::PeFormat velocityFormat,
                                 const OpenPBRHitSet &set)
         {
             TraceDesc desc;
-            if (velocityFormat == PE_FORMAT_R16G16_SFLOAT)
+            if (pathTracing)
+                desc.defines.push_back({"PATH_TRACING", "1"});
+            else if (velocityFormat == PE_FORMAT_R16G16_SFLOAT)
                 desc.defines.push_back({"RT_MOTION", "1"});
             else if (velocityFormat == PE_FORMAT_R16G16B16A16_SFLOAT)
                 desc.defines.push_back({"RT_MOTION", "2"});
             else if (velocityFormat == PE_FORMAT_R32G32B32A32_SFLOAT)
                 desc.defines.push_back({"RT_MOTION", "3"});
+
+            if (live)
+                desc.defines.push_back({"LIVE_PATH_TRACING", "1"});
 
             if (hdr)
                 desc.defines.push_back({"HDR_SCENE", "1"});
@@ -57,7 +64,9 @@ namespace pe
             if (reflections)
                 desc.defines.push_back({"REFLECTIONS", "1"});
 
-            if (screenProbes)
+            if (pathTracing)
+                desc.name = live ? "LivePathTracingPipeline" : "PathTracingPipeline";
+            else if (screenProbes)
                 desc.name = "SP_ProbeTracing";
             else if (reflections)
                 desc.name = "LR_Tracing";
@@ -71,6 +80,10 @@ namespace pe
             // SCREEN_PROBES and REFLECTIONS also select this frame's probe atlas (ProbeVolume.hlsl GI_AFTER_UPDATE), as
             // their legacy hits do.
             desc.hitDefines = {{"PE_MATERIAL_HIT", "1"}, {probeTracing ? "GI_PROBES" : "GI_SHADING", "1"}};
+            if (pathTracing)
+                desc.hitDefines.push_back({"PATH_TRACING", "1"});
+            if (live)
+                desc.hitDefines.push_back({"LIVE_PATH_TRACING", "1"});
             if (screenProbes)
                 desc.hitDefines.push_back({"SCREEN_PROBES", "1"});
 
@@ -156,21 +169,237 @@ namespace pe
         // Primary-hit depth for RTDepthResolvePass. Registry targets are destroyed wholesale on
         // resize, so create-by-name here is always fresh-sized.
         m_rtDepth = rs->CreateRenderTarget("rtDepth", PE_FORMAT_R32_SFLOAT);
+        if (IsPathTracing(Settings::Get<SceneSettings>().render_mode))
+            CreatePathHistory();
+
         m_uniforms.resize(RHII.GetFrameSlotCount());
         m_staleDescriptorFrames = ~0u;
+    }
+
+    void RayTracingPass::CreatePathHistory()
+    {
+        ImageDesc desc{};
+        desc.width = m_display->GetWidth();
+        desc.height = m_display->GetHeight();
+        desc.format = PE_FORMAT_R32G32B32A32_SFLOAT;
+        const bool live = Settings::Get<SceneSettings>().render_mode == RenderMode::LivePathTracing;
+        desc.usage = PE_IMAGE_USAGE_STORAGE;
+        if (live)
+            desc.usage |= PE_IMAGE_USAGE_SAMPLED;
+
+        desc.name = "PathHistory";
+        m_pathHistory = Image::Create(desc);
+        m_pathHistory->CreateUAV(PE_IMAGE_VIEW_TYPE_2D, 0);
+        m_pathSamples = 0;
+        if (!live)
+            return;
+
+        m_pathHistory->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+        desc.format = PE_FORMAT_R16G16B16A16_SFLOAT;
+        auto create = [&](const char *name)
+        {
+            desc.name = name;
+            Image *image = Image::Create(desc);
+            image->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            image->CreateUAV(PE_IMAGE_VIEW_TYPE_2D, 0);
+            return image;
+        };
+
+        m_guides[0] = create("LiveNormalRough");
+        m_guides[1] = create("LiveMotionDepth");
+        m_guides[2] = create("LiveAlbedoReactive");
+        m_colors[0] = create("LiveColor0");
+        m_colors[1] = create("LiveColor1");
+        m_geometry[0] = create("LiveGeometry0");
+        m_geometry[1] = create("LiveGeometry1");
+
+        // ReSTIR shades every pixel, but persists one rotating representative per 2x2 tile.
+        desc.width = (desc.width + 1u) / 2u;
+        desc.height = (desc.height + 1u) / 2u;
+        desc.format = PE_FORMAT_R32G32B32A32_UINT;
+        m_reservoirs[0] = create("LiveReservoir0");
+        m_reservoirs[1] = create("LiveReservoir1");
+        m_liveResolve = std::make_shared<PassInfo>();
+    }
+
+    void RayTracingPass::ReleasePathHistory()
+    {
+        if (!m_pathHistory)
+            return;
+
+        auto retire = [](Image *&image)
+        {
+            RHII.AddToDeletionQueue([image]() mutable
+                                    { Image::Destroy(image); });
+            image = nullptr;
+        };
+
+        retire(m_pathHistory);
+        m_pathSamples = 0;
+        if (!m_liveResolve)
+            return;
+
+        RetirePassInfo(m_liveResolve);
+        m_liveResolve.reset();
+        for (auto &guide : m_guides)
+            retire(guide);
+
+        for (auto &color : m_colors)
+            retire(color);
+
+        for (auto &geometry : m_geometry)
+            retire(geometry);
+
+        for (auto &reservoir : m_reservoirs)
+            retire(reservoir);
+    }
+
+    std::vector<PassInfo *> RayTracingPass::GetPassInfos() noexcept
+    {
+        if (m_liveResolve)
+            return {m_passInfo.get(), m_liveResolve.get()};
+
+        return {m_passInfo.get()};
+    }
+
+    void RayTracingPass::SyncPathTracingMode()
+    {
+        if (m_probeTracing || m_uniforms.empty())
+            return;
+
+        const auto mode = Settings::Get<SceneSettings>().render_mode;
+        const bool live = mode == RenderMode::LivePathTracing;
+        if (IsPathTracing(mode) == (m_pathHistory != nullptr) && live == (m_liveResolve != nullptr))
+            return;
+
+        ReleasePathHistory();
+        if (IsPathTracing(mode))
+            CreatePathHistory();
+
+        RetirePassInfo(m_passInfo);
+        m_passInfo = std::make_shared<PassInfo>();
+        UpdatePassInfo();
+        UpdateDescriptorSets();
+    }
+
+    uint32_t RayTracingPass::GetPathSampleCount() const
+    {
+        if (!m_pathHistory || !IsPathTracing(Settings::Get<SceneSettings>().render_mode))
+            return 0;
+
+        return RHII.GetFrameCounter() - m_pathFrame <= 1u ? m_pathSamples : 0u;
+    }
+
+    void RayTracingPass::UpdatePathHistory(Scene &scene, RayTracingPassUBO &ubo)
+    {
+        const SkyBox &sky = RequireActiveSceneRendererHost().GetSkyBox();
+        auto viewId = [](Image *image) -> uint64_t
+        {
+            return image && image->GetSRV() ? image->GetSRV()->GetUniqueId() : 0;
+        };
+
+        // Before setting frame: only camera and shading inputs, not the changing RNG seed.
+        const std::string_view shading(reinterpret_cast<const char *>(&ubo), offsetof(RayTracingPassUBO, camForward));
+        const PathInputs inputs{
+            &scene,
+            scene.GetGeneration(),
+            scene.GetGeometryVersion(),
+            scene.GetTransformVersion(),
+            scene.GetMeshConstantsVersion(),
+            scene.GetGiInputVersion(),
+            SceneUsesOpenPBR(),
+            ubo.IBL != 0,
+            ubo.shadows != 0,
+            ubo.use_Disney_PBR != 0,
+            viewId(sky.GetCubeMap()),
+            viewId(sky.GetOpenPBRRadiance()),
+            viewId(sky.GetOpenPBRIrradiance()),
+            Fnv1a64(shading)};
+
+        const bool environmentChanged = inputs.sky != m_pathInputs.sky ||
+                                        inputs.radiance != m_pathInputs.radiance ||
+                                        inputs.irradiance != m_pathInputs.irradiance;
+        if (environmentChanged)
+            RebindDescriptorSets();
+
+        bool reset = inputs != m_pathInputs;
+        if (m_liveResolve)
+        {
+            // GetGeometryVersion also advances on animated material byte uploads, not just rebuilds.
+            const uint64_t geometryId = scene.GetBuffer() ? scene.GetBuffer()->GetUniqueId() : 0;
+            const bool geometryChanged = geometryId != m_liveGeometryId || scene.GetMeshCount() != m_liveMeshCount;
+            const bool sceneChanged = inputs.scene != m_pathInputs.scene || inputs.generation != m_pathInputs.generation;
+
+            // Match SceneLights' packed indices without invalidating reuse for animated light transforms.
+            uint32_t panels = 0;
+            for (const auto &light : scene.GetAreaLights())
+            {
+                if (!light.nodeId || scene.IsNodeHierarchyEnabled(light.nodeId))
+                    ++panels;
+            }
+
+            const bool layoutChanged = sceneChanged || geometryChanged || panels != m_livePanelCount;
+            // Keep continuous light and volume fades; discrete switches invalidate both color and reservoirs.
+            const bool brdfChanged = inputs.openPBR != m_pathInputs.openPBR || inputs.disney != m_pathInputs.disney;
+            const bool lightingChanged = inputs.ibl != m_pathInputs.ibl || inputs.shadows != m_pathInputs.shadows;
+            const bool shadingChanged = environmentChanged || brdfChanged || lightingChanged;
+            reset = LiveCameraCut(scene, ubo) || layoutChanged || shadingChanged;
+            m_livePanelCount = panels;
+            m_liveGeometryId = geometryId;
+            m_liveMeshCount = scene.GetMeshCount();
+        }
+
+        if (reset || RHII.GetFrameCounter() != m_pathFrame + 1u)
+            m_pathSamples = 0;
+
+        m_pathInputs = inputs;
+        ubo.pathSample = m_pathSamples;
+    }
+
+    bool RayTracingPass::LiveCameraCut(Scene &scene, const RayTracingPassUBO &ubo)
+    {
+        const auto *camera = scene.GetActiveCamera();
+        const mat4 projection = camera->GetProjectionNoJitter();
+        const bool optics = camera != m_pathCamera || projection != m_pathProjection || ubo.lens != m_pathLens;
+        const bool turned = glm::dot(vec3(ubo.invView[2]), vec3(m_pathView[2])) < 0.8f ||
+                            glm::dot(vec3(ubo.invView[1]), vec3(m_pathView[1])) < 0.8f;
+        const bool jumped = glm::distance(vec3(ubo.invView[3]), vec3(m_pathView[3])) > 5.f;
+        const bool colorChanged = m_linearColor != ubo.linear_color;
+
+        m_pathCamera = camera;
+        m_pathProjection = projection;
+        m_pathView = ubo.invView;
+        m_pathLens = ubo.lens;
+        m_linearColor = ubo.linear_color;
+        return optics || turned || jumped || colorChanged;
     }
 
     void RayTracingPass::UpdatePassInfo()
     {
         BuildTracePipeline();
+        BuildLiveResolve();
+    }
+
+    void RayTracingPass::BuildLiveResolve()
+    {
+        if (m_liveResolve)
+        {
+            m_liveResolve->name = "LivePathResolve";
+            m_liveResolve->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/RayTracing/LivePathResolve.hlsl",
+                                                         .entryPoint = "mainCS",
+                                                         .stage = PE_SHADER_STAGE_COMPUTE});
+            m_liveResolve->Update();
+        }
     }
 
     void RayTracingPass::BuildTracePipeline()
     {
         m_hitGeneration++;
+        m_pathSamples = 0;
         const bool hdr = m_display->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT;
         const TraceDesc desc = MakeTraceDesc(
-            hdr, m_probeTracing, m_screenProbes, m_reflections, m_velocityFormat, m_hitSet);
+            hdr, m_probeTracing, m_screenProbes, m_reflections,
+            m_pathHistory != nullptr, m_liveResolve != nullptr, m_velocityFormat, m_hitSet);
         std::string error;
         const size_t failed = BuildTracePassInfo(*m_passInfo, desc, error);
         if (failed != SIZE_MAX)
@@ -250,7 +479,10 @@ namespace pe
     std::function<RayTracingPass::HitBuildResult()> RayTracingPass::PrepareHitBuild(const OpenPBRHitSet &set) const
     {
         const bool hdr = m_display->GetFormat() == PE_FORMAT_R16G16B16A16_SFLOAT;
-        return [desc = MakeTraceDesc(hdr, m_probeTracing, m_screenProbes, m_reflections, m_velocityFormat, set)]
+        auto desc = MakeTraceDesc(
+            hdr, m_probeTracing, m_screenProbes, m_reflections,
+            m_pathHistory != nullptr, m_liveResolve != nullptr, m_velocityFormat, set);
+        return [desc = std::move(desc)]
         {
             // Not adopted: the main thread handles the failed group (HandleHitGroupFailure), and the next set builds anew.
             HitBuildResult result;
@@ -281,6 +513,7 @@ namespace pe
         m_hitSet = set;
         UpdateShapeSlots();
         m_hitGeneration++;
+        m_pathSamples = 0;
         UpdateDescriptorSets();
         return true;
     }
@@ -293,6 +526,7 @@ namespace pe
         m_hitSet = set;
         UpdateShapeSlots();
         m_hitGeneration++;
+        m_pathSamples = 0;
         UpdateDescriptorSets();
         return true;
     }
@@ -335,7 +569,7 @@ namespace pe
                           !SceneUsesVirtualShadowMaps() &&
                           SceneSettingsActive() &&
                           shadows->HasLiveResources();
-        if (!live || gSettings.render_mode == RenderMode::RayTracing)
+        if (!live || IsFullRayTracing(gSettings.render_mode))
             return {};
 
         std::vector<ImageView *> views = shadows->GetTextureViews();
@@ -496,7 +730,8 @@ namespace pe
 
             // Set 0 (all raytracing shaders share the same descriptor set layout, except probe raygen omits binding 10)
             set0->SetAccelerationStructure(0, scene.GetTLAS());
-            set0->SetImageView(1, m_display->GetUAV(0));
+            if (set0->HasBinding(1))
+                set0->SetImageView(1, m_display->GetUAV(0));
             if (set0->HasBinding(2))
                 set0->SetBuffer(2, sceneUniform);
             if (set0->HasBinding(3))
@@ -509,7 +744,8 @@ namespace pe
             if (set0->HasBinding(7))
                 set0->SetBuffer(7, meshInfoBuffer);
             set0->SetImageView(8, skybox->GetSRV());
-            set0->SetImageView(9, ibl_brdf_lut->GetSRV());
+            if (set0->HasBinding(9))
+                set0->SetImageView(9, ibl_brdf_lut->GetSRV());
             if (needsDepthRT)
                 set0->SetImageView(10, depthRT->GetSRV());
             if (set0->HasBinding(11))
@@ -528,6 +764,15 @@ namespace pe
 
                 if (needsRtDepth)
                     set1->SetImageView(3, m_rtDepth->GetUAV(0));
+
+                if (m_pathHistory)
+                    set1->SetImageView(16, m_pathHistory->GetUAV(0));
+
+                if (m_liveResolve)
+                {
+                    for (uint32_t guide = 0; guide < 3; ++guide)
+                        set1->SetImageView(17 + guide, m_guides[guide]->GetUAV(0));
+                }
 
                 if (set1->HasBinding(14))
                     set1->SetImageView(14, m_primaryVelocity->GetUAV(0));
@@ -624,7 +869,7 @@ namespace pe
         ubo.ibl_intensity = pp.IBL_intensity * std::clamp(ActivePostProcessBlend().IBL, 0.0f, 1.0f);
         ubo.IBL = pp.IBL ? 1 : 0;
         ubo.renderMode = m_probeTracing ? 2u : static_cast<uint32_t>(gSettings.render_mode);
-        if (m_primaryVelocity && gSettings.render_mode == RenderMode::RayTracing)
+        if (m_liveResolve || (m_primaryVelocity && gSettings.render_mode == RenderMode::RayTracing))
         {
             ubo.primaryMotion = 1;
             ubo.jitterDelta = camera->GetProjJitter() - camera->GetPrevProjJitter();
@@ -635,7 +880,6 @@ namespace pe
         ubo.orthographicCamera = camera->IsOrthographic() ? 1u : 0u;
         ubo.linear_color = SceneUsesLinearColor() ? 1u : 0u;
         ubo.env_samples = static_cast<uint32_t>(EffectiveOpenPBREnvSamples(gSettings));
-        ubo.frame = static_cast<uint32_t>(RHII.GetFrameCounter());
 
         const float sunDiameter = std::isfinite(gSettings.sun_angular_diameter)
                                       ? std::clamp(gSettings.sun_angular_diameter, 0.f, 30.f)
@@ -662,6 +906,20 @@ namespace pe
             }
         }
 
+        if (m_pathHistory && pp.dof && !camera->IsOrthographic())
+        {
+            const float sensorHeight = camera->GetSensorHeight() * 0.001f;
+            const float focalLength = 0.5f * sensorHeight / std::tan(0.5f * camera->Fovy());
+            const float blend = std::clamp(ActivePostProcessBlend().dof, 0.0f, 1.0f);
+            const float radius = blend * focalLength / (2.0f * camera->GetFStop());
+            if (radius > 0.0f && std::isfinite(radius))
+                ubo.lens = vec4(radius, camera->GetFocusDistance(), 0.0f, 0.0f);
+        }
+
+        if (m_pathHistory)
+            UpdatePathHistory(*GetActiveScene(), ubo);
+
+        ubo.frame = RHII.GetFrameCounter();
         BufferRange range{};
         range.data = &ubo;
         range.size = sizeof(ubo);
@@ -708,12 +966,14 @@ namespace pe
             RebindDescriptorSets();
 
         RebindStaleFrame();
+        if (m_liveResolve)
+            UpdateLiveResolve();
 
         if (!m_probeTracing && (m_staleDescriptorFrames & (1u << frame)) == 0u)
         {
             const auto &sets = m_passInfo->GetDescriptors(frame);
             auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-            const bool activeGI = gSettings.global_illumination &&
+            const bool activeGI = !m_pathHistory && gSettings.global_illumination &&
                                   gi &&
                                   gi->GetProbeUniform(frame) &&
                                   gi->GetIrradianceHistory() &&
@@ -752,19 +1012,37 @@ namespace pe
         const auto &gSettings = Settings::Get<SceneSettings>();
         DeclareSkinningInput(builder);
 
-        builder.WriteRayTracing(m_display);
+        if (m_liveResolve)
+            builder.WriteCompute(m_display);
+        else
+            builder.WriteRayTracing(m_display);
+
         builder.WriteRayTracing(m_rtDepth);
 
+        if (m_liveResolve)
+        {
+            builder.WriteRayTracing(m_pathHistory);
+            for (Image *guide : m_guides)
+                builder.WriteRayTracing(guide);
+        }
+        else if (m_pathHistory)
+        {
+            builder.Barrier(m_pathHistory, PE_IMAGE_LAYOUT_GENERAL,
+                            PE_STAGE_RAY_TRACING_SHADER_KHR,
+                            PE_ACCESS_SHADER_STORAGE_READ | PE_ACCESS_SHADER_STORAGE_WRITE);
+        }
+
         // Hybrid binds the same pipeline, so its UAV must also be in GENERAL, but only full RT stores to it.
-        if (m_primaryVelocity)
+        if (m_primaryVelocity && !m_pathHistory)
             builder.WriteRayTracing(m_primaryVelocity);
 
         // Only hybrid clamps rays by raster depth; full RT may run no depth pass at all.
-        if (gSettings.render_mode != RenderMode::RayTracing)
+        if (!IsFullRayTracing(gSettings.render_mode))
             builder.ReadRayTracing(RequireActiveSceneRendererHost().GetDepthStencilRT());
 
         auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-        if (!m_probeTracing && gSettings.global_illumination && gi && gi->GetIrradianceHistory())
+        const bool useGI = !m_probeTracing && !m_pathHistory && gSettings.global_illumination;
+        if (useGI && gi && gi->GetIrradianceHistory())
         {
             builder.ReadRayTracing(gi->GetIrradianceHistory());
             builder.ReadRayTracing(gi->GetDistanceHistory());
@@ -774,18 +1052,101 @@ namespace pe
     void RayTracingPass::DeclareOutputs(RGBuilder &builder)
     {
         builder.OutputCustom(m_display, PE_IMAGE_LAYOUT_GENERAL,
-                             PE_STAGE_RAY_TRACING_SHADER_KHR,
+                             m_liveResolve ? PE_STAGE_COMPUTE_SHADER : PE_STAGE_RAY_TRACING_SHADER_KHR,
                              PE_ACCESS_SHADER_WRITE);
-        if (m_primaryVelocity)
+        if (m_primaryVelocity && !m_pathHistory)
         {
             builder.OutputCustom(m_primaryVelocity, PE_IMAGE_LAYOUT_GENERAL,
                                  PE_STAGE_RAY_TRACING_SHADER_KHR,
                                  PE_ACCESS_SHADER_WRITE);
         }
 
+        if (m_liveResolve)
+        {
+            for (Image *image : {m_pathHistory, m_guides[0], m_guides[1], m_guides[2]})
+            {
+                builder.OutputCustom(image, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_SAMPLED_READ);
+            }
+        }
+        else if (m_pathHistory)
+        {
+            builder.OutputCustom(m_pathHistory, PE_IMAGE_LAYOUT_GENERAL,
+                                 PE_STAGE_RAY_TRACING_SHADER_KHR,
+                                 PE_ACCESS_SHADER_STORAGE_WRITE);
+        }
+
         builder.OutputCustom(m_rtDepth, PE_IMAGE_LAYOUT_GENERAL,
                              PE_STAGE_RAY_TRACING_SHADER_KHR,
                              PE_ACCESS_SHADER_WRITE);
+    }
+
+    void RayTracingPass::UpdateLiveResolve()
+    {
+        const uint32_t frame = RHII.GetFrameIndex();
+        const auto &trace = m_passInfo->GetDescriptors(frame);
+        const auto &sets = m_liveResolve->GetDescriptors(frame);
+        if (trace.size() < 2 || !trace[1] || sets.empty() || !sets[0])
+        {
+            m_staleDescriptorFrames |= 1u << RHII.GetFrameIndex();
+            return;
+        }
+
+        auto *set = sets[0];
+        const uint32_t prev = m_nextHistory ^ 1u;
+        auto *lighting = trace[1];
+        if (lighting->HasBinding(20))
+            lighting->SetImageView(20, m_reservoirs[prev]->GetSRV());
+        if (lighting->HasBinding(21))
+            lighting->SetImageView(21, m_reservoirs[m_nextHistory]->GetUAV(0));
+        if (lighting->HasBinding(22))
+            lighting->SetImageView(22, m_geometry[prev]->GetSRV());
+        lighting->Update();
+
+        set->SetImageView(0, m_pathHistory->GetSRV());
+        for (uint32_t guide = 0; guide < 3; ++guide)
+            set->SetImageView(1 + guide, m_guides[guide]->GetSRV());
+
+        set->SetImageView(4, m_colors[prev]->GetSRV());
+        set->SetImageView(5, m_geometry[prev]->GetSRV());
+        set->SetImageView(6, m_colors[m_nextHistory]->GetUAV(0));
+        set->SetImageView(7, m_geometry[m_nextHistory]->GetUAV(0));
+        set->SetImageView(8, m_display->GetUAV(0));
+        set->Update();
+    }
+
+    void RayTracingPass::ResolveLivePath(CommandBuffer *cmd)
+    {
+        // Private histories alternate only after a dispatch, independently of frame slots and sample resets.
+        const uint32_t prev = m_nextHistory ^ 1u;
+        for (Image *image : {m_pathHistory, m_guides[0], m_guides[1], m_guides[2], m_colors[prev]})
+        {
+            cmd->ImageBarrier({.image = image,
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_COMPUTE_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        }
+
+        for (Image *image : {m_colors[m_nextHistory], m_geometry[m_nextHistory]})
+        {
+            cmd->ImageBarrier({.image = image,
+                               .layout = PE_IMAGE_LAYOUT_GENERAL,
+                               .stageFlags = PE_STAGE_COMPUTE_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_STORAGE_WRITE});
+        }
+
+        struct Constants
+        {
+            uint32_t historyValid;
+            uint32_t linearColor;
+        };
+
+        cmd->BindPipeline(*m_liveResolve);
+        Constants constants{m_pathSamples ? 1u : 0u, m_linearColor};
+        cmd->SetConstants(constants);
+        cmd->PushConstants();
+        cmd->Dispatch((m_display->GetWidth() + 7) / 8, (m_display->GetHeight() + 7) / 8, 1);
+        m_nextHistory = prev;
     }
 
     void RayTracingPass::ExecutePass(CommandBuffer *cmd)
@@ -806,6 +1167,18 @@ namespace pe
 
         // Update TLAS if any transform changed
         m_scene->UpdateTLASTransformations(cmd);
+
+        // A mask or instance refit can first become visible here, after the frame uniform upload.
+        if (m_pathHistory && !m_liveResolve && m_pathInputs.gi != m_scene->GetGiInputVersion())
+        {
+            m_pathInputs.gi = m_scene->GetGiInputVersion();
+            if (m_pathSamples)
+            {
+                m_pathSamples = 0;
+                BufferRange reset{&m_pathSamples, sizeof(m_pathSamples), offsetof(RayTracingPassUBO, pathSample)};
+                m_uniforms[frame]->Copy(1, &reset, false);
+            }
+        }
 
         // A hybrid miss leaves raster colour untouched. Check the actual mask after any visibility refit.
         if (!m_probeTracing && Settings::Get<SceneSettings>().render_mode == RenderMode::Hybrid &&
@@ -846,9 +1219,36 @@ namespace pe
         if (!readBarriers.empty())
             cmd->BufferBarriers(readBarriers);
 
+        if (m_liveResolve)
+        {
+            // These private histories were produced by the previous dispatch, not a pass in this graph.
+            const uint32_t prev = m_nextHistory ^ 1u;
+            cmd->ImageBarrier({.image = m_geometry[prev],
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR | PE_STAGE_COMPUTE_SHADER,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+            cmd->ImageBarrier({.image = m_reservoirs[prev],
+                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
+                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+            cmd->ImageBarrier({.image = m_reservoirs[m_nextHistory],
+                               .layout = PE_IMAGE_LAYOUT_GENERAL,
+                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
+                               .accessMask = PE_ACCESS_SHADER_STORAGE_WRITE});
+        }
+
         const uint32_t width = m_traceWidth ? m_traceWidth : m_display->GetWidth();
         const uint32_t height = m_traceHeight ? m_traceHeight : m_display->GetHeight();
         cmd->TraceRays(width, height, 1);
+        if (m_liveResolve)
+            ResolveLivePath(cmd);
+
+        if (m_pathHistory)
+        {
+            m_pathFrame = RHII.GetFrameCounter();
+            ++m_pathSamples;
+        }
+
         cmd->EndDebugRegion();
 
         m_scene = nullptr;
@@ -856,15 +1256,20 @@ namespace pe
 
     void RayTracingPass::Resize(uint32_t width, uint32_t height)
     {
+        const bool wasPath = m_pathHistory != nullptr;
+        const bool wasLive = m_liveResolve != nullptr;
+        ReleasePathHistory();
         const ::PeFormat previousFormat = m_velocityFormat;
         Init();
-        if (previousFormat != m_velocityFormat)
+        const bool modeChanged = wasPath != (m_pathHistory != nullptr) || wasLive != (m_liveResolve != nullptr);
+        if (previousFormat != m_velocityFormat || modeChanged)
         {
             RetirePassInfo(m_passInfo);
             m_passInfo = std::make_shared<PassInfo>();
             BuildTracePipeline();
         }
 
+        BuildLiveResolve();
         UpdateDescriptorSets();
     }
 
@@ -881,6 +1286,7 @@ namespace pe
         if (m_rtDepth && rs)
             rs->DestroyRenderTarget("rtDepth");
 
+        ReleasePathHistory();
         m_primaryVelocity = nullptr;
         m_rtDepth = nullptr;
 

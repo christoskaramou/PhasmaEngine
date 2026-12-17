@@ -18,6 +18,8 @@ namespace pe
         {
             float blend;
             float subpixel;
+            float sourceTexelX;
+            float sourceTexelY;
         };
 
         constexpr int kMaxFxaaSteps = 12;
@@ -157,6 +159,15 @@ namespace pe
         pc.blend = ActivePostProcessProfile().fxaa ? blend.fxaa : blend.taa;
         const bool stacked = RequireActiveSceneRendererHost().IsPassEnabled(SceneRenderGraphPassId::TAA);
         pc.subpixel = EffectiveFxaaSubpixel(ActivePostProcessProfile(), stacked);
+
+        // After upscaling, a single live ray can cover several display pixels.
+        // Scale subpixel coverage without changing the display-space edge search.
+        if (Settings::Get<SceneSettings>().render_mode == RenderMode::LivePathTracing)
+        {
+            const auto *source = RequireActiveSceneRendererHost().GetViewportRT();
+            pc.sourceTexelX = 1.f / source->GetWidth_f();
+            pc.sourceTexelY = 1.f / source->GetHeight_f();
+        }
 
         cmd->BeginPass(1, m_attachments.data(), "FXAA");
         cmd->BindPipeline(*m_passInfo);

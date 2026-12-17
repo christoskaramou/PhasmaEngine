@@ -804,7 +804,11 @@ namespace pe
                     if (!row.reason.empty())
                         row.reason += "; ";
 
-                    row.reason += &pp == &DisabledPostProcessProfile() ? "Scene Settings inactive" : "Post-process volume";
+                    const bool pathOverride = id == Pass::TAA || id == Pass::MotionBlur || id == Pass::SSR;
+                    if (pathOverride && IsPathTracing(gs.render_mode) && Scheduled(Pass::RayTracing))
+                        row.reason += "Path tracing";
+                    else
+                        row.reason += &pp == &DisabledPostProcessProfile() ? "Scene Settings inactive" : "Post-process volume";
                 }
 
                 if (scalable && on && tier != static_cast<int>(ResolveQualityTier(tier)))
@@ -969,6 +973,13 @@ namespace pe
                      std::to_string(levels) + " levels", gs.bloom_quality, pp.bloom_quality);
                 CheckVariant<BloomStage<4>>(bloom);
                 Post("dof", Pass::DOF, gs.dof, pp.dof, nullptr, DOFQualityDetail(pp), gs.dof_quality, pp.dof_quality);
+                if (pp.dof && IsPathTracing(gs.render_mode) && Scheduled(Pass::RayTracing))
+                {
+                    rows.back().effective = "Path tracing";
+                    rows.back().detail = "Thin lens for perspective cameras";
+                    rows.back().reason.clear();
+                }
+
                 Post("motion_blur", Pass::MotionBlur, gs.motion_blur, pp.motion_blur, nullptr,
                      MotionBlurQualityDetail(pp), gs.motion_blur_quality, pp.motion_blur_quality);
 
@@ -1181,11 +1192,18 @@ namespace pe
                     mode.requested = "Hybrid";
                 else if (requested == RenderMode::RayTracing)
                     mode.requested = "RayTracing";
+                else if (requested == RenderMode::PathTracing)
+                    mode.requested = "PathTracing";
+                else if (requested == RenderMode::LivePathTracing)
+                    mode.requested = "LivePathTracing";
                 else
                     mode.requested = "Invalid (" + std::to_string(static_cast<int>(requested)) + ")";
 
-                mode.effective = rt ? (raster ? "Hybrid" : "RayTracing") : (raster ? "Raster" : "Off");
-                if (requested > RenderMode::RayTracing)
+                const bool pathTracing = rt && IsPathTracing(gs.render_mode);
+                const char *pathMode = gs.render_mode == RenderMode::LivePathTracing ? "LivePathTracing" : "PathTracing";
+                const char *fullMode = pathTracing ? pathMode : "RayTracing";
+                mode.effective = rt ? (raster ? "Hybrid" : fullMode) : (raster ? "Raster" : "Off");
+                if (requested > RenderMode::LivePathTracing)
                     mode.reason = "Invalid render mode";
                 else if (!rt && !raster)
                     mode.reason = Missing(Pass::LightOpaque, nullptr);
@@ -1197,7 +1215,12 @@ namespace pe
                 auto &gi = Add("global_illumination", Pass::GlobalIllumination, gs.global_illumination, rtGate,
                                Scheduled(Pass::ScreenProbes) ? "GI with screen probes" : "GI without screen probes");
 
-                if (!gs.global_illumination && Scheduled(Pass::GlobalIllumination))
+                if (pathTracing)
+                {
+                    gi.reason = "Path tracing replaces probes";
+                    gi.detail = "Indirect lighting traced per pixel";
+                }
+                else if (!gs.global_illumination && Scheduled(Pass::GlobalIllumination))
                 {
                     gi.effective = "Off";
                     gi.detail = "Probes serve specular only";
@@ -1308,7 +1331,7 @@ namespace pe
         const auto &pp = ActivePostProcessProfile();
 
         hasRayTracingGeometry = hasRayTracingGeometry && RHII.GetCaps().rayTracing;
-        const bool renderRaster = (gs.render_mode != RenderMode::RayTracing) || !hasRayTracingGeometry;
+        const bool renderRaster = !IsFullRayTracing(gs.render_mode) || !hasRayTracingGeometry;
         const bool renderRayTracing = (gs.render_mode != RenderMode::Raster) && hasRayTracingGeometry;
         const bool traceSkins = renderRayTracing || (gs.NeedsProbeTracing() && hasRayTracingGeometry);
         const bool bounce = !hasRayTracingGeometry && SSRPass::NeedsScreenBounce();
@@ -1326,11 +1349,14 @@ namespace pe
         const bool renderGTAO = gtaoEnabled && renderRaster;
         const bool renderSSAO = ssaoEnabled && renderRaster;
         const bool probeGizmoToggled = gs.draw_gi_probes || gs.draw_screen_probes;
-        const bool probeGizmos = gs.global_illumination && hasRayTracingGeometry && probeGizmoToggled;
+        const bool showProbes = gs.global_illumination && gs.NeedsProbeTracing();
+        const bool probeGizmos = showProbes && hasRayTracingGeometry && probeGizmoToggled;
         const bool editorOverlays = gs.draw_aabbs || gs.draw_grid || probeGizmos;
         // Full RT supplies motion and depth, but TAA still reads the G-buffer's emissive and transparency masks.
         const bool needGBuffer = renderRaster || pp.taa;
-        const bool needDepth = needGBuffer || pp.dof || editorOverlays;
+        const bool pathTracing = renderRayTracing && IsPathTracing(gs.render_mode);
+        const bool postDof = pp.dof && !pathTracing;
+        const bool needDepth = needGBuffer || postDof || editorOverlays;
 
         const bool sky = settingsActive && (gs.atmosphere || gs.clouds || gs.shafts);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Atmosphere, sky);
@@ -1406,7 +1432,7 @@ namespace pe
                            (!pp.taa && dx12RenderRaster) || (dx12RtOnly && !dx12RenderTAA));
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
+            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, postDof);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
             SetPassEnabled(passEnabled, SceneRenderGraphPassId::ProbeGizmos, probeGizmos);
@@ -1467,7 +1493,7 @@ namespace pe
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Upsample, !pp.taa);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, pp.dof);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, postDof);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ProbeGizmos, probeGizmos);

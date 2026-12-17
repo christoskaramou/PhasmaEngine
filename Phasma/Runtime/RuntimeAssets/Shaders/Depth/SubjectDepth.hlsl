@@ -7,7 +7,7 @@ bool PeSubjectHole(float3 position, float direction)
     if (abs(direction) < 2.0f)
         return false;
 
-    const float subject = subjectDepth.Load(int3(position.xy, 0));
+    const float subject = subjectDepth.Load(int3(int2(position.xy), 0));
     const float farDepth = direction > 0.0f ? 0.0f : 1.0f;
     return subject != farDepth && (position.z - subject) * direction > 0.0f;
 }

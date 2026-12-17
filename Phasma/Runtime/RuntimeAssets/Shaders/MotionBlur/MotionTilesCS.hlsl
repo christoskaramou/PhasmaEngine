@@ -41,8 +41,8 @@ void mainCS(uint3 tile : SV_GroupID, uint lane : SV_GroupIndex)
     if (lane < 2)
     {
         uint winner = winners[lane];
-        uint2 pixel = origin + uint2(winner & 63u, (winner >> 6u) & 63u);
-        float2 velocity = winner != 0u ? Velocity.Load(int3(pixel, 0)).xy : 0.0;
-        Tiles[uint2(tile.x * 2 + lane, tile.y)] = float4(velocity * 0.5, (float2(pixel) + 0.5) / float2(width, height));
+        uint2 localPixel = uint2(winner & 63u, (winner >> 6u) & 63u);
+        float2 velocity = winner != 0u ? Velocity.Load(int3(origin + localPixel, 0)).xy : 0.0;
+        Tiles[uint2(tile.x * 2 + lane, tile.y)] = float4(velocity * 0.5, localPixel);
     }
 }

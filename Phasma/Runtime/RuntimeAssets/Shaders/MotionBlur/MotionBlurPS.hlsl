@@ -43,6 +43,9 @@ float2 NeighborMotion(float2 uv, float depth, float2 texelSize, float scale, flo
             // Bound the swept tile in velocity pixels. The gather checks actual tap depth and motion.
             float2 delta = abs(pixel - (float2(at) * 64.0 + 32.0));
             float2 reach = 32.0 + abs(candidate.xy * scale) * resolution * 0.5;
+
+            // RGBA16F preserves local pixel offsets exactly, unlike high-resolution UVs.
+            candidate.zw = (float2(at) * 64.0 + candidate.zw + 0.5) / resolution;
             if (any(delta > reach) || DepthAt(depthTex, sampler_depthTex, candidate.zw) <= depth * 1.02)
                 continue;
 

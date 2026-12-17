@@ -220,6 +220,10 @@ namespace pe
                 return "hybrid";
             case RenderMode::RayTracing:
                 return "ray_tracing";
+            case RenderMode::PathTracing:
+                return "path_tracing";
+            case RenderMode::LivePathTracing:
+                return "live_path_tracing";
             default:
                 return "unknown";
             }

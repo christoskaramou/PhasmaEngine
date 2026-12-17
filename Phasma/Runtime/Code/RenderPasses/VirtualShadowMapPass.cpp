@@ -902,7 +902,7 @@ namespace pe
     {
         VsmStats stats = m_stats;
         const auto &gs = Settings::Get<SceneSettings>();
-        const bool rasterActive = gs.render_mode != RenderMode::RayTracing;
+        const bool rasterActive = !IsFullRayTracing(gs.render_mode);
         stats.enabled = SceneUsesVirtualShadowMaps() && SceneSettingsActive() && rasterActive && HasLiveResources();
         return stats;
     }

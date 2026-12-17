@@ -126,15 +126,19 @@ float FxaaSubpixelBlend(float lumaM, float lumaCross, float lumaCorners, float r
     return eased * eased * subpixel;
 }
 
-float3 FXAAQuality(Texture2D uInput, SamplerState sampler_uInput, float2 uv, uint steps, float subpixel)
+float3 FXAAQuality(Texture2D uInput, SamplerState sampler_uInput, float2 uv, uint steps, float subpixel, float2 sourceTexel)
 {
     const float2 t = TexelSize(0, uInput);
     const float3 colorM = FxaaTap(uInput, sampler_uInput, uv, t);
     const float lumaM = dot(colorM, FXAA_LUMA);
-    const float lumaN = FxaaLuma(uInput, sampler_uInput, uv + float2(0.0, -t.y), t);
-    const float lumaS = FxaaLuma(uInput, sampler_uInput, uv + float2(0.0, t.y), t);
-    const float lumaW = FxaaLuma(uInput, sampler_uInput, uv + float2(-t.x, 0.0), t);
-    const float lumaE = FxaaLuma(uInput, sampler_uInput, uv + float2(t.x, 0.0), t);
+    const float3 north = FxaaTap(uInput, sampler_uInput, uv + float2(0.0, -t.y), t);
+    const float3 south = FxaaTap(uInput, sampler_uInput, uv + float2(0.0, t.y), t);
+    const float3 west = FxaaTap(uInput, sampler_uInput, uv + float2(-t.x, 0.0), t);
+    const float3 east = FxaaTap(uInput, sampler_uInput, uv + float2(t.x, 0.0), t);
+    const float lumaN = dot(north, FXAA_LUMA);
+    const float lumaS = dot(south, FXAA_LUMA);
+    const float lumaW = dot(west, FXAA_LUMA);
+    const float lumaE = dot(east, FXAA_LUMA);
 
     const float lumaMax = max(max(max(lumaN, lumaS), max(lumaW, lumaE)), lumaM);
     const float lumaMin = min(min(min(lumaN, lumaS), min(lumaW, lumaE)), lumaM);
@@ -191,7 +195,13 @@ float3 FXAAQuality(Texture2D uInput, SamplerState sampler_uInput, float2 uv, uin
 
     // Do not sample beyond the edge midpoint and invert a thin line's contrast.
     const float blend = max(edgeBlend, min(subpixelBlend, 0.5));
-    return FxaaTap(uInput, sampler_uInput, uv + across * (blend * pixelStep), t);
+    const float3 filtered = FxaaTap(uInput, sampler_uInput, uv + across * (blend * pixelStep), t);
+    // At low render scales a single ray spans multiple pixels. Reuse the display taps
+    // for coverage instead of widening the directional search across unrelated edges.
+    const float coverage = saturate(sourceTexel.x / t.x - 1.0) * subpixel;
+    const float threshold = max(FXAA_EDGE_THRESHOLD_MIN, lumaMax * FXAA_EDGE_THRESHOLD);
+    const float strength = coverage * smoothstep(threshold, 2.0 * threshold, range);
+    return lerp(filtered, (north + south + west + east) * 0.25, 0.6 * strength);
 }
 
 #endif

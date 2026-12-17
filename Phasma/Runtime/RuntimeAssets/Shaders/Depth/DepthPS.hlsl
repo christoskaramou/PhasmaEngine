@@ -3,6 +3,10 @@
 #include "../Common/MaterialFlags.hlsl"
 #include "../Common/Cutaway.hlsl"
 
+#if defined(PE_SUBJECT_DEPTH) && defined(OPENPBR_ACTIVE)
+#include "../Common/DeformedGeometry.hlsl"
+#endif
+
 #ifndef PE_SUBJECT_DEPTH
 #include "SubjectDepth.hlsl"
 #endif
@@ -41,6 +45,14 @@ void mainPS(PS_INPUT_Position_Uv_ID input)
         if (PeCutawayHole(cut, input.position.xy, PeCutawayCoverage(cut, input.position.xy, input.position.z)))
             discard;
     }
+#endif
+
+#if defined(PE_SUBJECT_DEPTH) && defined(OPENPBR_ACTIVE)
+    const uint e0 = GetAttributeAtVertex(input.visEligible, 0);
+    const uint e1 = GetAttributeAtVertex(input.visEligible, 1);
+    const uint e2 = GetAttributeAtVertex(input.visEligible, 2);
+    if (PeUsesGeneratedMask(constants[id]) && (e0 & e1 & e2) != 0u)
+        discard;
 #endif
 
     float4 sampledBase = HasTexture(constants[id].textureMask, TEX_BASE_COLOR_BIT) ? GetBaseColor(id, input.uv) : float4(1.0f, 1.0f, 1.0f, 1.0f);

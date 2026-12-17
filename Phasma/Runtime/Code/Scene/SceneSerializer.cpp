@@ -435,7 +435,7 @@ namespace pe
         void AddPipelineMembers(rapidjson::Value &settings, rapidjson::Document::AllocatorType &allocator,
                                 const SceneSettings &s)
         {
-            const RenderMode mode = s.requested_render_mode <= RenderMode::RayTracing ? s.requested_render_mode : s.render_mode;
+            const RenderMode mode = s.requested_render_mode <= RenderMode::LivePathTracing ? s.requested_render_mode : s.render_mode;
             settings.AddMember("render_mode", static_cast<int>(mode), allocator);
             settings.AddMember("hdr", s.hdr, allocator);
             settings.AddMember("linear_color", s.linear_color, allocator);

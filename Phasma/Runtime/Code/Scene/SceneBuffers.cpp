@@ -146,6 +146,11 @@ namespace pe
         return radius * std::sqrt(stretch2);
     }
 
+    static bool SupportsSubjectDepth(const Mesh &mesh)
+    {
+        return mesh.indexCount && (mesh.renderType == RenderType::Opaque || mesh.renderType == RenderType::AlphaCut);
+    }
+
     bool Scene::SetCutawaySubject(NodeId *node, bool enabled)
     {
         if (!IsNodeAlive(node))
@@ -159,16 +164,17 @@ namespace pe
                 continue;
 
             const Mesh &mesh = m_meshes[meshIndex];
-            if (mesh.indexCount && IsRasterIndirectMesh(mesh))
+            if (SupportsSubjectDepth(mesh))
             {
                 found = true;
                 break;
             }
         }
 
-        if ((found || !enabled) && rt.cutawaySubject != enabled)
+        const bool subject = found && enabled;
+        if (rt.cutawaySubject != subject)
         {
-            rt.cutawaySubject = enabled;
+            rt.cutawaySubject = subject;
             SetMaterialDirty(); // batch changed instance flags into the next sparse mesh-constant upload
         }
 
@@ -189,7 +195,7 @@ namespace pe
 
         if (selected)
             flags |= 1u;
-        if (node.cutawaySubject)
+        if (node.cutawaySubject && SupportsSubjectDepth(mesh))
             flags |= 32768u; // per-instance silhouette depth
         if (mesh.material && mesh.material->doubleSided)
             flags |= 2u;
@@ -2993,8 +2999,9 @@ namespace pe
             if (!mat->dirty)
                 return;
 
-            // Standard PBR materials only need the structured material table upload above.
-            if (!mat->passInfoAsset)
+            // An instance-only parent has no GPU slot of its own. Its instances were
+            // refreshed above; retrying the parent would invalidate PT every frame.
+            if (!mat->passInfoAsset || mat->gpuIndex == UINT32_MAX)
             {
                 mat->dirty = false;
                 return;

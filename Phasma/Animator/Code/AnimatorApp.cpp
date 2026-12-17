@@ -1484,7 +1484,8 @@ namespace pe
                 const int shadowSize = args.value("shadow_map_size", static_cast<int>(gs.shadow_map_size));
                 const int cascades = args.value("num_cascades", static_cast<int>(gs.num_cascades));
                 if (!std::isfinite(blurStrength) || blurStrength < 0.f || blurStrength > 1.f ||
-                    blurSamples < 2 || blurSamples > 32 || renderMode < 0 || renderMode > 2 ||
+                    blurSamples < 2 || blurSamples > 32 ||
+                    renderMode < 0 || renderMode > static_cast<int>(RenderMode::LivePathTracing) ||
                     cascades < 1 || cascades > 4 || (shadowSize != 512 && shadowSize != 1024 && shadowSize != 2048 && shadowSize != 4096))
                     return fail("invalid preview quality setting");
                 PePresentMode presentMode = gs.preferred_present_mode;

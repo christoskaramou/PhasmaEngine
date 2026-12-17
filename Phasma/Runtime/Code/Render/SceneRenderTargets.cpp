@@ -51,7 +51,8 @@ namespace pe
     bool SceneRequestsHDR()
     {
         const auto &settings = Settings::Get<SceneSettings>();
-        return settings.hdr || settings.linear_color || (settings.NeedsProbeTracing() && RHII.GetCaps().rayTracing);
+        const bool traceHDR = IsPathTracing(settings.render_mode) || settings.NeedsProbeTracing();
+        return settings.hdr || settings.linear_color || (traceHDR && RHII.GetCaps().rayTracing);
     }
 
     bool SceneUsesHDR()
@@ -321,7 +322,7 @@ namespace pe
         const auto &pp = ActivePostProcessProfile();
         const auto &gs = Settings::Get<SceneSettings>();
         hasRayTracingGeometry = hasRayTracingGeometry && RHII.GetCaps().rayTracing;
-        const bool renderRaster = gs.render_mode != RenderMode::RayTracing || !hasRayTracingGeometry;
+        const bool renderRaster = !IsFullRayTracing(gs.render_mode) || !hasRayTracingGeometry;
         // GI's screen probes and reflections reproject their histories with it, as Lumen does.
         const bool giHistories = gs.NeedsProbeTracing() && hasRayTracingGeometry && renderRaster;
         return pp.taa || giHistories || pp.motion_blur;

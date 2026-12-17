@@ -486,14 +486,14 @@ namespace pe
 
 #if !defined(PE_WEB) // the web has no ray tracing
         {
-            const char *rtModeNames[] = {"Raster", "Hybrid", "Ray Tracing"};
+            const char *rtModeNames[] = {"Raster", "Hybrid", "Ray Tracing", "Path Tracing", "Live Path Tracing"};
             const bool rtSupported = RHII.GetCaps().rayTracing;
             const int currentMode = static_cast<int>(ClampRenderModeToRayTracingSupport(gs.render_mode, rtSupported));
             const bool fallback = gs.requested_render_mode != gs.render_mode;
             const char *preview = fallback && !rtSupported ? "Raster (fallback)" : rtModeNames[currentMode];
             if (ImGui::BeginCombo(ui::LabelLeft("Render Mode", 11.f), preview))
             {
-                const int modeCount = rtSupported ? 3 : 1;
+                const int modeCount = rtSupported ? IM_ARRAYSIZE(rtModeNames) : 1;
                 for (int i = 0; i < modeCount; ++i)
                 {
                     const auto mode = static_cast<RenderMode>(i);
@@ -507,7 +507,8 @@ namespace pe
 
                 ImGui::EndCombo();
             }
-            ui::ItemTooltip("Switch between raster, hybrid, and full ray-tracing render paths.");
+            ui::ItemTooltip("Path Tracing accumulates samples while the scene and camera are still.\n"
+                            "Live Path Tracing denoises each frame and reuses samples during motion.");
         }
 #endif
 

@@ -145,6 +145,14 @@ float3 PeBehindSurface()
 [shader("closesthit")]
 void pe_hit_closest(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes attr)
 {
+#ifdef PATH_TRACING
+    if (payload.rayType == 2u)
+    {
+        payload.t = RayTCurrent();
+        return;
+    }
+#endif
+
     const uint instanceId = InstanceID();
     const uint constantsId = meshInfos[instanceId].constantsIndex;
 
@@ -187,6 +195,33 @@ void pe_hit_closest(inout HitPayload payload, in BuiltInTriangleIntersectionAttr
     const PeSurfaceInputs inputs = pe_material_inputs(shape, pe_materialBytes, offset, sp, sp.nextUv, sp.spriteBlend);
 #if defined(GI_PROBES) && !defined(REFLECTIONS)
     const float3 color = PeSurfaceCacheHit(inputs);
+#elif defined(PATH_TRACING)
+    const uint renderType = meshInfos[instanceId].renderType;
+    PtSurface surface = (PtSurface)0;
+    surface.P = sp.P;
+    surface.origin = sp.P + pe_shadow_offset;
+    surface.N = dot(inputs.geometry_normal, inputs.geometry_normal) > 1e-8 ? normalize(inputs.geometry_normal) : sp.N;
+    surface.V = normalize(-WorldRayDirection());
+    surface.albedo = saturate(inputs.base_color * inputs.base_weight);
+    surface.metallic = saturate(inputs.base_metalness);
+    surface.roughness = inputs.specular_roughness;
+    surface.ior = max(inputs.specular_ior, 1.0);
+    float f = (surface.ior - 1.0) / (surface.ior + 1.0);
+    float3 dielectric = saturate(f * f * inputs.specular_color * inputs.specular_weight);
+    surface.F0 = lerp(dielectric, surface.albedo, surface.metallic);
+    surface.transmission = saturate(inputs.transmission_weight);
+    surface.thin = inputs.geometry_thin_walled;
+    surface.tint = saturate(inputs.transmission_color);
+    if (inputs.transmission_depth > 0.0 && !surface.thin)
+    {
+        surface.absorption = -log(max(surface.tint, 1e-8)) / inputs.transmission_depth;
+        surface.tint = 1.0.xxx;
+    }
+
+    surface.exiting = !surface.thin && renderType == 4u && dot(surface.V, sp.N) < 0.0;
+    surface.coverage = PeBlendedRenderType(renderType) ? saturate(inputs.geometry_opacity) : 1.0;
+    surface.emission = max(inputs.emission_color * inputs.emission_luminance, 0.0);
+    const float3 color = PtShade(surface, payload, renderType);
 #else
     const float3 shadingN = inputs.geometry_normal;
     if (dot(shadingN, shadingN) > 1e-8)
@@ -267,7 +302,10 @@ void pe_hit_any(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 
     pe_P = sp.P;
     pe_N = sp.N;
-    pe_hit_lod_base = -1000.0; // coverage at mip 0, as the legacy any-hit tests alpha
+    // Match closest-hit opacity; alpha cuts and shadows retain mip 0.
+    pe_hit_lod_base = blended && payload.rayType != 1u
+        ? PeHitLodBase(tri, RT_ConeWidthAtHit(payload))
+        : -1000.0;
     const uint offset = constants[constantsId].materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;
     const float opacity = pe_material_mask(shape, pe_materialBytes, offset, sp, sp.nextUv, sp.spriteBlend);
     if (blended)

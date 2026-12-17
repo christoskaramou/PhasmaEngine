@@ -703,6 +703,8 @@ namespace pe
             Buffer *hwClusterSS = occlusion ? m_scene->GetOccClusterHwSSA(frame) : m_scene->GetIndirectClusterHwSS(frame);
             Buffer *hwClusterDS = occlusion ? m_scene->GetOccClusterHwDSA(frame) : m_scene->GetIndirectClusterHwDS(frame);
 
+            m_masks.Prepare(cmd, *m_scene);
+
             if (m_subjectDepth)
             {
                 // Replay the same visible LODs, instance IDs, pose and alpha coverage. Only the subject
@@ -725,6 +727,13 @@ namespace pe
                 cmd->BindPipeline(*m_subjectDS);
                 m_scene->DrawBucket(cmd, opaqueDS, counters, 5, opaqueMaxDraws);
                 m_scene->DrawBucket(cmd, alphaCutDS, counters, 6, meshMaxDraws);
+
+                for (bool ds : {false, true})
+                {
+                    GetMasks().Draw(cmd, *m_scene, ds ? alphaCutDS : alphaCutSS, counters,
+                                    ds ? 6 : 1, meshMaxDraws, ds, nullptr, 0, nullptr, true);
+                }
+
                 cmd->EndPass();
 
                 cmd->ImageBarrier({.image = m_subjectDepth,
@@ -732,8 +741,6 @@ namespace pe
                                    .stageFlags = PE_STAGE_FRAGMENT_SHADER,
                                    .accessMask = PE_ACCESS_SHADER_READ});
             }
-
-            m_masks.Prepare(cmd, *m_scene);
 
             cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "DepthPass");
             cmd->SetViewport(0.f, 0.f, m_depthStencil->GetWidth_f(), m_depthStencil->GetHeight_f());

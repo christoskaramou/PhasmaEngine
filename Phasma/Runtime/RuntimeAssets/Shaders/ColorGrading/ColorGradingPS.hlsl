@@ -4,20 +4,33 @@
 TexSamplerDecl(0, 0, Color)
 TexSamplerDecl(1, 0, Mask)
 TexSamplerDecl(2, 0, Lut)
+TexSamplerDecl(3, 0, SecondaryLut)
 
 // Display RGB cube packed as horizontal blue slices, red across, green down.
-float3 SampleCubeStrip(float3 rgb)
+float3 ReadStrip(float3 rgb, Texture2D strip, SamplerState stripSampler)
 {
-    float2 size = TextureSize(0, Lut).xy;
+    float2 size = TextureSize(0, strip).xy;
     float n = size.y;
     float3 p = saturate(rgb) * (n - 1.0);
     float2 uv = (p.xy + 0.5 + float2(floor(p.z) * n, 0.0)) / size;
     float2 next = uv + float2(p.z < n - 1.0 ? 1.0 / n : 0.0, 0.0);
-    return lerp(Lut.SampleLevel(sampler_Lut, uv, 0).rgb,
-                Lut.SampleLevel(sampler_Lut, next, 0).rgb, frac(p.z));
+    return lerp(strip.SampleLevel(stripSampler, uv, 0).rgb,
+                strip.SampleLevel(stripSampler, next, 0).rgb, frac(p.z));
 }
 
 [[vk::push_constant]] PushConstants_ColorGrading pc;
+
+float3 SampleCubeStrip(float3 graded)
+{
+    float3 result = graded;
+    if (pc.pad0 > 0.0)
+        result += saturate(pc.pad0) * (ReadStrip(graded, Lut, sampler_Lut) - graded);
+
+    if (pc.pad1 > 0.0)
+        result += saturate(pc.pad1) * (ReadStrip(graded, SecondaryLut, sampler_SecondaryLut) - graded);
+
+    return result;
+}
 
 PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
@@ -41,9 +54,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     // Contrast pivot at 0.5.
     graded = saturate((graded - 0.5) * max(pc.contrast, 0.0) + 0.5);
 
-    float lutBlend = saturate(pc.pad0);
-    if (lutBlend > 0.0)
-        graded = lerp(graded, SampleCubeStrip(graded), lutBlend);
+    graded = SampleCubeStrip(graded);
 
     // Keep extended display highlights outside the calibrated unit cube.
     graded += max(color - 1.0, 0.0);

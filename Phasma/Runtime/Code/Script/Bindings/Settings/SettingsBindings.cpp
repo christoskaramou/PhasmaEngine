@@ -4,8 +4,10 @@
 #include "API/RHI.h"
 #include "API/Surface.h"
 #include "Base/EventSystem.h"
+#include "ECS/Context.h"
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/RayTracingPass.h"
 #include "RenderPasses/ShadowPass.h"
 #include "Runtime/RuntimeHost.h"
 #include "UI/RuntimeUi.h"
@@ -196,6 +198,8 @@ namespace pe
         {"raster", RenderMode::Raster},
         {"hybrid", RenderMode::Hybrid},
         {"ray_tracing", RenderMode::RayTracing},
+        {"path_tracing", RenderMode::PathTracing},
+        {"live_path_tracing", RenderMode::LivePathTracing},
     };
 
     // ui_reference_width / ui_reference_height: the runtime UI's reference surface (RuntimeUiSystem::SetReferenceSurface).
@@ -544,6 +548,8 @@ namespace pe
                     case RenderMode::Raster: return "raster";
                     case RenderMode::Hybrid: return "hybrid";
                     case RenderMode::RayTracing: return "ray_tracing";
+                    case RenderMode::PathTracing: return "path_tracing";
+                    case RenderMode::LivePathTracing: return "live_path_tracing";
                     default: return "hybrid";
                     }
                 });
@@ -552,6 +558,14 @@ namespace pe
                     auto it = s_renderModeMap.find(std::string_view(mode));
                     if (it != s_renderModeMap.end())
                         Settings::Get<SceneSettings>().SetRenderMode(it->second, RHII.GetCaps().rayTracing);
+                });
+
+                settings_table.set_function("get_path_tracing_samples", []() -> uint32_t {
+                    if (!IsPathTracing(Settings::Get<SceneSettings>().render_mode))
+                        return 0;
+
+                    const auto *pass = GetGlobalComponent<RayTracingPass>();
+                    return pass ? pass->GetPathSampleCount() : 0;
                 });
 
                 settings_table.set_function("is_ray_tracing_supported", []() -> bool {
