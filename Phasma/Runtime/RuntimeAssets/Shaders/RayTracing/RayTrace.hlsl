@@ -282,12 +282,21 @@ void raygeneration()
 #endif
 }
 
+float RT_HitLod(Vertex v0, Vertex v1, Vertex v2, float coneWidth)
+{
+    float3x4 objToWorld = ObjectToWorld3x4();
+    return RT_RayConeLodBase(mul(objToWorld, float4(v0.position, 1.0)),
+                             mul(objToWorld, float4(v1.position, 1.0)),
+                             mul(objToWorld, float4(v2.position, 1.0)),
+                             v0.uv, v1.uv, v2.uv, WorldRayDirection(), coneWidth);
+}
+
 [shader("anyhit")]
 void anyhit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes attr)
 {
     // Probe passes' rays skip alpha-blend and Transmission surfaces (HitPayload::skipBlended, as MaterialX hits do).
-    uint probeRenderType = meshInfos[InstanceID()].renderType;
-    if (payload.skipBlended != 0 && (probeRenderType == 3 || probeRenderType == 4))
+    uint renderType = meshInfos[InstanceID()].renderType;
+    if (payload.skipBlended != 0 && (renderType == 3 || renderType == 4))
     {
         IgnoreHit();
         return;
@@ -296,7 +305,7 @@ void anyhit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes a
     uint constantsId = meshInfos[instanceId].constantsIndex;
 
     // Shadow rays pass Transmission surfaces, keeping each surface's tint (the raster tint maps' value).
-    if (payload.rayType == 1 && meshInfos[instanceId].renderType == 4)
+    if (payload.rayType == 1 && renderType == 4)
     {
         payload.radiance *= LoadMaterial(constantsId).shadowTransmittance.rgb;
         IgnoreHit();
@@ -318,12 +327,16 @@ void anyhit(inout HitPayload payload, in BuiltInTriangleIntersectionAttributes a
     MaterialGpuData mat = LoadMaterial(constantsId);
     float4 baseColor = color * mat.baseColorFactor;
     if (HasTexture(textureMask, TEX_BASE_COLOR_BIT))
-        baseColor *= GetBaseColor(constantsId, uv);
-    // Alpha-cut discard applies to AlphaCut materials only: Transmission and AlphaBlend author
-    // baseColor.a < 1 for the raster path (their transparency comes from refraction / ray
-    // continuation), so discarding them here would make those surfaces invisible to RT rays.
-    uint renderType = meshInfos[instanceId].renderType;
-    if (renderType == 2 && baseColor.a < constants[constantsId].alphaCut)
+    {
+        if (renderType == 3 && payload.rayType != 1)
+            baseColor *= GetBaseColor(constantsId, uv, RT_HitLod(v0, v1, v2, RT_ConeWidthAtHit(payload)));
+        else
+            baseColor *= GetBaseColor(constantsId, uv);
+    }
+
+    // Empty blended texels must not consume a continuation or write primary depth.
+    if ((renderType == 2 && baseColor.a < constants[constantsId].alphaCut) ||
+        (renderType == 3 && baseColor.a <= 0.0))
     {
         IgnoreHit();
     }
@@ -371,14 +384,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 
     // Texture LOD from the ray cone at this hit, instead of mip 0.
     const float coneWidth = RT_ConeWidthAtHit(payload);
-    const float lod = RT_RayConeLodBase(mul(objToWorld, float4(v0.position, 1.0)),
-                                        mul(objToWorld, float4(v1.position, 1.0)),
-                                        mul(objToWorld, float4(v2.position, 1.0)),
-                                        v0.uv,
-                                        v1.uv,
-                                        v2.uv,
-                                        WorldRayDirection(),
-                                        coneWidth);
+    const float lod = RT_HitLod(v0, v1, v2, coneWidth);
 
     // Tangent Space
     float3 tangentWorld = normalize(mul(tangentObj.xyz, worldRotation3x3));
@@ -430,9 +436,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         emissive *= GetEmissive(constantsId, uv, lod).xyz;
     }
     emissive = max(emissive, 0.0);
-    // Self-lit is an authoring signal for alpha cards (emissive mirrors albedo to mean "unlit").
-    // Genuinely emissive opaque materials must take the standard lit path below, which adds the
-    // emissive term; albedo * SelfLitMaterialScale renders dim-albedo/strong-emissive near-black.
+    // Opaque emitters still receive surface lighting.
     bool rtOwnsMaterial = isAlphaCutMaterial || isAlphaBlendMaterial;
     bool selfLitMaterial = rtOwnsMaterial && IsSelfLitMaterial(emissive, mat);
 
@@ -472,14 +476,10 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 
     float3 lighting = 0.0.xxx;
 
-    // Self-lit alpha cards render as unlit albedo.
+    // Blended emitters carry their own radiance. The continuation below applies coverage once.
     if (selfLitMaterial)
     {
-        lighting = combinedColor.rgb;
-        if (cb_renderMode == 2 && !isAlphaCutMaterial)
-            lighting *= SelfLitMaterialScale(emissive, mat);
-        if (cb_renderMode == 2 && isAlphaBlendMaterial)
-            lighting *= combinedColor.a;
+        lighting = isAlphaBlendMaterial ? emissive : combinedColor.rgb;
     }
     else
     {
@@ -676,6 +676,11 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         }
         else
              lighting = lerp(transColor, lighting, combinedColor.a);
+    }
+    else if (isAlphaBlendMaterial)
+    {
+        // No continuation at the recursion limit: retain only the covered radiance.
+        lighting *= combinedColor.a;
     }
     else if (isTransmissive)
     {

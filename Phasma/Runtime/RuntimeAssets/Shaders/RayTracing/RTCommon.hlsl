@@ -259,13 +259,6 @@ bool IsSelfLitMaterial(float3 emissive, MaterialGpuData mat)
     return emissiveStrength > 0.001 && mat.attenuationColor.w < 0.5;
 }
 
-float SelfLitMaterialScale(float3 emissive, MaterialGpuData mat)
-{
-    float emissiveStrength = max(emissive.r, max(emissive.g, emissive.b));
-    float baseStrength = max(mat.baseColorFactor.r, max(mat.baseColorFactor.g, mat.baseColorFactor.b));
-    return clamp(emissiveStrength / max(baseStrength, 0.001), 0.0, 1.5);
-}
-
 float4 SampleArray(float2 uv, uint index)
 {
     if (index == 0xFFFFFFFF)
