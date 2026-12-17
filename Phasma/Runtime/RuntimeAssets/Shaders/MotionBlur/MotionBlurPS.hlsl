@@ -450,6 +450,10 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             background = frameTex.SampleLevel(sampler_frameTex, backgroundUv, 0);
     }
 
+    float2 other = alternate / texelSize;
+    bool transverse = abs(dot(other, direction)) < abs(dot(other, float2(-direction.y, direction.x)));
+    bool borrowedCrossing = borrow && transverse;
+
     float4 sum = 0.0f;
     bool foregroundHit = false;
     float4 lastTap = 0.0f;
@@ -495,7 +499,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             // Outside the crossing, only the receding half can uncover a hidden source.
             bool recover = borrow || layer.a > 0.0f || (checkFootprint && offset < 0.0f);
             float4 revealed = 0.0f;
-            if (recover && abs(dot(sweep, normal)) > 1.0f)
+            bool crossingTap = abs(dot(sweep, normal)) > 1.0f;
+            if (recover && crossingTap)
             {
                 ResolveCrossingTap(cell, depthTexel, texelSize, scale, tapDepth, depth * (borrow ? 1.02f : 0.98f),
                                    direction, normal, checkFootprint, borrow, velocity, offset, sharp,
@@ -524,6 +529,23 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
                 continue;
             }
+
+            // A receding hit can pass depth but still filter a nearer transverse cap.
+            // Keep its shutter weight; take colour from the matching side only.
+            bool receding = borrowedCrossing && offset < 0.0f && !crossingTap;
+            if (receding && dot(sweep, direction) > 0.0f)
+            {
+                float2 owner = (floor(cell / depthTexel) + 0.5f) * depthTexel;
+                float left = DepthAt(depthTex, sampler_depthTex, clamp(owner - side, uvMin, uvMax));
+                float right = DepthAt(depthTex, sampler_depthTex, clamp(owner + side, uvMin, uvMax));
+                if (max(left, right) > tapDepth * 1.02f && abs(min(left, right) - tapDepth) <= tolerance)
+                {
+                    float2 away = left > right ? side : -side;
+                    float2 inside = clamp(owner + away * 2.0f, uvMin, uvMax);
+                    if (abs(DepthAt(depthTex, sampler_depthTex, inside) - tapDepth) <= tolerance)
+                        sampleColor = frameTex.SampleLevel(sampler_frameTex, inside, 0);
+                }
+            }
         }
         else if (i == skipTap)
         {
@@ -539,6 +561,8 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         {
             continue;
         }
+
+        float coverage = 1.0f;
 
         // A wide colour tap can straddle the crossing even when its centre misses.
         // Only reject spill outside the confirmed foreground exposure.
@@ -558,12 +582,25 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
                 float2 away = DepthAt(depthTex, sampler_depthTex, neighbor) > depth * 1.02f ? -side : side;
                 float2 reveal = clamp(cell + away * 2.0f, uvMin, uvMax);
                 float backDepth = DepthAt(depthTex, sampler_depthTex, reveal);
-                if (backDepth >= depth - tolerance)
-                    continue;
 
                 float2 back = velocityTex.SampleLevel(sampler_velocityTex, reveal, 0).xy * (0.5f * scale);
-                if (length(back / texelSize) > 1.0f)
+                if (backDepth >= depth - tolerance)
+                {
+                    // Only restore the exposed half when the same moving surface
+                    // continues to the end of the shutter, not across a silhouette.
+                    if (abs(backDepth - tapDepth) > tolerance || length((back - velocity) / texelSize) > 1.0f)
+                        continue;
+
+                    float2 end = clamp(input.uv - velocity * 0.5f + away * 2.0f, uvMin, uvMax);
+                    if (abs(DepthAt(depthTex, sampler_depthTex, end) - backDepth) > tolerance)
+                        continue;
+
+                    coverage = 0.5f;
+                }
+                else if (length(back / texelSize) > 1.0f)
+                {
                     continue;
+                }
 
                 sampleColor = frameTex.SampleLevel(sampler_frameTex, reveal, 0);
             }
@@ -574,7 +611,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 
         // Tent filter weights
         float sampleWeight = 1.0f - abs(offset) * 2.0f;
-        float4 tap = float4(sampleColor.rgb, 1.0f) * sampleWeight;
+        float4 tap = float4(sampleColor.rgb, 1.0f) * (sampleWeight * coverage);
         foregroundHit = foregroundHit || tapDepth > depth + tolerance;
         sum += tap;
         if (tapDepth <= depth + tolerance)
