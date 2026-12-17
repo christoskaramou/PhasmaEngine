@@ -136,8 +136,8 @@ bool TouchesCrossing(float2 cell, float2 side, float depth, float2 direction, fl
 // from the exposed end of its sweep if the recovered flow reaches this pixel in time.
 void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float scale,
                         float tapDepth, float minDepth, float2 direction, float2 normal,
-                        bool borrow, float2 velocity, float offset, float4 sharp,
-                        inout float2 sweep, inout float4 color)
+                        bool exposed, bool borrow, float2 velocity, float offset, float4 sharp,
+                        inout float2 sweep, inout float4 color, inout float4 revealed)
 {
     float2 surface = (floor(cell / depthTexel) + 0.5f) * depthTexel;
     float2 motion = velocityTex.SampleLevel(sampler_velocityTex, surface, 0).xy * (0.5f * scale);
@@ -163,6 +163,14 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
         {
             sweep = local;
             color = frameTex.SampleLevel(sampler_frameTex, surface, 0);
+
+            // Scaled reconstruction already mixes adjacent render texels. Only restore uncovered
+            // receiver weight when the display and motion samples share a grid.
+            if (straddles && all(depthTexel == texelSize))
+            {
+                float gap = saturate(dot(abs(cell - surface) / texelSize, abs(normal)));
+                color.rgb = lerp(color.rgb, sharp.rgb, gap);
+            }
         }
 
         return;
@@ -172,6 +180,18 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
     float low = 0.0f;
     float high = 1.0f;
     float2 cap = motion * 0.5f;
+
+    // Outside the crossing, a reverse sweep can reveal the stationary background.
+    float2 endpoint = cell - sweep * texelSize * 0.5f;
+    bool reverseCap = exposed && offset < 0.0f && all(saturate(endpoint) == endpoint);
+    float endDepth = reverseCap ? DepthAt(depthTex, sampler_depthTex, endpoint) : minDepth;
+    reverseCap = endDepth < minDepth;
+    if (reverseCap)
+    {
+        cap = -cap;
+        tapDepth = DepthAt(depthTex, sampler_depthTex, surface);
+    }
+
     for (int k = 0; k < 4; ++k)
     {
         float mid = (low + high) * 0.5f;
@@ -195,6 +215,24 @@ void ResolveCrossingTap(float2 cell, float2 depthTexel, float2 texelSize, float 
 
     float2 centre = (floor(reveal / depthTexel) + 0.5f) * depthTexel;
     float behind = DepthAt(depthTex, sampler_depthTex, centre);
+    if (reverseCap)
+    {
+        if (behind < minDepth && abs(endDepth - behind) <= behind * 0.02f)
+        {
+            float2 back = velocityTex.SampleLevel(sampler_velocityTex, centre, 0).xy * (0.5f * scale);
+            if (length(back / texelSize) <= 1.0f)
+            {
+                // Remaining integral of the triangular half-shutter. Keep the cap's rejection footprint.
+                float remaining = 1.0f - high;
+                float weight = remaining * remaining * (1.0f - abs(offset) * 2.0f);
+                float3 uncovered = frameTex.SampleLevel(sampler_frameTex, reveal, 0).rgb;
+                revealed = float4(uncovered, 1.0f) * weight;
+            }
+        }
+
+        return;
+    }
+
     if (behind <= minDepth || behind >= tapDepth * 0.98f)
         return;
 
@@ -257,7 +295,17 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             if (sampleBudget >= 16 && length(own * scale / texelSize) <= 1.0f)
                 backgroundUv = clamp(depthUv + (depthUv - uv), uvMin, uvMax);
 
-            if (abs(dot(own, velocity)) < abs(dot(own, float2(-velocity.y, velocity.x))))
+            // A reconstructed pixel can still contain the static foreground. Keep its
+            // depth with its flow so a tile behind it cannot replace that coverage.
+            if (any(depthTexel > texelSize) && length(velocity * scale / texelSize) <= 1.0f)
+            {
+                // A trailing edge moving into the occluder must still integrate its own shutter.
+                if (dot(own, uv - depthUv) < 0.0f && length(own * scale / texelSize) > 1.0f)
+                    velocity = own;
+                else
+                    depth = nearest;
+            }
+            else if (abs(dot(own, velocity)) < abs(dot(own, float2(-velocity.y, velocity.x))))
             {
                 // Keep the centre path behind a receding cap. At the advancing cap, dilation
                 // still covers the incoming surface; compositing it again would double its rim.
@@ -439,10 +487,12 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             float2 normal = float2(-direction.y, direction.x);
             // Outside the crossing, only the receding half can uncover a hidden source.
             bool recover = borrow || layer.a > 0.0f || (checkFootprint && offset < 0.0f);
+            float4 revealed = 0.0f;
             if (recover && abs(dot(sweep, normal)) > 1.0f)
             {
                 ResolveCrossingTap(cell, depthTexel, texelSize, scale, tapDepth, depth * (borrow ? 1.02f : 0.98f),
-                                   direction, normal, borrow, velocity, offset, sharp, sweep, sampleColor);
+                                   direction, normal, checkFootprint, borrow, velocity, offset, sharp,
+                                   sweep, sampleColor, revealed);
                 if (sampleColor.a < 0.001f)
                     continue;
             }
@@ -461,6 +511,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
                 if (wideGather && crossSpeed > max(1.0f, abs(dot(sweep, direction))))
                 {
                     sum -= previousBackground;
+                    sum += revealed;
                     skipTap = i + 1;
                 }
 
@@ -486,8 +537,29 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
         // Only reject spill outside the confirmed foreground exposure.
         if (checkFootprint && tapDepth <= depth + tolerance)
         {
+            // Classify the receding side at its owner, not a filtered mix of cap and receiver.
+            if (offset < 0.0f)
+                cell = (floor(cell / depthTexel) + 0.5f) * depthTexel;
+
             if (TouchesCrossing(cell, side, depth, direction, depthTexel))
-                continue;
+            {
+                if (offset >= 0.0f)
+                    continue;
+
+                // The first exposed row still filters the cap. Move beyond that footprint.
+                float2 neighbor = clamp(cell + side, uvMin, uvMax);
+                float2 away = DepthAt(depthTex, sampler_depthTex, neighbor) > depth * 1.02f ? -side : side;
+                float2 reveal = clamp(cell + away * 2.0f, uvMin, uvMax);
+                float backDepth = DepthAt(depthTex, sampler_depthTex, reveal);
+                if (backDepth >= depth - tolerance)
+                    continue;
+
+                float2 back = velocityTex.SampleLevel(sampler_velocityTex, reveal, 0).xy * (0.5f * scale);
+                if (length(back / texelSize) > 1.0f)
+                    continue;
+
+                sampleColor = frameTex.SampleLevel(sampler_frameTex, reveal, 0);
+            }
         }
 
         if (borrow && tapDepth <= depth + tolerance)
