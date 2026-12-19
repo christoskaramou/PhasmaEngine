@@ -294,9 +294,7 @@ namespace pe
         for (uint32_t i = 0; i < scene.GetNodeCount(); ++i)
         {
             const NodeId *node = scene.GetNodeId(i);
-            if (!scene.IsNodeHierarchyEnabled(node) || scene.GetNodeRuntime(node).gpuPending)
-                continue;
-
+            bool changed = false;
             for (int meshIndex : scene.GetMeshRefs(node))
             {
                 if (!scene.IsValidMeshIndex(meshIndex))
@@ -309,9 +307,7 @@ namespace pe
 
                 if (!MeshUsesOpenPBR(mesh) && !MeshUsesOpenPBRForward(mesh))
                 {
-                    if (instance->gpuOpenPBRModule != UINT32_MAX)
-                        return true;
-
+                    changed |= instance->gpuOpenPBRModule != UINT32_MAX;
                     continue;
                 }
 
@@ -320,9 +316,13 @@ namespace pe
                     instance->gpuByteSize != kOpenPBRInputsOffset + module.layout.byteSize ||
                     instance->gpuByteOffset == UINT32_MAX)
                 {
-                    return true;
+                    changed = true;
                 }
             }
+
+            // This runs on every material edit: only a changed node pays for the walk up its parents.
+            if (changed && scene.IsNodeHierarchyEnabled(node) && !scene.GetNodeRuntime(node).gpuPending)
+                return true;
         }
 
         return false;
@@ -2766,6 +2766,7 @@ namespace pe
             return true;
         }
 
+        PE_PROFILE_SCOPE("Scene Dirty Materials");
         if (OpenPBRRecordsChanged(*this))
             UpdateTextures();
 
@@ -2921,6 +2922,24 @@ namespace pe
             }
         };
 
+        // Both node scans run on every material edit: only a node with a dirty material pays for the walk up its
+        // parents.
+        auto hasDirtyMaterial = [&](uint32_t nodeIndex)
+        {
+            for (int meshIdx : m_nodeComponentCache[nodeIndex].meshRefs->meshRefs)
+            {
+                if (!IsValidMeshIndex(meshIdx))
+                    continue;
+
+                const Mesh &mesh = m_meshes[meshIdx];
+                const MaterialInstance *inst = mesh.materialInstance;
+                const Material *parent = inst ? inst->GetParent() : mesh.material;
+                if ((inst && inst->dirty) || (parent && parent->dirty))
+                    return true;
+            }
+            return false;
+        };
+
         for (auto &mat : m_ownedMaterials)
             updateIfDirty(mat.get());
         for (auto *model : m_models)
@@ -2929,17 +2948,17 @@ namespace pe
 
         for (uint32_t ni = 0; ni < GetNodeCount(); ni++)
         {
-            if (!IsNodeHierarchyEnabled(m_nodeIds[ni]))
+            const NodeRuntime &rt = m_nodeRuntime[ni];
+            const bool subjectChanged = rt.cutawaySubject != rt.publishedCutawaySubject;
+            if ((!subjectChanged && !hasDirtyMaterial(ni)) || !IsNodeHierarchyEnabled(m_nodeIds[ni]))
                 continue;
 
-            if (m_nodeRuntime[ni].gpuPending)
+            if (rt.gpuPending)
             {
                 pendingDirty = true;
                 continue;
             }
 
-            const NodeRuntime &rt = m_nodeRuntime[ni];
-            const bool subjectChanged = rt.cutawaySubject != rt.publishedCutawaySubject;
             const auto &meshRefs = m_nodeComponentCache[ni].meshRefs->meshRefs;
             bool refreshClusterBounds = false;
             for (uint32_t refSlot = 0; refSlot < meshRefs.size(); ++refSlot)
@@ -3036,7 +3055,7 @@ namespace pe
 
         for (uint32_t ni = 0; ni < GetNodeCount(); ni++)
         {
-            if (!IsNodeHierarchyEnabled(m_nodeIds[ni]))
+            if (!hasDirtyMaterial(ni) || !IsNodeHierarchyEnabled(m_nodeIds[ni]))
                 continue;
 
             if (m_nodeRuntime[ni].gpuPending)
@@ -3085,25 +3104,29 @@ namespace pe
                     continue;
                 }
 
+                // CreateMaterialTable packs an instance with its mesh material's layout. A prefab's first instance keeps
+                // the model's material as parent, which no mesh draws with, so that layout is never reflected.
+                const Material *packed = mesh.material ? mesh.material : parent;
+
                 // Standard PBR instances only need the structured material table upload above.
-                if (!parent->passInfoAsset)
+                if (!packed->passInfoAsset)
                 {
                     inst->dirty = false;
                     continue;
                 }
-                if (inst->gpuByteOffset == 0xFFFFFFFF || !parent->cachedLayout.valid)
+                if (inst->gpuByteOffset == 0xFFFFFFFF || !packed->cachedLayout.valid)
                 {
                     pendingDirty = true;
                     continue;
                 }
-                if (parent->cachedLayout.structMembers.empty())
+                if (packed->cachedLayout.structMembers.empty())
                 {
                     inst->dirty = false;
                     continue;
                 }
 
                 std::vector<uint8_t> byteData = inst->BuildByteAddressData(
-                    parent->cachedLayout.structMembers, parent->cachedLayout.textureSlots, parent->cachedLayout.totalByteSize);
+                    packed->cachedLayout.structMembers, packed->cachedLayout.textureSlots, packed->cachedLayout.totalByteSize);
                 if (byteData.empty())
                 {
                     inst->dirty = false;
