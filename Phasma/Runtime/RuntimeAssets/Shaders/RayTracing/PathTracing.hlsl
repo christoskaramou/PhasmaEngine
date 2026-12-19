@@ -182,6 +182,16 @@ float3 PtTrace(HitPayload parent, float3 origin, float3 L, out float distanceHit
     child.opaqueTMax = ray.TMax;
     TraceRay(tlas, RAY_FLAG_NONE, 0xFF, 0, 0, 0, ray, child);
     distanceHit = child.t;
+#ifdef LIVE_PATH_TRACING
+    // Suppress single-sample HDRI sun fireflies on deeper bounces (e.g. opaque bounces seen through glass).
+    if (parent.depth >= 1u && !coverageOnly)
+    {
+        float peak = max(child.radiance.r, max(child.radiance.g, child.radiance.b));
+        if (peak > 16.0)
+            child.radiance *= 16.0 / peak;
+    }
+#endif
+
     return child.radiance;
 }
 
@@ -215,12 +225,17 @@ void PtSurfaceGuides(PtSurface s, uint renderType)
     float3 normal = isfinite(n2) && n2 > 1e-8 ? s.N * rsqrt(n2) : s.V;
     float roughness = isfinite(s.roughness) ? saturate(s.roughness) : 1.0;
     float3 albedo = all(isfinite(s.albedo)) ? saturate(s.albedo) : 0.0.xxx;
+    bool transmissive = s.transmission > 0.0 && !any(s.emission > 0.0);
     bool reactive = renderType >= 3u || s.transmission > 0.0 || any(s.emission > 0.0);
 
     // A nearly clear sheet mostly shows the unfiltered path behind it. Allow a
     // spatial estimate on the same sheet without borrowing any temporal history.
+    // Transmissive surfaces use -1 so LivePathResolve can run firefly suppression
+    // and stationary temporal reuse without mixing with opaque history or ReSTIR.
     float response = reactive ? 1.0 : 0.0;
-    if (renderType == 3u && s.transmission == 0.0)
+    if (transmissive)
+        response = -1.0;
+    else if (renderType == 3u && s.transmission == 0.0)
         response = lerp(0.25, 1.0, smoothstep(0.0, 0.25, s.coverage));
 
     ptNormalRough[pixel] = float4(normal, roughness);

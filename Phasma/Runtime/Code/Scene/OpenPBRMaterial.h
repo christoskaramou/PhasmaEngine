@@ -5,7 +5,8 @@
 
 namespace pe
 {
-    inline constexpr uint32_t kOpenPBRModuleAbi = 9;
+    // 10: forward-pass traced refraction in mx_environment_fis.glsl (5a692877).
+    inline constexpr uint32_t kOpenPBRModuleAbi = 10;
 
     struct Mesh;
     class Scene;
