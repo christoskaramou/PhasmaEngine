@@ -618,8 +618,7 @@ namespace pe
             else if (*type == EventType::DynamicRendering && queued.payload.type() == typeid(bool))
             {
                 m_renderer.WaitAllFramesCommands();
-                Settings::Get<SceneSettings>().dynamic_rendering =
-                    std::any_cast<bool>(queued.payload) && RHII.GetCaps().dynamicRendering;
+                Settings::Get<SceneSettings>().dynamic_rendering = std::any_cast<bool>(queued.payload);
             }
             else if (*type == EventType::SetRenderMode && queued.payload.type() == typeid(RenderMode))
             {
@@ -1539,7 +1538,7 @@ namespace pe
                            {"present_mode", RHII.PresentModeToString(RHII.GetSurface()->GetPresentMode())},
                            {"render_scale", gs.render_scale},
                            {"render_mode", static_cast<int>(gs.render_mode)},
-                           {"dynamic_rendering", gs.dynamic_rendering},
+                           {"dynamic_rendering", gs.dynamic_rendering && RHII.GetCaps().dynamicRendering},
                            {"taa", gs.taa},
                            {"fxaa", gs.fxaa},
                            {"motion_blur", gs.motion_blur},

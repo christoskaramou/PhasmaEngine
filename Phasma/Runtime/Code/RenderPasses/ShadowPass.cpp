@@ -662,6 +662,12 @@ namespace pe
         return std::nullopt;
     }
 
+    void ShadowPass::RestoreRequestedCascadeCount(std::optional<uint32_t> cascadeCount)
+    {
+        if (ShadowPass *shadows = GetGlobalComponent<ShadowPass>())
+            shadows->m_pendingCascadeCount = cascadeCount;
+    }
+
     void ShadowPass::DiscardStagedResources(StagedResources &staged)
     {
         DestroyShadowResourceVectors(staged.textures, staged.tints, staged.uniforms);

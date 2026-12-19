@@ -1533,13 +1533,32 @@ namespace pe
         }
     }
 
-    void ScriptSystem::LoadPipelineScript(bool applyScriptDefaults)
+    bool ScriptSystem::SwitchPipelineScript(const std::string &script)
+    {
+        auto &gs = Settings::Get<SceneSettings>();
+        const PipelineSettingsSnapshot previous = CapturePipelineSettingsSnapshot();
+
+        gs.pipeline_script = script;
+        if (LoadPipelineScript(true))
+            return true;
+
+        Log::Error(PeFormat("[Pipeline] '%s' did not load; keeping '%s'",
+                            script.c_str(),
+                            previous.pipelineScript.empty() ? kDefaultPipelineScript : previous.pipelineScript.c_str()));
+        RestorePipelineSettingsSnapshot(previous);
+        LoadPipelineScript(false);
+        return false;
+    }
+
+    bool ScriptSystem::LoadPipelineScript(bool applyScriptDefaults)
     {
         UnloadPipelineScript();
         Scene *scene = GetActiveScene();
         m_pipelineSceneGeneration = scene ? scene->GetGeneration() : UINT32_MAX;
         if (!scene)
-            return;
+            return true;
+
+        bool loaded = true;
 
         // Values named after a scene setting: a loaded scene keeps its own, a newly picked script sets its
         // literals. The script's own values come back from pipeline_values (a new script starts from its literals).
@@ -1555,8 +1574,15 @@ namespace pe
             if (m_cppScripts.HasModule()) // without one it is created when the module loads
             {
                 m_pipelineLoaded = true;
-                if (!m_cppScripts.CreatePipeline(script, &m_pipeline))
+                loaded = m_cppScripts.CreatePipeline(script, &m_pipeline);
+                if (!loaded)
+                {
                     Log::Error(PeFormat("[CppScript] pipeline script '%s' is not a pipeline script in the game module", script.c_str()));
+                    UnloadPipelineScript();
+                    m_pipelineApplyDefaults = false;
+                    return false;
+                }
+
                 PE_INFO("Loaded pipeline script: %s", script.c_str());
             }
         }
@@ -1571,8 +1597,9 @@ namespace pe
             {
                 sol::error err = result;
                 Log::Error(PeFormat("[Lua] pipeline script error in '%s': %s", path.c_str(), err.what()));
+                UnloadPipelineScript();
                 m_pipelineApplyDefaults = false;
-                return;
+                return false;
             }
             m_pipeline.path = path;
             m_pipeline.env = std::move(env);
@@ -1589,25 +1616,30 @@ namespace pe
                 }
             }
             m_pipelineLoaded = true;
-            RunPipeline();
+            loaded = RunPipeline();
+            if (!loaded)
+            {
+                UnloadPipelineScript();
+                m_pipelineApplyDefaults = false;
+                return false;
+            }
+
             PE_INFO("Loaded pipeline script: %s", path.c_str());
         }
         m_pipelineApplyDefaults = false;
         std::sort(m_pipelineVars.begin(), m_pipelineVars.end(), [](const ExposedVar &a, const ExposedVar &b)
                   { return a.name < b.name; });
+        return loaded;
     }
 
-    void ScriptSystem::RunPipeline()
+    bool ScriptSystem::RunPipeline()
     {
         if (!m_pipelineLoaded)
-            return;
+            return false;
         if (!m_cppPipeline.empty())
-        {
-            m_cppScripts.CreatePipeline(m_cppPipeline, &m_pipeline);
-            return;
-        }
+            return m_cppScripts.CreatePipeline(m_cppPipeline, &m_pipeline);
         if (!m_pipeline.initFn.valid())
-            return;
+            return true;
         SetLuaRenderPassOwner(&m_pipeline);
         auto result = CallProtected(m_pipeline.initFn);
         SetLuaRenderPassOwner(nullptr);
@@ -1615,9 +1647,10 @@ namespace pe
         {
             sol::error err = result;
             Log::Error(PeFormat("[Lua] init() error in pipeline script '%s': %s", m_pipeline.path.c_str(), err.what()));
-            return;
+            return false;
         }
         m_pipeline.initialized = true;
+        return true;
     }
 
     void ScriptSystem::UnloadPipelineScript()

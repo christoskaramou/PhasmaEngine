@@ -10,6 +10,7 @@
 #include "Scene/SceneNode.h"
 #include "Systems/AudioSystem.h"
 #include "Systems/RendererSystem.h"
+#include <algorithm>
 
 namespace pe
 {
@@ -51,9 +52,23 @@ namespace pe
         }
         ui::ItemTooltip("Choose the audio file this source will play.");
 
-        ImGui::DragFloat(ui::LabelAbove("Volume"), &desc->volume, 0.01f, 0.0f, 2.0f);
+        ImGui::DragFloat(
+            ui::LabelAbove("Volume"),
+            &desc->volume,
+            0.01f,
+            0.0f,
+            2.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("Scales playback loudness for this source.");
-        ImGui::DragFloat(ui::LabelAbove("Pitch"), &desc->pitch, 0.01f, 0.1f, 3.0f);
+        ImGui::DragFloat(
+            ui::LabelAbove("Pitch"),
+            &desc->pitch,
+            0.01f,
+            0.1f,
+            3.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("Changes playback pitch and speed.");
         ImGui::Checkbox("Loop", &desc->loop);
         ui::ItemTooltip("Restart playback automatically when the clip ends.");
@@ -67,9 +82,28 @@ namespace pe
 
         if (desc->spatial)
         {
-            ImGui::DragFloat(ui::LabelAbove("Min Distance"), &desc->minDistance, 0.1f, 0.1f, 100.0f);
+            const float minDistanceMax = std::clamp(desc->maxDistance - 0.1f, 0.1f, 100.0f);
+
+            ImGui::DragFloat(
+                ui::LabelAbove("Min Distance"),
+                &desc->minDistance,
+                0.1f,
+                0.1f,
+                minDistanceMax,
+                "%.2f m",
+                ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Distance where the sound is still at full volume.");
-            ImGui::DragFloat(ui::LabelAbove("Max Distance"), &desc->maxDistance, 1.0f, 1.0f, 1000.0f);
+
+            const float maxDistanceMin = std::clamp(desc->minDistance + 0.1f, 1.0f, 1000.0f);
+
+            ImGui::DragFloat(
+                ui::LabelAbove("Max Distance"),
+                &desc->maxDistance,
+                1.0f,
+                maxDistanceMin,
+                1000.0f,
+                "%.2f m",
+                ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Distance where attenuation reaches its quietest point.");
         }
 

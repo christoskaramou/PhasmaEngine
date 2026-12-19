@@ -1120,7 +1120,14 @@ namespace pe
         // normal debounced reconcile - no save needed. Terrain uses a float metres/pixel; Voxel World an int.
         if (target.metersPerPixel)
         {
-            if (ImGui::DragFloat(ui::LabelAbove("Meters / Pixel"), target.metersPerPixel, 0.05f, 0.05f, 256.0f, "%.2f"))
+            if (ImGui::DragFloat(
+                    ui::LabelAbove("Meters / Pixel"),
+                    target.metersPerPixel,
+                    0.05f,
+                    0.05f,
+                    256.0f,
+                    "%.2f m",
+                    ImGuiSliderFlags_AlwaysClamp))
             {
                 *target.metersPerPixel = std::clamp(*target.metersPerPixel, 0.05f, 256.0f);
                 scene->MarkDirty();
@@ -1128,7 +1135,15 @@ namespace pe
             ui::ItemTooltip("World metres each map pixel / mesh cell spans. Terrain size derives from map size x this; "
                             "bigger spreads a small map over a large world with fewer verts.");
         }
-        else if (target.blocksPerPixel && ImGui::DragInt(ui::LabelAbove("Meters / Pixel"), target.blocksPerPixel, 0.1f, 1, 64))
+        else if (target.blocksPerPixel &&
+                 ImGui::DragInt(
+                     ui::LabelAbove("Meters / Pixel"),
+                     target.blocksPerPixel,
+                     0.1f,
+                     1,
+                     64,
+                     "%d m",
+                     ImGuiSliderFlags_AlwaysClamp))
         {
             *target.blocksPerPixel = std::clamp(*target.blocksPerPixel, 1, 64);
             scene->MarkDirty();
@@ -1156,12 +1171,12 @@ namespace pe
             }
             {
                 ui::LabelAboveInRow field("Width", 90.0f);
-                ImGui::DragInt(field.id, &m_newW, 1.0f, 16, 2048);
+                ImGui::DragInt(field.id, &m_newW, 1.0f, 16, 2048, "%d px", ImGuiSliderFlags_AlwaysClamp);
             }
             ImGui::SameLine();
             {
                 ui::LabelAboveInRow field("Height", 90.0f);
-                ImGui::DragInt(field.id, &m_newH, 1.0f, 16, 2048);
+                ImGui::DragInt(field.id, &m_newH, 1.0f, 16, 2048, "%d px", ImGuiSliderFlags_AlwaysClamp);
             }
             ui::ItemTooltip("Map size in pixels; one pixel spans Meters/Pixel in X/Z.");
             const float ppN = target.ppScale();
@@ -1170,7 +1185,14 @@ namespace pe
             {
                 float f = SurfRangeToSigned(m_newValue);
                 ImGui::SetNextItemWidth(90.0f);
-                if (ImGui::DragFloat(ui::LabelAbove("Fill Value"), &f, 0.002f, -1.0f, 1.0f, "%.3f"))
+                if (ImGui::DragFloat(
+                        ui::LabelAbove("Fill Value"),
+                        &f,
+                        0.002f,
+                        -1.0f,
+                        1.0f,
+                        "%.3f",
+                        ImGuiSliderFlags_AlwaysClamp))
                     m_newValue = SurfSignedToRange(f);
                 ui::ItemTooltip("Starting height scaler for every pixel: -1 = lowest, 0 = ground, +1 = highest. "
                                 "Mapped into the node's Height Range around Ground Height. This is only the flat "
@@ -1185,7 +1207,7 @@ namespace pe
             {
                 int iv = static_cast<int>(std::lround(m_newValue));
                 ImGui::SetNextItemWidth(90.0f);
-                if (ImGui::DragInt(ui::LabelAbove("Fill Value"), &iv, 1.0f, 0, 255))
+                if (ImGui::DragInt(ui::LabelAbove("Fill Value"), &iv, 1.0f, 0, 255, "%d", ImGuiSliderFlags_AlwaysClamp))
                     m_newValue = static_cast<float>(iv);
                 ui::ItemTooltip("Initial thickness in metres for every pixel of the new strata map. "
                                 "This is only the flat starting level; paint on top afterwards.");
@@ -1226,7 +1248,7 @@ namespace pe
                 ImGui::SameLine();
                 {
                     ui::LabelAboveInRow field("Spacing", 110.0f);
-                    ImGui::DragInt(field.id, &m_featureSpacing, 0.2f, 2, 64);
+                    ImGui::DragInt(field.id, &m_featureSpacing, 0.2f, 2, 64, "%d px", ImGuiSliderFlags_AlwaysClamp);
                     ui::ItemTooltip("Minimum pixels between scattered instances.");
                 }
             }
@@ -1258,7 +1280,7 @@ namespace pe
             {
                 ImGui::SameLine();
                 ui::LabelAboveInRow field("Spacing", 110.0f);
-                ImGui::DragInt(field.id, &m_featureSpacing, 0.2f, 2, 64);
+                ImGui::DragInt(field.id, &m_featureSpacing, 0.2f, 2, 64, "%d px", ImGuiSliderFlags_AlwaysClamp);
                 ui::ItemTooltip("Minimum pixels between scattered features.");
             }
             if (m_brushType == static_cast<int>(FeatureStamp::Block))
@@ -1281,14 +1303,14 @@ namespace pe
                 if (m_layer == 0) // surface: signed height scaler
                 {
                     float f = SurfRangeToSigned(m_setValue);
-                    if (ImGui::DragFloat(field.id, &f, 0.002f, -1.0f, 1.0f, "%.3f"))
+                    if (ImGui::DragFloat(field.id, &f, 0.002f, -1.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
                         m_setValue = SurfSignedToRange(f);
                     ui::ItemTooltip("Target height scaler the Set brush paints toward (-1 low, 0 ground, +1 high).");
                 }
                 else
                 {
                     int iv = static_cast<int>(std::lround(m_setValue));
-                    if (ImGui::DragInt(field.id, &iv, 1.0f, 0, 255))
+                    if (ImGui::DragInt(field.id, &iv, 1.0f, 0, 255, "%d", ImGuiSliderFlags_AlwaysClamp))
                         m_setValue = static_cast<float>(iv);
                     ui::ItemTooltip("Target value the Set brush paints toward.");
                 }
@@ -1296,14 +1318,14 @@ namespace pe
         }
         {
             ui::LabelAboveInRow field("Brush", 110.0f);
-            ImGui::DragFloat(field.id, &m_brushRadius, 0.2f, 1.0f, 128.0f, "%.0f px");
+            ImGui::DragFloat(field.id, &m_brushRadius, 0.2f, 1.0f, 128.0f, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Brush radius in map pixels.");
         }
         if (!OnFeatures()) // features are a solid scatter stamp — every other layer has a strength
         {
             ImGui::SameLine();
             ui::LabelAboveInRow field("Strength", 110.0f);
-            ImGui::DragFloat(field.id, &m_brushStrength, 0.2f, 1.0f, 64.0f, "%.0f");
+            ImGui::DragFloat(field.id, &m_brushStrength, 0.2f, 1.0f, 64.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Effect per stamp at the brush center, falling off to the rim. For blend "
                             "brushes 64 = full effect in one stamp.");
         }
@@ -1311,7 +1333,7 @@ namespace pe
         {
             ui::LabelAboveInRow field("Zoom", 110.0f);
             ImGui::SliderFloat(field.id, &m_zoom, 0.1f, static_cast<float>(std::max(buf.w, buf.h)), "%.2fx",
-                               ImGuiSliderFlags_Logarithmic);
+                               ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Mouse wheel over the canvas zooms toward the cursor; right-drag pans.");
         }
 
@@ -1324,12 +1346,12 @@ namespace pe
         ui::ItemTooltip("Discard unsaved edits and reload the file from disk.");
         ImGui::SameLine();
         ImGui::SetNextItemWidth(60.0f);
-        ImGui::DragInt("##resizeW", &m_newW, 1.0f, 16, 2048);
+        ImGui::DragInt("##resizeW", &m_newW, 1.0f, 16, 2048, "%d px", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::TextUnformatted("x");
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::SetNextItemWidth(60.0f);
-        ImGui::DragInt("##resizeH", &m_newH, 1.0f, 16, 2048);
+        ImGui::DragInt("##resizeH", &m_newH, 1.0f, 16, 2048, "%d px", ImGuiSliderFlags_AlwaysClamp);
         ImGui::SameLine();
         if (ImGui::Button("Resize"))
             ResizeMap();

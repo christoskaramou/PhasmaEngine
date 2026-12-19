@@ -477,7 +477,6 @@ namespace pe
 
         Surface *surface = RHII.GetSurface();
         surface->SetPresentMode(Settings::Get<SceneSettings>().preferred_present_mode);
-        Settings::Get<SceneSettings>().preferred_present_mode = surface->GetPresentMode();
         RHII.CreateSwapchain(surface);
         RefreshWindowTitle();
 

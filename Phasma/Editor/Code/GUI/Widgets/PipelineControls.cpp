@@ -1,9 +1,13 @@
 #include "PipelineControls.h"
 #include "API/RHI.h"
 #include "GUI/Helpers.h"
+#include "SceneSettingsControls.h"
 #include "Render/SceneRenderGraph.h"
+#include "Render/SceneRenderTargets.h"
 #include "RenderPasses/LightPass.h"
 #include "RenderPasses/RayTracingPass.h"
+#include "Scene/Scene.h"
+#include "Scene/SceneAccess.h"
 
 namespace pe
 {
@@ -35,7 +39,143 @@ namespace pe
             return paths;
         }
 
-        bool DrawPipelineScriptPicker(ScriptSystem &ss)
+        const SceneSettings &DefaultSceneSettings()
+        {
+            static const SceneSettings defaults{};
+            return defaults;
+        }
+
+        void DrawPipelineFocusHighlightRect(double remainingSeconds)
+        {
+            const float alpha = std::clamp(static_cast<float>(remainingSeconds / 0.4), 0.0f, 1.0f);
+            ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_NavHighlight);
+            color.w *= alpha;
+
+            const ImVec2 pad(2.0f, 2.0f);
+            const ImVec2 min = ImGui::GetItemRectMin();
+            const ImVec2 max = ImGui::GetItemRectMax();
+            ImGui::GetWindowDrawList()->AddRect(ImVec2(min.x - pad.x, min.y - pad.y),
+                                                ImVec2(max.x + pad.x, max.y + pad.y),
+                                                ImGui::GetColorU32(color),
+                                                ImGui::GetStyle().FrameRounding,
+                                                0,
+                                                2.0f);
+        }
+
+        void ApplyPipelineFocus(SettingsFocusRequest *focus,
+                                std::string_view itemKey,
+                                std::string_view effectiveKey)
+        {
+            static std::string s_highlightKey;
+            static double s_highlightUntil = 0.0;
+
+            const double now = ImGui::GetTime();
+            if (focus && focus->active && !effectiveKey.empty() && effectiveKey == itemKey)
+            {
+                ImGui::SetScrollHereY(0.25f);
+                s_highlightKey = std::string(itemKey);
+                s_highlightUntil = now + 1.2;
+                focus->active = false;
+            }
+
+            if (now < s_highlightUntil && s_highlightKey == itemKey)
+                DrawPipelineFocusHighlightRect(s_highlightUntil - now);
+        }
+
+        void DrawPipelineConflictNote(std::string_view varName)
+        {
+            const auto &gs = Settings::Get<SceneSettings>();
+
+            if (varName == "ssao" && gs.gtao && gs.ssao)
+                ImGui::TextWrapped("Note: GTAO supersedes SSAO while both are enabled.");
+
+            if (varName == "ssr" && gs.ssr && gs.rt_reflections && gs.NeedsProbeTracing())
+                ImGui::TextWrapped("Note: Ray-traced reflections supersede SSR while GI or standalone RT reflections are active.");
+
+            if (varName == "fxaa" && gs.fxaa && gs.taa)
+                ImGui::TextWrapped("Note: FXAA stacks with TAA (neither disables the other); most scenes only need one.");
+        }
+
+        std::string ResolveEffectiveExposedKey(const std::vector<ExposedVar> &vars,
+                                               const std::function<sol::object(const ExposedVar &)> &get,
+                                               std::string_view requestedKey)
+        {
+            auto FindVar = [&vars](std::string_view key) -> const ExposedVar *
+            {
+                for (const ExposedVar &candidate : vars)
+                {
+                    if (candidate.name == key)
+                        return &candidate;
+                }
+
+                return nullptr;
+            };
+
+            auto GetNumber = [&](std::string_view key, double fallback) -> double
+            {
+                const ExposedVar *candidate = FindVar(key);
+                if (!candidate)
+                    return fallback;
+
+                const sol::object field = get(*candidate);
+                if (field.is<double>() && std::isfinite(field.as<double>()))
+                    return field.as<double>();
+
+                return fallback;
+            };
+
+            const ExposedVar *target = FindVar(requestedKey);
+            if (!target)
+                return {};
+
+            if (target->name == "vsm_page_budget" && GetNumber("vsm_quality", 4.0) != 4.0)
+                target = FindVar("vsm_quality");
+            else if (target->name == "auto_exposure_stride" && GetNumber("auto_exposure_quality", 4.0) != 4.0)
+                target = FindVar("auto_exposure_quality");
+            else if (target->name == "openpbr_env_samples" && GetNumber("openpbr_env_quality", 4.0) != 4.0)
+                target = FindVar("openpbr_env_quality");
+            else if (target->name == "atmosphere_steps" || target->name == "clouds_steps" || target->name == "shafts_steps")
+            {
+                const std::string qualityKey = target->name.substr(0, target->name.size() - 6) + "_quality";
+                if (GetNumber(qualityKey, 4.0) != 4.0)
+                    target = FindVar(qualityKey);
+            }
+
+            if (!target)
+                return {};
+
+            // Walk shownWhen ancestors so a hidden child lands on the highest disabled switch that gates it.
+            std::vector<const ExposedVar *> chain;
+            const ExposedVar *cur = target;
+            for (int depth = 0; cur && depth < 16; ++depth)
+            {
+                chain.push_back(cur);
+                if (cur->shownWhen.empty())
+                    break;
+
+                const ExposedVar *parent = FindVar(cur->shownWhen);
+                if (!parent || parent->type != ExposedVar::Type::Bool)
+                    break;
+
+                cur = parent;
+            }
+
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            {
+                const ExposedVar *node = *it;
+                if (node == target)
+                    break;
+
+                const sol::object value = get(*node);
+                const bool enabled = value.is<bool>() && value.as<bool>();
+                if (!enabled)
+                    return node->name;
+            }
+
+            return target->name;
+        }
+
+        bool DrawPipelineScriptPicker(ScriptSystem &ss, SettingsFocusRequest *focus)
         {
             auto &gs = Settings::Get<SceneSettings>();
             static std::vector<std::string> s_scripts;
@@ -60,16 +200,15 @@ namespace pe
                     ui::ItemTooltip("Switch to this pipeline script and apply its exposed defaults.");
                 }
                 ImGui::EndCombo();
-                if (picked != gs.pipeline_script)
+                if (picked != gs.pipeline_script && ss.SwitchPipelineScript(picked))
                 {
-                    gs.pipeline_script = picked;
-                    ss.ReloadPipelineScript();
                     UpdateLightingDescriptorSets();
                     changed = true;
                 }
             }
             ui::ItemTooltip("The script that sets up this scene's passes: a .lua under Scripts/Pipeline, or a C++ pipeline script "
                             "(cpp:) from the game module. Picking one applies its values.");
+            ApplyPipelineFocus(focus, "pipeline_script", focus && focus->active ? std::string_view(focus->key) : std::string_view{});
             return changed;
         }
 
@@ -245,6 +384,154 @@ namespace pe
             outSelected = std::clamp(current, 0, count - 1);
             return ImGui::Combo(ui::LabelLeft(label, 11.f), &outSelected, items, count);
         }
+
+        constexpr int kCustomTier = static_cast<int>(QualityTier::Custom);
+
+        // Scene settings only, so a preset never writes a script's own values (SceneSettings::pipeline_values).
+        // vsm_quality is left out: shadows stay a separate choice.
+        constexpr std::string_view kPresetQualityKeys[] = {
+            "openpbr_env_quality",
+            "atmosphere_quality",
+            "clouds_quality",
+            "shafts_quality",
+            "screen_probes_quality",
+            "rt_reflections_quality",
+            "ssao_quality",
+            "gtao_quality",
+            "ssr_quality",
+            "taa_quality",
+            "upsample_quality",
+            "fxaa_quality",
+            "auto_exposure_quality",
+            "bloom_quality",
+            "dof_quality",
+            "motion_blur_quality",
+        };
+
+        struct PresetTier
+        {
+            const ExposedVar *var;
+            int tier;
+        };
+
+        std::vector<PresetTier> GatherPresetTiers(ScriptSystem &ss, const std::vector<ExposedVar> &vars)
+        {
+            std::vector<PresetTier> tiers;
+            for (const ExposedVar &var : vars)
+            {
+                const auto key = std::find(std::begin(kPresetQualityKeys), std::end(kPresetQualityKeys), var.name);
+                if (key == std::end(kPresetQualityKeys) || var.type != ExposedVar::Type::Number)
+                    continue;
+
+                const sol::object value = ss.GetPipelineValue(var);
+                const int tier = value.is<double>() ? static_cast<int>(value.as<double>()) : 0;
+                tiers.push_back({&var, std::clamp(tier, 0, kCustomTier)});
+            }
+
+            return tiers;
+        }
+
+        bool DrawPendingPreset(ScriptSystem &ss, const std::vector<PresetTier> &tiers, int &pending)
+        {
+            const int tier = pending;
+            const char *name = kQualityTierNames[tier];
+            const auto differs = [tier](const PresetTier &entry)
+            {
+                return entry.tier != tier;
+            };
+            const int count = static_cast<int>(std::count_if(tiers.begin(), tiers.end(), differs));
+
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::StatusTone::Warning));
+            if (count == 0)
+                ImGui::TextWrapped("Pending preset %s: every quality tier is already %s. Nothing to apply.",
+                                   name,
+                                   name);
+            else
+                ImGui::TextWrapped("Pending preset %s, not applied yet. Settings that would change: %d", name, count);
+            ImGui::PopStyleColor();
+
+            for (const PresetTier &entry : tiers)
+            {
+                if (!differs(entry))
+                    continue;
+
+                const std::string label = ui::ExposedLabel(entry.var->name);
+                ImGui::TextWrapped("%s: %s -> %s", label.c_str(), kQualityTierNames[entry.tier], name);
+            }
+
+            bool applied = false;
+            if (count > 0)
+            {
+                if (ImGui::Button("Apply##graphics_preset"))
+                {
+                    lua_State *L = ss.GetLua().lua_state();
+                    for (const PresetTier &entry : tiers)
+                    {
+                        if (differs(entry))
+                            ss.SetPipelineValue(*entry.var, sol::make_object(L, static_cast<double>(tier)));
+                    }
+
+                    pending = -1;
+                    applied = true;
+                }
+
+                ImGui::SameLine();
+            }
+
+            if (ImGui::Button("Cancel##graphics_preset"))
+                pending = -1;
+
+            return applied;
+        }
+
+        bool DrawGraphicsPreset(ScriptSystem &ss, const std::vector<ExposedVar> &vars, SettingsFocusRequest *focus)
+        {
+            const std::vector<PresetTier> tiers = GatherPresetTiers(ss, vars);
+            if (tiers.empty())
+                return false;
+
+            const Scene *scene = GetActiveScene();
+            const uint32_t generation = scene ? scene->GetGeneration() : 0;
+            const int frame = ImGui::GetFrameCount();
+            static const Scene *owner = nullptr;
+            static uint32_t version = 0;
+            static int lastFrame = -2;
+            static int pending = -1;
+
+            // Two panels may draw this in one frame; only a skipped frame drops the staged choice.
+            if (owner != scene || version != generation || frame - lastFrame > 1)
+                pending = -1;
+
+            owner = scene;
+            version = generation;
+            lastFrame = frame;
+
+            const int first = tiers.front().tier;
+            const bool uniform = std::all_of(tiers.begin(), tiers.end(), [first](const PresetTier &entry)
+                                             { return entry.tier == first; });
+            const int current = uniform ? first : kCustomTier;
+
+            if (ImGui::BeginCombo(ui::LabelLeft("Graphics Preset", 11.f), kQualityTierNames[current]))
+            {
+                for (int i = 0; i < IM_ARRAYSIZE(kQualityTierNames); ++i)
+                {
+                    if (ImGui::Selectable(kQualityTierNames[i], i == current) && i != kCustomTier)
+                        pending = i;
+                }
+
+                ImGui::EndCombo();
+            }
+            ui::ItemTooltip("Set every feature quality tier below at once. Picking a tier lists the changes first; "
+                            "nothing changes until Apply. Custom means the tiers differ. Render path, HDR, color, "
+                            "render scale, shadows, present mode and feature switches are not touched.");
+            const std::string_view focusKey = focus && focus->active ? std::string_view(focus->key) : std::string_view{};
+            ApplyPipelineFocus(focus, "graphics_preset", focusKey);
+
+            if (pending < 0)
+                return false;
+
+            return DrawPendingPreset(ss, tiers, pending);
+        }
     } // namespace
 
     const char *PipelineSettingTooltip(std::string_view name)
@@ -258,11 +545,14 @@ namespace pe
         return nullptr;
     }
 
-    bool DrawExposedValues(const std::vector<ExposedVar> &vars, lua_State *L,
-                           const std::function<sol::object(const ExposedVar &)> &get,
-                           const std::function<void(const ExposedVar &, const sol::object &)> &set,
-                           const char *tooltip,
-                           const std::function<const char *(const ExposedVar &)> &varTooltip)
+    static bool DrawExposedValuesImpl(const std::vector<ExposedVar> &vars,
+                                      lua_State *L,
+                                      const std::function<sol::object(const ExposedVar &)> &get,
+                                      const std::function<void(const ExposedVar &, const sol::object &)> &set,
+                                      const char *tooltip,
+                                      const std::function<const char *(const ExposedVar &)> &varTooltip,
+                                      SettingsFocusRequest *focus,
+                                      bool isPipeline)
     {
         // A value nests under the bool value its exposed_when names; anything else is a root.
         std::unordered_map<std::string, std::vector<const ExposedVar *>> children;
@@ -273,6 +563,12 @@ namespace pe
                                                                       { return v.name == var.shownWhen && v.type == ExposedVar::Type::Bool; });
             (nested ? children[var.shownWhen] : roots).push_back(&var);
         }
+
+        const std::string effectiveFocusKey =
+            (focus && focus->active && !focus->key.empty())
+                ? ResolveEffectiveExposedKey(vars, get, focus->key)
+                : std::string{};
+
         bool changed = false;
         std::function<void(const ExposedVar &)> draw = [&](const ExposedVar &var)
         {
@@ -461,7 +757,10 @@ namespace pe
                 resolvedTooltip = tooltip;
             if (resolvedTooltip)
                 ui::ItemTooltip(resolvedTooltip);
+            ApplyPipelineFocus(focus, var.name, effectiveFocusKey);
             ImGui::PopID();
+            if (isPipeline)
+                DrawPipelineConflictNote(var.name);
             if (edited.valid())
             {
                 set(var, edited);
@@ -479,53 +778,143 @@ namespace pe
         return changed;
     }
 
-    bool DrawPipelineRenderPathControls()
+    bool DrawExposedValues(const std::vector<ExposedVar> &vars, lua_State *L,
+                           const std::function<sol::object(const ExposedVar &)> &get,
+                           const std::function<void(const ExposedVar &, const sol::object &)> &set,
+                           const char *tooltip,
+                           const std::function<const char *(const ExposedVar &)> &varTooltip)
+    {
+        return DrawExposedValuesImpl(vars, L, get, set, tooltip, varTooltip, nullptr, false);
+    }
+
+#if !defined(PE_WEB)
+    static bool DrawRenderMode(const std::vector<RenderQualityStatus> &report, SettingsFocusRequest *focus)
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+        bool changed = false;
+        const char *rtModeNames[] = {"Raster", "Hybrid", "Ray Tracing", "Path Tracing", "Live Path Tracing"};
+        const bool rtSupported = RHII.GetCaps().rayTracing;
+        const auto requested = static_cast<unsigned>(gs.requested_render_mode);
+        const char *preview = requested < IM_ARRAYSIZE(rtModeNames) ? rtModeNames[requested] : "Invalid";
+        if (ImGui::BeginCombo(ui::LabelLeft("Render Mode", 11.f), preview))
+        {
+            const int modeCount = rtSupported ? IM_ARRAYSIZE(rtModeNames) : 1;
+            for (int i = 0; i < modeCount; ++i)
+            {
+                const auto mode = static_cast<RenderMode>(i);
+                const bool selected = mode == gs.requested_render_mode;
+                if (ImGui::Selectable(rtModeNames[i], selected) && !selected)
+                {
+                    changed = true;
+                    EventSystem::PushEvent(EventType::SetRenderMode, mode);
+                }
+            }
+
+            ImGui::EndCombo();
+        }
+        ui::ItemTooltip("Path Tracing accumulates samples while the scene and camera are still.\n"
+                        "Live Path Tracing denoises each frame and reuses samples during motion.");
+        ApplyPipelineFocus(focus, "render_mode", focus && focus->active ? std::string_view(focus->key) : std::string_view{});
+
+        for (const auto &status : report)
+        {
+            if (status.feature != "render_mode")
+                continue;
+
+            ImGui::TextWrapped("Requested: %s. Active (latest schedule): %s.", preview, status.effective.c_str());
+            if (!status.reason.empty())
+                ImGui::TextWrapped("%s", status.reason.c_str());
+            else if (!rtSupported)
+                ImGui::TextWrapped("Only Raster is available. The active device or API does not support ray tracing.");
+
+            break;
+        }
+
+        return changed;
+    }
+#endif
+
+    static void DrawRenderQualityReport(const std::vector<RenderQualityStatus> &report);
+
+    static bool DrawPipelineRenderPathControlsImpl(SettingsFocusRequest *focus)
     {
         auto &gs = Settings::Get<SceneSettings>();
+        const SceneSettings &defaults = DefaultSceneSettings();
         bool changed = false;
 
-#if !defined(PE_WEB) // the web has no ray tracing
+        auto FocusKey = [focus]() -> std::string_view
         {
-            const char *rtModeNames[] = {"Raster", "Hybrid", "Ray Tracing", "Path Tracing", "Live Path Tracing"};
-            const bool rtSupported = RHII.GetCaps().rayTracing;
-            const int currentMode = static_cast<int>(ClampRenderModeToRayTracingSupport(gs.render_mode, rtSupported));
-            const bool fallback = gs.requested_render_mode != gs.render_mode;
-            const char *preview = fallback && !rtSupported ? "Raster (fallback)" : rtModeNames[currentMode];
-            if (ImGui::BeginCombo(ui::LabelLeft("Render Mode", 11.f), preview))
-            {
-                const int modeCount = rtSupported ? IM_ARRAYSIZE(rtModeNames) : 1;
-                for (int i = 0; i < modeCount; ++i)
-                {
-                    const auto mode = static_cast<RenderMode>(i);
-                    const bool selected = mode == gs.requested_render_mode;
-                    if (ImGui::Selectable(rtModeNames[i], selected) && !selected)
-                    {
-                        changed = true;
-                        EventSystem::PushEvent(EventType::SetRenderMode, mode);
-                    }
-                }
+            return (focus && focus->active) ? std::string_view(focus->key) : std::string_view{};
+        };
 
-                ImGui::EndCombo();
-            }
-            ui::ItemTooltip("Path Tracing accumulates samples while the scene and camera are still.\n"
-                            "Live Path Tracing denoises each frame and reuses samples during motion.");
-        }
+#if !defined(PE_WEB)
+        const auto report = GetRenderQualityReport();
+        changed = DrawRenderMode(report, focus);
 #endif
 
         changed |= ImGui::Checkbox("HDR Scene Color", &gs.hdr);
-        ui::ItemTooltip("Preserve bright lighting for tone mapping and scene bloom before the HUD. Uses more GPU memory; GI enables this automatically.");
+        ui::ItemTooltip("Preserve bright lighting for tone mapping and bloom. Uses more GPU memory.");
+        ApplyPipelineFocus(focus, "hdr", FocusKey());
+
         changed |= ImGui::Checkbox("Linear Color", &gs.linear_color);
-        ui::ItemTooltip("Decode sRGB colour textures and colours before lighting and encode the image once at the end, as Unreal does. Forces HDR scene color and changes how the scene looks.");
+        ui::ItemTooltip("Decode sRGB colors before lighting and encode the result once at the end.");
+        ApplyPipelineFocus(focus, "linear_color", FocusKey());
+
+        const bool activeHDR = SceneUsesHDR();
+        if (gs.hdr != activeHDR)
+        {
+            if (activeHDR)
+            {
+                std::string reasons;
+                auto AppendReason = [&reasons](const char *reason)
+                {
+                    if (!reasons.empty())
+                        reasons += " / ";
+
+                    reasons += reason;
+                };
+
+                if (gs.linear_color)
+                    AppendReason("Linear Color");
+
+                if (RHII.GetCaps().rayTracing && IsPathTracing(gs.render_mode))
+                    AppendReason("Path Tracing");
+
+                if (RHII.GetCaps().rayTracing && gs.NeedsProbeTracing())
+                    AppendReason("GI probes");
+
+                if (!reasons.empty())
+                    ImGui::TextWrapped("Active HDR Scene Color: On (forced by %s).", reasons.c_str());
+                else
+                    ImGui::TextWrapped("Active HDR Scene Color: On");
+            }
+            else
+            {
+                ImGui::TextWrapped("Active HDR Scene Color: Off");
+            }
+        }
+        else if (SceneRequestsHDR() != activeHDR)
+        {
+            ImGui::TextWrapped("Active HDR Scene Color: %s", activeHDR ? "On" : "Off");
+        }
 
 #if !defined(PE_WEB) // OpenPBR is desktop only
         changed |= ImGui::Checkbox("OpenPBR", &gs.openpbr);
         ui::ItemTooltip("Shade MaterialX OpenPBR Surface materials via the desktop visibility buffer and compute material passes.");
+        ApplyPipelineFocus(focus, "openpbr", FocusKey());
+        if (gs.openpbr && !SceneUsesOpenPBR())
+            ImGui::TextWrapped("Using legacy materials. OpenPBR needs desktop barycentrics, quad derivatives and seven color attachments.");
+
         changed |= ImGui::Checkbox("OpenPBR debug view", &gs.openpbr_debug);
         ui::ItemTooltip("Write OpenPBR visibility-buffer reconstruction diagnostic codes to the visibility_debug target.");
+        ApplyPipelineFocus(focus, "openpbr_debug", FocusKey());
+        if (gs.openpbr_debug && !SceneUsesOpenPBRDebug())
+            ImGui::TextWrapped("Debug view requires active OpenPBR.");
 #endif
 
         bool dynamicRendering = gs.dynamic_rendering;
-        ImGui::BeginDisabled(!RHII.GetCaps().dynamicRendering);
+        const bool dynamicRenderingSupported = RHII.GetCaps().dynamicRendering;
+        ImGui::BeginDisabled(!dynamicRenderingSupported);
         if (ImGui::Checkbox("Dynamic Rendering", &dynamicRendering))
         {
             changed = true;
@@ -533,16 +922,62 @@ namespace pe
         }
         ImGui::EndDisabled();
         ui::ItemTooltip("Toggle Vulkan dynamic rendering path when supported.");
+        ApplyPipelineFocus(focus, "dynamic_rendering", FocusKey());
+        if (!dynamicRenderingSupported)
+            ImGui::TextWrapped("Dynamic Rendering is unavailable on the active device or API.");
+
+        const bool renderPathIsDefault =
+#if !defined(PE_WEB)
+            gs.requested_render_mode == defaults.requested_render_mode &&
+            gs.openpbr == defaults.openpbr &&
+            gs.openpbr_debug == defaults.openpbr_debug &&
+#endif
+            gs.hdr == defaults.hdr &&
+            gs.linear_color == defaults.linear_color &&
+            (!dynamicRenderingSupported || gs.dynamic_rendering == defaults.dynamic_rendering);
+
+        ImGui::BeginDisabled(renderPathIsDefault);
+        const bool resetRenderPath = ImGui::SmallButton("Reset Render Path");
+        ImGui::EndDisabled();
+        ui::ItemTooltip("Reset Render Mode, HDR, Linear Color, OpenPBR, and Dynamic Rendering to defaults.",
+                        ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+        if (resetRenderPath)
+        {
+#if !defined(PE_WEB)
+            if (gs.requested_render_mode != defaults.requested_render_mode)
+                EventSystem::PushEvent(EventType::SetRenderMode, defaults.requested_render_mode);
+
+            gs.openpbr = defaults.openpbr;
+            gs.openpbr_debug = defaults.openpbr_debug;
+#endif
+            gs.hdr = defaults.hdr;
+            gs.linear_color = defaults.linear_color;
+            if (dynamicRenderingSupported && gs.dynamic_rendering != defaults.dynamic_rendering)
+                EventSystem::PushEvent(EventType::DynamicRendering, defaults.dynamic_rendering);
+
+            changed = true;
+        }
+
+        if (ImGui::TreeNode("Render quality: requested -> effective"))
+        {
+#if defined(PE_WEB)
+            const auto report = GetRenderQualityReport();
+#endif
+            DrawRenderQualityReport(report);
+            ImGui::TreePop();
+        }
+
         return changed;
     }
 
-    static void DrawRenderQualityReport()
+    bool DrawPipelineRenderPathControls()
     {
-        if (!ImGui::TreeNode("Render quality: requested -> effective"))
-            return;
+        return DrawPipelineRenderPathControlsImpl(nullptr);
+    }
 
+    static void DrawRenderQualityReport(const std::vector<RenderQualityStatus> &report)
+    {
         ImGui::TextWrapped("Based on the latest pass schedule, not GPU timings.");
-        const auto report = GetRenderQualityReport();
         if (report.empty())
             ImGui::TextWrapped("No render quality data available.");
 
@@ -555,19 +990,23 @@ namespace pe
             if (!status.detail.empty())
                 ImGui::TextWrapped("%s", status.detail.c_str());
         }
-
-        ImGui::TreePop();
     }
 
-    bool DrawPipelineControls()
+    bool DrawPipelineControls(SettingsFocusRequest *focus)
     {
-        bool changed = DrawPipelineRenderPathControls();
-        DrawRenderQualityReport();
+        if (focus && focus->active && focus->section == "Pipeline" && focus->key.empty())
+        {
+            ImGui::SetScrollHereY(0.25f);
+            focus->active = false;
+        }
+
+        bool changed = DrawPipelineRenderPathControlsImpl(focus);
 
         if (!HasGlobalSystem<ScriptSystem>()) // the Animator runs no scripts
             return changed;
+
         ScriptSystem *ss = GetGlobalSystem<ScriptSystem>();
-        changed |= DrawPipelineScriptPicker(*ss);
+        changed |= DrawPipelineScriptPicker(*ss, focus);
 
         const std::vector<ExposedVar> *values = ss->GetPipelineValues();
         if (!values)
@@ -575,8 +1014,11 @@ namespace pe
             ImGui::TextDisabled("The pipeline script did not load; the console has the error.");
             return changed;
         }
+
         ImGui::SeparatorText("Values");
-        changed |= DrawExposedValues(
+        changed |= DrawGraphicsPreset(*ss, *values, focus);
+
+        changed |= DrawExposedValuesImpl(
             *values,
             ss->GetLua().lua_state(),
             [ss](const ExposedVar &var)
@@ -589,7 +1031,9 @@ namespace pe
             },
             "Custom value exposed by the active pipeline script.",
             [](const ExposedVar &var)
-            { return PipelineSettingTooltip(var.name); });
+            { return PipelineSettingTooltip(var.name); },
+            focus,
+            true);
         return changed;
     }
 } // namespace pe

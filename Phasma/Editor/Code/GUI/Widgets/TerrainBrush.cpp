@@ -75,11 +75,24 @@ namespace pe
                         "Flatten: pull toward the height under the stroke start. Scatter: plant the "
                         "selected Scatter Mesh (Ctrl erases). All strokes persist and serialize.");
         ImGui::SetNextItemWidth(120.0f);
-        ImGui::DragFloat(ui::LabelAbove("Radius (m)"), &m_radius, 0.1f, 0.5f, 64.0f, "%.1f");
+        ImGui::DragFloat(
+            ui::LabelAbove("Radius (m)"),
+            &m_radius,
+            0.1f,
+            0.5f,
+            64.0f,
+            "%.1f m",
+            ImGuiSliderFlags_AlwaysClamp);
         if (m_mode == static_cast<int>(Mode::Smooth) || m_mode == static_cast<int>(Mode::Flatten))
         {
             ImGui::SetNextItemWidth(120.0f);
-            ImGui::SliderFloat(ui::LabelAbove("Strength"), &m_strength, 0.05f, 1.0f, "%.2f");
+            ImGui::SliderFloat(
+                ui::LabelAbove("Strength"),
+                &m_strength,
+                0.05f,
+                1.0f,
+                "%.2f",
+                ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip("Level weight per stamp — low values converge gently over a held stroke.");
         }
         if (m_mode == static_cast<int>(Mode::Scatter))

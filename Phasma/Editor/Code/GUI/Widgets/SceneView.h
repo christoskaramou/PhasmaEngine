@@ -15,7 +15,8 @@ namespace pe
 
     private:
         // cycle: a repeated click on the selection steps to the next hit behind it; right-click keeps it.
-        NodeId *PerformObjectPicking(float normalizedX, float normalizedY, bool cycle = true);
+        NodeId *PerformObjectPicking(float normalizedX, float normalizedY, bool cycle = true, bool select = true);
+        void HandleViewportDragDrop(const ImVec2 &imageMin, const ImVec2 &imageMax, const ImVec2 &imageSize);
         void OpenAgentContextMenu(float normalizedX, float normalizedY);
         void DrawAgentContextMenu();
 

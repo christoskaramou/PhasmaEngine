@@ -280,7 +280,7 @@ namespace pe
         ImGui::PushID(label.c_str());
 
         ImGui::Columns(2);
-        ImGui::SetColumnWidth(0, columnWidth);
+        ImGui::SetColumnWidth(0, std::min(columnWidth * ImGui::GetIO().FontGlobalScale, ImGui::GetWindowWidth() * 0.4f));
 
         if (type == TransformType::Position)
         {
@@ -300,20 +300,26 @@ namespace pe
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{5, 0});
         ImGui::PushMultiItemsWidths(3, ImGui::CalcItemWidth());
 
+        const char *format = "%.2f";
+        if (type == TransformType::Position)
+            format = "%.2f m";
+        else if (type == TransformType::Rotation)
+            format = "%.2f\xC2\xB0";
+
         // X
-        ImGui::DragFloat("##X", &values.x, 0.1f, 0.0f, 0.0f, "%.2f");
+        ImGui::DragFloat("##X", &values.x, 0.1f, 0.0f, 0.0f, format);
         ui::ItemTooltip(type == TransformType::Position ? "Edit local X position." : (type == TransformType::Rotation ? "Edit local X rotation in degrees." : "Edit local X scale."));
         ImGui::PopItemWidth();
         ImGui::SameLine();
 
         // Y
-        ImGui::DragFloat("##Y", &values.y, 0.1f, 0.0f, 0.0f, "%.2f");
+        ImGui::DragFloat("##Y", &values.y, 0.1f, 0.0f, 0.0f, format);
         ui::ItemTooltip(type == TransformType::Position ? "Edit local Y position." : (type == TransformType::Rotation ? "Edit local Y rotation in degrees." : "Edit local Y scale."));
         ImGui::PopItemWidth();
         ImGui::SameLine();
 
         // Z
-        ImGui::DragFloat("##Z", &values.z, 0.1f, 0.0f, 0.0f, "%.2f");
+        ImGui::DragFloat("##Z", &values.z, 0.1f, 0.0f, 0.0f, format);
         ui::ItemTooltip(type == TransformType::Position ? "Edit local Z position." : (type == TransformType::Rotation ? "Edit local Z rotation in degrees." : "Edit local Z scale."));
         ImGui::PopItemWidth();
 

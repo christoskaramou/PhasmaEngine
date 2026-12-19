@@ -1,4 +1,5 @@
 #include "Hierarchy.h"
+#include "Properties.h"
 #include "Camera/Camera.h"
 #include "FileBrowser.h"
 #include "FileSelector.h"
@@ -26,21 +27,6 @@
 
 namespace pe
 {
-    // Unity-style colors
-    namespace HierarchyStyle
-    {
-        // Unity dark theme colors
-        const ImVec4 WindowBg = ImVec4(0.22f, 0.22f, 0.22f, 1.0f);
-        const ImVec4 HeaderBg = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-        const ImVec4 HeaderHovered = ImVec4(0.17f, 0.36f, 0.53f, 1.0f);
-        const ImVec4 HeaderActive = ImVec4(0.26f, 0.59f, 0.98f, 0.8f);
-        const ImVec4 SelectionBg = ImVec4(0.17f, 0.36f, 0.53f, 1.0f);
-        const ImVec4 SelectionBgUnfocused = ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
-        const ImVec4 TextNormal = ImVec4(0.86f, 0.86f, 0.86f, 1.0f);
-        const ImVec4 TextDisabled = ImVec4(0.50f, 0.50f, 0.50f, 1.0f);
-        const ImVec4 TreeLineBg = ImVec4(0.35f, 0.35f, 0.35f, 0.5f);
-    } // namespace HierarchyStyle
-
     namespace
     {
         // Built-in primitives for the Hierarchy "Add -> Mesh" submenus, sorted by display name. One table
@@ -81,6 +67,18 @@ namespace pe
              { return Primitives::CreateUvSphere(); }, "UV sphere primitive mesh."},
         };
     } // namespace
+
+    static std::string ToLowerAscii(const char *text)
+    {
+        std::string out;
+        if (!text)
+            return out;
+
+        for (const char *p = text; *p; ++p)
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+
+        return out;
+    }
 
     // Case-insensitive substring test without the per-row ToLower() allocation.
     static bool ContainsCI(const std::string &value, const char *needle)
@@ -131,30 +129,62 @@ namespace pe
         Widget::Init(gui);
     }
 
+    void Hierarchy::CreateEmptyNode(Scene &scene, NodeId *parent)
+    {
+        UndoRedo::Instance().RecordSnapshot(scene, "Added Node");
+        NodeId *node = scene.CreateNode("Empty Node", parent);
+        if (parent)
+            scene.MarkNodeDirty(node);
+
+        SelectionManager::Instance().Select(node, SelectionType::Node);
+    }
+
+    static void SelectSceneSettings(Scene &scene)
+    {
+        NodeId *node = scene.GetSceneSettingsNode();
+        if (!node)
+        {
+            UndoRedo::Instance().RecordSnapshot(scene, "Added Scene Settings");
+            scene.EnsureSceneSettingsNodeFromSettings(true);
+            node = scene.GetSceneSettingsNode();
+        }
+
+        if (node)
+            SelectionManager::Instance().Select(node, SelectionType::Node);
+    }
+
+    void Hierarchy::DrawSceneSettingsButton(Scene &scene, GUI *gui)
+    {
+        auto *properties = gui ? gui->GetWidget<Properties>() : nullptr;
+        const bool pinned = properties && properties->IsPinned();
+        const bool exists = scene.GetSceneSettingsNode() != nullptr;
+        const char *label = exists ? "Scene Settings" : "Add Scene Settings";
+        const float width = ImGui::GetContentRegionAvail().x;
+        if (ui::ButtonWidth(label) > width)
+            label = exists ? "Scene\nSettings" : "Add Scene\nSettings";
+
+        ImGui::BeginDisabled(pinned);
+        if (ImGui::Button(label, ImVec2(-1.f, 0.f)))
+        {
+            SelectSceneSettings(scene);
+            if (properties)
+                *properties->GetOpen() = true;
+
+            ImGui::SetWindowFocus("Properties");
+        }
+        ImGui::EndDisabled();
+
+        if (pinned)
+            ui::ItemTooltip("Right-click the Properties tab and unpin it to inspect scene settings.",
+                            ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+        else
+            ui::ItemTooltip(exists ? "Select the scene settings node." : "Create and select the scene settings node.");
+    }
+
     void Hierarchy::Update()
     {
         if (!m_open)
             return;
-
-        bool useUnityStyle = GUIState::s_guiStyle == GUIStyle::Unity;
-        int styleColorCount = 0;
-        int styleVarCount = 0;
-
-        // Apply Unity-style overrides only when Unity style is selected
-        if (useUnityStyle)
-        {
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, HierarchyStyle::WindowBg);
-            ImGui::PushStyleColor(ImGuiCol_Header, HierarchyStyle::SelectionBg);
-            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, HierarchyStyle::HeaderHovered);
-            ImGui::PushStyleColor(ImGuiCol_HeaderActive, HierarchyStyle::HeaderActive);
-            ImGui::PushStyleColor(ImGuiCol_Text, HierarchyStyle::TextNormal);
-            styleColorCount = 5;
-
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
-            ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 14.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
-            styleVarCount = 3;
-        }
 
         ImGui::Begin("Hierarchy", &m_open);
         GUIState::s_hierarchyFocused = ImGui::IsWindowFocused();
@@ -223,19 +253,6 @@ namespace pe
             recordSnapshot("Added Terrain");
             NodeId *node = scene.CreateTerrainNode();
             selection.Select(node, SelectionType::Node);
-        };
-
-        auto createSceneSettings = [&scene, &selection, &recordSnapshot]()
-        {
-            if (NodeId *existing = scene.GetSceneSettingsNode())
-            {
-                selection.Select(existing, SelectionType::Node);
-                return;
-            }
-            recordSnapshot("Added Scene Settings");
-            scene.EnsureSceneSettingsNodeFromSettings(true);
-            if (NodeId *node = scene.GetSceneSettingsNode())
-                selection.Select(node, SelectionType::Node);
         };
 
         auto selectedSpriteAsset = []() -> std::filesystem::path
@@ -326,13 +343,8 @@ namespace pe
             ui::ItemTooltip(parent ? "Add a child camera node." : "Create a camera node.");
 
             if (ImGui::MenuItem("Empty Node"))
-            {
-                recordSnapshot("Added Node");
-                NodeId *node = scene.CreateNode("Empty Node", parent);
-                if (parent)
-                    scene.MarkNodeDirty(node);
-                selection.Select(node, SelectionType::Node);
-            }
+                CreateEmptyNode(scene, parent);
+
             ui::ItemTooltip(parent ? "Add an empty child transform node." : "Create an empty transform node.");
 
             const bool lightMenuOpen = ImGui::BeginMenu("Light");
@@ -461,7 +473,7 @@ namespace pe
             if (!parent)
             {
                 if (!scene.GetSceneSettingsNode() && ImGui::MenuItem("Scene Settings"))
-                    createSceneSettings();
+                    SelectSceneSettings(scene);
                 if (!scene.GetSceneSettingsNode())
                     ui::ItemTooltip("Add the scene settings node (global render + default post-process). One per scene.");
 
@@ -569,15 +581,11 @@ namespace pe
                               "Save");
         };
 
-        // Add Button
-        float buttonWidth = ImGui::GetContentRegionAvail().x * 0.8f;
-        float x = (ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + x);
-        if (ImGui::Button("Add", ImVec2(buttonWidth, 0.f)))
-            ImGui::OpenPopup("AddEntityPopup");
-        ui::ItemTooltip("Open the scene-object creation menu.");
+        DrawSceneSettingsButton(scene, m_gui);
 
-        // Scene name with new scene/settings buttons
+        bool openAddEntityPopup = false;
+
+        // Scene header with Add object, New scene, and scene name
         {
             std::string sceneName = scene.GetSceneName();
             if (scene.IsDirty())
@@ -585,41 +593,59 @@ namespace pe
 
             std::string label = std::string(ICON_FA_SITEMAP) + "  " + sceneName;
             const float btnSize = ImGui::GetFrameHeight();
-            if (ImGui::BeginTable("##SceneHeader", 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings))
+            const float addWidth = ui::ButtonWidth(ICON_FA_PLUS " Add");
+            if (ImGui::BeginTable("##SceneHeader",
+                                  3,
+                                  ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings))
             {
+                ImGui::TableSetupColumn("add", ImGuiTableColumnFlags_WidthFixed, addWidth);
                 ImGui::TableSetupColumn("new", ImGuiTableColumnFlags_WidthFixed, btnSize);
                 ImGui::TableSetupColumn("name", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("settings", ImGuiTableColumnFlags_WidthFixed, btnSize);
                 ImGui::TableNextRow();
 
                 ImGui::TableNextColumn();
-                if (ImGui::Button(ICON_FA_PLUS, ImVec2(btnSize, btnSize)))
+                if (ImGui::Button(ICON_FA_PLUS " Add", ImVec2(addWidth, btnSize)))
+                    openAddEntityPopup = true;
+                ui::ItemTooltip("Add a new object, light, camera, or mesh to the scene.");
+
+                ImGui::TableNextColumn();
+                if (ui::CenteredIconButton("##NewScene", ICON_FA_FILE, ImVec2(btnSize, btnSize)))
                     m_gui->NewScene();
                 ui::ItemTooltip("Create a new empty scene.");
 
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.7f, 0.8f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::StatusTone::Accent));
                 ImGui::TextUnformatted(label.c_str());
                 ImGui::PopStyleColor();
-
-                ImGui::TableNextColumn();
-                if (ui::CenteredIconButton("##SceneSettings", ICON_FA_GEAR, ImVec2(btnSize, btnSize)))
-                    createSceneSettings();
-                ui::ItemTooltip("Open scene settings.");
 
                 ImGui::EndTable();
             }
         }
 
+        // Compact filter row
+        {
+            const bool hasFilter = m_searchBuffer[0] != '\0';
+            const float clearWidth = hasFilter ? (ui::ButtonWidth("x") + ImGui::GetStyle().ItemSpacing.x) : 0.0f;
+            ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - clearWidth));
+            ImGui::InputTextWithHint("##HierarchyFilter",
+                                     "Filter objects...",
+                                     m_searchBuffer,
+                                     IM_ARRAYSIZE(m_searchBuffer),
+                                     ImGuiInputTextFlags_EscapeClearsAll);
+            ui::ItemTooltip("Filter scene objects and particle emitters by name.");
+
+            if (hasFilter)
+            {
+                ImGui::SameLine();
+                if (ImGui::Button("x##ClearHierarchyFilter"))
+                    m_searchBuffer[0] = '\0';
+                ui::ItemTooltip("Clear the hierarchy filter.");
+            }
+        }
+
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0.0f, 3.0f));
-
-        if (ImGui::BeginPopup("AddEntityPopup"))
-        {
-            drawAddEntityItems(nullptr);
-            ImGui::EndPopup();
-        }
 
         static NodeId *s_renameNode = nullptr;
         static int s_renameEmitterIndex = -1;
@@ -658,16 +684,25 @@ namespace pe
         }
 
         // Root Node - all scene objects live under here
+        const ImVec2 baseItemSpacing = ImGui::GetStyle().ItemSpacing;
+        const float treeRowPadY = 2.0f;
+        const float treeRowHeight = ImGui::GetFontSize() + treeRowPadY * 2.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(baseItemSpacing.x, 1.0f));
+
         ImGuiTreeNodeFlags rootFlags = ImGuiTreeNodeFlags_DefaultOpen |
                                        ImGuiTreeNodeFlags_SpanAvailWidth |
                                        ImGuiTreeNodeFlags_FramePadding |
                                        ImGuiTreeNodeFlags_OpenOnArrow;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, treeRowPadY));
         bool rootOpen = ImGui::TreeNodeEx("##RootNode", rootFlags, "%s  Root Node", ICON_FA_CUBE);
+        ImGui::PopStyleVar();
         const bool rootHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
         if (ImGui::BeginPopupContextItem("RootNodeContext"))
         {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, baseItemSpacing);
             drawAddEntityItems(nullptr);
+            ImGui::PopStyleVar();
             ImGui::EndPopup();
         }
         if (rootHovered)
@@ -693,6 +728,35 @@ namespace pe
 
         if (rootOpen)
         {
+            const bool filterActive = m_searchBuffer[0] != '\0';
+            std::string filterNeedle;
+            std::unordered_set<NodeId *> visibleNodes;
+            std::unordered_set<NodeId *> ancestorNodes;
+            if (filterActive)
+            {
+                filterNeedle = ToLowerAscii(m_searchBuffer);
+                const uint32_t totalNodes = scene.GetNodeCount();
+                for (uint32_t i = 0; i < totalNodes; ++i)
+                {
+                    NodeId *node = scene.GetNodeId(i);
+                    if (!ContainsCI(scene.GetNodeName(node), filterNeedle.c_str()))
+                        continue;
+
+                    visibleNodes.insert(node);
+                    NodeId *parent = scene.GetParent(node);
+                    while (parent)
+                    {
+                        ancestorNodes.insert(parent);
+                        if (!visibleNodes.insert(parent).second)
+                            break;
+
+                        parent = scene.GetParent(parent);
+                    }
+                }
+            }
+
+            size_t totalEmitterCount = 0;
+            size_t matchedEmitterCount = 0;
 
             // Particle Emitters
             {
@@ -706,11 +770,34 @@ namespace pe
                     while (names.size() < emitters.size())
                         names.push_back("Emitter " + std::to_string(names.size()));
 
+                    totalEmitterCount = emitters.size();
+                    if (filterActive)
+                    {
+                        for (int i = 0; i < static_cast<int>(emitters.size()); i++)
+                        {
+                            const std::string &emitterName = names[i];
+                            if (ContainsCI(emitterName, filterNeedle.c_str()))
+                                ++matchedEmitterCount;
+                        }
+                    }
+                    else
+                    {
+                        matchedEmitterCount = totalEmitterCount;
+                    }
+
                     bool emittersOpen = false;
                     bool emittersHovered = false;
-                    if (!emitters.empty())
+                    if (matchedEmitterCount > 0)
                     {
-                        emittersOpen = ImGui::TreeNodeEx("Particle Emitters", ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_FramePadding);
+                        if (filterActive)
+                            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+
+                        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, treeRowPadY));
+                        emittersOpen = ImGui::TreeNodeEx("Particle Emitters",
+                                                         ImGuiTreeNodeFlags_DefaultOpen |
+                                                             ImGuiTreeNodeFlags_SpanAvailWidth |
+                                                             ImGuiTreeNodeFlags_FramePadding);
+                        ImGui::PopStyleVar();
                         emittersHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
                     }
                     if (emittersOpen)
@@ -718,12 +805,14 @@ namespace pe
                         bool deleteAllEmitters = false;
                         if (ImGui::BeginPopupContextItem("EmittersContextMenu"))
                         {
+                            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, baseItemSpacing);
                             if (ImGui::MenuItem("Delete All Emitters"))
                             {
                                 recordUndo();
                                 deleteAllEmitters = true;
                             }
                             ui::ItemTooltip("Remove every particle emitter from the scene.");
+                            ImGui::PopStyleVar();
                             ImGui::EndPopup();
                         }
                         if (emittersHovered)
@@ -734,17 +823,24 @@ namespace pe
                         if (!deleteAllEmitters)
                             for (int i = 0; i < static_cast<int>(emitters.size()); i++)
                             {
-                                ImGuiTreeNodeFlags emitterFlags = ImGuiTreeNodeFlags_SpanAvailWidth |
-                                                                  ImGuiTreeNodeFlags_Leaf |
-                                                                  ImGuiTreeNodeFlags_FramePadding;
+                                std::string emitterName = (i < static_cast<int>(names.size()))
+                                                              ? names[i]
+                                                              : ("Emitter " + std::to_string(i));
+                                if (filterActive && !ContainsCI(emitterName, filterNeedle.c_str()))
+                                    continue;
 
-                                if (selection.GetSelectionType() == SelectionType::Emitter &&
-                                    selection.GetSelectedEmitterIndex() == i)
-                                    emitterFlags |= ImGuiTreeNodeFlags_Selected;
+                                const bool emitterSelected =
+                                    selection.GetSelectionType() == SelectionType::Emitter &&
+                                    selection.GetSelectedEmitterIndex() == i;
+                                const std::string emitterLabel =
+                                    std::string(" ") + ICON_FA_FIRE + "  " + emitterName + "##emitter_" + std::to_string(i);
 
-                                std::string emitterName = (i < static_cast<int>(names.size())) ? names[i] : ("Emitter " + std::to_string(i));
-
-                                bool emitterOpen = ImGui::TreeNodeEx((void *)(intptr_t)(i + 5000), emitterFlags, "%s  %s", ICON_FA_FIRE, emitterName.c_str());
+                                ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));
+                                ImGui::Selectable(emitterLabel.c_str(),
+                                                  emitterSelected,
+                                                  ImGuiSelectableFlags_AllowDoubleClick,
+                                                  ImVec2(0.0f, treeRowHeight));
+                                ImGui::PopStyleVar();
                                 const bool emitterHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
                                 if (ImGui::IsItemClicked(ImGuiMouseButton_Left) || ImGui::IsItemClicked(ImGuiMouseButton_Right))
@@ -762,6 +858,7 @@ namespace pe
 
                                 if (ImGui::BeginPopupContextItem())
                                 {
+                                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, baseItemSpacing);
                                     if (ImGui::MenuItem("Focus"))
                                     {
                                         selection.SelectEmitter(i);
@@ -785,13 +882,11 @@ namespace pe
                                         emitterToDelete = i;
                                     }
                                     ui::ItemTooltip("Delete this particle emitter.");
+                                    ImGui::PopStyleVar();
                                     ImGui::EndPopup();
                                 }
                                 if (emitterHovered)
                                     ui::TooltipText("Select this particle emitter; double-click to focus the camera.");
-
-                                if (emitterOpen)
-                                    ImGui::TreePop();
                             }
 
                         if (deleteAllEmitters)
@@ -829,24 +924,29 @@ namespace pe
             // no clipper for trees, and thousands of root rows otherwise pay the full per-row work.
             const bool anyPopupOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
             const bool dragActive = ImGui::GetDragDropPayload() != nullptr;
-            const float rowHeight = ImGui::GetFrameHeight();
+            const float rowHeight = treeRowHeight;
             NodeId *const selectedNodeForCull =
                 selection.GetSelectionType() == SelectionType::Node ? selection.GetSelectedNode() : nullptr;
 
             auto DrawNode = [&](auto &&self, NodeId *node) -> void
             {
+                if (filterActive && visibleNodes.find(node) == visibleNodes.end())
+                    return;
+
                 const std::string &nodeName = scene.GetNodeName(node);
                 const auto &children = scene.GetChildren(node);
-                bool hasChildren = !children.empty();
+                const bool hasChildren = !children.empty();
+                const bool hasVisibleChildren =
+                    filterActive ? (ancestorNodes.find(node) != ancestorNodes.end()) : hasChildren;
 
                 // Auto-expand parents
                 const bool expandRequested = m_nodesToExpand.find(node) != m_nodesToExpand.end();
 
-                bool isLeaf = !hasChildren;
+                const bool isLeaf = !hasVisibleChildren;
 
                 uintptr_t uniqueId = reinterpret_cast<uintptr_t>(node);
 
-                if (!anyPopupOpen && !dragActive && !expandRequested && node != selectedNodeForCull &&
+                if (!filterActive && !anyPopupOpen && !dragActive && !expandRequested && node != selectedNodeForCull &&
                     node != m_nodeToExpand && node != s_renameNode &&
                     !ImGui::IsRectVisible(ImVec2(1.0f, rowHeight)))
                 {
@@ -905,14 +1005,15 @@ namespace pe
                 const bool nodeEnabled = scene.IsNodeEnabled(node);
                 const bool hierarchyEnabled = scene.IsNodeHierarchyEnabled(node);
 
+                const bool nodeSelected =
+                    selection.GetSelectedNode() == node && selection.GetSelectionType() == SelectionType::Node;
+
                 ImGuiTreeNodeFlags nodeFlags = ImGuiTreeNodeFlags_SpanAvailWidth |
                                                ImGuiTreeNodeFlags_OpenOnArrow |
                                                ImGuiTreeNodeFlags_FramePadding;
-                if (isLeaf)
-                    nodeFlags |= ImGuiTreeNodeFlags_Leaf;
 
                 // Highlight if selected
-                if (selection.GetSelectedNode() == node && selection.GetSelectionType() == SelectionType::Node)
+                if (nodeSelected)
                 {
                     nodeFlags |= ImGuiTreeNodeFlags_Selected;
                     if (m_scrollToSelection && m_nodeToExpand == node)
@@ -925,23 +1026,57 @@ namespace pe
 
                 ImGui::PushID(node);
                 bool enabledEdit = nodeEnabled;
+                const float rowTopY = ImGui::GetCursorPosY();
+                const float checkboxSize = ImGui::GetFontSize();
+                const float checkboxOffsetY = std::max(0.0f, (rowHeight - checkboxSize) * 0.5f);
+
+                ImGui::SetCursorPosY(rowTopY + checkboxOffsetY);
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
                 if (ImGui::Checkbox("##Enabled", &enabledEdit))
                 {
                     recordSnapshot(enabledEdit ? "Enabled Node" : "Disabled Node");
                     scene.SetNodeEnabled(node, enabledEdit);
                 }
+                ImGui::PopStyleVar();
                 ui::ItemTooltip(enabledEdit ? "Disable this node and its subtree for rendering." : "Enable this node for rendering.");
+
                 ImGui::SameLine(0.0f, 4.0f);
+                ImGui::SetCursorPosY(rowTopY);
 
                 if (!hierarchyEnabled)
-                    ImGui::PushStyleColor(ImGuiCol_Text, HierarchyStyle::TextDisabled);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
 
-                // SetNextItemOpen applies to the next item only, so it must follow the checkbox.
-                if (expandRequested)
-                    ImGui::SetNextItemOpen(true);
+                bool nodeOpen = false;
+                if (isLeaf)
+                {
+                    const std::string rowLabel = std::string(" ") + icon + "  " + nodeName + mainCameraSuffix +
+                                                 (scriptError ? "  " ICON_FA_TRIANGLE_EXCLAMATION : "") +
+                                                 "##node_" + std::to_string(uniqueId);
+                    ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));
+                    ImGui::Selectable(rowLabel.c_str(),
+                                      nodeSelected,
+                                      ImGuiSelectableFlags_AllowDoubleClick,
+                                      ImVec2(0.0f, rowHeight));
+                    ImGui::PopStyleVar();
+                }
+                else
+                {
+                    // SetNextItemOpen applies to the next item only, so it must follow the checkbox.
+                    if (expandRequested)
+                        ImGui::SetNextItemOpen(true);
+                    else if (filterActive && hasVisibleChildren)
+                        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
 
-                bool nodeOpen = ImGui::TreeNodeEx((void *)uniqueId, nodeFlags, "%s  %s%s%s", icon, nodeName.c_str(), mainCameraSuffix,
-                                                  scriptError ? "  " ICON_FA_TRIANGLE_EXCLAMATION : "");
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, treeRowPadY));
+                    nodeOpen = ImGui::TreeNodeEx((void *)uniqueId,
+                                                 nodeFlags,
+                                                 "%s  %s%s%s",
+                                                 icon,
+                                                 nodeName.c_str(),
+                                                 mainCameraSuffix,
+                                                 scriptError ? "  " ICON_FA_TRIANGLE_EXCLAMATION : "");
+                    ImGui::PopStyleVar();
+                }
                 const bool nodeHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
                 if (!hierarchyEnabled)
                     ImGui::PopStyleColor();
@@ -1042,6 +1177,7 @@ namespace pe
 
                 if (ImGui::BeginPopupContextItem())
                 {
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, baseItemSpacing);
                     if (!(nodeCompFlags & Component_Skybox) && ImGui::MenuItem("Focus"))
                     {
                         selection.Select(node, SelectionType::Node);
@@ -1099,6 +1235,7 @@ namespace pe
                         }
                     }
                     ui::ItemTooltip("Delete this node when allowed.");
+                    ImGui::PopStyleVar();
                     ImGui::EndPopup();
                 }
                 if (nodeHovered)
@@ -1138,6 +1275,22 @@ namespace pe
                 NodeId *node = scene.GetNodeId(i);
                 if (!scene.GetParent(node))
                     DrawNode(DrawNode, node);
+            }
+
+            if (!filterActive && nodeCount == 0 && totalEmitterCount == 0)
+            {
+                ImGui::Spacing();
+                ImGui::TextDisabled("Scene is empty.");
+                if (ImGui::SmallButton("Add Object..."))
+                    openAddEntityPopup = true;
+                ui::ItemTooltip("Add a new object, light, camera, or mesh to the scene.");
+            }
+            else if (filterActive && visibleNodes.empty() && matchedEmitterCount == 0)
+            {
+                ImGui::Spacing();
+                ImGui::TextDisabled("No objects match \"%s\".", m_searchBuffer);
+                if (ImGui::SmallButton("Clear Filter"))
+                    m_searchBuffer[0] = '\0';
             }
 
             // Fill remaining space with dummy to allow dropping in empty area
@@ -1206,6 +1359,17 @@ namespace pe
 
             ImGui::TreePop(); // Root Node
         } // if (rootOpen)
+
+        ImGui::PopStyleVar(); // tree ItemSpacing
+
+        if (openAddEntityPopup)
+            ImGui::OpenPopup("AddEntityPopup");
+
+        if (ImGui::BeginPopup("AddEntityPopup"))
+        {
+            drawAddEntityItems(nullptr);
+            ImGui::EndPopup();
+        }
 
         if (s_openRenamePopup)
         {
@@ -1294,10 +1458,5 @@ namespace pe
         }
 
         ImGui::End();
-
-        if (styleVarCount > 0)
-            ImGui::PopStyleVar(styleVarCount);
-        if (styleColorCount > 0)
-            ImGui::PopStyleColor(styleColorCount);
     }
 } // namespace pe

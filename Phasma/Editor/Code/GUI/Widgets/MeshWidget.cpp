@@ -261,7 +261,15 @@ namespace pe
                     {
                         int shift = static_cast<int>(mesh->lodShift);
                         ImGui::SetNextItemWidth(120.0f);
-                        if (ImGui::DragInt(ui::LabelAbove("Shift LOD"), &shift, 0.1f, 0, static_cast<int>(mesh->lodCount) - 1))
+                        const bool shiftChanged = ImGui::DragInt(
+                            ui::LabelAbove("Shift LOD"),
+                            &shift,
+                            0.1f,
+                            0,
+                            static_cast<int>(mesh->lodCount) - 1,
+                            "%d",
+                            ImGuiSliderFlags_AlwaysClamp);
+                        if (shiftChanged)
                         {
                             mesh->lodShift =
                                 static_cast<uint32_t>(std::clamp(shift, 0, static_cast<int>(mesh->lodCount) - 1));
@@ -270,7 +278,14 @@ namespace pe
                         ui::ItemTooltip("LOD level offset added to the distance pick (0 = automatic, 1+ forces that "
                                         "many levels coarser, clamped to the last level).");
                         ImGui::SetNextItemWidth(120.0f);
-                        lodDirty |= ImGui::DragFloat(ui::LabelAbove("Distance Bias"), &mesh->lodBias, 0.01f, 0.05f, 20.0f);
+                        lodDirty |= ImGui::DragFloat(
+                            ui::LabelAbove("Distance Bias"),
+                            &mesh->lodBias,
+                            0.01f,
+                            0.05f,
+                            20.0f,
+                            "%.3f",
+                            ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Per-mesh multiplier on camera distance (>1 = drop detail sooner, "
                                         "<1 = keep detail longer).");
                     }
@@ -362,29 +377,51 @@ namespace pe
             }
             const bool saveMaterialHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
+            bool saveMaterialDragPreview = false;
             if (ImGui::BeginDragDropTarget())
             {
-                if (const ImGuiPayload *p = ImGui::AcceptDragDropPayload("CONTENT_BROWSER_ITEM"))
+                std::string pathStr;
+                if (const ImGuiPayload *p = ui::AcceptAssetPathPayload(pathStr))
                 {
-                    std::filesystem::path matPath((const char *)p->Data);
-                    if (matPath.extension() == ".mat")
+                    const std::filesystem::path matPath(pathStr);
+                    const std::string ext = ui::LowercaseExtension(matPath);
+                    const bool valid = (ext == ".mat");
+
+                    if (p->IsPreview())
                     {
-                        RendererSystem *renderer = GetGlobalSystem<RendererSystem>();
-                        if (renderer)
+                        const std::string msg =
+                            valid ? ("Drop material asset to apply: " + ui::PathFilenameUtf8(matPath))
+                                  : ("Unsupported material format: " + (ext.empty() ? std::string("(none)") : ext) +
+                                     " (.mat expected)");
+                        ui::DrawDropSlotPreview(valid, msg);
+                        saveMaterialDragPreview = true;
+                    }
+
+                    if (p->IsDelivery())
+                    {
+                        if (valid)
                         {
-                            renderer->WaitAllFramesCommands();
-                            if (mat && MaterialIO::LoadMaterial(*mat, matPath))
+                            RendererSystem *renderer = GetGlobalSystem<RendererSystem>();
+                            if (renderer)
                             {
-                                PropagateMeshChange(node);
-                                renderer->GetScene().UpdateTextures();
-                                m_gui->NotifyChange();
+                                renderer->WaitAllFramesCommands();
+                                if (mat && MaterialIO::LoadMaterial(*mat, matPath))
+                                {
+                                    PropagateMeshChange(node);
+                                    renderer->GetScene().UpdateTextures();
+                                    m_gui->NotifyChange();
+                                }
                             }
+                        }
+                        else
+                        {
+                            PE_WARN("[MeshWidget] Unsupported material format '%s' (.mat expected)", pathStr.c_str());
                         }
                     }
                 }
                 ImGui::EndDragDropTarget();
             }
-            if (saveMaterialHovered)
+            if (saveMaterialHovered && !saveMaterialDragPreview)
                 ui::TooltipText("Save the current material settings as a .mat asset, or drop a .mat here to apply it.");
 
             if (s_openSavePopup)
@@ -479,7 +516,7 @@ namespace pe
 
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 float alphaCutoff = curAlphaCutoff;
-                if (ImGui::SliderFloat("##AlphaCutoff", &alphaCutoff, 0.0f, 1.0f, "%.3f"))
+                if (ImGui::SliderFloat("##AlphaCutoff", &alphaCutoff, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
                 {
                     if (inst)
                         inst->SetAlphaCutoff(alphaCutoff);
@@ -517,7 +554,7 @@ namespace pe
                 ImGui::TableSetColumnIndex(1);
 
                 ImGui::SetNextItemWidth(-FLT_MIN);
-                if (ImGui::SliderFloat("##Metallic", &metallic, 0.0f, 1.0f, "%.3f"))
+                if (ImGui::SliderFloat("##Metallic", &metallic, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
                 {
                     if (inst)
                         inst->SetMetallic(metallic);
@@ -536,7 +573,7 @@ namespace pe
                 ImGui::TableSetColumnIndex(1);
 
                 ImGui::SetNextItemWidth(-FLT_MIN);
-                if (ImGui::SliderFloat("##Roughness", &roughness, 0.0f, 1.0f, "%.3f"))
+                if (ImGui::SliderFloat("##Roughness", &roughness, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp))
                 {
                     if (inst)
                         inst->SetRoughness(roughness);
@@ -669,20 +706,43 @@ namespace pe
             }
         }
 
+        const bool browseMtlxHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
+        bool mtlxDragPreview = false;
         if (ImGui::BeginDragDropTarget())
         {
-            if (const auto *payload = ImGui::AcceptDragDropPayload("CONTENT_BROWSER_ITEM"))
+            std::string pathStr;
+            if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
             {
-                const std::filesystem::path path(static_cast<const char *>(payload->Data));
-                if (path.extension() == ".mtlx")
+                const std::filesystem::path path(pathStr);
+                const std::string ext = ui::LowercaseExtension(path);
+                const bool valid = (ext == ".mtlx");
+
+                if (payload->IsPreview())
                 {
-                    std::snprintf(state.document, sizeof(state.document), "%s",
-                                  static_cast<const char *>(payload->Data));
+                    const std::string msg =
+                        valid ? ("Drop MaterialX document: " + ui::PathFilenameUtf8(path))
+                              : ("Unsupported MaterialX format: " + (ext.empty() ? std::string("(none)") : ext) +
+                                 " (.mtlx expected)");
+                    ui::DrawDropSlotPreview(valid, msg);
+                    mtlxDragPreview = true;
+                }
+
+                if (payload->IsDelivery())
+                {
+                    if (valid)
+                    {
+                        std::snprintf(state.document, sizeof(state.document), "%s", pathStr.c_str());
+                    }
+                    else
+                    {
+                        PE_WARN("[MeshWidget] Unsupported MaterialX format '%s' (.mtlx expected)", pathStr.c_str());
+                    }
                 }
             }
             ImGui::EndDragDropTarget();
         }
-        ui::ItemTooltip("Choose or drop a .mtlx document, enter its material name, then assign it.");
+        if (browseMtlxHovered && !mtlxDragPreview)
+            ui::TooltipText("Choose or drop a .mtlx document, enter its material name, then assign it.");
 
         ImGui::InputText(ui::LabelAbove("MaterialX material"), state.material, sizeof(state.material));
         if (!ImGui::Button("Assign MaterialX"))
@@ -829,39 +889,144 @@ namespace pe
                         img = mat->textures[i].get();
                     std::string id = "##tex" + std::to_string(i);
 
+                    auto applyTexture = [this, mesh, node, i](const std::string &path)
+                    {
+                        Queue *queue = RHII.GetMainQueue();
+                        CommandBuffer *cmd = queue->AcquireCommandBuffer();
+                        cmd->Begin();
+
+                        std::error_code ec;
+                        std::filesystem::path normalized = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+                        if (ec)
+                            normalized = path;
+                        std::string normalizedStr(reinterpret_cast<const char *>(normalized.u8string().c_str()));
+
+                        ResourceHandle<Image> newImg = ResourceManager::Get().Find<Image>(normalizedStr);
+                        if (!newImg)
+                        {
+                            Image *rawImg = Image::LoadRGBA8(cmd, normalizedStr);
+                            if (rawImg)
+                            {
+                                std::shared_ptr<Image> sharedImage(rawImg,
+                                                                   [](Image *img)
+                                                                   {
+                                                                       Image::Destroy(img);
+                                                                   });
+                                ResourceManager::Get().Register<Image>(normalizedStr, sharedImage);
+                                newImg = ResourceHandle<Image>(sharedImage);
+                            }
+                        }
+
+                        cmd->End();
+                        queue->Submit(1, &cmd, nullptr, nullptr);
+                        cmd->Wait();
+                        queue->ReturnCommandBuffer(cmd);
+
+                        if (newImg)
+                        {
+                            if (mesh->materialInstance)
+                            {
+                                mesh->materialInstance->SetTexture(static_cast<TextureType>(i), newImg);
+                                uint32_t newMask = mesh->materialInstance->GetTextureMask() | (1 << i);
+                                mesh->materialInstance->SetTextureMask(newMask);
+                            }
+                            else if (mesh->material)
+                            {
+                                mesh->material->textures[i] = newImg;
+                                mesh->material->textureMask |= (1 << i);
+                            }
+
+                            PropagateMeshChange(node);
+
+                            RendererSystem *renderer = GetGlobalSystem<RendererSystem>();
+                            if (renderer)
+                                renderer->GetScene().UpdateTextures();
+                            m_gui->NotifyChange();
+                        }
+                    };
+
                     // Thumbnail / Button
                     bool clicked = false;
+                    bool hasDropItem = false;
+                    bool slotHovered = false;
+                    bool dragPreviewShown = false;
                     float size = 32.f;
+                    void *desc = img ? GetDescriptor(img) : nullptr;
                     if (img)
                     {
-                        void *desc = GetDescriptor(img);
                         if (desc)
                         {
                             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2, 2));
                             if (ImGui::ImageButton(id.c_str(), (ImTextureID)desc, ImVec2(size, size)))
                                 clicked = true;
                             ImGui::PopStyleVar();
-
-                            if (ImGui::IsItemHovered())
-                            {
-                                ImGui::BeginTooltip();
-                                ImGui::TextUnformatted("Click to choose a replacement texture.");
-                                ImGui::Separator();
-                                ImGui::Text("%s", img->GetName().c_str());
-                                ImGui::Text("Resolution: %ux%u", img->GetWidth(), img->GetHeight());
-                                ImGui::Text("Format: %s", ::PeFormatName(img->GetFormat()));
-                                ImGui::Text("Mips: %u", img->GetMipLevels());
-                                float aspect = img->GetWidth_f() / img->GetHeight_f();
-                                ImGui::Image((ImTextureID)desc, ImVec2(256 * aspect, 256));
-                                ImGui::EndTooltip();
-                            }
+                            hasDropItem = true;
+                            slotHovered = ImGui::IsItemHovered();
                         }
                     }
                     else
                     {
                         if (ImGui::Button(("Select..." + id).c_str(), ImVec2(-FLT_MIN, 0.f)))
                             clicked = true;
-                        ui::ItemTooltip("Select a texture asset for this material slot.");
+                        hasDropItem = true;
+                        slotHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
+                    }
+
+                    if (hasDropItem && ImGui::BeginDragDropTarget())
+                    {
+                        std::string pathStr;
+                        if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
+                        {
+                            const std::filesystem::path dropPath(pathStr);
+                            const std::string ext = ui::LowercaseExtension(dropPath);
+                            const bool valid = ui::IsSupportedTextureExtension(ext);
+
+                            if (payload->IsPreview())
+                            {
+                                const std::string msg =
+                                    valid ? ("Drop texture onto " + std::string(textureNames[i]))
+                                          : ("Unsupported texture format: " +
+                                             (ext.empty() ? std::string("(none)") : ext));
+                                ui::DrawDropSlotPreview(valid, msg);
+                                dragPreviewShown = true;
+                            }
+
+                            if (payload->IsDelivery())
+                            {
+                                if (valid)
+                                {
+                                    applyTexture(pathStr);
+                                }
+                                else
+                                {
+                                    PE_WARN("[MeshWidget] Unsupported texture format '%s' for slot '%s'",
+                                            pathStr.c_str(),
+                                            textureNames[i]);
+                                }
+                            }
+                        }
+                        ImGui::EndDragDropTarget();
+                    }
+
+                    if (slotHovered && !dragPreviewShown)
+                    {
+                        if (img && desc)
+                        {
+                            ImGui::BeginTooltip();
+                            ImGui::TextUnformatted("Click to choose or drop a replacement texture.");
+                            ImGui::Separator();
+                            ImGui::Text("%s", img->GetName().c_str());
+                            ImGui::Text("Resolution: %ux%u", img->GetWidth(), img->GetHeight());
+                            ImGui::Text("Format: %s", ::PeFormatName(img->GetFormat()));
+                            ImGui::Text("Mips: %u", img->GetMipLevels());
+                            float aspect = img->GetWidth_f() / img->GetHeight_f();
+                            ImGui::Image((ImTextureID)desc, ImVec2(256 * aspect, 256));
+                            ImGui::EndTooltip();
+                        }
+                        else if (!img)
+                        {
+                            ui::TooltipText("Select or drop a texture asset for this material slot.");
+                        }
                     }
 
                     ImGui::SameLine();
@@ -898,55 +1063,10 @@ namespace pe
                     {
                         if (auto *fs = m_gui->GetWidget<FileSelector>())
                         {
-                            fs->OpenSelection([this, mesh, node, i](const std::string &path)
+                            fs->OpenSelection([applyTexture](const std::string &path)
                                               {
-                                Queue *queue = RHII.GetMainQueue();
-                                CommandBuffer *cmd = queue->AcquireCommandBuffer();
-                                cmd->Begin();
-
-                                // Load texture via ResourceManager
-                                std::error_code ec;
-                                std::filesystem::path normalized = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
-                                if (ec) normalized = path;
-                                std::string normalizedStr(reinterpret_cast<const char *>(normalized.u8string().c_str()));
-
-                                ResourceHandle<Image> newImg = ResourceManager::Get().Find<Image>(normalizedStr);
-                                if (!newImg)
-                                {
-                                    Image *rawImg = Image::LoadRGBA8(cmd, normalizedStr);
-                                    if (rawImg)
-                                    {
-                                        std::shared_ptr<Image> sharedImage(rawImg, [](Image *img) { Image::Destroy(img); });
-                                        ResourceManager::Get().Register<Image>(normalizedStr, sharedImage);
-                                        newImg = ResourceHandle<Image>(sharedImage);
-                                    }
-                                }
-
-                                cmd->End();
-                                queue->Submit(1, &cmd, nullptr, nullptr);
-                                cmd->Wait();
-                                queue->ReturnCommandBuffer(cmd);
-
-                                if (newImg)
-                                {
-                                    if (mesh->materialInstance)
-                                    {
-                                        mesh->materialInstance->SetTexture(static_cast<TextureType>(i), newImg);
-                                        uint32_t newMask = mesh->materialInstance->GetTextureMask() | (1 << i);
-                                        mesh->materialInstance->SetTextureMask(newMask);
-                                    }
-                                    else if (mesh->material)
-                                    {
-                                        mesh->material->textures[i] = newImg;
-                                        mesh->material->textureMask |= (1 << i);
-                                    }
-                                    PropagateMeshChange(node);
-
-                                    RendererSystem *renderer = GetGlobalSystem<RendererSystem>();
-                                    if (renderer)
-                                        renderer->GetScene().UpdateTextures();
-                                    m_gui->NotifyChange();
-                                } return true; });
+                                                  applyTexture(path);
+                                                  return true; });
                         }
                     }
                 }

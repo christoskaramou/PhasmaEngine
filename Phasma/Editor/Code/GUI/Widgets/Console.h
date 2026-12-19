@@ -2,6 +2,8 @@
 #include "GUI/Widget.h"
 #include "imgui/imgui.h"
 
+#include <atomic>
+
 namespace pe
 {
     struct LogEntry
@@ -15,8 +17,6 @@ namespace pe
     public:
         Console() : Widget("Console")
         {
-            m_autoScroll = true;
-            m_scrollToBottom = false;
             Clear();
         }
 
@@ -30,20 +30,30 @@ namespace pe
             return m_logs;
         }
 
-        int GetWarnCount() const { return m_warnCount; }
-        int GetErrorCount() const { return m_errorCount; }
+        int GetWarnCount() const { return m_warnCount.load(); }
+        int GetErrorCount() const { return m_errorCount.load(); }
         void FocusWithFilter(const char *filter)
         {
             m_open = true;
-            m_scrollToBottom = true;
+            m_scrollToBottom.store(true);
+            m_showInfo = true;
+            m_showWarn = true;
+            m_showError = true;
             std::snprintf(m_filter.InputBuf, IM_ARRAYSIZE(m_filter.InputBuf), "%s", filter ? filter : "");
             m_filter.Build();
             ImGui::SetWindowFocus(m_name.c_str());
         }
 
     private:
+        struct GroupedLogEntry
+        {
+            size_t logIndex = 0;
+            int count = 1;
+        };
+
         void TrimLogs();
         void MeasureLogs(float wrapWidth);
+        void RebuildGroupedEntries();
         void DrawLogs(bool copy, float reservedHeight);
         void DrawInput();
         void ExecuteInput(std::string code);
@@ -75,7 +85,10 @@ namespace pe
         std::vector<std::string> m_commandList;
 
         std::vector<LogEntry> m_logs;
+        std::vector<GroupedLogEntry> m_groupedEntries;
         std::vector<float> m_offsets; // m_offsets[i] = top of m_logs[i] in the wrapped layout, back() = total height
+        uint64_t m_logRevision = 0;
+        uint64_t m_groupCacheRevision = 0;
         float m_layoutWidth = 0.0f;
         float m_layoutFontSize = 0.0f;
         ImFont *m_layoutFont = nullptr;
@@ -83,9 +96,13 @@ namespace pe
         float m_trimmedHeight = 0.0f;
         mutable std::mutex m_mutex; // AddLog runs on whichever thread logs
         ImGuiTextFilter m_filter;
-        bool m_autoScroll;
-        bool m_scrollToBottom;
-        int m_warnCount = 0;
-        int m_errorCount = 0;
+        std::atomic<bool> m_autoScroll{true};
+        std::atomic<bool> m_scrollToBottom{false};
+        bool m_showInfo = true;
+        bool m_showWarn = true;
+        bool m_showError = true;
+        bool m_groupRepeated = true;
+        std::atomic<int> m_warnCount{0};
+        std::atomic<int> m_errorCount{0};
     };
 } // namespace pe

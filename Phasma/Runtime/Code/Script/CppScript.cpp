@@ -1465,10 +1465,14 @@ namespace pe
             const uint32_t created = GuardedCreate(desc.create, &m_api, 0, &m_pipeline.state, &fault);
             m_dispatchOwner = 0;
             if (!created)
+            {
                 Fail(m_pipeline, fault);
+                m_pipeline = {};
+            }
+
             m_pipelineOwner = nullptr;
             CloseScriptProfileScopes();
-            return true;
+            return created != 0;
         }
         return false;
     }

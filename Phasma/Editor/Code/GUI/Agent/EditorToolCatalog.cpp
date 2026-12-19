@@ -2310,7 +2310,8 @@ namespace pe
                 ToolDefinition tool;
                 tool.name = "inject_mouse_input";
                 tool.description = "Simulates mouse input to interact with editor UI elements. "
-                                   "Actions: 'move', 'click', 'right_click', 'double_click', 'scroll'. "
+                                   "Actions: 'move', 'click', 'right_click', 'double_click', 'scroll', 'press', 'release'. "
+                                   "Drag a field or slider with press, one or more move calls, then release (left button). "
                                    "Use u/v (normalized 0.0-1.0 fractions of screen width/height) when clicking from a screenshot - "
                                    "the tool converts to real pixel coordinates automatically. "
                                    "Use click_x/click_y from query_imgui_windows tab_bars directly (already real coords, no u/v needed). "
@@ -2320,7 +2321,7 @@ namespace pe
                     {"v", "Normalized vertical position 0.0 (top) to 1.0 (bottom) - use when clicking from a screenshot", schema::Number()},
                     {"x", "Real screen X in pixels - use only for coordinates from query_imgui_windows (tab_bars)", schema::Integer()},
                     {"y", "Real screen Y in pixels - use only for coordinates from query_imgui_windows (tab_bars)", schema::Integer()},
-                    {"action", "Action: 'move', 'click', 'right_click', 'double_click', 'scroll'", schema::String(), true},
+                    {"action", "Action: 'move', 'click', 'right_click', 'double_click', 'scroll', 'press', 'release'", schema::String(), true},
                     {"scroll_x", "Horizontal scroll delta for 'scroll' action", schema::Integer()},
                     {"scroll_y", "Vertical scroll delta for 'scroll' action (negative=down)", schema::Integer()},
                 });

@@ -1,6 +1,7 @@
 #include "SceneView.h"
 #include "API/Image.h"
 #include "Camera/Camera.h"
+#include "FileBrowser.h"
 #include "GUI/GUI.h"
 #include "GUI/GUIState.h"
 #include "GUI/Helpers.h"
@@ -932,45 +933,280 @@ namespace pe
         DrawAgentContextMenu();
 
         // Drag&drop
-        const ImGuiID viewportDropId = ImGui::GetID("ViewportRuntimeUiDropTarget");
-        if (!playMode && ImGui::BeginDragDropTargetCustom(ImRect(imageMin, imageMax), viewportDropId))
+        if (!playMode)
+            HandleViewportDragDrop(imageMin, imageMax, imageSize);
+
+        ImGui::End();
+    }
+
+    static bool IsPathInsideAssets(const std::string &pathStr)
+    {
+        if (Path::Assets.empty() || pathStr.empty())
+            return false;
+
+        static std::string lastAssetsRoot;
+        static std::string lastPath;
+        static bool lastResult = false;
+        if (lastAssetsRoot == Path::Assets && lastPath == pathStr)
+            return lastResult;
+
+        std::error_code ec;
+        std::filesystem::path assetsRoot = std::filesystem::weakly_canonical(std::filesystem::path(Path::Assets), ec);
+        if (ec)
+            assetsRoot = std::filesystem::path(Path::Assets).lexically_normal();
+
+        ec.clear();
+        const std::filesystem::path path(pathStr);
+        std::filesystem::path target = std::filesystem::weakly_canonical(path, ec);
+        if (ec)
+            target = path.lexically_normal();
+
+        const std::filesystem::path rel = target.lexically_relative(assetsRoot);
+        bool inside = !rel.empty() && !rel.is_absolute();
+        if (inside)
         {
-            if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("CONTENT_BROWSER_ITEM"))
+            const auto u8rel = rel.generic_u8string();
+            const std::string relStr(reinterpret_cast<const char *>(u8rel.data()), u8rel.size());
+            if (relStr == ".." || relStr.rfind("../", 0) == 0)
+                inside = false;
+        }
+
+        lastAssetsRoot = Path::Assets;
+        lastPath = pathStr;
+        lastResult = inside;
+        return lastResult;
+    }
+
+    static void DrawViewportDropOverlay(const ImVec2 &imageMin,
+                                        const ImVec2 &imageMax,
+                                        bool valid,
+                                        const std::string &message)
+    {
+        ImDrawList *drawList = ImGui::GetWindowDrawList();
+        const ImVec4 toneColor = ui::StatusColor(valid ? ui::StatusTone::Accent : ui::StatusTone::Warning);
+        const ImU32 borderColor = ui::U32(toneColor);
+        const ImU32 tintColor = ImGui::GetColorU32(ImVec4(toneColor.x, toneColor.y, toneColor.z, 0.08f));
+
+        drawList->AddRectFilled(imageMin, imageMax, tintColor);
+        drawList->AddRect(imageMin, imageMax, borderColor, 0.0f, 0, 3.0f);
+
+        const ImVec2 textSize = ImGui::CalcTextSize(message.c_str());
+        const ImVec2 padding(14.0f, 8.0f);
+        const ImVec2 center((imageMin.x + imageMax.x) * 0.5f, (imageMin.y + imageMax.y) * 0.5f);
+        const ImVec2 pillMin(center.x - textSize.x * 0.5f - padding.x, center.y - textSize.y * 0.5f - padding.y);
+        const ImVec2 pillMax(center.x + textSize.x * 0.5f + padding.x, center.y + textSize.y * 0.5f + padding.y);
+
+        const ImU32 pillBg = ImGui::GetColorU32(ImVec4(0.08f, 0.09f, 0.11f, 0.88f));
+        const ImU32 textCol = ImGui::GetColorU32(ImVec4(0.96f, 0.97f, 0.99f, 1.0f));
+        drawList->AddRectFilled(pillMin, pillMax, pillBg, 6.0f);
+        drawList->AddRect(pillMin, pillMax, borderColor, 6.0f, 0, 2.0f);
+        drawList->AddText(ImVec2(pillMin.x + padding.x, pillMin.y + padding.y), textCol, message.c_str());
+    }
+
+    void SceneView::HandleViewportDragDrop(const ImVec2 &imageMin, const ImVec2 &imageMax, const ImVec2 &imageSize)
+    {
+        const ImGuiID viewportDropId = ImGui::GetID("ViewportRuntimeUiDropTarget");
+        if (!ImGui::BeginDragDropTargetCustom(ImRect(imageMin, imageMax), viewportDropId))
+            return;
+
+        std::string pathStr;
+        if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
+        {
+            const std::filesystem::path path(pathStr);
+            const std::string ext = ui::LowercaseExtension(path);
+            const std::string filename = ui::PathFilenameUtf8(path);
+
+            const bool isCookedModel = FileBrowser::IsCookedModelFile(path);
+            const bool isSourceModel = !isCookedModel && FileBrowser::IsSourceModelFile(path);
+            const bool isPrefab = (ext == ".peprefab");
+            const bool isScript = (ext == ".lua");
+
+            const ImVec2 mouse = ImGui::GetMousePos();
+            const float nx = (imageSize.x > 0.0f) ? (mouse.x - imageMin.x) / imageSize.x : 0.0f;
+            const float ny = (imageSize.y > 0.0f) ? (mouse.y - imageMin.y) / imageSize.y : 0.0f;
+
+            bool previewValid = false;
+            std::string previewText;
+            NodeId *scriptTarget = nullptr;
+            bool scriptInAssets = false;
+
+            if (isCookedModel)
             {
-                const char *pathStr = (const char *)payload->Data;
-                std::filesystem::path path(pathStr);
-
-                std::string ext = path.extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-
-                // Only cooked .pemesh loads into the scene; source models are import-only (File > Import).
-                const bool isModel = (ext == ".pemesh");
-
-                if (isModel && !GUIState::s_modelLoading)
+                if (GUIState::s_modelLoading)
                 {
-                    ThreadPool::GUI.Enqueue([path]()
-                                            {
-                        GUIState::s_modelLoading = true;
-                        try
-                        {
-                            if (ModelAsset *m = ModelAsset::Load(path))
-                                EventSystem::PushEvent(EventType::ModelLoaded, m);
-                        }
-                        catch (const std::exception &e)
-                        {
-                            PE_WARN("[Scene] Failed to load model: %s", e.what());
-                        }
-                        GUIState::s_modelLoading = false; });
+                    previewText = "Model load/import already in progress; try again when finished.";
+                }
+                else
+                {
+                    previewValid = true;
+                    previewText = "Drop to place model: " + filename;
                 }
             }
-
-            if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload(RuntimeUiAuthoring::kDragPayloadType))
+            else if (isSourceModel)
             {
-                if (payload->DataSize == sizeof(RuntimeUiAuthoring::DragPayload))
+#if !defined(PE_WEB)
+                if (GUIState::s_modelLoading)
+                {
+                    previewText = "Model load/import already in progress; try again when finished.";
+                }
+                else
+                {
+                    previewValid = true;
+                    previewText = "Drop to import & place: " + filename + " (cooks to .pemesh)";
+                }
+#else
+                previewText = "Source models require desktop import (.pemesh only on Web)";
+#endif
+            }
+            else if (isPrefab)
+            {
+                previewValid = true;
+                previewText = "Drop to instantiate prefab: " + filename;
+            }
+            else if (isScript)
+            {
+                scriptInAssets = IsPathInsideAssets(pathStr);
+                if (!scriptInAssets)
+                {
+                    previewText = "Script must be inside Assets/: " + filename;
+                }
+                else
+                {
+                    scriptTarget = PerformObjectPicking(nx, ny, false, false);
+                    Scene *activeScene = GetActiveScene();
+                    if (scriptTarget && activeScene && activeScene->IsNodeAlive(scriptTarget))
+                    {
+                        previewValid = true;
+                        previewText = "Drop to attach script to " + activeScene->GetNodeName(scriptTarget);
+                    }
+                    else
+                    {
+                        previewText = "Drop onto an object to attach script: " + filename;
+                    }
+                }
+            }
+            else
+            {
+                previewText = ext.empty() ? "Unsupported viewport drop" : ("Unsupported viewport drop: " + ext);
+            }
+
+            if (payload->IsPreview())
+                DrawViewportDropOverlay(imageMin, imageMax, previewValid, previewText);
+
+            if (payload->IsDelivery())
+            {
+                if (isCookedModel)
+                {
+                    if (GUIState::s_modelLoading.exchange(true))
+                    {
+                        PE_WARN("[Viewport] Model load/import already in progress; try again when finished.");
+                    }
+                    else
+                    {
+                        ThreadPool::GUI.Enqueue(
+                            [path]()
+                            {
+                                try
+                                {
+                                    if (ModelAsset *m = ModelAsset::Load(path))
+                                        EventSystem::PushEvent(EventType::ModelLoaded, m);
+                                }
+                                catch (const std::exception &e)
+                                {
+                                    PE_WARN("[Scene] Failed to load model: %s", e.what());
+                                }
+                                catch (...)
+                                {
+                                    PE_WARN("[Scene] Failed to load model: unknown error");
+                                }
+                                GUIState::s_modelLoading.store(false);
+                            });
+                    }
+                }
+                else if (isSourceModel)
+                {
+#if !defined(PE_WEB)
+                    if (GUIState::s_modelLoading)
+                    {
+                        PE_WARN("[Viewport] Model load/import already in progress; try again when finished.");
+                    }
+                    else if (m_gui)
+                    {
+                        m_gui->ImportAndPlaceModelAsync(path);
+                    }
+#else
+                    PE_WARN("[Viewport] Source models require desktop import (.pemesh only on Web): %s",
+                            filename.c_str());
+#endif
+                }
+                else if (isPrefab)
+                {
+                    if (RendererSystem *dropRenderer = GetGlobalSystem<RendererSystem>())
+                    {
+                        Scene &scene = dropRenderer->GetScene();
+                        UndoRedo::Instance().RecordSnapshot(scene, "Instantiated Prefab");
+                        SyncSceneBeforeMutation();
+
+                        SceneNodeHandle handle = scene.InstantiatePrefab(path, nullptr);
+                        if (handle.nodeId && scene.IsNodeAlive(handle.nodeId))
+                        {
+                            scene.MarkNodeDirty(handle.nodeId);
+                            SelectionManager::Instance().Select(handle.nodeId, SelectionType::Node);
+                            ImGui::SetWindowFocus("Properties");
+                            if (m_gui)
+                                m_gui->NotifyChange();
+                        }
+                        else
+                        {
+                            PE_WARN("[Viewport] Failed to instantiate prefab: %s", pathStr.c_str());
+                        }
+                    }
+                }
+                else if (isScript)
+                {
+                    if (!scriptInAssets)
+                    {
+                        PE_WARN("[Viewport] Script '%s' is outside Assets/ and cannot be attached.", pathStr.c_str());
+                    }
+                    else if (RendererSystem *dropRenderer = GetGlobalSystem<RendererSystem>())
+                    {
+                        Scene &scene = dropRenderer->GetScene();
+                        if (!scriptTarget || !scene.IsNodeAlive(scriptTarget))
+                        {
+                            PE_WARN("[Viewport] Drop a .lua script directly onto an object in the viewport to attach it.");
+                        }
+                        else
+                        {
+                            UndoRedo::Instance().RecordSnapshot(scene, "Attached Script");
+                            SyncSceneBeforeMutation();
+                            scene.SetNodeScript(scriptTarget, pathStr);
+                            scene.MarkNodeDirty(scriptTarget);
+                            SelectionManager::Instance().Select(scriptTarget, SelectionType::Node);
+                            if (m_gui)
+                                m_gui->NotifyChange();
+                        }
+                    }
+                }
+                else
+                {
+                    PE_WARN("[Viewport] Unsupported drop '%s' (supported: .pemesh, source models, .peprefab, .lua)",
+                            filename.c_str());
+                }
+            }
+        }
+
+        if (const ImGuiPayload *payload =
+                ImGui::AcceptDragDropPayload(RuntimeUiAuthoring::kDragPayloadType, ImGuiDragDropFlags_AcceptPeekOnly))
+        {
+            if (payload->DataSize == sizeof(RuntimeUiAuthoring::DragPayload))
+            {
+                if (payload->IsPreview())
+                    DrawViewportDropOverlay(imageMin, imageMax, true, "Drop to place UI element");
+
+                if (payload->IsDelivery())
                 {
                     const auto data = *static_cast<const RuntimeUiAuthoring::DragPayload *>(payload->Data);
-                    RendererSystem *dropRenderer = GetGlobalSystem<RendererSystem>();
-                    if (dropRenderer)
+                    if (RendererSystem *dropRenderer = GetGlobalSystem<RendererSystem>())
                     {
                         float surfaceWidth = 0.0f;
                         float surfaceHeight = 0.0f;
@@ -985,12 +1221,17 @@ namespace pe
                         const ImVec2 mouse = ImGui::GetMousePos();
                         const float surfaceX = (mouse.x - imageMin.x) * surfaceWidth / imageSize.x;
                         const float surfaceY = (mouse.y - imageMin.y) * surfaceHeight / imageSize.y;
-                        const float x = glm::clamp(surfaceX - elementSize.x * 0.5f, 0.0f, std::max(0.0f, surfaceWidth - elementSize.x));
-                        const float y = glm::clamp(surfaceY - elementSize.y * 0.5f, 0.0f, std::max(0.0f, surfaceHeight - elementSize.y));
+                        const float x = glm::clamp(surfaceX - elementSize.x * 0.5f,
+                                                   0.0f,
+                                                   std::max(0.0f, surfaceWidth - elementSize.x));
+                        const float y = glm::clamp(surfaceY - elementSize.y * 0.5f,
+                                                   0.0f,
+                                                   std::max(0.0f, surfaceHeight - elementSize.y));
 
                         Scene &scene = dropRenderer->GetScene();
                         UndoRedo::Instance().RecordSnapshot(scene, "Added UI Element");
                         SyncSceneBeforeMutation();
+
                         NodeId *node = RuntimeUiAuthoring::CreateNode(scene, data.type, vec2(x, y));
                         SelectionManager::Instance().Select(node, SelectionType::Node);
                         if (m_gui)
@@ -998,13 +1239,12 @@ namespace pe
                     }
                 }
             }
-            ImGui::EndDragDropTarget();
         }
 
-        ImGui::End();
+        ImGui::EndDragDropTarget();
     }
 
-    NodeId *SceneView::PerformObjectPicking(float normalizedX, float normalizedY, bool cycle)
+    NodeId *SceneView::PerformObjectPicking(float normalizedX, float normalizedY, bool cycle, bool select)
     {
         RendererSystem *renderer = GetGlobalSystem<RendererSystem>();
         Scene &scene = renderer->GetScene();
@@ -1076,8 +1316,8 @@ namespace pe
 
         int selectIndex = 0;
 
-        // Cyclic selection logic
-        if (selection.HasSelection() && selection.GetSelectionType() == SelectionType::Node)
+        // Cyclic selection logic (only when actively selecting; hover/drop picks closest foreground object)
+        if (select && selection.HasSelection() && selection.GetSelectionType() == SelectionType::Node)
         {
             NodeId *currentNode = selection.GetSelectedNode();
 
@@ -1091,7 +1331,8 @@ namespace pe
             }
         }
 
-        selection.Select(intersections[selectIndex].node);
+        if (select)
+            selection.Select(intersections[selectIndex].node);
         return intersections[selectIndex].node;
     }
 

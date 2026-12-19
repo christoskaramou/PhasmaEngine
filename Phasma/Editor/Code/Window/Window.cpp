@@ -288,7 +288,6 @@ namespace pe
                     const PePresentMode requested = Settings::Get<SceneSettings>().preferred_present_mode;
                     surface->SetPresentMode(requested);
                     const PePresentMode effective = surface->GetPresentMode();
-                    Settings::Get<SceneSettings>().preferred_present_mode = effective;
                     if (effective != requested)
                         PE_WARN("Requested present mode %s is not supported; using %s",
                                 RHII.PresentModeToString(requested),

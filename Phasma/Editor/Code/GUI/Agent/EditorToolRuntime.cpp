@@ -5517,6 +5517,12 @@ namespace pe
         if (action.empty())
             return "{\"error\":\"missing action\"}";
 
+        const bool isClickAction = action == "click" || action == "right_click" || action == "double_click";
+        const bool isDragAction = action == "press" || action == "release";
+        const bool isSupportedAction = action == "move" || action == "scroll" || isClickAction || isDragAction;
+        if (!isSupportedAction)
+            return nlohmann::json{{"error", "unknown action: " + action}}.dump();
+
         int scrollX = static_cast<int>(ExtractArgInt(args, "scroll_x", 0));
         int scrollY = static_cast<int>(ExtractArgInt(args, "scroll_y", 0));
 
@@ -5658,7 +5664,12 @@ namespace pe
                 {
                     io.AddMouseWheelEvent(static_cast<float>(scrollX), static_cast<float>(scrollY));
                 }
-                else
+                else if (action == "press" || action == "release")
+                {
+                    // A drag is press, one or more moves, release: the caller owns the release.
+                    io.AddMouseButtonEvent(ImGuiMouseButton_Left, action == "press");
+                }
+                else if (action != "move")
                 {
                     int btn = (action == "right_click") ? ImGuiMouseButton_Right : ImGuiMouseButton_Left;
                     io.AddMouseButtonEvent(btn, true);

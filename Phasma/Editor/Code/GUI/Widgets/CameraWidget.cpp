@@ -15,13 +15,13 @@ namespace pe
         ImGui::PushID(label);
 
         ImGui::Columns(2);
-        ImGui::SetColumnWidth(0, columnWidth);
+        ImGui::SetColumnWidth(0, std::min(columnWidth * ImGui::GetIO().FontGlobalScale, ImGui::GetWindowWidth() * 0.4f));
 
         ImGui::Text("%s", label);
 
         ImGui::NextColumn();
 
-        ImGui::DragFloat("##Value", &value, speed, min, max, format);
+        ImGui::DragFloat("##Value", &value, speed, min, max, format, ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip(tooltip);
 
         ImGui::Columns(1);
@@ -50,7 +50,7 @@ namespace pe
             {
                 float orthoSize = camera->GetOrthographicSize();
                 float oldOrthoSize = orthoSize;
-                DrawFloatControl(ICON_FA_EXPAND "  Size", orthoSize, "Visible vertical size for orthographic rendering.", 0.05f, 0.001f, 10000.0f, "%.3f");
+                DrawFloatControl(ICON_FA_EXPAND "  Size", orthoSize, "Visible vertical size for orthographic rendering.", 0.05f, 0.001f, 10000.0f, "%.3f m");
                 if (orthoSize != oldOrthoSize)
                     camera->SetOrthographicSize(orthoSize);
             }
@@ -58,20 +58,26 @@ namespace pe
             {
                 float fov = degrees(camera->Fovy());
                 float oldFov = fov;
-                DrawFloatControl(ICON_FA_EYE "  FOV", fov, "Vertical field of view in degrees.", 0.1f, 1.0f, 179.0f, "%.1f");
+                DrawFloatControl(ICON_FA_EYE "  FOV", fov, "Vertical field of view in degrees.", 0.1f, 1.0f, 179.0f, "%.1f deg");
                 if (fov != oldFov)
                     camera->SetFovx(camera->FovyToFovx(radians(fov)));
             }
 
             float nearPlane = camera->GetNearPlane();
             float oldNear = nearPlane;
-            DrawFloatControl(ICON_FA_COMPRESS "  Near", nearPlane, "Closest distance rendered by the camera.", 0.001f, 0.001f, 1000.0f, "%.3f");
+            float farPlane = camera->GetFarPlane();
+            float oldFar = farPlane;
+            const float nearMax = std::clamp(farPlane - 0.001f, 0.001f, 1000.0f);
+            const char *nearTooltip = "Closest distance rendered by the camera.";
+
+            DrawFloatControl(ICON_FA_COMPRESS "  Near", nearPlane, nearTooltip, 0.001f, 0.001f, nearMax, "%.3f m");
             if (nearPlane != oldNear)
                 camera->SetNearPlane(nearPlane);
 
-            float farPlane = camera->GetFarPlane();
-            float oldFar = farPlane;
-            DrawFloatControl(ICON_FA_EXPAND "  Far", farPlane, "Farthest distance rendered by the camera.", 0.1f, 1.0f, 10000.0f, "%.1f");
+            const float farMin = std::clamp(nearPlane + 0.001f, 1.0f, 10000.0f);
+            const char *farTooltip = "Farthest distance rendered by the camera.";
+
+            DrawFloatControl(ICON_FA_EXPAND "  Far", farPlane, farTooltip, 0.1f, farMin, 10000.0f, "%.1f m");
             if (farPlane != oldFar)
                 camera->SetFarPlane(farPlane);
         }

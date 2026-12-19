@@ -414,6 +414,24 @@ namespace pe
         NavigateTo(path);
     }
 
+    void FileBrowser::RevealPath(const std::filesystem::path &target)
+    {
+        const std::filesystem::path normalized = StripTrailingSep(target.lexically_normal());
+        m_searchBuffer[0] = '\0';
+
+        std::error_code ec;
+        if (std::filesystem::is_directory(normalized, ec))
+        {
+            SetCurrentPath(normalized);
+            m_selectedEntry.clear();
+        }
+        else
+        {
+            SetCurrentPath(normalized.parent_path());
+            m_selectedEntry = normalized;
+        }
+    }
+
     void *FileBrowser::GetIconForFile(const std::filesystem::path &path, bool loadImageThumbnail)
     {
         FileEntry entry;
@@ -784,12 +802,11 @@ namespace pe
             ImGui::EndDisabled();
 
         ImGui::SameLine();
-        auto currentPathU8 = m_currentPath.u8string();
-        ImGui::Text("%s", reinterpret_cast<const char *>(currentPathU8.c_str()));
-
         if (showViewMode)
         {
-            ImGui::SameLine(ImGui::GetWindowWidth() - 120);
+            DrawNewFolderButton();
+            ui::SameLineIfFits(ui::ButtonWidth("List") + ui::ButtonWidth("Grid") + ImGui::GetStyle().ItemSpacing.x);
+
             if (ImGui::Button("List"))
                 m_viewMode = ViewMode::List;
             ui::ItemTooltip("Show files in a compact list.");
@@ -798,16 +815,71 @@ namespace pe
                 m_viewMode = ViewMode::Grid;
             ui::ItemTooltip("Show files as thumbnail tiles.");
         }
+        else
+            ImGui::TextUnformatted(PathToUtf8(m_currentPath).c_str());
+    }
+
+    void FileBrowser::DrawBreadcrumbs()
+    {
+        const auto relative = m_currentPath.lexically_relative(m_folderTreeRoot);
+        const bool inside = !relative.empty() && *relative.begin() != "..";
+        if (ImGui::SmallButton("Assets") && m_currentPath != m_folderTreeRoot)
+        {
+            NavigateTo(m_folderTreeRoot);
+            return;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+            ui::TooltipText(PathToUtf8(m_folderTreeRoot).c_str());
+
+        if (!inside)
+        {
+            ImGui::SameLine();
+            ImGui::TextWrapped("%s", PathToUtf8(m_currentPath).c_str());
+            return;
+        }
+
+        auto folder = m_folderTreeRoot;
+        int depth = 0;
+        for (const auto &part : relative)
+        {
+            if (part == ".")
+                continue;
+
+            folder /= part;
+            const auto label = PathToUtf8(part);
+            ui::SameLineIfFits(ui::ButtonWidth("/") + ui::ButtonWidth(label.c_str()) + ImGui::GetStyle().ItemSpacing.x);
+            ImGui::TextUnformatted("/");
+            ImGui::SameLine();
+
+            ImGui::PushID(++depth);
+            const bool clicked = ImGui::SmallButton(label.c_str());
+            ImGui::PopID();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ui::TooltipText(PathToUtf8(folder).c_str());
+
+            if (clicked && folder != m_currentPath)
+            {
+                NavigateTo(folder);
+                break;
+            }
+        }
     }
 
     void FileBrowser::DrawFilterSortBar()
     {
-        ImGui::PushItemWidth(220.0f);
-        ImGui::InputTextWithHint("##filebrowser_search", "Search files", m_searchBuffer, sizeof(m_searchBuffer));
-        ui::ItemTooltip("Filter visible files and folders by name.");
-        ImGui::PopItemWidth();
-
+        const float unit = ImGui::GetFontSize();
+        ImGui::SetNextItemWidth(std::min(16 * unit, std::max(6 * unit, ImGui::GetContentRegionAvail().x - 5 * unit)));
+        ImGui::InputTextWithHint("##filebrowser_search", "Filter this folder by name",
+                                 m_searchBuffer, sizeof(m_searchBuffer));
+        ui::ItemTooltip("Show files and folders whose names contain this text.");
         ImGui::SameLine();
+        ImGui::BeginDisabled(!m_searchBuffer[0]);
+        if (ImGui::Button("Clear"))
+            m_searchBuffer[0] = 0;
+        ImGui::EndDisabled();
+
+        ui::SameLineIfFits(18 * unit);
+
         ImGui::TextUnformatted("Sort"); // toolbar row: label before the combo, not above
         ImGui::SameLine();
         static const char *sortLabels[] = {"Name", "Date", "Size"};
@@ -952,23 +1024,15 @@ namespace pe
 
         std::error_code ec;
         entry.isDirectory = std::filesystem::is_directory(normalizedPath, ec);
+        entry.childFoldersLoaded = true;
+        entry.entriesLoaded = loadEntries;
         if (entry.isDirectory)
         {
-            entry.childFoldersLoaded = true;
-            entry.entriesLoaded = loadEntries;
-
             std::error_code itEc;
-            auto it = std::filesystem::directory_iterator(
-                normalizedPath, std::filesystem::directory_options::skip_permission_denied, itEc);
+            auto it = std::filesystem::directory_iterator(normalizedPath, itEc);
             const std::filesystem::directory_iterator end;
-            for (; it != end; it.increment(itEc))
+            for (; !itEc && it != end; it.increment(itEc))
             {
-                if (itEc)
-                {
-                    itEc.clear();
-                    continue;
-                }
-
                 std::error_code dirEc;
                 const bool isDirectory = it->is_directory(dirEc);
                 if (isDirectory)
@@ -997,6 +1061,7 @@ namespace pe
                 }
             }
 
+            entry.readFailed = bool(itEc);
             std::sort(entry.childFolders.begin(), entry.childFolders.end(),
                       [](const FolderTreeChild &a, const FolderTreeChild &b)
                       { return ToLower(a.label) < ToLower(b.label); });
@@ -1083,6 +1148,51 @@ namespace pe
         ImGui::EndPopup();
     }
 
+    void FileBrowser::DrawNewFolderButton()
+    {
+        ImGui::BeginDisabled(!CanWriteWebProjectPath(m_currentPath / "New Folder"));
+        if (ImGui::Button("New Folder"))
+            CreateFolder();
+        ImGui::EndDisabled();
+        ui::ItemTooltip("Create a folder here, then give it a name.",
+                        ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+    }
+
+    void FileBrowser::CreateFolder()
+    {
+        if (!CanWriteWebProjectPath(m_currentPath / "New Folder"))
+        {
+            m_fileEditFailed = true;
+            return;
+        }
+
+        try
+        {
+            auto newFolder = m_currentPath / "New Folder";
+            for (int i = 1; std::filesystem::exists(newFolder); ++i)
+                newFolder = m_currentPath / ("New Folder " + std::to_string(i));
+
+            m_fileEditFailed = !CommitProjectEdit({newFolder}, [&]()
+                                                  { return std::filesystem::create_directory(newFolder); });
+            if (!m_fileEditFailed)
+            {
+                m_searchBuffer[0] = 0;
+                RefreshCache();
+                m_selectedEntry = newFolder;
+                auto filename = newFolder.filename().string();
+                CopyToCharBuffer(m_renameBuffer, filename);
+                m_renamingEntry = newFolder;
+                m_renameNeedsFocus = true;
+                m_pendingOpenRename = true;
+            }
+        }
+        catch (const std::filesystem::filesystem_error &e)
+        {
+            m_fileEditFailed = true;
+            PE_WARN("[FileBrowser] Failed to create folder: %s", e.what());
+        }
+    }
+
     void FileBrowser::DrawBackgroundContextMenu()
     {
         // Do not open if the per-item context menu is already active
@@ -1095,31 +1205,7 @@ namespace pe
             return;
 
         if (ImGui::MenuItem("New Folder", nullptr, false, CanWriteWebProjectPath(m_currentPath / "New Folder")))
-        {
-            auto newFolder = m_currentPath / "New Folder";
-            for (int i = 1; std::filesystem::exists(newFolder); ++i)
-                newFolder = m_currentPath / ("New Folder " + std::to_string(i));
-
-            try
-            {
-                m_fileEditFailed = !CommitProjectEdit({newFolder}, [&]()
-                                                      { return std::filesystem::create_directory(newFolder); });
-                if (!m_fileEditFailed)
-                {
-                    RefreshCache();
-                    m_selectedEntry = newFolder;
-                    auto filename = newFolder.filename().string();
-                    CopyToCharBuffer(m_renameBuffer, filename);
-                    m_renamingEntry = newFolder;
-                    m_renameNeedsFocus = true;
-                    m_pendingOpenRename = true;
-                }
-            }
-            catch (const std::filesystem::filesystem_error &e)
-            {
-                PE_WARN("[FileBrowser] Failed to create folder: %s", e.what());
-            }
-        }
+            CreateFolder();
         ui::ItemTooltip("Create a new folder in the current directory.");
 
         if (ImGui::MenuItem("Paste", "Ctrl+V", false, !m_clipboardPath.empty()))
@@ -1361,7 +1447,7 @@ namespace pe
             // Ctrl+C / Ctrl+V clipboard copy (only when window focused, not while a copy is running)
             if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !m_copyState->active)
             {
-                const bool ctrlHeld = ImGui::GetIO().KeyCtrl;
+                const bool ctrlHeld = ImGui::GetIO().KeyCtrl && !ImGui::GetIO().WantTextInput;
 
                 if (ctrlHeld && ImGui::IsKeyPressed(ImGuiKey_C, false) && !m_selectedEntry.empty())
                     m_clipboardPath = m_selectedEntry;
@@ -1371,7 +1457,9 @@ namespace pe
             }
 
             DrawNavBar(true);
+            ui::SameLineIfFits(40.f * ImGui::GetFontSize());
             DrawFilterSortBar();
+            DrawBreadcrumbs();
             ImGui::Separator();
 
             auto onNormalActionCaptured = [this](const std::filesystem::path &path)
@@ -1426,7 +1514,8 @@ namespace pe
             DrawDirectoryContent(m_currentPath, onNormalActionCaptured);
 
             // Keyboard shortcuts (F2 = rename, Del = delete)
-            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !m_selectedEntry.empty())
+            if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                !ImGui::GetIO().WantTextInput && !m_selectedEntry.empty())
             {
                 if (ImGui::IsKeyPressed(ImGuiKey_F2, false))
                 {
@@ -1557,6 +1646,7 @@ namespace pe
 
         const DirectoryCacheEntry &directory = GetDirectoryCacheEntry(cachePath, false, true);
 
+        m_readFailed = !directory.isDirectory || directory.readFailed;
         if (!directory.isDirectory)
         {
             m_cache.clear();
@@ -1622,6 +1712,27 @@ namespace pe
         {
             bool isList = (m_viewMode == ViewMode::List);
             int count = static_cast<int>(visibleEntries.size());
+
+            if (showFolderTree && count == 0 && !filter && !ImGui::GetDragDropPayload())
+            {
+                if (m_readFailed)
+                {
+                    ImGui::TextWrapped("Cannot read this folder. Check its location and permissions.");
+                    if (ImGui::Button("Retry"))
+                        RefreshCache();
+                }
+                else if (m_cache.empty())
+                {
+                    ImGui::TextWrapped("This folder is empty.");
+                    DrawNewFolderButton();
+                }
+                else
+                {
+                    ImGui::TextWrapped("No names match this filter.");
+                    if (ImGui::Button("Clear filter"))
+                        m_searchBuffer[0] = 0;
+                }
+            }
 
             if (isList)
             {

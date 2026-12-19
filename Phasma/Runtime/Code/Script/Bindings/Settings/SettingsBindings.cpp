@@ -274,6 +274,109 @@ namespace pe
         return nullptr;
     }
 
+    PipelineSettingsSnapshot CapturePipelineSettingsSnapshot()
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+        PipelineSettingsSnapshot snapshot;
+
+        snapshot.bools.reserve(s_boolSettings.size());
+        for (const auto &[name, member] : s_boolSettings)
+            snapshot.bools.emplace_back(member, gs.*member);
+
+        snapshot.floats.reserve(s_floatSettings.size());
+        for (const auto &[name, member] : s_floatSettings)
+            snapshot.floats.emplace_back(member, gs.*member);
+
+        snapshot.ints.reserve(s_intSettings.size());
+        for (const auto &[name, member] : s_intSettings)
+            snapshot.ints.emplace_back(member, gs.*member);
+
+        snapshot.uint32s.reserve(s_uint32Settings.size());
+        for (const auto &[name, member] : s_uint32Settings)
+            snapshot.uint32s.emplace_back(member, gs.*member);
+
+        snapshot.lodDistances = gs.lod_distances;
+        snapshot.depthBias = gs.depth_bias;
+        snapshot.normalFormat = gs.normal_format;
+        snapshot.velocityFormat = gs.velocity_format;
+        snapshot.colorGradingMask = gs.color_grading_mask;
+        snapshot.colorGradingLut = gs.color_grading_lut;
+        snapshot.renderMode = gs.render_mode;
+        snapshot.requestedRenderMode = gs.requested_render_mode;
+        snapshot.preferredPresentMode = gs.preferred_present_mode;
+        snapshot.renderPassOrders = gs.render_pass_orders;
+        snapshot.pipelineScript = gs.pipeline_script;
+        snapshot.pipelineValues = gs.pipeline_values;
+
+        if (const RuntimeUiSystem *ui = GetActiveRuntimeUi())
+        {
+            snapshot.hasUiReference = true;
+            ui->GetReferenceSurface(snapshot.uiReferenceWidth, snapshot.uiReferenceHeight);
+        }
+
+        snapshot.pendingCascadeCount = ShadowPass::GetRequestedCascadeCount();
+        return snapshot;
+    }
+
+    void RestorePipelineSettingsSnapshot(const PipelineSettingsSnapshot &snapshot)
+    {
+        auto &gs = Settings::Get<SceneSettings>();
+
+        for (const auto &[member, value] : snapshot.bools)
+            gs.*member = value;
+
+        for (const auto &[member, value] : snapshot.floats)
+            gs.*member = value;
+
+        for (const auto &[member, value] : snapshot.ints)
+            gs.*member = value;
+
+        for (const auto &[member, value] : snapshot.uint32s)
+            gs.*member = value;
+
+        gs.lod_distances = snapshot.lodDistances;
+        gs.depth_bias = snapshot.depthBias;
+        gs.normal_format = snapshot.normalFormat;
+        gs.velocity_format = snapshot.velocityFormat;
+        gs.color_grading_mask = snapshot.colorGradingMask;
+        gs.color_grading_lut = snapshot.colorGradingLut;
+        gs.render_mode = snapshot.renderMode;
+        gs.requested_render_mode = snapshot.requestedRenderMode;
+        const bool presentModeChanged = gs.preferred_present_mode != snapshot.preferredPresentMode;
+        gs.preferred_present_mode = snapshot.preferredPresentMode;
+        gs.pipeline_script = snapshot.pipelineScript;
+        gs.pipeline_values = snapshot.pipelineValues;
+
+        if (presentModeChanged)
+        {
+            if (Surface *surface = RHII.GetSurface())
+            {
+                surface->SetPresentMode(snapshot.preferredPresentMode);
+                EventSystem::PushEvent(EventType::PresentMode);
+            }
+        }
+
+        if (gs.render_pass_orders != snapshot.renderPassOrders)
+        {
+            gs.render_pass_orders = snapshot.renderPassOrders;
+            ++gs.render_pass_orders_revision;
+        }
+
+        if (snapshot.hasUiReference)
+        {
+            if (RuntimeUiSystem *ui = GetActiveRuntimeUi())
+            {
+                float currentWidth = 0.0f;
+                float currentHeight = 0.0f;
+                ui->GetReferenceSurface(currentWidth, currentHeight);
+                if (currentWidth != snapshot.uiReferenceWidth || currentHeight != snapshot.uiReferenceHeight)
+                    ui->SetReferenceSurface(snapshot.uiReferenceWidth, snapshot.uiReferenceHeight);
+            }
+        }
+
+        ShadowPass::RestoreRequestedCascadeCount(snapshot.pendingCascadeCount);
+    }
+
     bool GetSceneSettingNumber(std::string_view name, double &value)
     {
         if (UiReferenceSetting(name, nullptr, value))
@@ -393,7 +496,7 @@ namespace pe
 
         surface->SetPresentMode(mode);
         const PePresentMode effective = surface->GetPresentMode();
-        Settings::Get<SceneSettings>().preferred_present_mode = effective;
+        Settings::Get<SceneSettings>().preferred_present_mode = mode;
         EventSystem::PushEvent(EventType::PresentMode);
         return effective;
     }

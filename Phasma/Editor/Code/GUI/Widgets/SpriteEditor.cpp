@@ -319,7 +319,7 @@ namespace pe
         auto gridField = [](const char *label, int *value, int min)
         {
             ui::LabelAboveInRow field(label, 86.0f);
-            ImGui::DragInt(field.id, value, 1.0f, min, 8192);
+            ImGui::DragInt(field.id, value, 1.0f, min, 8192, "%d px", ImGuiSliderFlags_AlwaysClamp);
         };
         gridField("Frame W", &m_gridFrameWidth, 1);
         ImGui::SameLine();
@@ -332,7 +332,14 @@ namespace pe
         gridField("Spacing Y", &m_gridSpacingY, 0);
 
         ImGui::SetNextItemWidth(86.0f);
-        ImGui::DragInt(ui::LabelAbove("Max Frames"), &m_gridMaxFrames, 1.0f, 0, 10000);
+        ImGui::DragInt(
+            ui::LabelAbove("Max Frames"),
+            &m_gridMaxFrames,
+            1.0f,
+            0,
+            10000,
+            "%d",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("0 means generate all frames that fit the sheet.");
 
         if (ImGui::Button("Generate Grid Frames"))
@@ -409,7 +416,7 @@ namespace pe
             frame.name = name.data();
 
         int rect[4] = {frame.x, frame.y, frame.w, frame.h};
-        if (ImGui::DragInt4(ui::LabelAbove("Rect"), rect, 1.0f, 0, 8192))
+        if (ImGui::DragInt4(ui::LabelAbove("Rect"), rect, 1.0f, 0, 8192, "%d px", ImGuiSliderFlags_AlwaysClamp))
         {
             frame.x = rect[0];
             frame.y = rect[1];
@@ -419,18 +426,32 @@ namespace pe
         }
 
         float pivot[2] = {frame.pivotX, frame.pivotY};
-        if (ImGui::DragFloat2(ui::LabelAbove("Pivot"), pivot, 0.01f, 0.0f, 1.0f, "%.2f"))
+        if (ImGui::DragFloat2(ui::LabelAbove("Pivot"), pivot, 0.01f, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
         {
             frame.pivotX = std::clamp(pivot[0], 0.0f, 1.0f);
             frame.pivotY = std::clamp(pivot[1], 0.0f, 1.0f);
         }
-        ImGui::DragFloat(ui::LabelAbove("Duration"), &frame.duration, 0.01f, 0.01f, 10.0f, "%.3f s");
+        ImGui::DragFloat(
+            ui::LabelAbove("Duration"),
+            &frame.duration,
+            0.01f,
+            0.01f,
+            10.0f,
+            "%.3f s",
+            ImGuiSliderFlags_AlwaysClamp);
 
         ImGui::Checkbox("Hitbox", &frame.hitboxEnabled);
         int hitbox[4] = {frame.hitboxX, frame.hitboxY, frame.hitboxW, frame.hitboxH};
         if (!frame.hitboxEnabled)
             ImGui::BeginDisabled();
-        if (ImGui::DragInt4(ui::LabelAbove("Hitbox Rect"), hitbox, 1.0f, -8192, 8192))
+        if (ImGui::DragInt4(
+                ui::LabelAbove("Hitbox Rect"),
+                hitbox,
+                1.0f,
+                -8192,
+                8192,
+                "%d px",
+                ImGuiSliderFlags_AlwaysClamp))
         {
             frame.hitboxX = hitbox[0];
             frame.hitboxY = hitbox[1];
@@ -488,11 +509,18 @@ namespace pe
             clip.name = name.data();
 
         const int maxFrame = std::max(0, static_cast<int>(m_frames.size()) - 1);
-        ImGui::DragInt(ui::LabelAbove("Start"), &clip.start, 1.0f, 0, maxFrame);
-        ImGui::DragInt(ui::LabelAbove("End"), &clip.end, 1.0f, 0, maxFrame);
+        ImGui::DragInt(ui::LabelAbove("Start"), &clip.start, 1.0f, 0, maxFrame, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::DragInt(ui::LabelAbove("End"), &clip.end, 1.0f, 0, maxFrame, "%d", ImGuiSliderFlags_AlwaysClamp);
         if (clip.start > clip.end)
             std::swap(clip.start, clip.end);
-        ImGui::DragFloat(ui::LabelAbove("FPS"), &clip.fps, 0.1f, 0.1f, 120.0f, "%.1f");
+        ImGui::DragFloat(
+            ui::LabelAbove("FPS"),
+            &clip.fps,
+            0.1f,
+            0.1f,
+            120.0f,
+            "%.1f fps",
+            ImGuiSliderFlags_AlwaysClamp);
         ImGui::Checkbox("Loop", &clip.loop);
         ImGui::Checkbox("Interpolate Frames", &m_interpolate);
         ui::ItemTooltip("Blend each atlas frame into the next during playback.");
@@ -538,7 +566,7 @@ namespace pe
         ImGui::TextUnformatted("Zoom"); // header row: label before the slider, not above
         ImGui::SameLine();
         ImGui::SetNextItemWidth(140.0f);
-        ImGui::SliderFloat("##atlas_zoom", &m_atlasZoom, 0.25f, 8.0f, "%.2fx");
+        ImGui::SliderFloat("##atlas_zoom", &m_atlasZoom, 0.25f, 8.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
 
         if (!m_image || !m_textureId)
         {

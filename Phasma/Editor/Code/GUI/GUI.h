@@ -14,6 +14,7 @@ namespace pe
     class EditorToolRuntime;
     class Queue;
     class Image;
+    enum class GUIStyle;
     struct RuntimeStartupSceneSelection;
 
     class GUI
@@ -41,6 +42,11 @@ namespace pe
         void ToggleRender() { m_render = !m_render; }
         void TriggerExitConfirmation();
         void RequestDockReset() { m_requestDockReset = true; }
+        void SetEditorStyle(GUIStyle style, bool persist = true);
+        void SetEditorFontScale(float scale, bool persist = true);
+        void SetCompactDensity(bool compact, bool persist = true);
+        void SetSceneViewAspectMode(SceneViewAspectMode mode);
+        bool &ShowDemoWindowRef() { return m_show_demo_window; }
         void NotifyChange()
         {
             m_needIdleCapture = true;
@@ -93,6 +99,9 @@ namespace pe
         int GetIndexTotal() const { return m_indexTotal.load(); }
         // Leaves play mode the way the toolbar Stop button does (host teardown calls this before a reload).
         void Stop();
+#if !defined(PE_WEB)
+        void ImportAndPlaceModelAsync(const std::filesystem::path &srcPath);
+#endif
         std::string GetIndexCurrentFile() const
         {
             std::lock_guard lock(m_indexMutex);
@@ -122,6 +131,8 @@ namespace pe
         void RunScriptTests(const std::vector<std::string> &paths, const std::string &label);
         void DrawExitPopup();
         void Toolbar();
+        void ToolbarActions(float available);
+        void ShowImportChoices();
         void Play();
         void NewScene();
         void SaveEditorConfig();
@@ -158,6 +169,7 @@ namespace pe
         void AgentMenuPlayButton();
         void AgentMenuStatus();
         void StatusBar();
+        void DrawEditorHelp();
         void BuildDockspace();
         void ResetDockspaceLayout(uint32_t dockspaceId);
 
@@ -167,6 +179,8 @@ namespace pe
         bool m_initialized = false;
         std::unique_ptr<Attachment> m_attachment;
         bool m_show_demo_window;
+        bool m_showEditorHelp = false;
+        bool m_focusBrowserAfterReset = false;
         uint32_t m_dockspaceId;
         bool m_dockspaceInitialized;
         bool m_requestDockReset;

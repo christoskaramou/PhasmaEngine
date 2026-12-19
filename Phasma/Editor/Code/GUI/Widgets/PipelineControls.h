@@ -20,7 +20,9 @@ namespace pe
     // Render mode, HDR scene colour and dynamic rendering. Returns true if a value changed.
     bool DrawPipelineRenderPathControls();
 
+    struct SettingsFocusRequest;
+
     // The scene's pipeline (Scene Settings > Pipeline): the render path, the pipeline script (a .lua under
     // Scripts/Pipeline, or the engine default) and every value it exposes. Editor only; returns true if a value changed.
-    bool DrawPipelineControls();
+    bool DrawPipelineControls(SettingsFocusRequest *focus = nullptr);
 } // namespace pe

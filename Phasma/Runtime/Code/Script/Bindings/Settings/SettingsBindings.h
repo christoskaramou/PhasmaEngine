@@ -1,11 +1,39 @@
 #pragma once
 
 #include "API/RHITypes.h"
+#include "Base/Settings.h"
 
 namespace pe
 {
     struct PostProcessProfile;
     void SelectCustomForLuaCount(PostProcessProfile &profile, std::string_view name);
+
+    struct PipelineSettingsSnapshot
+    {
+        std::vector<std::pair<bool SceneSettings::*, bool>> bools;
+        std::vector<std::pair<float SceneSettings::*, float>> floats;
+        std::vector<std::pair<int SceneSettings::*, int>> ints;
+        std::vector<std::pair<uint32_t SceneSettings::*, uint32_t>> uint32s;
+        std::array<float, 3> lodDistances{};
+        std::array<float, 3> depthBias{};
+        std::string normalFormat;
+        std::string velocityFormat;
+        std::string colorGradingMask;
+        std::string colorGradingLut;
+        RenderMode renderMode = RenderMode::Hybrid;
+        RenderMode requestedRenderMode = RenderMode::Hybrid;
+        PePresentMode preferredPresentMode = PE_PRESENT_MODE_FIFO;
+        std::unordered_map<std::string, uint32_t> renderPassOrders;
+        std::string pipelineScript;
+        std::map<std::string, std::variant<bool, double, std::string>> pipelineValues;
+        bool hasUiReference = false;
+        float uiReferenceWidth = 0.0f;
+        float uiReferenceHeight = 0.0f;
+        std::optional<uint32_t> pendingCascadeCount;
+    };
+
+    [[nodiscard]] PipelineSettingsSnapshot CapturePipelineSettingsSnapshot();
+    void RestorePipelineSettingsSnapshot(const PipelineSettingsSnapshot &snapshot);
 
     // Lua settings.get / settings.set on the bool and number keys, a bool as 0 or 1 (the native script view);
     // false for any other key or a non-finite value. render_scale is clamped like rhi.set_render_scale.

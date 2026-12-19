@@ -2225,7 +2225,6 @@ namespace pe
                                                                      m_caps.descriptorUpdateAfterBind,
                                                                      m_caps.bindlessBudget);
         PE_INFO("[Vulkan] Bindless texture arrays: up to %u textures", m_caps.maxBindlessTextures);
-        Settings::Get<SceneSettings>().dynamic_rendering &= m_caps.dynamicRendering;
 
         // --- Device feature contract (portable across all Vulkan-1.2 Android GPUs, not Mali-specific) ---
         // RequireVulkanFeature: consumed unconditionally with no runtime fallback, so a missing one is
@@ -2842,7 +2841,7 @@ namespace pe
         const PePresentMode requestedMode = mode;
         m_surface->SetPresentMode(mode);
         const PePresentMode effectiveMode = m_surface->GetPresentMode();
-        Settings::Get<SceneSettings>().preferred_present_mode = effectiveMode;
+        Settings::Get<SceneSettings>().preferred_present_mode = requestedMode;
 
         if (effectiveMode != requestedMode)
         {

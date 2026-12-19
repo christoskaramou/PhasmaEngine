@@ -862,7 +862,7 @@ namespace pe
                 gSettings.depth_bias[2] = settings["depth_bias"][2].GetFloat();
             }
             if (settings.HasMember("dynamic_rendering"))
-                gSettings.dynamic_rendering = settings["dynamic_rendering"].GetBool() && RHII.GetCaps().dynamicRendering;
+                gSettings.dynamic_rendering = settings["dynamic_rendering"].GetBool();
             if (settings.HasMember("render_mode"))
                 gSettings.SetRenderMode(
                     static_cast<RenderMode>(settings["render_mode"].GetInt()), RHII.GetCaps().rayTracing);
@@ -1082,9 +1082,13 @@ namespace pe
                 gSettings.selection_outline_outer_fade = settings["selection_outline_outer_fade"].GetFloat();
             if (settings.HasMember("ray_tracing_support"))
                 gSettings.ray_tracing_support = RHII.GetCaps().rayTracing;
-            if (settings.HasMember("present_mode"))
+            if (settings.HasMember("present_mode") && settings["present_mode"].IsInt())
             {
-                gSettings.preferred_present_mode = static_cast<PePresentMode>(settings["present_mode"].GetInt());
+                // The request is kept as saved; the surface falls back on its own, so only known modes pass.
+                const int presentMode = settings["present_mode"].GetInt();
+                if (presentMode >= 0 && presentMode < PE_PRESENT_MODE_COUNT)
+                    gSettings.preferred_present_mode = static_cast<PePresentMode>(presentMode);
+
                 EventSystem::PushEvent(EventType::PresentMode);
             }
             if (settings.HasMember("scene_view_aspect_mode") && settings["scene_view_aspect_mode"].IsInt())
@@ -3376,7 +3380,6 @@ namespace pe
 
         rapidjson::OStreamWrapper osw(ofs);
         rapidjson::PrettyWriter<rapidjson::OStreamWrapper> writer(osw);
-        writer.SetMaxDecimalPlaces(6);
 
         if (!document.Accept(writer))
         {
@@ -5072,7 +5075,6 @@ namespace pe
         // Compact JSON for minimal memory usage
         rapidjson::StringBuffer sb;
         rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
-        writer.SetMaxDecimalPlaces(6);
         d.Accept(writer);
         return std::string(sb.GetString(), sb.GetSize());
     }

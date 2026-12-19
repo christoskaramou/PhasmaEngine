@@ -23,6 +23,7 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include "SDL_syswm.h"
 #else
@@ -40,6 +41,8 @@ namespace
     constexpr const char *kDx12CoreValidationKey = "dx12_core_validation";
     constexpr const char *kLiveProfilerKey = "live_profiler";
     constexpr const char *kLaunchArgumentsKey = "launch_arguments";
+    constexpr const char *kRecentProjectsKey = "recent_projects";
+    constexpr size_t kMaxRecentProjects = 12;
     constexpr const char *k_editorLaunchTarget = "PhasmaEditor";
     constexpr const char *k_playerLaunchTarget = "PhasmaPlayer";
     constexpr const char *k_animatorLaunchTarget = "PhasmaAnimator";
@@ -632,6 +635,161 @@ namespace
         bool dx12CoreValidation = false;
     };
 
+    struct RecentProjectEntry
+    {
+        std::string path;
+        std::string name;
+        std::string startupScene;
+        bool exists = false;
+    };
+
+    std::string ProjectDisplayNameFromPath(const std::filesystem::path &path)
+    {
+        std::filesystem::path clean = path.lexically_normal();
+        if (!clean.has_filename())
+            clean = clean.parent_path();
+
+        const std::string stem = pe::PathUtf8(clean.filename());
+        return stem.empty() ? pe::PathUtf8(clean) : stem;
+    }
+
+    RecentProjectEntry InspectRecentProject(const std::string &rawPath)
+    {
+        RecentProjectEntry entry;
+        if (rawPath.empty())
+            return entry;
+
+        const std::filesystem::path inputPath = pe::PathFromUtf8(rawPath);
+        entry.path = NormalizeConfiguredProjectPath(inputPath);
+        const std::filesystem::path root = pe::PathFromUtf8(entry.path);
+        entry.name = ProjectDisplayNameFromPath(root);
+
+        std::error_code ec;
+        const bool rootExists = std::filesystem::exists(root, ec) && !ec;
+        if (!rootExists)
+            return entry;
+
+        if (std::optional<pe::ProjectConfig> project = TryLoadProjectAtRoot(root))
+        {
+            if (!project->name.empty())
+                entry.name = project->name;
+            entry.startupScene = pe::PathUtf8(project->startupScene);
+            entry.exists = true;
+        }
+
+        return entry;
+    }
+
+    bool RecentPathMatches(const std::string &a, const std::string &b)
+    {
+        if (a == b)
+            return true;
+
+        return PathEquivalent(pe::PathFromUtf8(a), pe::PathFromUtf8(b));
+    }
+
+    void UpsertRecentProject(std::vector<RecentProjectEntry> &recents, const std::string &projectPath)
+    {
+        if (projectPath.empty())
+            return;
+
+        RecentProjectEntry entry = InspectRecentProject(projectPath);
+        if (entry.path.empty())
+            return;
+
+        auto existing = std::find_if(recents.begin(),
+                                     recents.end(),
+                                     [&entry](const RecentProjectEntry &item)
+                                     {
+                                         return RecentPathMatches(item.path, entry.path);
+                                     });
+        if (existing != recents.end())
+            recents.erase(existing);
+
+        recents.insert(recents.begin(), std::move(entry));
+        if (recents.size() > kMaxRecentProjects)
+            recents.resize(kMaxRecentProjects);
+    }
+
+    std::vector<RecentProjectEntry> LoadRecentProjects(const rapidjson::Document &document,
+                                                       const std::string &currentProjectPath)
+    {
+        std::vector<RecentProjectEntry> recents;
+
+        if (document.IsObject() && document.HasMember(kRecentProjectsKey) && document[kRecentProjectsKey].IsArray())
+        {
+            const auto &arr = document[kRecentProjectsKey];
+            for (rapidjson::SizeType i = 0; i < arr.Size() && recents.size() < kMaxRecentProjects; ++i)
+            {
+                if (!arr[i].IsString())
+                    continue;
+
+                const std::string candidate = arr[i].GetString();
+                if (candidate.empty())
+                    continue;
+
+                RecentProjectEntry entry = InspectRecentProject(candidate);
+                const bool duplicate = std::any_of(recents.begin(),
+                                                   recents.end(),
+                                                   [&entry](const RecentProjectEntry &item)
+                                                   {
+                                                       return RecentPathMatches(item.path, entry.path);
+                                                   });
+                if (!duplicate)
+                    recents.push_back(std::move(entry));
+            }
+        }
+
+        if (!currentProjectPath.empty())
+        {
+            const RecentProjectEntry current = InspectRecentProject(currentProjectPath);
+            if (current.exists)
+                UpsertRecentProject(recents, current.path);
+        }
+
+        return recents;
+    }
+
+    void WriteRecentProjectsMember(rapidjson::Document &document, const std::vector<RecentProjectEntry> &recents)
+    {
+        rapidjson::Document::AllocatorType &allocator = document.GetAllocator();
+        rapidjson::Value array(rapidjson::kArrayType);
+        for (const RecentProjectEntry &entry : recents)
+        {
+            if (entry.path.empty())
+                continue;
+
+            rapidjson::Value value;
+            value.SetString(entry.path.c_str(), static_cast<rapidjson::SizeType>(entry.path.size()), allocator);
+            array.PushBack(value.Move(), allocator);
+        }
+
+        rapidjson::Value key(kRecentProjectsKey, allocator);
+        if (document.HasMember(kRecentProjectsKey))
+            document[kRecentProjectsKey] = array;
+        else
+            document.AddMember(key.Move(), array.Move(), allocator);
+    }
+
+    void PersistRecentProjects(const std::vector<RecentProjectEntry> &recents)
+    {
+        rapidjson::Document document;
+        std::string warning;
+        if (!TryLoadJsonObject(RuntimeSettingsPath(), document, warning))
+        {
+            if (!warning.empty())
+                PE_WARN("%s", warning.c_str());
+
+            return;
+        }
+
+        WriteRecentProjectsMember(document, recents);
+
+        std::string error;
+        if (!WriteJsonObject(RuntimeSettingsPath(), document, error) && !error.empty())
+            PE_WARN("%s", error.c_str());
+    }
+
     bool PersistLauncherSettings(PeGraphicsApi api,
                                  const std::string &projectPath,
                                  const std::string &startupScene,
@@ -642,6 +800,7 @@ namespace
                                  int displayIndex,
                                  pe::GpuAdapterPreference gpuAdapterPreference,
                                  const std::optional<PePresentMode> &presentModeOverride,
+                                 const std::vector<RecentProjectEntry> &recentProjects,
                                  bool launchesEditor,
                                  std::string &error)
     {
@@ -662,6 +821,7 @@ namespace
         SetJsonBoolMember(document, kVulkanCoreValidationKey, validation.vulkanCoreValidation);
         SetJsonBoolMember(document, kDx12CoreValidationKey, validation.dx12CoreValidation);
         SetJsonBoolMember(document, kLiveProfilerKey, liveProfiler);
+        WriteRecentProjectsMember(document, recentProjects);
         RemoveJsonMember(document, kVulkanValidationModeKey);
         RemoveJsonMember(document, kDx12ValidationModeKey);
         RemoveJsonMember(document, "vulkan_configurator_path");
@@ -713,6 +873,7 @@ namespace
         LauncherTab activeTab = LauncherTab::Editor;
         LaunchProfile editor;
         LaunchProfile player;
+        std::vector<RecentProjectEntry> recentProjects;
         ValidationOptions validation;
         std::string launchTarget;
         char launchArguments[kLaunchArgumentsBufferSize] = {};
@@ -743,6 +904,8 @@ namespace
     {
         None,
         Project,
+        Destination,
+        LocateRecent,
         StartupScene,
         SettingsFile
     };
@@ -751,6 +914,8 @@ namespace
     {
         BrowseDialogKind kind = BrowseDialogKind::None;
         LaunchProfile *profile = nullptr;
+        std::vector<RecentProjectEntry> *recents = nullptr;
+        int recentIndex = -1;
         std::filesystem::path currentDirectory;
         std::filesystem::path selectedPath;
         bool selectedPathIsDirectory = false;
@@ -1378,12 +1543,77 @@ namespace
     }
 
     constexpr int kLauncherWidth = 1120;
-    constexpr int kLauncherHeight = 700;
+    constexpr int kCompactHeight = 540;
+    constexpr int kLauncherHeight = 780;
     constexpr int kFieldX = 140;
     constexpr int kFieldWidth = 930;
     constexpr int kSceneComboWidth = 810;
     constexpr int kSettingsPathWidth = 660;
     constexpr int kLaunchButtonX = 878;
+
+    struct StarterTemplate
+    {
+        const char *id = "";
+        const char *label = "";
+        const char *summary = "";
+        bool isEmpty = false;
+    };
+
+    const std::array<StarterTemplate, 8> &StarterTemplates()
+    {
+        static const std::array<StarterTemplate, 8> kTemplates = {{
+            {"empty", "Empty Project", "Camera and directional light only. Start from a clean slate.", true},
+            {"topdown", "Top-Down Arena", "Angled orthographic camera, WASD movement, enemy waves, pickup prefab and HUD.", false},
+            {"lit3d", "Lit 3D Showcase", "Stepped plinth, directional + point lights, orbit camera and interactive beacon (E).", false},
+            {"firstperson", "First-Person", "Courtyard with pillars, WASD + arrow/RMB look, Space jump and switch/gate (E).", false},
+            {"thirdperson", "Third-Person", "Lit arena with obstacles, follow camera behind player, WASD + Space jump and goal orbs.", false},
+            {"platformer", "Platformer", "Stepped + moving platforms, jump/respawn controller and collectible gold coins.", false},
+            {"physics", "Physics Playground", "Jolt rigid-body crate stack, Space launches physics sphere, A/D aim and R resets.", false},
+            {"2d", "2D Arcade", "Orthographic 2D view, WASD/Arrow movement, patrol bumpers and collectible targets.", false},
+        }};
+        return kTemplates;
+    }
+
+    std::filesystem::path FindDocsFile(const char *relativePath)
+    {
+        std::error_code ec;
+        std::filesystem::path probe = std::filesystem::path(pe::Path::Root).lexically_normal();
+        for (int i = 0; i < 8 && !probe.empty(); ++i)
+        {
+            const std::filesystem::path candidate = probe / relativePath;
+            if (std::filesystem::exists(candidate, ec))
+                return candidate;
+
+            const std::filesystem::path parent = probe.parent_path();
+            if (parent == probe)
+                break;
+
+            probe = parent;
+        }
+        return {};
+    }
+
+    void OpenDocumentPath(const std::filesystem::path &path, std::string &statusText)
+    {
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::exists(path, ec))
+        {
+            statusText = "Guide file is not available in this build.";
+            return;
+        }
+
+#if defined(PE_WIN32)
+        const std::wstring pathW = path.wstring();
+        const HINSTANCE result = ShellExecuteW(nullptr, L"open", pathW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<intptr_t>(result) <= 32)
+            statusText = "Could not open " + pe::PathUtf8(path);
+#else
+        pe::ProcessOptions options;
+        options.detach = true;
+        if (!pe::RunProcess("xdg-open", {pe::PathUtf8(path)}, options).started)
+            statusText = "Could not open " + pe::PathUtf8(path);
+#endif
+    }
 
     void RenderHelpLabel(const char *label, const char *explanation)
     {
@@ -1635,6 +1865,7 @@ namespace
 
     bool PickProjectPath(SDL_Window *owner,
                          const std::string &currentProjectPath,
+                         bool creating,
                          std::string &selectedPath,
                          std::string &error)
     {
@@ -1642,7 +1873,7 @@ namespace
         // Use the modern Vista+ IFileDialog picker (Explorer-style with sidebar,
         // path bar, type-to-search) instead of the legacy SHBrowseForFolder tree.
         const HRESULT comInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        const bool comOwned = SUCCEEDED(comInit) && comInit != S_FALSE;
+        const bool comOwned = SUCCEEDED(comInit);
 
         IFileDialog *dialog = nullptr;
         HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog,
@@ -1660,23 +1891,27 @@ namespace
         DWORD options = 0;
         dialog->GetOptions(&options);
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
-        dialog->SetTitle(L"Select project root or assets folder");
+        dialog->SetTitle(creating ? L"Select an empty project folder" : L"Select project root or assets folder");
 
         // Seed the dialog at the current project path so the user lands where they expect.
         if (!currentProjectPath.empty())
         {
-            std::filesystem::path initial = std::filesystem::absolute(currentProjectPath);
             std::error_code ec;
-            if (!std::filesystem::is_directory(initial, ec))
-                initial = initial.parent_path();
-            const std::wstring initialW = initial.wstring();
-            if (!initialW.empty())
+            std::filesystem::path initial = std::filesystem::absolute(pe::PathFromUtf8(currentProjectPath), ec);
+            if (!ec)
             {
-                IShellItem *folder = nullptr;
-                if (SUCCEEDED(SHCreateItemFromParsingName(initialW.c_str(), nullptr, IID_PPV_ARGS(&folder))) && folder)
+                if (!std::filesystem::is_directory(initial, ec))
+                    initial = initial.parent_path();
+
+                const std::wstring initialW = initial.wstring();
+                if (!initialW.empty())
                 {
-                    dialog->SetFolder(folder);
-                    folder->Release();
+                    IShellItem *folder = nullptr;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(initialW.c_str(), nullptr, IID_PPV_ARGS(&folder))) && folder)
+                    {
+                        dialog->SetFolder(folder);
+                        folder->Release();
+                    }
                 }
             }
         }
@@ -1719,6 +1954,7 @@ namespace
         return ok;
 #else
         (void)owner;
+        (void)creating;
         int pipeFd[2] = {-1, -1};
         if (pipe(pipeFd) != 0)
         {
@@ -1969,145 +2205,385 @@ namespace
         RefreshStartupScenes(profile);
     }
 
-    // "Project" panel: the project to launch, and where new projects are created.
-    // The "Project folder" field IS the project directory (browseable, editable) and
-    // is the single source of profile.projectPath; Template + Create scaffold a new
-    // project AT that folder (its name = the folder leaf; Empty is native, no Python;
-    // others shell out to
-    // tools/new_game.py). State persists in function-local statics (the launcher is a
-    // single short-lived modal, so this is safe).
-    void RenderProjectPanel(SDL_Window *window,
-                            LaunchProfile &profile,
-                            std::string &statusText,
-                            BrowseDialogState &browseDialog)
+    bool CreateLauncherProject(std::filesystem::path root,
+                               const std::string &templateId,
+                               LaunchProfile &profile,
+                               std::vector<RecentProjectEntry> &recents,
+                               std::string &status)
     {
-        if (!ImGui::CollapsingHeader("Project", ImGuiTreeNodeFlags_DefaultOpen))
-            return;
-        (void)window;
+        std::error_code ec;
+        root = std::filesystem::absolute(root, ec).lexically_normal();
+        if (!root.has_filename())
+            root = root.parent_path();
 
-        static char folderBuffer[1024] = {};
-        static std::string appliedPath;
-        static int templateIndex = 0;
-        // Index 0 is the native blank project; the rest map to new_game.py templates.
-        static const char *kTemplateLabels[] = {"Empty", "Topdown mini-game"};
-        static const char *kTemplateScripts[] = {"", "topdown"};
-
-        RenderHelpLabel("Project folder",
-                        "The root folder of the project to open, or the destination for Create Project. "
-                        "An existing project must contain phasma.project.json before Editor or Player can launch it.");
-        ImGui::SameLine(kFieldX);
-        ImGui::SetNextItemWidth(kSceneComboWidth);
-        ImGui::InputText("##project_folder", folderBuffer, sizeof(folderBuffer));
-        const bool folderEditing = ImGui::IsItemActive();
-        const bool folderCommitted = ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SameLine();
-        if (ImGui::Button("Open##project_folder", ImVec2(110.0f, 0.0f)))
+        if (ec || root.filename().empty())
         {
-#if defined(PE_WIN32)
-            std::string selectedPath;
-            std::string browseError;
-            if (PickProjectPath(window, profile.projectPath, selectedPath, browseError))
+            status = "Choose a project folder with a name.";
+            return false;
+        }
+
+        const bool exists = std::filesystem::exists(root, ec);
+        if (ec)
+        {
+            status = "Cannot check project folder: " + ec.message();
+            return false;
+        }
+
+        if (exists)
+        {
+            const bool isDir = std::filesystem::is_directory(root, ec);
+            if (ec)
             {
-                ApplyPickedProject(profile, selectedPath);
-                CopyStringToArray(folderBuffer, profile.projectPath);
-                appliedPath = profile.projectPath;
-                statusText.clear();
+                status = "Cannot check project folder: " + ec.message();
+                return false;
+            }
+
+            if (!isDir)
+            {
+                status = "Choose a folder path, not an existing file.";
+                return false;
+            }
+
+            const bool isEmpty = std::filesystem::is_empty(root, ec);
+            if (ec)
+            {
+                status = "Cannot check project folder: " + ec.message();
+                return false;
+            }
+
+            if (!isEmpty)
+            {
+                status = "Choose an empty folder or enter a new folder name.";
+                return false;
+            }
+        }
+
+        const std::string name = pe::PathUtf8(root.filename());
+        const std::string parentDir = pe::PathUtf8(root.parent_path());
+        const bool isEmptyTemplate = templateId.empty() || templateId == "empty";
+        const bool created = isEmptyTemplate
+                                 ? CreateEmptyProject(name, root, status)
+                                 : RunNewGameGenerator(name, templateId, parentDir, status);
+        if (!created)
+            return false;
+
+        ApplyPickedProject(profile, pe::PathUtf8(root));
+        for (const std::string &scene : profile.startupScenes)
+        {
+            if (scene.find("main.pescene") != std::string::npos)
+            {
+                profile.startupScene = scene;
+                break;
+            }
+        }
+
+        UpsertRecentProject(recents, profile.projectPath);
+        PersistRecentProjects(recents);
+
+        status = "Created " + name + ". Choose Launch to start the selected app.";
+        return true;
+    }
+
+    // Keep an unfinished destination separate from the saved project and startup scene.
+    char newProjectFolder[1024] = {};
+
+    void ApplyLocatedRecentProject(std::vector<RecentProjectEntry> &recents,
+                                   int index,
+                                   const std::string &selectedPath,
+                                   LaunchProfile &profile,
+                                   std::string &statusText)
+    {
+        if (index < 0 || index >= static_cast<int>(recents.size()))
+            return;
+
+        RecentProjectEntry updated = InspectRecentProject(selectedPath);
+        if (!updated.exists)
+        {
+            statusText = "Selected folder does not contain " + std::string(pe::kProjectManifestFileName) + ".";
+            return;
+        }
+
+        recents.erase(recents.begin() + static_cast<std::ptrdiff_t>(index));
+        UpsertRecentProject(recents, updated.path);
+        PersistRecentProjects(recents);
+        ApplyPickedProject(profile, updated.path);
+        statusText = "Located project " + updated.name + ".";
+    }
+
+    void RenderRecentProjects(SDL_Window *window,
+                              LaunchProfile &profile,
+                              std::vector<RecentProjectEntry> &recents,
+                              std::string &statusText,
+                              BrowseDialogState &browseDialog)
+    {
+        ImGui::TextUnformatted("Recent projects");
+        ImGui::SameLine(kFieldX);
+        ImGui::BeginChild("##recent_projects", ImVec2(kFieldWidth, 136.0f), true);
+
+        if (recents.empty())
+        {
+            ImGui::TextDisabled("No recent projects yet. Open or create a project to add it here.");
+            ImGui::EndChild();
+            return;
+        }
+
+        int indexToRemove = -1;
+        int indexToSelect = -1;
+        int indexToLocate = -1;
+
+        for (int i = 0; i < static_cast<int>(recents.size()); ++i)
+        {
+            const RecentProjectEntry &entry = recents[i];
+            const bool isCurrent = entry.exists && RecentPathMatches(entry.path, profile.projectPath);
+            ImGui::PushID(i);
+
+            const float actionWidth = entry.exists ? 76.0f : 162.0f;
+            const float labelWidth = std::max(120.0f, ImGui::GetContentRegionAvail().x - actionWidth - 10.0f);
+
+            if (entry.exists)
+            {
+                std::string label = entry.name;
+                if (!entry.startupScene.empty())
+                    label += "  [" + entry.startupScene + "]";
+
+                if (ImGui::Selectable(label.c_str(), isCurrent, 0, ImVec2(labelWidth, 0.0f)))
+                    indexToSelect = i;
             }
             else
             {
-                statusText = browseError;
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.68f, 0.28f, 1.0f));
+                ImGui::TextUnformatted("[Missing]");
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                ImGui::TextUnformatted(entry.name.c_str());
             }
-#else
-            OpenBrowseDialog(browseDialog, BrowseDialogKind::Project, &profile, profile.projectPath, true, nullptr);
+
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - actionWidth);
+            if (!entry.exists)
+            {
+                if (ImGui::SmallButton("Locate..."))
+                    indexToLocate = i;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    ImGui::SetTooltip("Locate this moved project folder on disk.");
+                ImGui::SameLine();
+            }
+
+            if (ImGui::SmallButton("Remove"))
+                indexToRemove = i;
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Remove from recent projects list. Files on disk are not deleted.");
+
+            ImGui::TextDisabled("  %s", entry.path.c_str());
+            if (i + 1 < static_cast<int>(recents.size()))
+                ImGui::Separator();
+
+            ImGui::PopID();
+        }
+
+        ImGui::EndChild();
+
+        if (indexToSelect >= 0 && indexToSelect < static_cast<int>(recents.size()))
+        {
+            ApplyPickedProject(profile, recents[indexToSelect].path);
+            UpsertRecentProject(recents, profile.projectPath);
+            PersistRecentProjects(recents);
             statusText.clear();
+        }
+
+        if (indexToLocate >= 0 && indexToLocate < static_cast<int>(recents.size()))
+        {
+            statusText.clear();
+#if defined(PE_WIN32)
+            std::string selectedPath;
+            if (PickProjectPath(window, recents[indexToLocate].path, false, selectedPath, statusText))
+                ApplyLocatedRecentProject(recents, indexToLocate, selectedPath, profile, statusText);
+#else
+            (void)window;
+            browseDialog.recents = &recents;
+            browseDialog.recentIndex = indexToLocate;
+            OpenBrowseDialog(browseDialog, BrowseDialogKind::LocateRecent, &profile, recents[indexToLocate].path, true, nullptr);
 #endif
         }
 
-        RenderHelpLabel("Template",
-                        "Starting content used only by Create Project. Empty creates a blank project; Topdown mini-game "
-                        "creates the sample structure. It never modifies an existing project.");
+        if (indexToRemove >= 0 && indexToRemove < static_cast<int>(recents.size()))
+        {
+            const std::string removedName = recents[indexToRemove].name;
+            recents.erase(recents.begin() + indexToRemove);
+            PersistRecentProjects(recents);
+            statusText = "Removed " + removedName + " from recent projects (files on disk were not deleted).";
+        }
+    }
+
+    void RenderStarterPicker(int &selectedStarterIndex)
+    {
+        const auto &templates = StarterTemplates();
+        if (selectedStarterIndex < 0 || selectedStarterIndex >= static_cast<int>(templates.size()))
+            selectedStarterIndex = 0;
+
+        ImGui::TextUnformatted("Empty");
         ImGui::SameLine(kFieldX);
-        ImGui::SetNextItemWidth(240.0f);
-        ImGui::Combo("##project_template", &templateIndex, kTemplateLabels, IM_ARRAYSIZE(kTemplateLabels));
+        if (ImGui::RadioButton(templates[0].label, selectedStarterIndex == 0))
+            selectedStarterIndex = 0;
+        ImGui::SameLine();
+        ImGui::TextDisabled("— %s", templates[0].summary);
+
+        ImGui::TextUnformatted("Playable starters");
+        ImGui::SameLine(kFieldX);
+        ImGui::BeginChild("##starter_grid", ImVec2(kFieldWidth, 168.0f), true);
+
+        if (ImGui::BeginTable("##starter_table", 2, ImGuiTableFlags_SizingStretchSame))
+        {
+            for (int i = 1; i < static_cast<int>(templates.size()); ++i)
+            {
+                ImGui::TableNextColumn();
+                ImGui::PushID(i);
+
+                const bool selected = (selectedStarterIndex == i);
+                if (ImGui::RadioButton(templates[i].label, selected))
+                    selectedStarterIndex = i;
+
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+                ImGui::TextDisabled("%s", templates[i].summary);
+                ImGui::PopTextWrapPos();
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+
+        ImGui::EndChild();
 
         ImGui::SetCursorPosX(kFieldX);
-        if (ImGui::Button("Create Project", ImVec2(180.0f, 0.0f)))
+        const StarterTemplate &chosen = templates[selectedStarterIndex];
+        ImGui::TextDisabled("%s",
+                            chosen.isEmpty
+                                ? "Empty project: no Python required. Add objects and scripts in the editor."
+                                : "Playable starter: requires Python and engine tools. Open and press Play immediately.");
+    }
+
+    void RenderProjectFolder(SDL_Window *window,
+                             LaunchProfile &profile,
+                             std::vector<RecentProjectEntry> &recents,
+                             std::string &statusText,
+                             BrowseDialogState &browseDialog,
+                             bool creating)
+    {
+        static char existingFolder[1024] = {};
+        static std::string appliedPath;
+
+        if (profile.projectPath != appliedPath)
         {
-            std::filesystem::path projectRoot(folderBuffer);
-            if (projectRoot.empty())
+            CopyStringToArray(existingFolder, profile.projectPath);
+            appliedPath = profile.projectPath;
+        }
+
+        ImGui::TextUnformatted(creating
+                                   ? "Choose an empty folder or type a new path. The last folder name becomes the project name."
+                                   : "Choose the folder containing phasma_project.json, then select Launch.");
+        ImGui::TextUnformatted(creating ? "Destination" : "Project folder");
+        ImGui::SameLine(kFieldX);
+        ImGui::SetNextItemWidth(kSceneComboWidth);
+        auto &folder = creating ? newProjectFolder : existingFolder;
+        ImGui::InputText(creating ? "##destination" : "##project_folder", folder, sizeof(folder));
+
+        if (!creating && ImGui::IsItemDeactivatedAfterEdit())
+        {
+            if (folder[0])
             {
-                statusText = "New Project: a project folder is required.";
-            }
-            else
-            {
-                std::error_code ec;
-                projectRoot = std::filesystem::absolute(projectRoot, ec).lexically_normal();
-                // The project name is the folder's leaf (no separate Name field).
-                const std::string name = projectRoot.filename().string();
-                if (std::filesystem::exists(projectRoot / pe::kProjectManifestFileName, ec))
+                ApplyPickedProject(profile, folder);
+                if (InspectRecentProject(profile.projectPath).exists)
                 {
-                    statusText = "A project already exists in that folder.";
+                    UpsertRecentProject(recents, profile.projectPath);
+                    PersistRecentProjects(recents);
                 }
-                else if (std::filesystem::exists(projectRoot, ec) && !std::filesystem::is_empty(projectRoot, ec))
+            }
+
+            CopyStringToArray(existingFolder, profile.projectPath);
+            appliedPath = profile.projectPath;
+            statusText.clear();
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Browse...", ImVec2(110.0f, 0.0f)))
+        {
+            statusText.clear();
+#if defined(PE_WIN32)
+            std::string selectedPath;
+            if (PickProjectPath(window, folder, creating, selectedPath, statusText))
+            {
+                if (!creating)
                 {
-                    statusText = "That folder already exists and is not empty.";
+                    ApplyPickedProject(profile, selectedPath);
+                    if (InspectRecentProject(profile.projectPath).exists)
+                    {
+                        UpsertRecentProject(recents, profile.projectPath);
+                        PersistRecentProjects(recents);
+                    }
+                }
+                else if (selectedPath.size() < sizeof(newProjectFolder))
+                {
+                    CopyStringToArray(newProjectFolder, selectedPath);
                 }
                 else
                 {
-                    std::string error;
-                    bool ok = false;
-                    if (templateIndex == 0)
-                    {
-                        ok = CreateEmptyProject(name, projectRoot, error);
-                    }
-                    else
-                    {
-                        // new_game.py creates <dir>/<leaf>; target the chosen folder
-                        // by splitting it into parent + leaf.
-                        ok = RunNewGameGenerator(projectRoot.filename().string(),
-                                                 kTemplateScripts[templateIndex],
-                                                 projectRoot.parent_path().string(),
-                                                 error);
-                    }
-                    if (ok)
-                    {
-                        ApplyPickedProject(profile, projectRoot.string());
-                        CopyStringToArray(folderBuffer, profile.projectPath);
-                        appliedPath = profile.projectPath;
-                        for (const std::string &scene : profile.startupScenes)
-                        {
-                            if (scene.find("main.pescene") != std::string::npos)
-                            {
-                                profile.startupScene = scene;
-                                break;
-                            }
-                        }
-                        statusText = "Created project: " + projectRoot.string();
-                    }
-                    else
-                    {
-                        statusText = error;
-                    }
+                    statusText = "Destination path is too long.";
                 }
             }
+#else
+            (void)window;
+            browseDialog.recents = &recents;
+            const auto kind = creating ? BrowseDialogKind::Destination : BrowseDialogKind::Project;
+            OpenBrowseDialog(browseDialog, kind, &profile, folder, true, nullptr);
+#endif
+        }
+    }
+
+    bool RenderProjectPanel(SDL_Window *window,
+                            LaunchProfile &profile,
+                            std::vector<RecentProjectEntry> &recents,
+                            std::string &statusText,
+                            BrowseDialogState &browseDialog)
+    {
+        static bool creating = false;
+        static int selectedStarterIndex = 0;
+
+        if (ImGui::RadioButton("Open Project", !creating) && creating)
+        {
+            creating = false;
+            statusText.clear();
         }
 
-        // Keep the folder field and the active project in sync without fighting the
-        // cursor. When the user commits an edit (Enter / click-away) we switch to that
-        // project, which refreshes the startup-scene list and auto-selects the project's
-        // own startup scene. External project changes (browse completion, first load)
-        // flow profile -> buffer while the field is not being edited.
-        if (folderCommitted && folderBuffer[0] != '\0')
+        ImGui::SameLine();
+        if (ImGui::RadioButton("New Project", creating) && !creating)
         {
-            ApplyPickedProject(profile, std::string(folderBuffer));
-            CopyStringToArray(folderBuffer, profile.projectPath);
-            appliedPath = profile.projectPath;
+            creating = true;
+            statusText.clear();
         }
-        else if (!folderEditing && profile.projectPath != appliedPath)
+
+        RenderProjectFolder(window, profile, recents, statusText, browseDialog, creating);
+        if (!creating)
         {
-            CopyStringToArray(folderBuffer, profile.projectPath);
-            appliedPath = profile.projectPath;
+            RenderRecentProjects(window, profile, recents, statusText, browseDialog);
+            return false;
         }
+
+        RenderStarterPicker(selectedStarterIndex);
+
+        ImGui::SetCursorPosX(kFieldX);
+        ImGui::BeginDisabled(!newProjectFolder[0]);
+        if (ImGui::Button("Create Project", ImVec2(180.0f, 0.0f)))
+        {
+            const auto &templates = StarterTemplates();
+            const std::string templateId = templates[selectedStarterIndex].id;
+            if (CreateLauncherProject(pe::PathFromUtf8(newProjectFolder), templateId, profile, recents, statusText))
+            {
+                creating = false;
+                newProjectFolder[0] = 0;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextUnformatted("Creates the files and selects the project. Launch is a separate step.");
+        return creating;
     }
 
     std::filesystem::path ExistingBrowseDirectory(std::filesystem::path path)
@@ -2242,6 +2718,10 @@ namespace
         {
         case BrowseDialogKind::Project:
             return "Select project";
+        case BrowseDialogKind::Destination:
+            return "Select an empty project folder";
+        case BrowseDialogKind::LocateRecent:
+            return "Locate project folder";
         case BrowseDialogKind::StartupScene:
             return "Select startup scene";
         case BrowseDialogKind::SettingsFile:
@@ -2305,12 +2785,27 @@ namespace
         const std::string selectedPath = path.generic_string();
         switch (dialog.kind)
         {
+        case BrowseDialogKind::Destination:
+            if (selectedPath.size() < sizeof(newProjectFolder))
+                CopyStringToArray(newProjectFolder, selectedPath);
+            else
+                statusText = "Destination path is too long.";
+            break;
         case BrowseDialogKind::Project:
             if (dialog.profile)
             {
                 ApplyPickedProject(*dialog.profile, selectedPath);
+                if (dialog.recents && InspectRecentProject(dialog.profile->projectPath).exists)
+                {
+                    UpsertRecentProject(*dialog.recents, dialog.profile->projectPath);
+                    PersistRecentProjects(*dialog.recents);
+                }
                 statusText.clear();
             }
+            break;
+        case BrowseDialogKind::LocateRecent:
+            if (dialog.profile && dialog.recents)
+                ApplyLocatedRecentProject(*dialog.recents, dialog.recentIndex, selectedPath, *dialog.profile, statusText);
             break;
         case BrowseDialogKind::StartupScene:
             if (dialog.profile)
@@ -2574,11 +3069,16 @@ namespace
             return LauncherDialogResult::Error;
         }
 
+        const std::vector<DisplayOption> displays = EnumerateDisplays();
+        if (selection.displayIndex < 0 || selection.displayIndex >= static_cast<int>(displays.size()))
+            selection.displayIndex = 0;
+
+        const int center = SDL_WINDOWPOS_CENTERED_DISPLAY(selection.displayIndex);
         SDL_Window *window = SDL_CreateWindow("Phasma Launcher",
-                                              SDL_WINDOWPOS_CENTERED,
-                                              SDL_WINDOWPOS_CENTERED,
+                                              center,
+                                              center,
                                               kLauncherWidth,
-                                              kLauncherHeight,
+                                              kCompactHeight,
                                               SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!window)
         {
@@ -2636,10 +3136,17 @@ namespace
         bool settingsEditorOpen = false;
         bool settingsDirty = false;
         BrowseDialogState browseDialog;
-        const std::vector<DisplayOption> displays = EnumerateDisplays();
-        if (!displays.empty() &&
-            (selection.displayIndex < 0 || selection.displayIndex >= static_cast<int>(displays.size())))
-            selection.displayIndex = 0;
+        int launcherHeight = kCompactHeight;
+
+        const std::filesystem::path launcherGuidePath = FindDocsFile("docs/manual/launcher.md");
+        const std::filesystem::path editorGuidePath = FindDocsFile("docs/manual/editor.md");
+        const int sampleCount = static_cast<int>(std::count_if(targets.begin(),
+                                                               targets.end(),
+                                                               [](const LaunchTarget &t)
+                                                               {
+                                                                   return t.kind == LaunchTargetKind::Sample;
+                                                               }));
+
         while (running)
         {
             pe::FrameTimer::Instance().Tick();
@@ -2671,17 +3178,36 @@ namespace
                          nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 
-            // Project: the project to launch (and where new projects are created).
-            RenderProjectPanel(window, selection.editor, statusText, browseDialog);
-
-            // Launch Options: what to run, against the project above + its startup
-            // scene. The Run dropdown (over every launch target) replaces the old
-            // Editor/Player tabs; one project selection feeds whichever is launched.
-            if (ImGui::CollapsingHeader("Launch Options", ImGuiTreeNodeFlags_DefaultOpen))
+            const ImGuiStyle &style = ImGui::GetStyle();
+            constexpr float kFooterTopOffset = 54.0f;
+            float statusHeight = 0.0f;
+            if (!statusText.empty())
             {
-                int runIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
-                if (runIndex < 0)
-                    runIndex = 0;
+                const float wrapWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - style.ScrollbarSize);
+                const float textHeight = ImGui::CalcTextSize(statusText.c_str(), nullptr, false, wrapWidth).y;
+                const float maxStatusHeight = ImGui::GetTextLineHeightWithSpacing() * 3.0f;
+                statusHeight = std::min(textHeight + style.ItemSpacing.y, maxStatusHeight);
+            }
+
+            const float footerReserve = std::max(0.0f, kFooterTopOffset - style.WindowPadding.y) + style.ItemSpacing.y;
+            const float optionsReserve = footerReserve + (statusHeight > 0.0f ? statusHeight + style.ItemSpacing.y : 0.0f);
+            ImGui::BeginChild("##launcher_options", ImVec2(0.0f, -optionsReserve));
+            const bool creating = RenderProjectPanel(window,
+                                                     selection.editor,
+                                                     selection.recentProjects,
+                                                     statusText,
+                                                     browseDialog);
+            ImGui::Separator();
+
+            const int currentIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
+            if (!creating && currentIndex >= 0 && LaunchesProjectScene(targets[currentIndex]))
+                RenderStartupSceneControls("scene", window, selection.editor, statusText, browseDialog);
+
+            const bool advanced = ImGui::CollapsingHeader("Advanced: launch target, samples and graphics");
+            if (advanced)
+            {
+                const int runIndex = currentIndex < 0 ? 0 : currentIndex;
+
                 RenderHelpLabel("Run",
                                 "Selects the executable to start. Editor opens the project for editing, Player runs its "
                                 "startup scene, Animator opens the last .pemesh it had (or --open <model>).");
@@ -2699,13 +3225,17 @@ namespace
                     }
                     ImGui::EndCombo();
                 }
+            }
 
-                const int activeIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
-                const bool projectSceneTarget = activeIndex >= 0 && LaunchesProjectScene(targets[activeIndex]);
-                ImGui::BeginDisabled(!projectSceneTarget);
-                RenderStartupSceneControls("scene", window, selection.editor, statusText, browseDialog);
-                ImGui::EndDisabled();
+            const int activeIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
+            const auto *target = activeIndex >= 0 ? &targets[activeIndex] : nullptr;
+            selection.activeTab = target && target->kind == LaunchTargetKind::Editor
+                                      ? LauncherTab::Editor
+                                      : LauncherTab::Player;
 
+            selection.player = selection.editor;
+            if (advanced)
+            {
                 RenderHelpLabel("Parameters",
                                 "Extra command-line arguments appended after the launcher-generated --api and --display "
                                 "arguments. Later duplicates override the dropdown values. Separate arguments with "
@@ -2721,23 +3251,8 @@ namespace
                                       "Player: --profiler[=<port>], --profiler-port <port>\n"
                                       "Animator: --open <model.pemesh>\n"
                                       "Quotes preserve spaces.");
-            }
 
-            // Target-derived state, kept current whether or not Launch Options is
-            // expanded: the active tab follows the Run target, and one project
-            // selection drives every target.
-            {
-                const int activeIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
-                selection.activeTab = (activeIndex >= 0 && targets[activeIndex].kind == LaunchTargetKind::Editor)
-                                          ? LauncherTab::Editor
-                                          : LauncherTab::Player;
-                selection.player = selection.editor;
-            }
-
-            ImGui::Separator();
-
-            if (ImGui::CollapsingHeader("Rendering", ImGuiTreeNodeFlags_DefaultOpen))
-            {
+                ImGui::Separator();
                 RenderHelpLabel("Backend",
                                 "Selects the graphics API used by the launched executable. Vulkan is cross-platform; "
                                 "DX12 is Windows-only. Use the backend you need to test because supported GPU features "
@@ -2767,8 +3282,7 @@ namespace
 #endif
 
                 {
-                    const int activeIndex = FindLaunchTargetIndex(targets, selection.launchTarget);
-                    const bool isPlayer = activeIndex >= 0 && targets[activeIndex].kind == LaunchTargetKind::Player;
+                    const bool isPlayer = target && target->kind == LaunchTargetKind::Player;
                     ImGui::BeginDisabled(!isPlayer);
                     RenderLiveProfilerControls(selection.liveProfiler);
                     ImGui::EndDisabled();
@@ -2798,8 +3312,7 @@ namespace
                 if (!displays.empty())
                 {
                     RenderHelpLabel("Display",
-                                    "Selects the monitor where the launched window is created. Use this for multi-monitor "
-                                    "testing; the launcher passes the selected display index to the executable.");
+                                    "Selects the monitor for the app and for the next time you open the launcher.");
                     ImGui::SameLine(kFieldX);
                     ImGui::SetNextItemWidth(kFieldWidth);
                     const char *displayPreview = displays.front().label.c_str();
@@ -2847,16 +3360,71 @@ namespace
                 }
             }
 
-            RenderBrowseDialog(browseDialog, settingsBuffer, settingsEditorOpen, settingsDirty, statusText);
-
-            if (!statusText.empty())
+            ImGui::Separator();
+            ImGui::TextUnformatted("Docs & Guides");
+            ImGui::SameLine(kFieldX);
+            if (!launcherGuidePath.empty() || !editorGuidePath.empty())
             {
-                ImGui::SetCursorPosY(kLauncherHeight - 68.0f);
-                ImGui::TextDisabled("%s", statusText.c_str());
+                if (!launcherGuidePath.empty())
+                {
+                    if (ImGui::SmallButton("Launcher Guide"))
+                        OpenDocumentPath(launcherGuidePath, statusText);
+                }
+                if (!editorGuidePath.empty())
+                {
+                    if (!launcherGuidePath.empty())
+                        ImGui::SameLine();
+                    if (ImGui::SmallButton("Editor Guide"))
+                        OpenDocumentPath(editorGuidePath, statusText);
+                }
+            }
+            else
+            {
+                ImGui::TextDisabled("Local manuals not bundled in this build.");
             }
 
-            ImGui::SetCursorPos(ImVec2(kLaunchButtonX, kLauncherHeight - 54.0f));
-            if (ImGui::Button("Launch", ImVec2(90.0f, 28.0f)))
+            if (sampleCount > 0)
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("|  %d sample%s available under Advanced > Run",
+                                    sampleCount,
+                                    sampleCount == 1 ? "" : "s");
+            }
+
+            ImGui::EndChild();
+            RenderBrowseDialog(browseDialog, settingsBuffer, settingsEditorOpen, settingsDirty, statusText);
+
+            const float height = ImGui::GetWindowHeight();
+            const int desiredHeight = advanced || browseDialog.kind != BrowseDialogKind::None
+                                          ? kLauncherHeight
+                                          : kCompactHeight;
+            if (launcherHeight != desiredHeight)
+            {
+                SDL_SetWindowSize(window, kLauncherWidth, desiredHeight);
+                launcherHeight = desiredHeight;
+            }
+
+            const float footerTopY = height - kFooterTopOffset;
+            const float availableStatusHeight = footerTopY - ImGui::GetCursorPosY() - style.ItemSpacing.y;
+            if (!statusText.empty() && availableStatusHeight > 1.0f)
+            {
+                ImGui::BeginChild("##launcher_status", ImVec2(0.0f, availableStatusHeight));
+                ImGui::TextWrapped("%s", statusText.c_str());
+                ImGui::EndChild();
+            }
+
+            ImGui::SetCursorPosY(height - 48.0f);
+            if (target)
+            {
+                ImGui::Text("Launch: %s%s", target->label.c_str(),
+                            LaunchesProjectScene(*target) ? "" : " (does not open the project)");
+            }
+
+            ImGui::SetCursorPos(ImVec2(kLaunchButtonX, footerTopY));
+            ImGui::BeginDisabled(creating);
+            const bool launch = ImGui::Button("Launch", ImVec2(90.0f, 28.0f));
+            ImGui::EndDisabled();
+            if (launch)
             {
                 std::string error;
                 if (settingsDirty && !SaveSettingsBuffer(settingsBuffer, error))
@@ -2981,6 +3549,13 @@ namespace
         if (currentDisplayIndex < 0)
             currentDisplayIndex = 0;
 
+        std::string displayError;
+        if (!pe::TryParseRuntimeDisplayIndexArg(argc, argv, currentDisplayIndex, &displayError))
+        {
+            PE_ERROR("%s", displayError.c_str());
+            return 1;
+        }
+
         pe::GpuAdapterPreference currentGpuAdapterPreference = pe::GpuAdapterPreference::Auto;
         const std::string currentGpuAdapterPreferenceValue =
             ReadJsonStringField(RuntimeSettingsPath(), pe::kGpuAdapterPreferenceSettingsKey);
@@ -3022,6 +3597,7 @@ namespace
         selection.editor.startupScene = currentScene;
         selection.editor.startupScenes = DiscoverStartupScenes(currentProjectPath, currentScene);
         selection.player = selection.editor;
+        selection.recentProjects = LoadRecentProjects(runtimeSettings, currentProjectPath);
         selection.validation.vulkanCoreValidation = readCoreValidation(kVulkanValidationModeKey, kVulkanCoreValidationKey);
         selection.validation.dx12CoreValidation = readCoreValidation(kDx12ValidationModeKey, kDx12CoreValidationKey);
         selection.liveProfiler = readRuntimeBool(kLiveProfilerKey);
@@ -3039,6 +3615,8 @@ namespace
             return 1;
 
         const LaunchProfile &profile = ActiveProfile(selection);
+        if (InspectRecentProject(profile.projectPath).exists)
+            UpsertRecentProject(selection.recentProjects, profile.projectPath);
         pe::Path::Assets = EnsureTrailingSlash(ProjectAssetsRoot(profile.projectPath).generic_string());
         const bool launchesEditor = LaunchesEditor(selection);
         if (launchesEditor)
@@ -3059,6 +3637,7 @@ namespace
                 selection.displayIndex,
                 selection.gpuAdapterPreference,
                 selection.presentModeOverride,
+                selection.recentProjects,
                 launchesEditor,
                 error))
         {

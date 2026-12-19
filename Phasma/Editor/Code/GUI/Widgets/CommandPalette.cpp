@@ -1,5 +1,9 @@
 #include "CommandPalette.h"
+#include "ECS/Context.h"
 #include "GUI/GUI.h"
+#include "Scene/Scene.h"
+#include "Scene/SelectionManager.h"
+#include "Systems/RendererSystem.h"
 #include "imgui/imgui.h"
 #include <nlohmann/json.hpp>
 
@@ -29,11 +33,45 @@ namespace pe
             return needsArgs || hidesEditor || isSelf || kind == "query";
         }
 
-        // 0 = substring match, 1 = in-order subsequence match, -1 = no match.
-        int MatchRank(const std::string &haystack, const std::string &query)
+        Scene *CurrentScene()
         {
-            if (query.empty() || haystack.find(query) != std::string::npos)
+            auto *renderer = GetGlobalSystem<RendererSystem>();
+            return renderer ? &renderer->GetScene() : nullptr;
+        }
+
+        const char *Aliases(const std::string &id)
+        {
+            if (id == "file.load_model")
+                return " import model mesh";
+            if (id == "file.load_scene")
+                return " open scene";
+            if (id == "window.profiler")
+                return " lag slow performance fps frame time";
+            if (id == "window.properties")
+                return " inspector";
+            if (id == "window.hierarchy")
+                return " scene tree outliner";
+            if (id == "layout.reset")
+                return " restore panels missing windows";
+            if (id == "play.start")
+                return " run game";
+            if (id == "play.pause")
+                return " resume";
+            if (id == "gizmo.transform")
+                return " move rotate scale";
+            if (id.starts_with("layout.font."))
+                return " text size";
+
+            return "";
+        }
+
+        int MatchRank(const std::string &haystack, size_t labelSize, const std::string &query)
+        {
+            if (query.empty() || (labelSize == query.size() && haystack.starts_with(query)))
                 return 0;
+
+            if (haystack.find(query) != std::string::npos)
+                return 1;
 
             size_t pos = 0;
             for (char c : query)
@@ -47,7 +85,7 @@ namespace pe
 
                 ++pos;
             }
-            return 1;
+            return 2;
         }
     } // namespace
 
@@ -67,46 +105,123 @@ namespace pe
             return;
 
         const nlohmann::json j = nlohmann::json::parse(m_gui->QueryEditorActions(), nullptr, false);
-        if (j.is_discarded() || !j.contains("actions") || !j["actions"].is_array())
+        if (!j.is_discarded())
+        {
+            if (j.contains("actions") && j["actions"].is_array())
+            {
+                for (const auto &a : j["actions"])
+                {
+                    Entry e;
+                    e.id = a.value("id", "");
+                    e.label = a.value("label", e.id);
+                    e.category = a.value("category", "");
+                    if (e.id.empty() || PaletteSkips(e.id, a.value("kind", "")))
+                        continue;
+
+                    e.enabled = a.value("enabled", true);
+                    e.hasChecked = a.contains("checked");
+                    e.checked = a.value("checked", false);
+                    e.toggle = a.value("kind", "") == "toggle";
+                    e.haystack = Lower(e.label + " " + e.category + " " + e.id + Aliases(e.id));
+                    m_entries.push_back(std::move(e));
+                }
+            }
+
+            auto appendExtra = [&](const char *key, const char *defaultCategory)
+            {
+                if (!j.contains(key) || !j[key].is_array())
+                    return;
+
+                for (const auto &item : j[key])
+                {
+                    Entry e;
+                    e.id = item.value("id", "");
+                    e.label = item.value("label", e.id);
+                    e.category = item.value("category", defaultCategory);
+                    if (e.id.empty())
+                        continue;
+
+                    e.enabled = item.value("enabled", true);
+                    e.detail = item.value("detail", "");
+                    if (item.contains("args") && item["args"].is_object())
+                        e.argsJson = item["args"].dump();
+
+                    const std::string aliases = item.value("aliases", "");
+                    e.haystack = Lower(e.label + " " + e.category + " " + e.detail + " " + aliases + " " + e.id);
+                    m_entries.push_back(std::move(e));
+                }
+            };
+
+            appendExtra("settings", "Settings");
+            appendExtra("assets", "Asset");
+            appendExtra("help", "Help");
+        }
+
+        AddObjects();
+    }
+
+    void CommandPalette::AddObjects()
+    {
+        Scene *scene = CurrentScene();
+        m_scene = scene;
+        if (!scene)
             return;
 
-        for (const auto &a : j["actions"])
+        m_generation = scene->GetGeneration();
+        m_nodeCount = scene->GetNodeCount();
+        m_entries.reserve(m_entries.size() + m_nodeCount);
+
+        for (uint32_t i = 0; i < m_nodeCount; ++i)
         {
-            Entry e;
-            e.id = a.value("id", "");
-            e.label = a.value("label", e.id);
-            e.category = a.value("category", "");
-            if (e.id.empty() || PaletteSkips(e.id, a.value("kind", "")))
+            NodeId *node = scene->GetNodeId(i);
+            if (!scene->IsNodeAlive(node))
                 continue;
 
-            e.enabled = a.value("enabled", true);
-            e.hasChecked = a.contains("checked");
-            e.checked = a.value("checked", false);
-            e.haystack = Lower(e.category + " " + e.label + " " + e.id);
+            Entry e;
+            e.object = scene->MakeHandle(node);
+            e.label = scene->GetNodeName(node);
+            e.category = "Object #" + std::to_string(i);
+            if (NodeId *parent = scene->GetParent(node))
+                e.category += " / " + scene->GetNodeName(parent);
+
+            e.haystack = Lower(e.label + " " + e.category);
             m_entries.push_back(std::move(e));
         }
+    }
+
+    bool CommandPalette::Available(const Entry &entry) const
+    {
+        if (!entry.object.nodeId)
+            return entry.enabled;
+
+        const Scene *scene = CurrentScene();
+        if (!scene || scene != m_scene || !entry.object.IsReady(*scene))
+            return false;
+
+        return scene->GetNodeName(entry.object.nodeId) == entry.label;
     }
 
     void CommandPalette::Filter()
     {
         const std::string query = Lower(m_query);
-        std::vector<std::pair<int, int>> ranked; // (rank, entry index)
+        m_matches.clear();
+        m_matches.reserve(m_entries.size());
+        std::vector<int> substring;
+        std::vector<int> fuzzy;
         for (int i = 0; i < static_cast<int>(m_entries.size()); i++)
         {
-            const int rank = MatchRank(m_entries[i].haystack, query);
-            if (rank >= 0)
-                ranked.emplace_back(rank, i);
+            const Entry &entry = m_entries[i];
+            const int rank = MatchRank(entry.haystack, entry.label.size(), query);
+            if (rank == 0)
+                m_matches.push_back(i);
+            else if (rank == 1)
+                substring.push_back(i);
+            else if (rank == 2)
+                fuzzy.push_back(i);
         }
 
-        std::stable_sort(ranked.begin(), ranked.end(),
-                         [](const auto &a, const auto &b)
-                         {
-                             return a.first < b.first;
-                         });
-
-        m_matches.clear();
-        for (const auto &r : ranked)
-            m_matches.push_back(r.second);
+        m_matches.insert(m_matches.end(), substring.begin(), substring.end());
+        m_matches.insert(m_matches.end(), fuzzy.begin(), fuzzy.end());
 
         m_cursor = 0;
         m_cursorMoved = true;
@@ -114,12 +229,19 @@ namespace pe
 
     void CommandPalette::Run(const Entry &entry)
     {
-        if (!m_gui || !entry.enabled)
+        if (!m_gui || !Available(entry))
             return;
+
+        if (entry.object.nodeId)
+        {
+            SelectionManager::Instance().Select(entry.object.nodeId);
+            return;
+        }
 
         PE_INFO("[Command] %s (%s)", entry.label.c_str(), entry.id.c_str());
 
-        const nlohmann::json result = nlohmann::json::parse(m_gui->InvokeEditorAction(entry.id, "{}"), nullptr, false);
+        const nlohmann::json result =
+            nlohmann::json::parse(m_gui->InvokeEditorAction(entry.id, entry.argsJson.c_str()), nullptr, false);
         if (!result.is_discarded() && result.contains("error"))
             PE_WARN("[Palette] %s: %s", entry.label.c_str(), result["error"].dump().c_str());
     }
@@ -140,6 +262,60 @@ namespace pe
         return 0;
     }
 
+    void CommandPalette::DrawRow(int index, bool &run)
+    {
+        const Entry &e = m_entries[m_matches[index]];
+        const bool available = Available(e);
+        ImGui::PushID(index);
+        ImGui::BeginDisabled(!available);
+
+        if (ImGui::Selectable("##row", index == m_cursor))
+        {
+            m_cursor = index;
+            run = true;
+        }
+
+        if (index == m_cursor && m_cursorMoved)
+            ImGui::SetScrollHereY();
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+            const std::string tipDetail = !e.detail.empty() ? ("\n" + e.detail) : "";
+            const std::string tipId = !e.id.empty() ? ("\n" + e.id) : "";
+            ImGui::SetTooltip("%s / %s%s%s", e.category.c_str(), e.label.c_str(), tipDetail.c_str(), tipId.c_str());
+        }
+
+        ImGui::SameLine(0.0f, 0.0f);
+        if (!available)
+        {
+            ImGui::TextUnformatted("Unavailable");
+            ImGui::SameLine();
+        }
+
+        ImGui::TextDisabled("%s /", e.category.c_str());
+        ImGui::SameLine();
+        if (e.toggle)
+        {
+            ImGui::TextUnformatted("Toggle");
+            ImGui::SameLine();
+        }
+
+        ImGui::TextUnformatted(e.label.empty() ? "(Unnamed)" : e.label.c_str());
+        if (e.hasChecked)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", e.checked ? "On" : "Off");
+        }
+        else if (!e.detail.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", e.detail.c_str());
+        }
+
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+
     void CommandPalette::DrawResults(bool &run)
     {
         const int rows = std::clamp(static_cast<int>(m_matches.size()), 1, kMaxVisibleRows);
@@ -151,34 +327,17 @@ namespace pe
         }
 
         if (m_matches.empty())
-            ImGui::TextDisabled("No matching command");
+            ImGui::TextDisabled("No matching commands, settings, objects, or assets");
 
-        for (int i = 0; i < static_cast<int>(m_matches.size()); i++)
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(m_matches.size()), ImGui::GetTextLineHeightWithSpacing());
+        if (m_cursorMoved && !m_matches.empty())
+            clipper.IncludeItemByIndex(m_cursor);
+
+        while (clipper.Step())
         {
-            const Entry &e = m_entries[m_matches[i]];
-            ImGui::PushID(i);
-            ImGui::BeginDisabled(!e.enabled);
-
-            if (ImGui::Selectable("##row", i == m_cursor))
-            {
-                m_cursor = i;
-                run = true;
-            }
-            if (i == m_cursor && m_cursorMoved)
-                ImGui::SetScrollHereY();
-
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::TextDisabled("%s", e.category.c_str());
-            ImGui::SameLine();
-            ImGui::TextUnformatted(e.label.c_str());
-            if (e.hasChecked && e.checked)
-            {
-                ImGui::SameLine();
-                ImGui::TextDisabled("on");
-            }
-
-            ImGui::EndDisabled();
-            ImGui::PopID();
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+                DrawRow(i, run);
         }
 
         m_cursorMoved = false;
@@ -208,23 +367,29 @@ namespace pe
         ImGui::SetNextItemWidth(-FLT_MIN);
         const ImGuiInputTextFlags flags = ImGuiInputTextFlags_CallbackHistory;
         const bool edited = ImGui::InputTextWithHint("##query",
-                                                     "Type a command...",
+                                                     "Search commands, settings, objects, assets, and help...",
                                                      m_query,
                                                      sizeof(m_query),
                                                      flags,
                                                      &CommandPalette::InputCallback,
                                                      this);
-        if (edited)
+        const Scene *scene = CurrentScene();
+        const bool changed = scene != m_scene ||
+                             (scene && (scene->GetGeneration() != m_generation || scene->GetNodeCount() != m_nodeCount));
+        if (changed)
+            Refresh();
+
+        if (edited || changed)
             Filter();
 
         bool run = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
         DrawResults(run);
 
         const bool valid = m_cursor >= 0 && m_cursor < static_cast<int>(m_matches.size());
-        if (run && valid)
+        if (run && valid && !changed)
         {
             const Entry entry = m_entries[m_matches[m_cursor]];
-            if (entry.enabled)
+            if (Available(entry))
             {
                 ImGui::CloseCurrentPopup();
                 m_open = false;

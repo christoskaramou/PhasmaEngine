@@ -47,7 +47,7 @@ int main(int argc, char *argv[])
         pe::RuntimeWindow window(windowDesc);
         pe::RuntimeRhiSession rhi(window.Get(), apiSelection.api, false);
         pe::RHII.GetSurface()->SetPresentMode(PE_PRESENT_MODE_FIFO);
-        pe::Settings::Get<pe::SceneSettings>().preferred_present_mode = pe::RHII.GetSurface()->GetPresentMode();
+        pe::Settings::Get<pe::SceneSettings>().preferred_present_mode = PE_PRESENT_MODE_FIFO;
         pe::RHII.InitSwapchain();
         {
             pe::AnimatorApp app(argc, argv);

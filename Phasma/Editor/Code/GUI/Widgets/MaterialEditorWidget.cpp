@@ -158,20 +158,50 @@ namespace pe
         }
         const bool passInfoHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
+        bool dragPreviewShown = false;
         if (ImGui::BeginDragDropTarget())
         {
-            if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+            std::string pathStr;
+            if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
             {
-                std::string path(static_cast<const char *>(payload->Data), payload->DataSize - 1);
-                if (path.ends_with(".pass"))
+                const std::filesystem::path dropPath(pathStr);
+                const std::string ext = ui::LowercaseExtension(dropPath);
+                const bool valid = (ext == ".pass");
+
+                if (payload->IsPreview())
                 {
-                    mat.passInfoAsset = ResourceManager::Get().Load<PassInfoAsset>(path);
-                    changed = true;
+                    const std::string msg =
+                        valid ? ("Drop PassInfo asset: " + ui::PathFilenameUtf8(dropPath))
+                              : ("Unsupported PassInfo format: " + (ext.empty() ? std::string("(none)") : ext) +
+                                 " (.pass expected)");
+                    ui::DrawDropSlotPreview(valid, msg);
+                    dragPreviewShown = true;
+                }
+
+                if (payload->IsDelivery())
+                {
+                    if (valid)
+                    {
+                        if (auto loaded = ResourceManager::Get().Load<PassInfoAsset>(pathStr))
+                        {
+                            mat.passInfoAsset = std::move(loaded);
+                            mat.dirty = true;
+                            changed = true;
+                        }
+                        else
+                        {
+                            PE_WARN("[MaterialEditor] Failed to load PassInfo asset '%s'", pathStr.c_str());
+                        }
+                    }
+                    else
+                    {
+                        PE_WARN("[MaterialEditor] Unsupported PassInfo format '%s' (.pass expected)", pathStr.c_str());
+                    }
                 }
             }
             ImGui::EndDragDropTarget();
         }
-        if (passInfoHovered)
+        if (passInfoHovered && !dragPreviewShown)
             ui::TooltipText("Current PassInfo shader reflection asset; drag a .pass asset here to replace it.");
 
         return changed;
@@ -294,13 +324,32 @@ namespace pe
         case MaterialWidgetHint::Range01:
         {
             float &v = std::get<float>(value);
-            changed = ImGui::SliderFloat(ui::LabelAbove(field.name.c_str()), &v, 0.f, 1.f);
+            changed = ImGui::SliderFloat(
+                ui::LabelAbove(field.name.c_str()),
+                &v,
+                0.f,
+                1.f,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp);
             break;
         }
         case MaterialWidgetHint::Range:
         {
             float &v = std::get<float>(value);
-            changed = ImGui::SliderFloat(ui::LabelAbove(field.name.c_str()), &v, field.rangeMin, field.rangeMax);
+            if (field.rangeMin < field.rangeMax)
+            {
+                changed = ImGui::SliderFloat(
+                    ui::LabelAbove(field.name.c_str()),
+                    &v,
+                    field.rangeMin,
+                    field.rangeMax,
+                    "%.3f",
+                    ImGuiSliderFlags_AlwaysClamp);
+            }
+            else
+            {
+                changed = ImGui::DragFloat(ui::LabelAbove(field.name.c_str()), &v, 0.01f);
+            }
             break;
         }
         case MaterialWidgetHint::Auto:
@@ -322,7 +371,15 @@ namespace pe
                 else if constexpr (std::is_same_v<T, uint32_t>)
                 {
                     int tmp = static_cast<int>(v);
-                    if (ImGui::DragInt(ui::LabelAbove(field.name.c_str()), &tmp, 1.f, 0, INT32_MAX))
+                    const bool tmpChanged = ImGui::DragInt(
+                        ui::LabelAbove(field.name.c_str()),
+                        &tmp,
+                        1.f,
+                        0,
+                        INT32_MAX,
+                        "%d",
+                        ImGuiSliderFlags_AlwaysClamp);
+                    if (tmpChanged)
                     {
                         v = static_cast<uint32_t>(tmp);
                         changed = true;
@@ -357,17 +414,52 @@ namespace pe
             ImGui::TextDisabled("%s", current ? current->GetResourceId().c_str() : "(none)");
             const bool slotHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
+            bool dragPreviewShown = false;
             if (ImGui::BeginDragDropTarget())
             {
-                if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+                std::string pathStr;
+                if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
                 {
-                    std::string path(static_cast<const char *>(payload->Data), payload->DataSize - 1);
-                    mat.namedTextures[slot.bindingName] = ResourceManager::Get().Load<Image>(path);
-                    modified = true;
+                    const std::filesystem::path dropPath(pathStr);
+                    const std::string ext = ui::LowercaseExtension(dropPath);
+                    const bool valid = ui::IsSupportedTextureExtension(ext);
+
+                    if (payload->IsPreview())
+                    {
+                        const std::string msg =
+                            valid ? ("Drop texture onto slot '" + label + "'")
+                                  : ("Unsupported texture format: " + (ext.empty() ? std::string("(none)") : ext));
+                        ui::DrawDropSlotPreview(valid, msg);
+                        dragPreviewShown = true;
+                    }
+
+                    if (payload->IsDelivery())
+                    {
+                        if (valid)
+                        {
+                            if (auto loaded = ResourceManager::Get().Load<Image>(pathStr))
+                            {
+                                mat.namedTextures[slot.bindingName] = std::move(loaded);
+                                modified = true;
+                            }
+                            else
+                            {
+                                PE_WARN("[MaterialEditor] Failed to load texture '%s' for slot '%s'",
+                                        pathStr.c_str(),
+                                        label.c_str());
+                            }
+                        }
+                        else
+                        {
+                            PE_WARN("[MaterialEditor] Unsupported texture format '%s' for slot '%s'",
+                                    pathStr.c_str(),
+                                    label.c_str());
+                        }
+                    }
                 }
                 ImGui::EndDragDropTarget();
             }
-            if (slotHovered)
+            if (slotHovered && !dragPreviewShown)
             {
                 std::string tooltip = "Drop an image asset here for texture slot '" + label + "'.";
                 ui::TooltipText(tooltip.c_str());
@@ -410,13 +502,48 @@ namespace pe
             if (!hasOverride)
                 ImGui::PopStyleVar();
 
+            bool dragPreviewShown = false;
             if (ImGui::BeginDragDropTarget())
             {
-                if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+                std::string pathStr;
+                if (const ImGuiPayload *payload = ui::AcceptAssetPathPayload(pathStr))
                 {
-                    std::string path(static_cast<const char *>(payload->Data), payload->DataSize - 1);
-                    inst.SetNamedTexture(slot.bindingName, ResourceManager::Get().Load<Image>(path));
-                    modified = true;
+                    const std::filesystem::path dropPath(pathStr);
+                    const std::string ext = ui::LowercaseExtension(dropPath);
+                    const bool valid = ui::IsSupportedTextureExtension(ext);
+
+                    if (payload->IsPreview())
+                    {
+                        const std::string msg =
+                            valid ? ("Drop texture onto slot '" + label + "'")
+                                  : ("Unsupported texture format: " + (ext.empty() ? std::string("(none)") : ext));
+                        ui::DrawDropSlotPreview(valid, msg);
+                        dragPreviewShown = true;
+                    }
+
+                    if (payload->IsDelivery())
+                    {
+                        if (valid)
+                        {
+                            if (auto loaded = ResourceManager::Get().Load<Image>(pathStr))
+                            {
+                                inst.SetNamedTexture(slot.bindingName, std::move(loaded));
+                                modified = true;
+                            }
+                            else
+                            {
+                                PE_WARN("[MaterialEditor] Failed to load texture '%s' for slot '%s'",
+                                        pathStr.c_str(),
+                                        label.c_str());
+                            }
+                        }
+                        else
+                        {
+                            PE_WARN("[MaterialEditor] Unsupported texture format '%s' for slot '%s'",
+                                    pathStr.c_str(),
+                                    label.c_str());
+                        }
+                    }
                 }
                 ImGui::EndDragDropTarget();
             }
@@ -449,7 +576,7 @@ namespace pe
                 }
                 ImGui::EndPopup();
             }
-            if (slotHovered)
+            if (slotHovered && !dragPreviewShown)
             {
                 std::string tooltip = hasOverride ? "Drop an image asset here to replace the instance texture override." : "Drop an image asset here to create an instance texture override.";
                 ui::TooltipText(tooltip.c_str());

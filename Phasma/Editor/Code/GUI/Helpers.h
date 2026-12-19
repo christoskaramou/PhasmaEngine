@@ -3,6 +3,12 @@
 #include "GUI/GUIState.h"
 #include "imgui/imgui_internal.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <filesystem>
+#include <string>
+
 // ========================= UI Utils =========================
 namespace pe::ui
 {
@@ -567,6 +573,76 @@ namespace pe::ui
         }
     }
 
+    namespace ThemeTokens
+    {
+        inline constexpr ImVec4 Background = ImVec4(0x17 / 255.0f, 0x19 / 255.0f, 0x1E / 255.0f, 1.0f); // #17191E
+        inline constexpr ImVec4 Panel = ImVec4(0x20 / 255.0f, 0x23 / 255.0f, 0x29 / 255.0f, 1.0f);      // #202329
+        inline constexpr ImVec4 Field = ImVec4(0x14 / 255.0f, 0x16 / 255.0f, 0x1A / 255.0f, 1.0f);      // #14161A
+        inline constexpr ImVec4 Hover = ImVec4(0x30 / 255.0f, 0x35 / 255.0f, 0x3E / 255.0f, 1.0f);      // #30353E
+        inline constexpr ImVec4 Accent = ImVec4(0x79 / 255.0f, 0x8C / 255.0f, 0xFF / 255.0f, 1.0f);     // #798CFF
+        inline constexpr ImVec4 Text = ImVec4(0xE5 / 255.0f, 0xE7 / 255.0f, 0xEB / 255.0f, 1.0f);       // #E5E7EB
+        inline constexpr ImVec4 Secondary = ImVec4(0xA4 / 255.0f, 0xAA / 255.0f, 0xB6 / 255.0f, 1.0f);  // #A4AAB6
+        inline constexpr ImVec4 Success = ImVec4(0x52 / 255.0f, 0xCC / 255.0f, 0x91 / 255.0f, 1.0f);    // #52CC91
+        inline constexpr ImVec4 Warning = ImVec4(0xF2 / 255.0f, 0xB8 / 255.0f, 0x4B / 255.0f, 1.0f);    // #F2B84B
+        inline constexpr ImVec4 Error = ImVec4(0xF4 / 255.0f, 0x6B / 255.0f, 0x72 / 255.0f, 1.0f);      // #F46B72
+    } // namespace ThemeTokens
+
+    enum class StatusTone
+    {
+        Success,
+        Warning,
+        Error,
+        Accent
+    };
+
+    inline bool IsLightThemeActive()
+    {
+        const ImVec4 &bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+        const float luminance = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z;
+
+        return luminance > 0.5f;
+    }
+
+    inline ImVec4 StatusColor(StatusTone tone)
+    {
+        const bool light = IsLightThemeActive();
+
+        switch (tone)
+        {
+        case StatusTone::Success:
+            return light ? ImVec4(0x13 / 255.0f, 0x7A / 255.0f, 0x4B / 255.0f, 1.0f) : ThemeTokens::Success;
+        case StatusTone::Warning:
+            return light ? ImVec4(0x9A / 255.0f, 0x60 / 255.0f, 0x00 / 255.0f, 1.0f) : ThemeTokens::Warning;
+        case StatusTone::Error:
+            return light ? ImVec4(0xB8 / 255.0f, 0x25 / 255.0f, 0x2E / 255.0f, 1.0f) : ThemeTokens::Error;
+        case StatusTone::Accent:
+        default:
+            return light ? ImVec4(0x3B / 255.0f, 0x4E / 255.0f, 0xD8 / 255.0f, 1.0f) : ThemeTokens::Accent;
+        }
+    }
+
+    inline void ApplyStyleDensity(ImGuiStyle &s, bool compact)
+    {
+        if (compact)
+        {
+            s.WindowPadding = ImVec2(6.0f, 6.0f);
+            s.FramePadding = ImVec2(5.0f, 3.0f);
+            s.ItemSpacing = ImVec2(5.0f, 3.0f);
+            s.ItemInnerSpacing = ImVec2(4.0f, 3.0f);
+            s.IndentSpacing = 14.0f;
+            s.SeparatorTextPadding = ImVec2(6.0f, 2.0f);
+
+            return;
+        }
+
+        s.WindowPadding = ImVec2(10.0f, 10.0f);
+        s.FramePadding = ImVec2(8.0f, 5.0f);
+        s.ItemSpacing = ImVec2(8.0f, 6.0f);
+        s.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+        s.IndentSpacing = 18.0f;
+        s.SeparatorTextPadding = ImVec2(10.0f, 4.0f);
+    }
+
     // Classic / Dark / Light share the same rounding and padding.
     inline void ApplyStandardStyleMetrics(ImGuiStyle &s)
     {
@@ -581,6 +657,7 @@ namespace pe::ui
         s.ItemSpacing = ImVec2(8, 6);
         s.WindowPadding = ImVec2(10, 8);
         s.SeparatorTextPadding = ImVec2(10, 4);
+        s.FrameBorderSize = 0.0f;
     }
 
     inline void ApplyModernThemePalette(ImGuiStyle &s)
@@ -592,87 +669,97 @@ namespace pe::ui
         s.PopupRounding = 4.0f;
         s.ScrollbarRounding = 12.0f;
         s.TabRounding = 4.0f;
-        s.FramePadding = ImVec2(10, 6);
-        s.ItemSpacing = ImVec2(8, 6);
-        s.WindowPadding = ImVec2(12, 12);
-        s.SeparatorTextPadding = ImVec2(12, 4);
         s.WindowBorderSize = 1.0f;
-        s.FrameBorderSize = 0.0f;
+        s.ChildBorderSize = 1.0f;
+        s.PopupBorderSize = 1.0f;
+        s.FrameBorderSize = 1.0f;
+        s.TabBorderSize = 0.0f;
+
+        ApplyStyleDensity(s, false);
 
         auto &c = s.Colors;
 
-        // Palette
-        const ImVec4 bg_darkest = ImVec4(0.11f, 0.11f, 0.11f, 1.0f);
-        const ImVec4 bg_dark = ImVec4(0.13f, 0.13f, 0.13f, 1.0f);
-        const ImVec4 bg_mid = ImVec4(0.18f, 0.18f, 0.18f, 1.0f);
-        const ImVec4 bg_light = ImVec4(0.23f, 0.23f, 0.23f, 1.0f);
-
-        const ImVec4 accent = ImVec4(0.00f, 0.48f, 0.80f, 1.0f);
-        const ImVec4 accent_hov = ImVec4(0.00f, 0.55f, 0.90f, 1.0f);
-        const ImVec4 accent_act = ImVec4(0.00f, 0.60f, 1.00f, 1.0f);
-
-        const ImVec4 text_main = ImVec4(0.85f, 0.85f, 0.85f, 1.0f);
-        const ImVec4 text_dim = ImVec4(0.55f, 0.55f, 0.55f, 1.0f);
+        const ImVec4 bg = ThemeTokens::Background;
+        const ImVec4 panel = ThemeTokens::Panel;
+        const ImVec4 field = ThemeTokens::Field;
+        const ImVec4 hover = ThemeTokens::Hover;
+        const ImVec4 accent = ThemeTokens::Accent;
+        const ImVec4 borderSubtle = ImVec4(0x2A / 255.0f, 0x2E / 255.0f, 0x37 / 255.0f, 1.0f);
+        const ImVec4 fieldActive = ImVec4(0x26 / 255.0f, 0x2A / 255.0f, 0x33 / 255.0f, 1.0f);
+        const ImVec4 buttonIdle = ImVec4(0x28 / 255.0f, 0x2C / 255.0f, 0x35 / 255.0f, 1.0f);
 
         // Backgrounds
-        c[ImGuiCol_WindowBg] = bg_dark;
-        c[ImGuiCol_ChildBg] = bg_darkest;
-        c[ImGuiCol_PopupBg] = bg_darkest;
+        c[ImGuiCol_WindowBg] = panel;
+        c[ImGuiCol_ChildBg] = bg;
+        c[ImGuiCol_PopupBg] = panel;
+        c[ImGuiCol_DockingEmptyBg] = bg;
+        c[ImGuiCol_DockingPreview] = ImVec4(accent.x, accent.y, accent.z, 0.55f);
 
-        // Frame
-        c[ImGuiCol_FrameBg] = bg_light;
-        c[ImGuiCol_FrameBgHovered] = ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
-        c[ImGuiCol_FrameBgActive] = ImVec4(0.35f, 0.35f, 0.35f, 1.0f);
+        // Frame / input fields
+        c[ImGuiCol_FrameBg] = field;
+        c[ImGuiCol_FrameBgHovered] = hover;
+        c[ImGuiCol_FrameBgActive] = fieldActive;
 
-        // Title
-        c[ImGuiCol_TitleBg] = bg_darkest;
-        c[ImGuiCol_TitleBgActive] = bg_darkest;
-        c[ImGuiCol_TitleBgCollapsed] = bg_darkest;
-        c[ImGuiCol_MenuBarBg] = bg_mid;
+        // Title & menu bar
+        c[ImGuiCol_TitleBg] = bg;
+        c[ImGuiCol_TitleBgActive] = bg;
+        c[ImGuiCol_TitleBgCollapsed] = bg;
+        c[ImGuiCol_MenuBarBg] = panel;
 
         // Scrollbar
-        c[ImGuiCol_ScrollbarBg] = bg_darkest;
-        c[ImGuiCol_ScrollbarGrab] = ImVec4(0.30f, 0.30f, 0.30f, 1.0f);
-        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.40f, 0.40f, 0.40f, 1.0f);
-        c[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.50f, 0.50f, 0.50f, 1.0f);
+        c[ImGuiCol_ScrollbarBg] = field;
+        c[ImGuiCol_ScrollbarGrab] = hover;
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0x3F / 255.0f, 0x46 / 255.0f, 0x52 / 255.0f, 1.0f);
+        c[ImGuiCol_ScrollbarGrabActive] = accent;
 
-        // Header
-        c[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.30f);
-        c[ImGuiCol_HeaderHovered] = ImVec4(accent.x, accent.y, accent.z, 0.50f);
-        c[ImGuiCol_HeaderActive] = ImVec4(accent.x, accent.y, accent.z, 0.80f);
+        // Header / selection
+        c[ImGuiCol_Header] = ImVec4(accent.x, accent.y, accent.z, 0.24f);
+        c[ImGuiCol_HeaderHovered] = ImVec4(accent.x, accent.y, accent.z, 0.36f);
+        c[ImGuiCol_HeaderActive] = ImVec4(accent.x, accent.y, accent.z, 0.48f);
 
         // Tabs
-        c[ImGuiCol_Tab] = bg_mid;
-        c[ImGuiCol_TabHovered] = bg_light;
-        c[ImGuiCol_TabSelected] = bg_dark;
+        c[ImGuiCol_Tab] = bg;
+        c[ImGuiCol_TabHovered] = hover;
+        c[ImGuiCol_TabSelected] = panel;
         c[ImGuiCol_TabSelectedOverline] = accent;
-        c[ImGuiCol_TabDimmed] = bg_mid;
-        c[ImGuiCol_TabDimmedSelected] = bg_dark;
-        c[ImGuiCol_TabDimmedSelectedOverline] = ImVec4(0.40f, 0.40f, 0.40f, 1.0f);
+        c[ImGuiCol_TabDimmed] = bg;
+        c[ImGuiCol_TabDimmedSelected] = panel;
+        c[ImGuiCol_TabDimmedSelectedOverline] = borderSubtle;
 
         // Separators
-        c[ImGuiCol_Separator] = ImVec4(0.28f, 0.28f, 0.28f, 1.0f);
-        c[ImGuiCol_SeparatorHovered] = accent;
+        c[ImGuiCol_Separator] = borderSubtle;
+        c[ImGuiCol_SeparatorHovered] = ImVec4(accent.x, accent.y, accent.z, 0.78f);
         c[ImGuiCol_SeparatorActive] = accent;
 
-        // Button
-        c[ImGuiCol_Button] = accent;
-        c[ImGuiCol_ButtonHovered] = accent_hov;
-        c[ImGuiCol_ButtonActive] = accent_act;
+        // Buttons (neutral surface with high-contrast text; accent on active)
+        c[ImGuiCol_Button] = buttonIdle;
+        c[ImGuiCol_ButtonHovered] = hover;
+        c[ImGuiCol_ButtonActive] = ImVec4(accent.x, accent.y, accent.z, 0.42f);
 
         // Text
-        c[ImGuiCol_Text] = text_main;
-        c[ImGuiCol_TextDisabled] = text_dim;
+        c[ImGuiCol_Text] = ThemeTokens::Text;
+        c[ImGuiCol_TextDisabled] = ThemeTokens::Secondary;
         c[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.35f);
 
-        // Borders
-        c[ImGuiCol_Border] = ImVec4(0.25f, 0.25f, 0.25f, 1.0f);
+        // Borders & keyboard focus
+        c[ImGuiCol_Border] = borderSubtle;
+        c[ImGuiCol_BorderShadow] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
         c[ImGuiCol_NavHighlight] = accent;
 
-        // Check/Slider
-        c[ImGuiCol_CheckMark] = text_main;
-        c[ImGuiCol_SliderGrab] = ImVec4(0.80f, 0.80f, 0.80f, 1.0f);
-        c[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+        // Check / slider / resize grip
+        c[ImGuiCol_CheckMark] = accent;
+        c[ImGuiCol_SliderGrab] = accent;
+        c[ImGuiCol_SliderGrabActive] = ImVec4(0x96 / 255.0f, 0xA6 / 255.0f, 0xFF / 255.0f, 1.0f);
+        c[ImGuiCol_ResizeGrip] = ImVec4(accent.x, accent.y, accent.z, 0.25f);
+        c[ImGuiCol_ResizeGripHovered] = ImVec4(accent.x, accent.y, accent.z, 0.65f);
+        c[ImGuiCol_ResizeGripActive] = accent;
+
+        // Tables
+        c[ImGuiCol_TableHeaderBg] = bg;
+        c[ImGuiCol_TableBorderStrong] = hover;
+        c[ImGuiCol_TableBorderLight] = borderSubtle;
+        c[ImGuiCol_TableRowBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+        c[ImGuiCol_TableRowBgAlt] = ImVec4(1.0f, 1.0f, 1.0f, 0.03f);
     }
 
     inline void ApplyUnityThemePalette(ImGuiStyle &s)
@@ -688,6 +775,7 @@ namespace pe::ui
         s.ItemSpacing = ImVec2(10, 8);
         s.WindowPadding = ImVec2(14, 10);
         s.SeparatorTextPadding = ImVec2(12, 6);
+        s.FrameBorderSize = 0.0f;
 
         auto &c = s.Colors;
         // Window backgrounds
@@ -883,9 +971,11 @@ namespace pe::ui
         c[ImGuiCol_NavHighlight] = ImVec4(0.90f, 0.60f, 0.10f, 1.0f);
     }
 
-    inline void ApplyTheme(GUIStyle theme)
+    inline void ApplyTheme(GUIStyle theme, bool compact = false)
     {
         ImGuiStyle &s = ImGui::GetStyle();
+        ApplyStyleDensity(s, false);
+
         switch (theme)
         {
         case GUIStyle::Classic:
@@ -913,6 +1003,9 @@ namespace pe::ui
             ApplyUnrealThemePalette(s);
             break;
         }
+
+        if (compact)
+            ApplyStyleDensity(s, true);
     }
 
     inline void ShowCpuGpuSummary(float cpuTotal, float cpuUpdates, float cpuDraw, float gpuTotal)
@@ -984,7 +1077,7 @@ namespace pe::ui
 
     inline void ResetTextColor()
     {
-        ImGui::GetStyle().Colors[ImGuiCol_Text] = ImVec4(0.90f, 0.90f, 0.90f, 1.00f);
+        ImGui::GetStyle().Colors[ImGuiCol_Text] = IsLightThemeActive() ? ImVec4(0.10f, 0.10f, 0.10f, 1.00f) : ThemeTokens::Text;
     }
 
     inline void SetInitialWindowSizeFraction(float widthFraction, float heightFraction = -1.0f, ImGuiCond cond = ImGuiCond_FirstUseEver)
@@ -994,5 +1087,64 @@ namespace pe::ui
             viewport->WorkSize.x * widthFraction,
             viewport->WorkSize.y * (heightFraction > 0.0f ? heightFraction : widthFraction));
         ImGui::SetNextWindowSize(size, cond);
+    }
+
+    // ---------- drag & drop asset helpers ----------
+    inline std::string ExtractDragDropPath(const ImGuiPayload *payload)
+    {
+        if (!payload || !payload->Data || payload->DataSize <= 0)
+            return {};
+
+        const char *raw = static_cast<const char *>(payload->Data);
+        const size_t len = strnlen(raw, static_cast<size_t>(payload->DataSize));
+        return std::string(raw, len);
+    }
+
+    inline std::string PathFilenameUtf8(const std::filesystem::path &path)
+    {
+        const auto u8name = path.filename().u8string();
+        return std::string(reinterpret_cast<const char *>(u8name.data()), u8name.size());
+    }
+
+    inline std::string LowercaseExtension(const std::filesystem::path &path)
+    {
+        const auto u8ext = path.extension().u8string();
+        std::string ext(reinterpret_cast<const char *>(u8ext.data()), u8ext.size());
+        std::transform(ext.begin(),
+                       ext.end(),
+                       ext.begin(),
+                       [](unsigned char c)
+                       {
+                           return static_cast<char>(std::tolower(c));
+                       });
+        return ext;
+    }
+
+    inline bool IsSupportedTextureExtension(const std::string &ext)
+    {
+        return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".tga" || ext == ".bmp" ||
+               ext == ".hdr" || ext == ".dds" || ext == ".ktx" || ext == ".ktx2" || ext == ".webp";
+    }
+
+    inline const ImGuiPayload *AcceptAssetPathPayload(std::string &outPath)
+    {
+        const ImGuiPayload *payload =
+            ImGui::AcceptDragDropPayload("CONTENT_BROWSER_ITEM", ImGuiDragDropFlags_AcceptPeekOnly);
+        if (!payload)
+            payload = ImGui::AcceptDragDropPayload("ASSET_PATH", ImGuiDragDropFlags_AcceptPeekOnly);
+
+        if (!payload)
+            return nullptr;
+
+        outPath = ExtractDragDropPath(payload);
+        return payload;
+    }
+
+    inline void DrawDropSlotPreview(bool valid, const std::string &tooltip)
+    {
+        const ImVec4 toneColor = StatusColor(valid ? StatusTone::Accent : StatusTone::Warning);
+        ImDrawList *drawList = ImGui::GetWindowDrawList();
+        drawList->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), U32(toneColor), 3.0f, 0, 2.0f);
+        TooltipText(tooltip.c_str());
     }
 } // namespace pe::ui

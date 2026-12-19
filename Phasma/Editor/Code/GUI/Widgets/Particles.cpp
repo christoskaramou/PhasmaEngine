@@ -32,7 +32,14 @@ namespace pe
 
         // Particle Count (Effective Reset)
         int count = static_cast<int>(emitter.count);
-        if (ImGui::DragInt(ui::LabelAbove("Particle Count"), &count, 1.0f, 0, 100000))
+        if (ImGui::DragInt(
+                ui::LabelAbove("Particle Count"),
+                &count,
+                1.0f,
+                0,
+                100000,
+                "%d",
+                ImGuiSliderFlags_AlwaysClamp))
         {
             if (count < 0)
                 count = 0;
@@ -42,13 +49,13 @@ namespace pe
         ui::ItemTooltip("Maximum number of particles maintained by this emitter.");
 
         // Position
-        if (ImGui::DragFloat3(ui::LabelAbove("Position"), &emitter.position.x, 0.01f))
+        if (ImGui::DragFloat3(ui::LabelAbove("Position"), &emitter.position.x, 0.01f, 0.0f, 0.0f, "%.3f m"))
             changed = true;
         ui::ItemTooltip("World-space origin where new particles spawn.");
-        if (ImGui::DragFloat3(ui::LabelAbove("Velocity"), &emitter.velocity.x, 0.01f))
+        if (ImGui::DragFloat3(ui::LabelAbove("Velocity"), &emitter.velocity.x, 0.01f, 0.0f, 0.0f, "%.3f m/s"))
             changed = true;
         ui::ItemTooltip("Initial velocity applied to newly spawned particles.");
-        if (ImGui::DragFloat3(ui::LabelAbove("Gravity"), &emitter.gravity.x, 0.01f))
+        if (ImGui::DragFloat3(ui::LabelAbove("Gravity"), &emitter.gravity.x, 0.01f, 0.0f, 0.0f, "%.3f m/s^2"))
             changed = true;
         ui::ItemTooltip("Acceleration applied to particles after spawn.");
 
@@ -65,7 +72,14 @@ namespace pe
 
         // Size & Life
         float size[2] = {emitter.sizeLife.x, emitter.sizeLife.y};
-        if (ImGui::DragFloat2(ui::LabelAbove("Size (Start/End)"), size, 0.001f, 0.0f, 100.0f))
+        if (ImGui::DragFloat2(
+                ui::LabelAbove("Size (Start/End)"),
+                size,
+                0.001f,
+                0.0f,
+                100.0f,
+                "%.3f m",
+                ImGuiSliderFlags_AlwaysClamp))
         {
             emitter.sizeLife.x = size[0];
             emitter.sizeLife.y = size[1];
@@ -74,7 +88,14 @@ namespace pe
         ui::ItemTooltip("Particle size at spawn and at the end of its lifetime.");
 
         float life[2] = {emitter.sizeLife.z, emitter.sizeLife.w};
-        if (ImGui::DragFloat2(ui::LabelAbove("Life (Min/Max)"), life, 0.001f, 0.0f, 100.0f))
+        if (ImGui::DragFloat2(
+                ui::LabelAbove("Life (Min/Max)"),
+                life,
+                0.001f,
+                0.01f,
+                100.0f,
+                "%.3f s",
+                ImGuiSliderFlags_AlwaysClamp))
         {
             emitter.sizeLife.z = life[0];
             emitter.sizeLife.w = life[1];
@@ -85,16 +106,44 @@ namespace pe
         ImGui::Separator();
 
         // Physics
-        if (ImGui::DragFloat(ui::LabelAbove("Spawn Rate"), &emitter.physics.x, 0.01f, 0.0f, 10000.0f))
+        if (ImGui::DragFloat(
+                ui::LabelAbove("Spawn Rate"),
+                &emitter.physics.x,
+                0.01f,
+                0.0f,
+                10000.0f,
+                "%.2f /s",
+                ImGuiSliderFlags_AlwaysClamp))
             changed = true;
         ui::ItemTooltip("Particles emitted per second.");
-        if (ImGui::DragFloat(ui::LabelAbove("Spawn Radius"), &emitter.physics.y, 0.01f, 0.0f, 100.0f))
+        if (ImGui::DragFloat(
+                ui::LabelAbove("Spawn Radius"),
+                &emitter.physics.y,
+                0.01f,
+                0.0f,
+                100.0f,
+                "%.2f m",
+                ImGuiSliderFlags_AlwaysClamp))
             changed = true;
         ui::ItemTooltip("Radius around the emitter origin used for random spawn positions.");
-        if (ImGui::DragFloat(ui::LabelAbove("Noise Strength"), &emitter.physics.z, 0.01f, 0.0f, 10.0f))
+        if (ImGui::DragFloat(
+                ui::LabelAbove("Noise Strength"),
+                &emitter.physics.z,
+                0.01f,
+                0.0f,
+                10.0f,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp))
             changed = true;
         ui::ItemTooltip("Random motion variation added to each particle.");
-        if (ImGui::DragFloat(ui::LabelAbove("Drag"), &emitter.physics.w, 0.01f, 0.0f, 5.0f))
+        if (ImGui::DragFloat(
+                ui::LabelAbove("Drag"),
+                &emitter.physics.w,
+                0.01f,
+                0.0f,
+                5.0f,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp))
             changed = true;
         ui::ItemTooltip("Velocity damping applied over the particle lifetime.");
 
@@ -111,7 +160,14 @@ namespace pe
         ui::ItemTooltip("Controls how particle quads face the camera or velocity direction.");
 
         // Animation
-        if (ImGui::DragFloat2(ui::LabelAbove("Anim Rows/Cols"), &emitter.animation.x, 1.0f, 1.0f, 64.0f, "%.0f"))
+        if (ImGui::DragFloat2(
+                ui::LabelAbove("Anim Rows/Cols"),
+                &emitter.animation.x,
+                1.0f,
+                1.0f,
+                64.0f,
+                "%.0f",
+                ImGuiSliderFlags_AlwaysClamp))
         {
             if (emitter.animation.x < 1.0f)
                 emitter.animation.x = 1.0f;
@@ -120,7 +176,14 @@ namespace pe
             changed = true;
         }
         ui::ItemTooltip("Rows and columns in the texture atlas used for flipbook animation.");
-        if (ImGui::DragFloat(ui::LabelAbove("Anim Speed"), &emitter.animation.z, 0.1f, 0.0f, 10.0f))
+        if (ImGui::DragFloat(
+                ui::LabelAbove("Anim Speed"),
+                &emitter.animation.z,
+                0.1f,
+                0.0f,
+                10.0f,
+                "%.2f loops/s",
+                ImGuiSliderFlags_AlwaysClamp))
             changed = true;
         ui::ItemTooltip("Rate at which particles advance through atlas frames.");
 

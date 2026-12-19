@@ -69,6 +69,7 @@ namespace pe
 
         // GUI Style
         static GUIStyle s_guiStyle;
+        static bool s_compactDensity;
 
         // Style-specific fonts
         static ImFont *s_fontClassic;

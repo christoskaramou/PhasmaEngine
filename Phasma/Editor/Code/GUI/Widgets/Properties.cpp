@@ -1,4 +1,5 @@
 #include "Properties.h"
+#include "Hierarchy.h"
 #include "CameraWidget.h"
 #include "FileSelector.h"
 #include "GUI/GUI.h"
@@ -50,6 +51,39 @@ namespace pe
 {
     namespace
     {
+        bool MatchesComponentFilter(const char *label, const char *filter)
+        {
+            if (!filter || !filter[0])
+                return true;
+
+            if (!label || !label[0])
+                return false;
+
+            const size_t labelLen = std::strlen(label);
+            const size_t filterLen = std::strlen(filter);
+            if (labelLen < filterLen)
+                return false;
+
+            for (size_t i = 0; i + filterLen <= labelLen; ++i)
+            {
+                size_t j = 0;
+                while (j < filterLen)
+                {
+                    const int lc = std::tolower(static_cast<unsigned char>(label[i + j]));
+                    const int fc = std::tolower(static_cast<unsigned char>(filter[j]));
+                    if (lc != fc)
+                        break;
+
+                    ++j;
+                }
+
+                if (j == filterLen)
+                    return true;
+            }
+
+            return false;
+        }
+
         // Path/name text field that commits on deactivate instead of per keystroke. The terrain
         // fields feed the structural reconcile hash — per-keystroke writes rebuilt the world on
         // every typing pause, with half-typed values (ModelAsset warned on the "g" of "grass").
@@ -159,6 +193,87 @@ namespace pe
             return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
         }
 
+        std::filesystem::path PathFromUtf8Safe(const std::string &utf8)
+        {
+            try
+            {
+                const auto *data = reinterpret_cast<const char8_t *>(utf8.data());
+                return std::filesystem::path(std::u8string_view(data, utf8.size()));
+            }
+            catch (...)
+            {
+                return {};
+            }
+        }
+
+        bool ScriptAssetExistsOnDisk(const std::string &scriptPath)
+        {
+            if (scriptPath.empty() || scriptPath.rfind("cpp:", 0) == 0)
+                return true;
+
+            const std::filesystem::path input = PathFromUtf8Safe(scriptPath);
+            if (input.empty())
+                return false;
+
+            auto existsAt = [](const std::filesystem::path &candidate)
+            {
+                std::error_code ec;
+                return std::filesystem::is_regular_file(candidate, ec) || HasGamePackAsset(candidate);
+            };
+
+            if (input.is_absolute())
+                return existsAt(input);
+
+            const std::string &assets = Path::AssetsPath();
+            const std::string &runtimeAssets = Path::RuntimeAssetsPath();
+            const std::string &root = Path::RootPath();
+
+            if (!assets.empty())
+            {
+                const std::filesystem::path assetsPath = PathFromUtf8Safe(assets);
+                if (!assetsPath.empty())
+                {
+                    if (existsAt(assetsPath / input))
+                        return true;
+
+                    std::filesystem::path assetsNorm = assetsPath.lexically_normal();
+                    if (assetsNorm.filename().empty() && assetsNorm.has_parent_path())
+                        assetsNorm = assetsNorm.parent_path();
+
+                    if (assetsNorm.has_parent_path() && existsAt(assetsNorm.parent_path() / input))
+                        return true;
+                }
+            }
+
+            if (!runtimeAssets.empty())
+            {
+                const std::filesystem::path runtimePath = PathFromUtf8Safe(runtimeAssets);
+                if (!runtimePath.empty())
+                {
+                    if (existsAt(runtimePath / input))
+                        return true;
+
+                    std::string rel = scriptPath;
+                    std::replace(rel.begin(), rel.end(), '\\', '/');
+                    if (rel.rfind("Assets/", 0) == 0 || rel.rfind("assets/", 0) == 0)
+                    {
+                        const std::filesystem::path stripped = PathFromUtf8Safe(rel.substr(7));
+                        if (!stripped.empty() && existsAt(runtimePath / stripped))
+                            return true;
+                    }
+                }
+            }
+
+            if (!root.empty())
+            {
+                const std::filesystem::path rootPath = PathFromUtf8Safe(root);
+                if (!rootPath.empty() && existsAt(rootPath / input))
+                    return true;
+            }
+
+            return false;
+        }
+
         void DrawSkyboxPathPreview(const std::string &path, float width = 0.0f)
         {
             const char *displayPath = SkyboxDisplayPath(path);
@@ -260,9 +375,24 @@ namespace pe
 
         // Effective selection the panel shows: the pinned snapshot when locked, otherwise the live selection.
         const bool usePin = m_pin.active;
+        auto drawEmptyState = [&]()
+        {
+            ImGui::TextWrapped("Select an object in the Hierarchy or viewport to inspect it.");
+            ImGui::Spacing();
+
+            const float width = ImGui::GetContentRegionAvail().x;
+            const float buttonWidth = ui::ButtonWidth("Create Empty Node");
+            if (ImGui::Button(width < buttonWidth ? "Create\nEmpty Node" : "Create Empty Node", ImVec2(-1.f, 0.f)))
+                Hierarchy::CreateEmptyNode(scene, nullptr);
+
+            Hierarchy::DrawSceneSettingsButton(scene, m_gui);
+            ImGui::Spacing();
+            ImGui::TextWrapped("Press F to focus the camera on the selected object.");
+        };
+
         if (!usePin && !sel.HasSelection())
         {
-            ImGui::TextDisabled("No object selected");
+            drawEmptyState();
             ImGui::End();
             return;
         }
@@ -277,7 +407,7 @@ namespace pe
         {
             if (!usePin)
                 sel.ClearSelection();
-            ImGui::TextDisabled("No object selected");
+            drawEmptyState();
             ImGui::End();
             return;
         }
@@ -359,7 +489,7 @@ namespace pe
 
             if (inst && !inst->lastError.empty())
             {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 0.4f, 0.4f, 1.f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::StatusTone::Error));
                 ImGui::TextWrapped(ICON_FA_TRIANGLE_EXCLAMATION "  %s", inst->lastError.c_str());
                 ImGui::PopStyleColor();
                 ImGui::Spacing();
@@ -367,6 +497,73 @@ namespace pe
 
             const std::string &scriptPath = scene.GetNodeScriptPath(node);
             ImGui::TextWrapped("%s", scriptPath.c_str());
+
+            if (!scriptPath.empty() && scriptPath.rfind("cpp:", 0) != 0)
+            {
+                const double now = ImGui::GetTime();
+                const bool cacheStale = m_scriptCheckNode != node ||
+                                        m_scriptCheckPath != scriptPath ||
+                                        m_scriptCheckTime < 0.0 ||
+                                        (now - m_scriptCheckTime) >= 0.5;
+                if (cacheStale)
+                {
+                    m_scriptCheckNode = node;
+                    m_scriptCheckPath = scriptPath;
+                    m_scriptCheckTime = now;
+                    m_scriptMissing = !ScriptAssetExistsOnDisk(scriptPath);
+                }
+
+                if (m_scriptMissing)
+                {
+                    ImGui::Spacing();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::StatusTone::Warning));
+                    ImGui::TextWrapped(ICON_FA_TRIANGLE_EXCLAMATION
+                                       "  Missing prerequisite: script file not found on disk.");
+                    ImGui::PopStyleColor();
+
+                    if (ImGui::SmallButton("Browse Script..."))
+                    {
+                        if (auto *fs = m_gui->GetWidget<FileSelector>())
+                        {
+                            NodeId *targetNode = node;
+                            const uint32_t capturedRevision = node->revision;
+                            const uint32_t capturedGeneration = scene.GetGeneration();
+                            GUI *gui = m_gui;
+                            fs->OpenSelection(
+                                [this, targetNode, capturedRevision, capturedGeneration, gui](const std::string &path) -> bool
+                                {
+                                    RendererSystem *r = GetGlobalSystem<RendererSystem>();
+                                    if (!r)
+                                        return true;
+
+                                    Scene &sc = r->GetScene();
+                                    const bool nodeValid = sc.GetGeneration() == capturedGeneration &&
+                                                           sc.IsNodeAlive(targetNode) &&
+                                                           targetNode->revision == capturedRevision;
+                                    if (!nodeValid)
+                                    {
+                                        PE_WARN("[Properties] Ignoring script selection for stale or deleted node.");
+                                        return true;
+                                    }
+
+                                    UndoRedo::Instance().RecordSnapshot(sc, "Changed Script");
+                                    sc.SetNodeScript(targetNode, path);
+                                    sc.MarkDirty();
+
+                                    if (gui)
+                                        gui->NotifyChange();
+
+                                    m_scriptCheckTime = -1.0;
+                                    return true;
+                                },
+                                {".lua"});
+                        }
+                    }
+                    ui::ItemTooltip("Choose an existing Lua script asset to replace the missing file.");
+                    ImGui::Spacing();
+                }
+            }
+
             if (ImGui::SmallButton("Edit Script"))
             {
                 if (auto *se = m_gui->GetWidget<ScriptEditor>())
@@ -587,14 +784,26 @@ namespace pe
             ui::ItemTooltip("Route this widget through the global background tint instead of the element tint.");
 
             float anchorVals[2] = {uiComponent->anchor.x, uiComponent->anchor.y};
-            if (ImGui::DragFloat2(ui::LabelAbove("Anchor"), anchorVals, 0.01f, 0.0f, 1.0f, "%.2f"))
+            if (ImGui::DragFloat2(ui::LabelAbove("Anchor"),
+                                  anchorVals,
+                                  0.01f,
+                                  0.0f,
+                                  1.0f,
+                                  "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp))
             {
                 uiComponent->anchor = vec2(anchorVals[0], anchorVals[1]);
                 markRuntimeUiChanged();
             }
             ui::ItemTooltip("Screen anchor (0..1): 0,0 = top-left, 0.5,0.5 = center, 1,1 = bottom-right. The element stays at this screen point across resolutions.");
             float pivotVals[2] = {uiComponent->pivot.x, uiComponent->pivot.y};
-            if (ImGui::DragFloat2(ui::LabelAbove("Pivot"), pivotVals, 0.01f, 0.0f, 1.0f, "%.2f"))
+            if (ImGui::DragFloat2(ui::LabelAbove("Pivot"),
+                                  pivotVals,
+                                  0.01f,
+                                  0.0f,
+                                  1.0f,
+                                  "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp))
             {
                 uiComponent->pivot = vec2(pivotVals[0], pivotVals[1]);
                 markRuntimeUiChanged();
@@ -603,7 +812,13 @@ namespace pe
 
             // Uncapped: floor at a small positive value, no upper bound (FLT_MAX) so
             // titles/HUD text can scale arbitrarily large. Ctrl+click the slider to type.
-            if (ImGui::DragFloat(ui::LabelAbove("Font Scale"), &uiComponent->fontScale, 0.05f, 0.01f, FLT_MAX, "%.2f"))
+            if (ImGui::DragFloat(ui::LabelAbove("Font Scale"),
+                                 &uiComponent->fontScale,
+                                 0.05f,
+                                 0.01f,
+                                 FLT_MAX,
+                                 "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp))
                 markRuntimeUiChanged();
 
             const char *hAlignItems[] = {"Default", "Left", "Center", "Right"};
@@ -623,7 +838,13 @@ namespace pe
             }
             ui::ItemTooltip("Vertical text alignment. Default = Top for text/panels, Middle for buttons.");
             float textOffsetVals[2] = {uiComponent->textOffset.x, uiComponent->textOffset.y};
-            if (ImGui::DragFloat2(ui::LabelAbove("Text Offset"), textOffsetVals, 0.5f, -4000.0f, 4000.0f, "%.0f"))
+            if (ImGui::DragFloat2(ui::LabelAbove("Text Offset"),
+                                  textOffsetVals,
+                                  0.5f,
+                                  -4000.0f,
+                                  4000.0f,
+                                  "%.0f px",
+                                  ImGuiSliderFlags_AlwaysClamp))
             {
                 uiComponent->textOffset = vec2(textOffsetVals[0], textOffsetVals[1]);
                 markRuntimeUiChanged();
@@ -703,7 +924,13 @@ namespace pe
 
             int frameIndex = sprite->frameIndex;
             ImGui::SetNextItemWidth(96.0f);
-            if (ImGui::DragInt(ui::LabelAbove("Frame"), &frameIndex, 1.0f, 0, std::max(0, static_cast<int>(sprite->frames.size()) - 1)))
+            if (ImGui::DragInt(ui::LabelAbove("Frame"),
+                               &frameIndex,
+                               1.0f,
+                               0,
+                               std::max(0, static_cast<int>(sprite->frames.size()) - 1),
+                               "%d",
+                               ImGuiSliderFlags_AlwaysClamp))
             {
                 std::string err;
                 if (!scene.SetSpriteFrame(node, frameIndex, sprite->meshSlot, &err))
@@ -744,7 +971,13 @@ namespace pe
                 }
 
                 ImGui::SetNextItemWidth(96.0f);
-                if (ImGui::DragFloat(ui::LabelAbove("Speed"), &sprite->playbackSpeed, 0.05f, 0.0f, 16.0f, "%.2f"))
+                if (ImGui::DragFloat(ui::LabelAbove("Speed"),
+                                     &sprite->playbackSpeed,
+                                     0.05f,
+                                     0.0f,
+                                     16.0f,
+                                     "%.2f",
+                                     ImGuiSliderFlags_AlwaysClamp))
                 {
                     sprite->playbackSpeed = std::clamp(sprite->playbackSpeed, 0.0f, 16.0f);
                     if (m_gui)
@@ -864,7 +1097,13 @@ namespace pe
             ui::ItemTooltip("Loop the selected animation clip during playback.");
 
             float speed = state ? state->speed : 1.0f;
-            if (ImGui::DragFloat(ui::LabelAbove("Speed"), &speed, 0.01f, -10.0f, 10.0f, "%.3f"))
+            if (ImGui::DragFloat(ui::LabelAbove("Speed"),
+                                 &speed,
+                                 0.01f,
+                                 -10.0f,
+                                 10.0f,
+                                 "%.3f",
+                                 ImGuiSliderFlags_AlwaysClamp))
             {
                 if (state)
                     anim->SetSpeed(node, speed);
@@ -875,7 +1114,12 @@ namespace pe
             {
                 const AnimationClip &clip = clips[clipIndex];
                 float time = state->time;
-                if (ImGui::SliderFloat(ui::LabelAbove("Time"), &time, 0.0f, std::max(clip.duration, 0.001f), "%.2f ticks"))
+                if (ImGui::SliderFloat(ui::LabelAbove("Time"),
+                                       &time,
+                                       0.0f,
+                                       std::max(clip.duration, 0.001f),
+                                       "%.2f ticks",
+                                       ImGuiSliderFlags_AlwaysClamp))
                 {
                     anim->SetPlaybackTime(scene, node, time);
                     state = anim->GetAnimationState(node);
@@ -947,7 +1191,13 @@ namespace pe
             ui::ItemTooltip("Move the IK target back to the strip's bind-pose tip.");
 
             ImGui::SetNextItemWidth(120.0f);
-            if (ImGui::DragInt(ui::LabelAbove("IK Iterations"), &stripState.ikIterations, 0.25f, 1, 64))
+            if (ImGui::DragInt(ui::LabelAbove("IK Iterations"),
+                               &stripState.ikIterations,
+                               0.25f,
+                               1,
+                               64,
+                               "%d",
+                               ImGuiSliderFlags_AlwaysClamp))
             {
                 stripState.ikIterations = std::clamp(stripState.ikIterations, 1, 64);
                 skinned_strip_2d_editor::PersistState(scene, node, stripState);
@@ -961,7 +1211,8 @@ namespace pe
                                  0.25f,
                                  skinned_strip_2d_editor::kMinBendLimitDegrees,
                                  skinned_strip_2d_editor::kMaxBendLimitDegrees,
-                                 "%.1f deg"))
+                                 "%.1f deg",
+                                 ImGuiSliderFlags_AlwaysClamp))
             {
                 stripState.maxBendDegrees = std::clamp(stripState.maxBendDegrees,
                                                        skinned_strip_2d_editor::kMinBendLimitDegrees,
@@ -977,7 +1228,8 @@ namespace pe
                                  0.01f,
                                  skinned_strip_2d_editor::kMinStretchScale,
                                  skinned_strip_2d_editor::kMaxStretchLimit,
-                                 "%.2fx"))
+                                 "%.2fx",
+                                 ImGuiSliderFlags_AlwaysClamp))
             {
                 stripState.maxStretchScale = std::clamp(stripState.maxStretchScale,
                                                         skinned_strip_2d_editor::kMinStretchScale,
@@ -995,7 +1247,8 @@ namespace pe
                                  0.01f,
                                  skinned_strip_2d_editor::kMinStretchScale,
                                  stripState.maxStretchScale,
-                                 "%.2fx"))
+                                 "%.2fx",
+                                 ImGuiSliderFlags_AlwaysClamp))
             {
                 stripState.stretchScale = std::clamp(stripState.stretchScale,
                                                      skinned_strip_2d_editor::kMinStretchScale,
@@ -1004,7 +1257,13 @@ namespace pe
             }
             ui::ItemTooltip("Current strip elongation for direct joint posing.");
 
-            if (ImGui::DragFloat2(ui::LabelAbove("IK Target"), &stripState.ikTargetLocal.x, 0.02f, -100.0f, 100.0f, "%.2f"))
+            if (ImGui::DragFloat2(ui::LabelAbove("IK Target"),
+                                  &stripState.ikTargetLocal.x,
+                                  0.02f,
+                                  -100.0f,
+                                  100.0f,
+                                  "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp))
             {
                 if (skinned_strip_2d_editor::SolveIk(anim, scene, node, stripState))
                     notifyPoseEdit();
@@ -1043,7 +1302,8 @@ namespace pe
                                            &influence,
                                            skinned_strip_2d_editor::kMinJointInfluence,
                                            skinned_strip_2d_editor::kMaxJointInfluence,
-                                           "%.2f"))
+                                           "%.2f",
+                                           ImGuiSliderFlags_AlwaysClamp))
                     {
                         influence = std::clamp(influence,
                                                skinned_strip_2d_editor::kMinJointInfluence,
@@ -1081,7 +1341,8 @@ namespace pe
                                            &widthScale,
                                            skinned_strip_2d_editor::kMinWidthScale,
                                            skinned_strip_2d_editor::kMaxWidthScale,
-                                           "%.2fx"))
+                                           "%.2fx",
+                                           ImGuiSliderFlags_AlwaysClamp))
                     {
                         widthScale = std::clamp(widthScale,
                                                 skinned_strip_2d_editor::kMinWidthScale,
@@ -1110,7 +1371,12 @@ namespace pe
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
                     float degrees = stripState.rotationsRadians[static_cast<size_t>(i)] * kRadToDeg;
-                    if (ImGui::SliderFloat("##rotation_z", &degrees, -180.0f, 180.0f, "%.1f deg"))
+                    if (ImGui::SliderFloat("##rotation_z",
+                                           &degrees,
+                                           -180.0f,
+                                           180.0f,
+                                           "%.1f deg",
+                                           ImGuiSliderFlags_AlwaysClamp))
                     {
                         stripState.rotationsRadians[static_cast<size_t>(i)] = degrees * kDegToRad;
                         applyRotations();
@@ -1511,7 +1777,8 @@ namespace pe
                               0.5f,
                               -360.0f,
                               360.0f,
-                              "%.1f");
+                              "%.1f deg",
+                              ImGuiSliderFlags_AlwaysClamp);
             if (ImGui::IsItemDeactivatedAfterEdit())
             {
                 scene.MarkDirty();
@@ -1546,48 +1813,101 @@ namespace pe
                 audioDropNode = node;
 #endif
 
+            // Compact non-destructive component filter row
+            {
+                const bool hasFilter = m_componentFilter[0] != '\0';
+                const float clearWidth = hasFilter ? (ui::ButtonWidth("x") + ImGui::GetStyle().ItemSpacing.x) : 0.0f;
+                ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - clearWidth));
+                ImGui::InputTextWithHint("##ComponentFilter",
+                                         "Filter components...",
+                                         m_componentFilter,
+                                         IM_ARRAYSIZE(m_componentFilter),
+                                         ImGuiInputTextFlags_EscapeClearsAll);
+                ui::ItemTooltip("Filter visible component sections on this node without discarding edits.");
+
+                if (hasFilter)
+                {
+                    ImGui::SameLine();
+                    if (ImGui::Button("x##ClearComponentFilter"))
+                        m_componentFilter[0] = '\0';
+                    ui::ItemTooltip("Clear the component filter.");
+                }
+            }
+
+            auto matchesComponent = [&](const char *label)
+            {
+                return MatchesComponentFilter(label, m_componentFilter);
+            };
+
+            bool anySectionShown = false;
+            auto drawNoMatchingComponents = [&]()
+            {
+                if (m_componentFilter[0] != '\0' && !anySectionShown)
+                {
+                    ImGui::Spacing();
+                    ImGui::TextDisabled("No components match this filter.");
+                    if (ImGui::SmallButton("Clear Filter"))
+                        m_componentFilter[0] = '\0';
+                }
+            };
+
             if (flags & Component_Skybox)
             {
-                const bool skyboxOpen = ImGui::CollapsingHeader("Skybox Component", ImGuiTreeNodeFlags_DefaultOpen);
-                ui::ItemTooltip("Edit the scene skybox attached to this node.");
-                if (skyboxOpen)
+                if (matchesComponent("Skybox Component"))
                 {
-                    ImGui::Indent(8.f);
-                    drawSkyboxComponent(node);
-                    ImGui::Unindent(8.f);
+                    anySectionShown = true;
+                    const bool skyboxOpen = ImGui::CollapsingHeader("Skybox Component", ImGuiTreeNodeFlags_DefaultOpen);
+                    ui::ItemTooltip("Edit the scene skybox attached to this node.");
+                    if (skyboxOpen)
+                    {
+                        ImGui::Indent(8.f);
+                        drawSkyboxComponent(node);
+                        ImGui::Unindent(8.f);
+                    }
                 }
+                drawNoMatchingComponents();
                 break;
             }
 
             if (flags & Component_SceneSettings)
             {
-                if (ImGui::CollapsingHeader("Scene Settings", ImGuiTreeNodeFlags_DefaultOpen))
+                if (matchesComponent("Scene Settings"))
                 {
-                    ImGui::Indent(8.f);
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.f, 2.f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.f, 3.f));
+                    anySectionShown = true;
+                    if (ImGui::CollapsingHeader("Scene Settings", ImGuiTreeNodeFlags_DefaultOpen))
+                    {
+                        ImGui::Indent(8.f);
+                        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.f, 2.f));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.f, 3.f));
 
-                    if (DrawSceneSettingsControls())
-                        scene.MarkDirty();
-                    const bool pipelineOpen = ImGui::CollapsingHeader("Pipeline");
-                    ui::ItemTooltip("Render path, the pipeline script and every value it exposes: the passes' settings "
-                                    "and the default post-process profile (used outside post-process zones).");
-                    if (pipelineOpen && DrawPipelineControls())
-                        scene.MarkDirty();
+                        if (DrawSceneSettingsControls())
+                            scene.MarkDirty();
+                        const bool pipelineOpen = ImGui::CollapsingHeader("Pipeline");
+                        ui::ItemTooltip("Render path, the pipeline script and every value it exposes: the passes' settings "
+                                        "and the default post-process profile (used outside post-process zones).");
+                        if (pipelineOpen && DrawPipelineControls())
+                            scene.MarkDirty();
 
-                    ImGui::PopStyleVar(2);
-                    ImGui::Unindent(8.f);
+                        ImGui::PopStyleVar(2);
+                        ImGui::Unindent(8.f);
+                    }
                 }
+                drawNoMatchingComponents();
                 break;
             }
 
             // Transform is always shown for scene objects with spatial meaning
-            drawTransform();
+            if (matchesComponent("Transform"))
+            {
+                anySectionShown = true;
+                drawTransform();
+            }
 
             // Components built into the node type sit above the bar; everything the bar can add or
             // remove sits below it.
-            if (flags & Component_Camera)
+            if ((flags & Component_Camera) && matchesComponent("Camera"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 Camera *cam = scene.GetCameraForNode(node);
                 if (cam)
@@ -1597,12 +1917,13 @@ namespace pe
                 }
             }
 
-            if (flags & Component_Light)
+            if ((flags & Component_Light) && matchesComponent("Light Component"))
             {
-                ImGui::Separator();
                 auto [lt, idx] = scene.GetLightForNode(node);
                 if (idx >= 0)
                 {
+                    anySectionShown = true;
+                    ImGui::Separator();
                     const bool lightOpen = ImGui::CollapsingHeader("Light Component", ImGuiTreeNodeFlags_DefaultOpen);
                     ui::ItemTooltip("Edit the light attached to this node.");
                     if (lightOpen)
@@ -1619,8 +1940,9 @@ namespace pe
             // A menu action may have added or removed a component this frame — re-read before the sections.
             flags = scene.GetComponentFlags(node);
 
-            if (flags & Component_TriggerZone)
+            if ((flags & Component_TriggerZone) && matchesComponent("Trigger Zone"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool zoneOpen = ImGui::CollapsingHeader("Trigger Zone", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("A bounded box (yellow in the viewport) that drives a script (on_enter/on_exit), "
@@ -1635,9 +1957,20 @@ namespace pe
                         // --- common ---
                         changed |= ImGui::DragFloat(ui::LabelAbove("Priority"), &z->priority, 0.1f);
                         ui::ItemTooltip("When zones overlap, higher priority wins (post-process / audio).");
-                        changed |= ImGui::SliderFloat(ui::LabelAbove("Blend"), &z->blend, 0.0f, 1.0f);
+                        changed |= ImGui::SliderFloat(ui::LabelAbove("Blend"),
+                                                      &z->blend,
+                                                      0.0f,
+                                                      1.0f,
+                                                      "%.3f",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Master weight (0..1) for this zone's blended effects (post-process / audio).");
-                        changed |= ImGui::DragFloat(ui::LabelAbove("Blend Distance"), &z->blend_distance, 0.05f, 0.0f, 1e6f);
+                        changed |= ImGui::DragFloat(ui::LabelAbove("Blend Distance"),
+                                                    &z->blend_distance,
+                                                    0.05f,
+                                                    0.0f,
+                                                    1e6f,
+                                                    "%.2f m",
+                                                    ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("World-unit fade OUTSIDE the box: full at the wall, fading to none this many "
                                         "metres away. 0 = hard edge.");
                         const char *runModes[] = {"Editor", "Player", "Both"};
@@ -1799,8 +2132,20 @@ namespace pe
                                 }
                             }
                             ui::ItemTooltip("Choose the audio file this zone plays.");
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Volume##zoneaudio"), &a.volume, 0.01f, 0.0f, 2.0f);
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Pitch##zoneaudio"), &a.pitch, 0.01f, 0.1f, 3.0f);
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Volume##zoneaudio"),
+                                                        &a.volume,
+                                                        0.01f,
+                                                        0.0f,
+                                                        2.0f,
+                                                        "%.3f",
+                                                        ImGuiSliderFlags_AlwaysClamp);
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Pitch##zoneaudio"),
+                                                        &a.pitch,
+                                                        0.01f,
+                                                        0.1f,
+                                                        3.0f,
+                                                        "%.3f",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             changed |= ImGui::Checkbox("Loop##zoneaudio", &a.loop);
                             changed |= ImGui::Checkbox("Spatial##zoneaudio", &a.spatial);
                             ui::ItemTooltip("Attenuate by listener distance (left exactly as you set it).");
@@ -1852,9 +2197,26 @@ namespace pe
                                 {
                                     // 2D bodies are sized by area density rather than absolute mass.
                                     changed |= ImGui::DragFloat(ui::LabelAbove(zone2D ? "Density##zonephysics" : "Mass##zonephysics"),
-                                                                &z->physicsMass, 0.05f, 0.0f, 1e6f);
-                                    changed |= ImGui::DragFloat(ui::LabelAbove("Friction##zonephysics"), &z->physicsFriction, 0.01f, 0.0f, 1.0f);
-                                    changed |= ImGui::DragFloat(ui::LabelAbove("Restitution##zonephysics"), &z->physicsRestitution, 0.01f, 0.0f, 1.0f);
+                                                                &z->physicsMass,
+                                                                0.05f,
+                                                                0.001f,
+                                                                1e6f,
+                                                                zone2D ? "%.3f kg/m2" : "%.3f kg",
+                                                                ImGuiSliderFlags_AlwaysClamp);
+                                    changed |= ImGui::DragFloat(ui::LabelAbove("Friction##zonephysics"),
+                                                                &z->physicsFriction,
+                                                                0.01f,
+                                                                0.0f,
+                                                                1.0f,
+                                                                "%.3f",
+                                                                ImGuiSliderFlags_AlwaysClamp);
+                                    changed |= ImGui::DragFloat(ui::LabelAbove("Restitution##zonephysics"),
+                                                                &z->physicsRestitution,
+                                                                0.01f,
+                                                                0.0f,
+                                                                1.0f,
+                                                                "%.3f",
+                                                                ImGuiSliderFlags_AlwaysClamp);
                                     ui::ItemTooltip("Restitution = bounciness (0 = none, 1 = full).");
                                 }
 
@@ -2024,7 +2386,13 @@ namespace pe
                                     changed = true;
                                 }
                                 ui::ItemTooltip("Exact name of a camera node to activate (leave empty to only override FOV).");
-                                changed |= ImGui::DragFloat(ui::LabelAbove("FOV (deg)##zonecam"), &z->cameraFovDeg, 0.5f, 0.0f, 179.0f);
+                                changed |= ImGui::DragFloat(ui::LabelAbove("FOV (deg)##zonecam"),
+                                                            &z->cameraFovDeg,
+                                                            0.5f,
+                                                            0.0f,
+                                                            179.0f,
+                                                            "%.1f deg",
+                                                            ImGuiSliderFlags_AlwaysClamp);
                                 ui::ItemTooltip("Override the active camera's horizontal FOV in degrees while inside (0 = no change).");
                             }
                         }
@@ -2036,8 +2404,9 @@ namespace pe
                 }
             }
 
-            if (flags & Component_Sprite)
+            if ((flags & Component_Sprite) && matchesComponent("Sprite Component"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool spriteOpen = ImGui::CollapsingHeader("Sprite Component", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Inspect the sprite authoring metadata attached to this node.");
@@ -2049,8 +2418,9 @@ namespace pe
                 }
             }
 
-            if (flags & Component_VoxelWorld)
+            if ((flags & Component_VoxelWorld) && matchesComponent("Voxel World"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool voxOpen = ImGui::CollapsingHeader("Voxel World", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("All voxel-world settings. The world is created and kept in sync with these "
@@ -2073,17 +2443,47 @@ namespace pe
                             changed |= ImGui::Checkbox("Anchor Follows Camera", &v->anchorFollowsCamera);
                             ui::ItemTooltip("Stream around the active camera. Off: a script drives "
                                             "voxel.set_anchor (e.g. around the player).");
-                            changed |= ImGui::DragInt(ui::LabelAbove("Load Radius"), &v->loadRadius, 0.2f, 1, 64);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Load Radius"),
+                                                      &v->loadRadius,
+                                                      0.2f,
+                                                      1,
+                                                      64,
+                                                      "%d columns",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Streaming radius in 16 m columns around the anchor.");
-                            changed |= ImGui::DragInt(ui::LabelAbove("Unload Margin"), &v->unloadMargin, 0.2f, 0, 16);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Unload Margin"),
+                                                      &v->unloadMargin,
+                                                      0.2f,
+                                                      0,
+                                                      16,
+                                                      "%d columns",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Extra columns kept loaded past the radius before unloading.");
                         }
-                        changed |= ImGui::DragInt(ui::LabelAbove("World Radius"), &v->worldRadius, 0.2f, 0, 4096);
+                        changed |= ImGui::DragInt(ui::LabelAbove("World Radius"),
+                                                  &v->worldRadius,
+                                                  0.2f,
+                                                  0,
+                                                  4096,
+                                                  "%d columns",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Total world size in columns around this node; columns outside never "
                                         "generate. 0 = infinite in X/Z.");
-                        changed |= ImGui::DragInt(ui::LabelAbove("Ground Y"), &v->groundY, 0.5f, 0, 256);
+                        changed |= ImGui::DragInt(ui::LabelAbove("Ground Y"),
+                                                  &v->groundY,
+                                                  0.5f,
+                                                  0,
+                                                  256,
+                                                  "%d m",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Terrain base height fed to the world generator (noise base / sea-level datum).");
-                        changed |= ImGui::DragInt(ui::LabelAbove("Upload Budget"), &v->uploadBudget, 0.2f, 1, 64);
+                        changed |= ImGui::DragInt(ui::LabelAbove("Upload Budget"),
+                                                  &v->uploadBudget,
+                                                  0.2f,
+                                                  1,
+                                                  64,
+                                                  "%d",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Section meshes uploaded per frame; higher streams in faster but can "
                                         "spike frame time.");
                         changed |= ImGui::Checkbox("LOD", &v->lodEnabled);
@@ -2093,7 +2493,13 @@ namespace pe
                         {
                             ImGui::Indent(16.0f);
                             ImGui::SetNextItemWidth(120.0f);
-                            changed |= ImGui::DragInt(ui::LabelAbove("Full-Detail Radius"), &v->lod0Radius, 0.2f, 1, 64);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Full-Detail Radius"),
+                                                      &v->lod0Radius,
+                                                      0.2f,
+                                                      1,
+                                                      64,
+                                                      "%d columns",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Full-detail ring in columns, measured 3D from the camera "
                                             "(circular; height counts — a high camera coarsens everything). "
                                             "2 m cells out to 3x this radius, 4 m cells beyond.");
@@ -2114,13 +2520,27 @@ namespace pe
                         // (MapGen::MapHeight). Heightmap terrain only; noise cube terrain uses Ground Y.
                         if (!v->heightmapPath.empty())
                         {
-                            changed |= ImGui::DragFloatRange2(ui::LabelAbove("Height Range (m)"), &v->heightMin, &v->heightMax, 0.5f,
-                                                              -256.0f, 256.0f, "min %.0f", "max %.0f");
+                            changed |= ImGui::DragFloatRange2(ui::LabelAbove("Height Range (m)"),
+                                                              &v->heightMin,
+                                                              &v->heightMax,
+                                                              0.5f,
+                                                              -256.0f,
+                                                              256.0f,
+                                                              "min %.0f m",
+                                                              "max %.0f m",
+                                                              ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Vertical span in metres around Ground Height the heightmap maps into: "
                                             "0 = Ground Height, 1 = Ground Height + max.");
-                            v->groundHeight = std::clamp(v->groundHeight, v->heightMin, v->heightMax);
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Ground Height"), &v->groundHeight, 0.25f, v->heightMin,
-                                                        v->heightMax, "%.1f");
+                            const float heightLo = std::min(v->heightMin, v->heightMax);
+                            const float heightHi = std::max(v->heightMin, v->heightMax);
+                            v->groundHeight = std::clamp(v->groundHeight, heightLo, heightHi);
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Ground Height"),
+                                                        &v->groundHeight,
+                                                        0.25f,
+                                                        heightLo,
+                                                        heightHi,
+                                                        "%.1f m",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Height in metres the 0 map value sits at; drags within Height Range.");
                         }
                         auto pathField = [&changed](const char *label, std::string &path)
@@ -2139,10 +2559,21 @@ namespace pe
                                         "centered on this node. Empty = procedural noise terrain.");
                         if (v->heightmapPath.empty())
                         {
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Mountain Height"), &v->noiseAmplitude, 0.25f, 0.0f, 128.0f, "%.0f");
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Mountain Height"),
+                                                        &v->noiseAmplitude,
+                                                        0.25f,
+                                                        0.0f,
+                                                        128.0f,
+                                                        "%.0f m",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Peak height above Ground Y in metres. 0 = flat plain.");
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Feature Scale"), &v->noiseFeatureScale, 0.5f, 8.0f, 1024.0f,
-                                                        "%.0f");
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Feature Scale"),
+                                                        &v->noiseFeatureScale,
+                                                        0.5f,
+                                                        4.0f,
+                                                        1024.0f,
+                                                        "%.0f m",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Terrain feature wavelength in metres — small = choppy hills, large = "
                                             "wide rolling terrain.");
                             changed |= ImGui::DragInt(ui::LabelAbove("Seed"), &v->noiseSeed);
@@ -2161,23 +2592,71 @@ namespace pe
                             pathField("Features Map", v->featuresPath);
                             ui::ItemTooltip("Decoration map: pixel 1 = tree, 2 = rock at that pixel's block. "
                                             "Paint it sparse in the Map Painter's Features layer.");
-                            changed |= ImGui::DragInt(ui::LabelAbove("Meters / Pixel"), &v->blocksPerPixel, 0.1f, 1, 64);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Meters / Pixel"),
+                                                      &v->blocksPerPixel,
+                                                      0.1f,
+                                                      1,
+                                                      64,
+                                                      "%d m",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Metres each map pixel spans in X/Z; heights lerp between pixels.");
                             changed |= ImGui::Checkbox("Elevation Bands", &v->surfaceBands);
                             ui::ItemTooltip("Pick the top block by height (sand < dry grass < rock < snow) instead of "
                                             "one Surface Block. Great for coast-to-summit terrain.");
-                            changed |= ImGui::DragInt(ui::LabelAbove("Surface Block"), &v->surfaceBlock, 0.1f, 0, 255);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Surface Block"),
+                                                      &v->surfaceBlock,
+                                                      0.1f,
+                                                      0,
+                                                      255,
+                                                      "%d",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Top block when Elevation Bands is off. Ids: 1=stone 2=dirt 3=grass "
                                             "4=water 8=sand 10=rock 11=snow 13=marble, 0=air.");
-                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 1 Block"), &v->strata1Block, 0.1f, 0, 255);
-                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 1 Thickness"), &v->strata1Thickness, 0.2f, 0, 128);
-                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 2 Block"), &v->strata2Block, 0.1f, 0, 255);
-                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 2 Thickness"), &v->strata2Thickness, 0.2f, 0, 128);
-                            changed |= ImGui::DragInt(ui::LabelAbove("Fill Block"), &v->fillBlock, 0.1f, 0, 255);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 1 Block"),
+                                                      &v->strata1Block,
+                                                      0.1f,
+                                                      0,
+                                                      255,
+                                                      "%d",
+                                                      ImGuiSliderFlags_AlwaysClamp);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 1 Thickness"),
+                                                      &v->strata1Thickness,
+                                                      0.2f,
+                                                      0,
+                                                      128,
+                                                      "%d m",
+                                                      ImGuiSliderFlags_AlwaysClamp);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 2 Block"),
+                                                      &v->strata2Block,
+                                                      0.1f,
+                                                      0,
+                                                      255,
+                                                      "%d",
+                                                      ImGuiSliderFlags_AlwaysClamp);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Strata 2 Thickness"),
+                                                      &v->strata2Thickness,
+                                                      0.2f,
+                                                      0,
+                                                      128,
+                                                      "%d m",
+                                                      ImGuiSliderFlags_AlwaysClamp);
+                            changed |= ImGui::DragInt(ui::LabelAbove("Fill Block"),
+                                                      &v->fillBlock,
+                                                      0.1f,
+                                                      0,
+                                                      255,
+                                                      "%d",
+                                                      ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Fills below the strata down to y=0. 0 = air (floating-island "
                                             "shells).");
                         }
-                        changed |= ImGui::DragInt(ui::LabelAbove("Sea Level"), &v->seaLevel, 0.2f, -1, 256);
+                        changed |= ImGui::DragInt(ui::LabelAbove("Sea Level"),
+                                                  &v->seaLevel,
+                                                  0.2f,
+                                                  -1,
+                                                  256,
+                                                  "%d m",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Water surface height in metres: -1 = auto (Ground Y - 2), 0 = no water.");
                         changed |= ImGui::Checkbox("Auto Rebuild", &v->autoRebuild);
                         ui::ItemTooltip("On (default): worldgen edits rebuild the world automatically after a short "
@@ -2196,8 +2675,9 @@ namespace pe
             }
 
             // Terrain (streamed isosurface) component
-            if (flags & Component_Terrain)
+            if ((flags & Component_Terrain) && matchesComponent("Terrain"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool terrOpen = ImGui::CollapsingHeader("Terrain", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Smooth terrain from a heightmap or noise, sculptable in 3D (terrain.sculpt). Kept in "
@@ -2210,29 +2690,66 @@ namespace pe
                         bool changed = false;
                         changed |= ImGui::Checkbox("Enabled##terrain", &t->worldEnabled);
                         ui::ItemTooltip("Build and keep the terrain while this node is enabled.");
-                        changed |= ImGui::DragInt(ui::LabelAbove("Size X (m)"), &t->sizeXMeters, 1.0f, 0, 65536);
+                        changed |= ImGui::DragInt(ui::LabelAbove("Size X (m)"),
+                                                  &t->sizeXMeters,
+                                                  1.0f,
+                                                  0,
+                                                  65536,
+                                                  "%d m",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Terrain width in metres, centred on this node. 0 with a heightmap fills the "
                                         "map's X extent. Mesh is capped at 2048 cells/axis — raise Meters/Pixel for a "
                                         "bigger world.");
-                        changed |= ImGui::DragInt(ui::LabelAbove("Size Z (m)"), &t->sizeZMeters, 1.0f, 0, 65536);
+                        changed |= ImGui::DragInt(ui::LabelAbove("Size Z (m)"),
+                                                  &t->sizeZMeters,
+                                                  1.0f,
+                                                  0,
+                                                  65536,
+                                                  "%d m",
+                                                  ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Terrain depth in metres, centred on this node. 0 with a heightmap fills the "
                                         "map's Z extent.");
-                        changed |= ImGui::DragFloat(ui::LabelAbove("Meters / Pixel"), &t->metersPerPixel, 0.05f, 0.05f, 256.0f, "%.2f");
+                        changed |= ImGui::DragFloat(ui::LabelAbove("Meters / Pixel"),
+                                                    &t->metersPerPixel,
+                                                    0.05f,
+                                                    0.05f,
+                                                    256.0f,
+                                                    "%.2f m",
+                                                    ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("World metres each heightmap pixel / mesh cell spans. >1 spreads a small map "
                                         "over a big world with fewer verts; <1 adds mesh detail. Cells = Size / this, "
                                         "capped at 2048/axis.");
 
-                        changed |= ImGui::DragFloatRange2(ui::LabelAbove("Height Range (m)"), &t->heightMin, &t->heightMax, 0.5f,
-                                                          -256.0f, 256.0f, "min %.0f", "max %.0f");
+                        changed |= ImGui::DragFloatRange2(ui::LabelAbove("Height Range (m)"),
+                                                          &t->heightMin,
+                                                          &t->heightMax,
+                                                          0.5f,
+                                                          -256.0f,
+                                                          256.0f,
+                                                          "min %.0f m",
+                                                          "max %.0f m",
+                                                          ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Vertical span in metres around Ground Height: a heightmap 0..1 (or the noise) "
                                         "maps into Ground Height + [min, max]. May dip below y=0.");
-                        t->groundHeight = std::clamp(t->groundHeight, t->heightMin, t->heightMax);
-                        changed |= ImGui::DragFloat(ui::LabelAbove("Ground Height"), &t->groundHeight, 0.25f, t->heightMin, t->heightMax,
-                                                    "%.1f m");
+                        const float heightLo = std::min(t->heightMin, t->heightMax);
+                        const float heightHi = std::max(t->heightMin, t->heightMax);
+                        t->groundHeight = std::clamp(t->groundHeight, heightLo, heightHi);
+                        changed |= ImGui::DragFloat(ui::LabelAbove("Ground Height"),
+                                                    &t->groundHeight,
+                                                    0.25f,
+                                                    heightLo,
+                                                    heightHi,
+                                                    "%.1f m",
+                                                    ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("World height the mid-gray level sits at; drags within Height Range.");
-                        t->seaLevelM = std::clamp(t->seaLevelM, t->heightMin, t->heightMax);
-                        changed |= ImGui::DragFloat(ui::LabelAbove("Sea Level (m)"), &t->seaLevelM, 0.25f, t->heightMin, t->heightMax,
-                                                    "%.1f m");
+                        t->seaLevelM = std::clamp(t->seaLevelM, heightLo, heightHi);
+                        changed |= ImGui::DragFloat(ui::LabelAbove("Sea Level (m)"),
+                                                    &t->seaLevelM,
+                                                    0.25f,
+                                                    heightLo,
+                                                    heightHi,
+                                                    "%.1f m",
+                                                    ImGuiSliderFlags_AlwaysClamp);
                         ui::ItemTooltip("Surface below this world height is tinted underwater (no water surface yet). "
                                         "Default 0.");
 
@@ -2289,9 +2806,15 @@ namespace pe
                             changed |= InputTextDeferred(kMatLabels[li], t->materialPaths[li]);
                         ui::ItemTooltip("Optional per-layer material maps: RGB = tangent-space normal, A = roughness. "
                                         "Empty = flat normal + full roughness (terrain looks as before).");
-                        if (ImGui::DragFloat(ui::LabelAbove("Texture Scale"), &t->textureScaleM, 0.05f, 0.1f, 64.0f, "%.2f m/tile"))
+                        if (ImGui::DragFloat(ui::LabelAbove("Texture Scale"),
+                                             &t->textureScaleM,
+                                             0.05f,
+                                             0.05f,
+                                             64.0f,
+                                             "%.2f m/tile",
+                                             ImGuiSliderFlags_AlwaysClamp))
                         {
-                            t->textureScaleM = std::clamp(t->textureScaleM, 0.1f, 64.0f);
+                            t->textureScaleM = std::clamp(t->textureScaleM, 0.05f, 64.0f);
                             changed = true;
                         }
                         ui::ItemTooltip("World metres each triplanar texture tile spans (live — no rebuild). "
@@ -2299,11 +2822,22 @@ namespace pe
 
                         if (t->heightmapPath.empty())
                         {
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Feature Scale"), &t->noiseFeatureScale, 0.5f, 8.0f, 1024.0f, "%.0f");
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Feature Scale"),
+                                                        &t->noiseFeatureScale,
+                                                        0.5f,
+                                                        4.0f,
+                                                        1024.0f,
+                                                        "%.0f m",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Noise feature wavelength in metres — small = choppy, large = rolling.");
                             changed |= ImGui::DragInt(ui::LabelAbove("Seed"), &t->noiseSeed);
                             ui::ItemTooltip("Each seed is a different terrain.");
-                            changed |= ImGui::SliderFloat(ui::LabelAbove("Overhangs"), &t->overhangs, 0.0f, 1.0f, "%.2f");
+                            changed |= ImGui::SliderFloat(ui::LabelAbove("Overhangs"),
+                                                          &t->overhangs,
+                                                          0.0f,
+                                                          1.0f,
+                                                          "%.2f",
+                                                          ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("3D relief strength: cliffs undercut and hollows open (true overhangs). "
                                             "0 = pure heightfield. Widens the meshing band, so it costs build time.");
                         }
@@ -2318,12 +2852,29 @@ namespace pe
                                         "with it in play mode. Toggling does not rebuild the terrain.");
                         if (t->physics)
                         {
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Friction"), &t->physicsFriction, 0.01f, 0.0f, 1.0f);
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Friction"),
+                                                        &t->physicsFriction,
+                                                        0.01f,
+                                                        0.0f,
+                                                        1.0f,
+                                                        "%.3f",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Terrain surface friction — how much sliding objects grip it.");
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Restitution"), &t->physicsRestitution, 0.01f, 0.0f, 1.0f);
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Restitution"),
+                                                        &t->physicsRestitution,
+                                                        0.01f,
+                                                        0.0f,
+                                                        1.0f,
+                                                        "%.3f",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Terrain bounciness — how much objects rebound on impact.");
-                            changed |= ImGui::DragFloat(ui::LabelAbove("Collision Radius (m)"), &t->collisionRadiusM, 1.0f, 0.0f, 4096.0f,
-                                                        "%.0f");
+                            changed |= ImGui::DragFloat(ui::LabelAbove("Collision Radius (m)"),
+                                                        &t->collisionRadiusM,
+                                                        1.0f,
+                                                        0.0f,
+                                                        4096.0f,
+                                                        "%.0f m",
+                                                        ImGuiSliderFlags_AlwaysClamp);
                             ui::ItemTooltip("Colliders exist only within this range of the camera (cook cost tracks "
                                             "the player). 0 = collide everywhere. Applied live.");
                         }
@@ -2342,8 +2893,9 @@ namespace pe
             }
 
             // Mesh component
-            if (flags & Component_Mesh)
+            if ((flags & Component_Mesh) && matchesComponent("Mesh Component"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool meshOpen = ImGui::CollapsingHeader("Mesh Component", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Edit mesh data, materials, and textures for this node.");
@@ -2360,8 +2912,9 @@ namespace pe
             }
 
             // Script component (separate node component; a Trigger Zone fires its on_enter/on_exit)
-            if (flags & Component_Script)
+            if ((flags & Component_Script) && matchesComponent("Script Component"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 bool open = ImGui::CollapsingHeader("Script Component", ImGuiTreeNodeFlags_DefaultOpen);
                 const bool scriptHeaderHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
@@ -2382,8 +2935,9 @@ namespace pe
                     drawScriptComponent(node);
             }
 
-            if (scene.NodeUsesSkinnedStrip2D(node))
+            if (scene.NodeUsesSkinnedStrip2D(node) && matchesComponent("Skinned Strip 2D"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool stripOpen = ImGui::CollapsingHeader("Skinned Strip 2D", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Pose the generated 2D skinned strip.");
@@ -2400,8 +2954,9 @@ namespace pe
                 animationSystem &&
                 (animationSystem->GetAnimationState(node) ||
                  (scene.NodeHasSkinnedMesh(node) && !scene.GetAnimationClipsForNode(node).empty()));
-            if (showAnimationRuntime)
+            if (showAnimationRuntime && matchesComponent("Animation Runtime"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool animationOpen = ImGui::CollapsingHeader("Animation Runtime", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Preview and scrub animation playback on this node.");
@@ -2415,8 +2970,9 @@ namespace pe
 
 #ifdef PE_PHYSICS
             // Physics component
-            if (flags & Component_Physics)
+            if ((flags & Component_Physics) && matchesComponent("Physics Component"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool physicsOpen = ImGui::CollapsingHeader("Physics Component", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Edit the 3D physics body attached to this node.");
@@ -2432,8 +2988,10 @@ namespace pe
 
 #ifdef PE_PHYSICS2D
             // Physics2D component
-            if (flags & Component_Physics2D)
+            if ((flags & Component_Physics2D) &&
+                (matchesComponent("Physics2D Component") || matchesComponent("Physics 2D")))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool physics2DOpen = ImGui::CollapsingHeader("Physics2D Component", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Edit the 2D physics body attached to this node.");
@@ -2450,8 +3008,9 @@ namespace pe
 #ifdef PE_AUDIO
             // Audio component
             // Audio Source (separate node component; a Trigger Zone plays it on enter and blends it)
-            if (flags & Component_Audio)
+            if ((flags & Component_Audio) && matchesComponent("Audio Source"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool audioOpen = ImGui::CollapsingHeader("Audio Source", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Edit the audio source attached to this node.");
@@ -2465,8 +3024,9 @@ namespace pe
             }
 #endif
 
-            if (flags & Component_RuntimeUi)
+            if ((flags & Component_RuntimeUi) && matchesComponent("Runtime UI Component"))
             {
+                anySectionShown = true;
                 ImGui::Separator();
                 const bool runtimeUiOpen = ImGui::CollapsingHeader("Runtime UI Component", ImGuiTreeNodeFlags_DefaultOpen);
                 ui::ItemTooltip("Edit the Runtime UI tag attached to this node.");
@@ -2477,6 +3037,8 @@ namespace pe
                     ImGui::Unindent(8.f);
                 }
             }
+
+            drawNoMatchingComponents();
 
             break;
         }

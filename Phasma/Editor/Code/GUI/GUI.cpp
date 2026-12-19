@@ -3,6 +3,7 @@
 #include "Agent/EditorToolCatalog.h"
 #include "Agent/EditorToolRuntime.h"
 #include "API/Command.h"
+#include "API/GraphicsApiSelection.h"
 #include "API/Image.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
@@ -24,6 +25,8 @@
 #include "Scene/SceneAccess.h"
 #include "Scene/Scene.h"
 #include "Systems/RendererSystem.h"
+#include "Widgets/AskPhasma.h"
+#include "Widgets/BuildGameDialog.h"
 #include "Widgets/CameraWidget.h"
 #include "Widgets/Console.h"
 #include "Widgets/FileBrowser.h"
@@ -43,6 +46,7 @@
 #include "Widgets/SceneScripts.h"
 #include "Widgets/SceneView.h"
 #include "Widgets/ScriptEditor.h"
+#include "Widgets/SettingsBrowser.h"
 #include "Widgets/ShaderEditor.h"
 #include "Widgets/SpriteEditor.h"
 #include "Phasma/MCP/Codebase/CodebaseIndexer.h"
@@ -107,7 +111,7 @@ namespace pe
 
         void ShowExportSceneMenuItem()
         {
-            if (ImGui::MenuItem("Export Scene"))
+            if (ImGui::MenuItem("Download Scene (.pescene)"))
                 ExportScene();
 
             ui::ItemTooltip("Download the current scene as a .pescene file. This does not save it.");
@@ -115,7 +119,7 @@ namespace pe
 #endif
 
         // The launcher copies PhasmaEditorModule.dll to a versioned name at start, so a rebuilt DLL is
-        // picked up by File > Reload Module (or a restart): the status bar shows which build runs and
+        // picked up by Tools > Reload Module (or a restart): the status bar shows which build runs and
         // flags a newer one.
         struct ModuleBuildInfo
         {
@@ -225,7 +229,7 @@ namespace pe
             if (s_moduleBuild.stale && !s_moduleBuild.warned)
             {
                 s_moduleBuild.warned = true;
-                PE_WARN("[Module] PhasmaEditorModule rebuilt at %s but this editor still runs the %s build - File > Reload Module",
+                PE_WARN("[Module] PhasmaEditorModule rebuilt at %s but this editor still runs the %s build - use Reload Module",
                         FormatFileTime(stamp).c_str(), FormatFileTime(s_moduleBuild.loaded).c_str());
             }
         }
@@ -235,6 +239,7 @@ namespace pe
     {
         constexpr float kToolbarHeight = 35.0f;
         constexpr const char *kEditorGuiStyleKey = "gui_style";
+        constexpr const char *kEditorCompactDensityKey = "compact_density";
         constexpr const char *kEditorFontScaleKey = "font_scale";
         constexpr const char *kEditorModeKey = "editor_mode";
         constexpr float kMinEditorFontScale = 0.5f;
@@ -556,32 +561,32 @@ namespace pe
             if (style == "classic")
             {
                 GUIState::s_guiStyle = GUIStyle::Classic;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else if (style == "dark")
             {
                 GUIState::s_guiStyle = GUIStyle::Dark;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else if (style == "light")
             {
                 GUIState::s_guiStyle = GUIStyle::Light;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else if (style == "modern")
             {
                 GUIState::s_guiStyle = GUIStyle::Modern;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else if (style == "unity")
             {
                 GUIState::s_guiStyle = GUIStyle::Unity;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else if (style == "unreal")
             {
                 GUIState::s_guiStyle = GUIStyle::Unreal;
-                ui::ApplyTheme(GUIState::s_guiStyle);
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
             }
             else
             {
@@ -591,6 +596,15 @@ namespace pe
             if (persist)
                 PersistEditorLayoutSettings();
             return true;
+        }
+
+        void SetCompactDensityInternal(bool compact, bool persist = true)
+        {
+            GUIState::s_compactDensity = compact;
+            if (ImGui::GetCurrentContext())
+                ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
+            if (persist)
+                PersistEditorLayoutSettings();
         }
 
         void SetEditorFontScale(float scale, bool persist = true)
@@ -619,6 +633,7 @@ namespace pe
             const std::filesystem::path path = RuntimeEditorConfigWritePath({});
             nlohmann::ordered_json j = LoadEditorConfigObject(path);
             j[kEditorGuiStyleKey] = StyleId(GUIState::s_guiStyle);
+            j[kEditorCompactDensityKey] = GUIState::s_compactDensity;
             j[kEditorFontScaleKey] = ImGui::GetIO().FontGlobalScale;
             j.erase(kEditorModeKey);
 
@@ -636,6 +651,8 @@ namespace pe
         void ApplyPersistedEditorLayoutSettings()
         {
             const nlohmann::ordered_json j = LoadEditorConfigObject(RuntimeEditorConfigPath({}));
+            if (j.contains(kEditorCompactDensityKey) && j[kEditorCompactDensityKey].is_boolean())
+                GUIState::s_compactDensity = j[kEditorCompactDensityKey].get<bool>();
             if (j.contains(kEditorGuiStyleKey) && j[kEditorGuiStyleKey].is_string())
             {
                 std::string error;
@@ -644,7 +661,7 @@ namespace pe
             if (j.contains(kEditorFontScaleKey) && j[kEditorFontScaleKey].is_number())
                 SetEditorFontScale(j[kEditorFontScaleKey].get<float>(), false);
             s_agentMode = LaunchedByAgent();
-            ui::ApplyTheme(GUIState::s_guiStyle);
+            ui::ApplyTheme(GUIState::s_guiStyle, GUIState::s_compactDensity);
         }
 
         float FontScaleForPreset(const std::string &preset, bool &ok)
@@ -665,6 +682,251 @@ namespace pe
 
             ok = false;
             return 1.0f;
+        }
+
+        const char *RenderModeDisplayName(RenderMode mode)
+        {
+            switch (mode)
+            {
+            case RenderMode::Raster:
+                return "Raster";
+            case RenderMode::Hybrid:
+                return "Hybrid";
+            case RenderMode::RayTracing:
+                return "Ray Tracing";
+            case RenderMode::PathTracing:
+                return "Path Tracing";
+            case RenderMode::LivePathTracing:
+                return "Live Path Tracing";
+            default:
+                return "Unknown";
+            }
+        }
+
+        std::string FormatDetail(const char *fmt, float value)
+        {
+            char buf[64];
+            snprintf(buf, sizeof(buf), fmt, value);
+            return buf;
+        }
+
+        nlohmann::json BuildSettingsSearchEntries(const SceneSettings &s, const GUI &gui)
+        {
+            nlohmann::json list = nlohmann::json::array();
+
+            auto add = [&](const char *label,
+                           const char *group,
+                           const char *section,
+                           const char *key,
+                           const std::string &detail,
+                           const char *aliases)
+            {
+                list.push_back({
+                    {"id", "window.settings"},
+                    {"label", label},
+                    {"category", std::string("Settings / ") + group},
+                    {"detail", detail},
+                    {"aliases", aliases},
+                    {"args", {{"group", group}, {"section", section}, {"key", key}}},
+                });
+            };
+
+            auto onOff = [](bool v) -> std::string
+            {
+                return v ? "On" : "Off";
+            };
+
+            const std::string scalePct = std::to_string(static_cast<int>(std::lround(s.render_scale * 100.0f))) + "%";
+            const std::string fontPct =
+                std::to_string(static_cast<int>(std::lround(ImGui::GetIO().FontGlobalScale * 100.0f))) + "%";
+
+            add("Exposure (EV)", "Scene", "Pipeline", "exposure_ev",
+                FormatDetail("%+.2f EV", s.exposure_ev),
+                "brightness exposure ev dark bright tonemap");
+            add("Present Mode / Frame Sync", "Scene", "Rendering", "preferred_present_mode",
+                RHII.PresentModeToString(s.preferred_present_mode),
+                "vsync v-sync sync fifo mailbox immediate tearing fps");
+            add("Render Resolution / Scale", "Scene", "Rendering", "render_scale",
+                scalePct,
+                "quality scale resolution sharpening pixels");
+            add("Render Mode", "Scene", "Pipeline", "render_mode",
+                RenderModeDisplayName(s.render_mode),
+                "raster hybrid ray tracing path tracing rt");
+            add("HDR Scene Color", "Scene", "Pipeline", "hdr",
+                onOff(s.hdr),
+                "hdr high dynamic range color");
+            add("Linear Color", "Scene", "Pipeline", "linear_color",
+                onOff(s.linear_color),
+                "linear srgb color space gamma");
+            add("Dynamic Rendering", "Scene", "Pipeline", "dynamic_rendering",
+                onOff(s.dynamic_rendering),
+                "render pass dynamic rendering");
+            add("Pipeline Script", "Scene", "Pipeline", "pipeline_script",
+                s.pipeline_script.empty() ? "Default" : s.pipeline_script,
+                "pipeline lua render graph script");
+            add("Graphics Preset", "Scene", "Pipeline", "graphics_preset",
+                "",
+                "quality preset low medium high ultra custom performance");
+
+            add("Shadows", "Scene", "Pipeline", "shadows", onOff(s.shadows), "shadow map cascade csm");
+            add("Virtual Shadow Maps", "Scene", "Pipeline", "virtual_shadow_maps",
+                onOff(s.virtual_shadow_maps), "vsm virtual shadow map clipmap");
+            add("Global Illumination", "Scene", "Pipeline", "global_illumination",
+                onOff(s.global_illumination), "gi indirect lighting probes bounce");
+            add("RT Reflections", "Scene", "Pipeline", "rt_reflections",
+                onOff(s.rt_reflections), "ray traced reflections mirror glossy");
+            add("SSAO", "Scene", "Pipeline", "ssao", onOff(s.ssao), "ambient occlusion screen space ao");
+            add("GTAO", "Scene", "Pipeline", "gtao", onOff(s.gtao), "ground truth ambient occlusion ao");
+            add("SSR", "Scene", "Pipeline", "ssr", onOff(s.ssr), "screen space reflections");
+            add("TAA", "Scene", "Pipeline", "taa", onOff(s.taa), "temporal anti aliasing antialiasing aa");
+            add("FXAA", "Scene", "Pipeline", "fxaa", onOff(s.fxaa), "fast approximate anti aliasing antialiasing aa");
+            add("Bloom", "Scene", "Pipeline", "bloom", onOff(s.bloom), "glow glare lens bloom");
+            add("Depth of Field", "Scene", "Pipeline", "dof", onOff(s.dof), "dof bokeh focus blur");
+            add("Motion Blur", "Scene", "Pipeline", "motion_blur", onOff(s.motion_blur), "camera velocity blur");
+            add("Color Grading", "Scene", "Pipeline", "color_grading",
+                onOff(s.color_grading), "lut saturation contrast lift gamma gain");
+            add("Auto Exposure", "Scene", "Pipeline", "auto_exposure",
+                onOff(s.auto_exposure), "eye adaptation histogram exposure");
+            add("Cluster Geometry", "Scene", "Pipeline", "cluster_geometry",
+                onOff(s.cluster_geometry), "meshlet nanite cluster streaming");
+            add("LOD", "Scene", "Pipeline", "lod_enabled",
+                onOff(s.lod_enabled), "level of detail mesh simplify distance");
+
+            add("Atmosphere", "Scene", "Atmosphere", "atmosphere",
+                onOff(s.atmosphere), "sky aerial perspective scattering");
+            add("Clouds", "Scene", "Atmosphere", "clouds",
+                onOff(s.clouds), "volumetric clouds sky weather");
+            add("Shafts", "Scene", "Atmosphere", "shafts",
+                onOff(s.shafts), "god rays light shafts crepuscular");
+            add("Distance Haze / Fog", "Scene", "Atmosphere", "fog",
+                onOff(s.fog), "fog haze mist distance visibility");
+
+            add("Selection Outline", "Scene", "Debug & Overlays", "selection_outline",
+                onOff(s.selection_outline), "highlight outline selected");
+            add("Draw AABBs", "Scene", "Debug & Overlays", "draw_aabbs",
+                onOff(s.draw_aabbs), "bounding box bounds wireframe debug");
+            add("Freeze Culling", "Scene", "Debug & Overlays", "freeze_frustum_culling",
+                onOff(s.freeze_frustum_culling), "frustum culling debug freeze");
+
+            add("Time Scale", "Scene", "Simulation & Physics", "time_scale",
+                FormatDetail("%.2fx", s.time_scale), "speed slow motion pause delta time");
+            add("Physics Rate", "Scene", "Simulation & Physics", "physics_rate",
+                std::to_string(s.physics_rate) + " Hz", "jolt hz timestep fixed step");
+            add("Physics Layers", "Scene", "Simulation & Physics", "physics_layers",
+                "", "collision matrix layer filter");
+            add("Navigation Bake", "Scene", "Navigation", "nav_bake",
+                "", "navmesh recast pathfinding agent");
+
+            add("Theme / Appearance", "Editor", "Appearance", "theme",
+                StyleLabel(GUIState::s_guiStyle), "style color dark light modern unity unreal");
+            add("Font Scale", "Editor", "Appearance", "font_scale",
+                fontPct, "text size zoom ui scale");
+            add("Density (Compact / Comfortable)", "Editor", "Appearance", "density",
+                GUIState::s_compactDensity ? "Compact" : "Comfortable",
+                "spacing padding compact comfortable density");
+
+#if !defined(PE_WEB)
+            add("MCP Server", "Developer", "Services", "mcp_server",
+                gui.IsMcpServerRunning() ? "Running" : "Stopped",
+                "agent model context protocol server port");
+#else
+            (void)gui;
+#endif
+            add("Graphics Diagnostics", "Developer", "Graphics", "graphics_diagnostics",
+                GraphicsApiConfigName(RHII.GetApi()),
+                "rhi gpu vulkan dx12 device capabilities ray tracing");
+
+            return list;
+        }
+
+        bool ShouldSkipAssetDir(const std::string &name)
+        {
+            if (name.empty() || name[0] == '.')
+                return true;
+
+            return name == "build" || name == "cache" || name == "__pycache__" || name == "node_modules";
+        }
+
+        bool ShouldSkipAssetExt(const std::string &ext)
+        {
+            return ext == ".spv" || ext == ".dxil" || ext == ".pso" || ext == ".tmp" || ext == ".bak";
+        }
+
+        const char *AssetCategoryForExt(const std::string &ext)
+        {
+            if (ext == ".lua")
+                return "Script";
+            if (ext == ".pescene")
+                return "Scene";
+            if (ext == ".hlsl" || ext == ".slang" || ext == ".glsl")
+                return "Shader";
+            return "Asset";
+        }
+
+        nlohmann::json BuildAssetSearchEntries()
+        {
+            nlohmann::json list = nlohmann::json::array();
+            constexpr size_t kMaxAssets = 500;
+
+            std::error_code ec;
+            const std::filesystem::path root(Path::Assets);
+            if (root.empty() || !std::filesystem::is_directory(root, ec))
+                return list;
+
+            std::filesystem::recursive_directory_iterator it(
+                root, std::filesystem::directory_options::skip_permission_denied, ec);
+            const std::filesystem::recursive_directory_iterator end;
+
+            for (; it != end && list.size() < kMaxAssets; it.increment(ec))
+            {
+                if (ec)
+                {
+                    ec.clear();
+                    continue;
+                }
+
+                const std::filesystem::path &entryPath = it->path();
+                const std::string filename = PathUtf8(entryPath.filename());
+
+                if (it->is_directory(ec))
+                {
+                    if (ShouldSkipAssetDir(filename))
+                        it.disable_recursion_pending();
+                    continue;
+                }
+
+                if (!it->is_regular_file(ec) || filename.empty() || filename[0] == '.')
+                    continue;
+
+                std::string ext = PathUtf8(entryPath.extension());
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c)
+                               {
+                                   return static_cast<char>(std::tolower(c));
+                               });
+                if (ShouldSkipAssetExt(ext))
+                    continue;
+
+                const std::filesystem::path rel = std::filesystem::relative(entryPath, root, ec);
+                if (ec)
+                {
+                    ec.clear();
+                    continue;
+                }
+
+                std::string relStr = PathUtf8(rel);
+                std::replace(relStr.begin(), relStr.end(), '\\', '/');
+                list.push_back({
+                    {"id", "file.reveal_asset"},
+                    {"label", filename},
+                    {"category", AssetCategoryForExt(ext)},
+                    {"detail", relStr},
+                    {"aliases", relStr},
+                    {"args", {{"path", relStr}}},
+                });
+            }
+
+            return list;
         }
 
         void WriteAgentConfigFile(const std::string &path, const nlohmann::json &j)
@@ -988,6 +1250,27 @@ namespace pe
         m_editorMcp->Stop();
     }
 
+    void GUI::SetEditorStyle(GUIStyle style, bool persist)
+    {
+        std::string error;
+        ApplyEditorStyle(StyleId(style), error, persist);
+    }
+
+    void GUI::SetEditorFontScale(float scale, bool persist)
+    {
+        pe::SetEditorFontScale(scale, persist);
+    }
+
+    void GUI::SetCompactDensity(bool compact, bool persist)
+    {
+        SetCompactDensityInternal(compact, persist);
+    }
+
+    void GUI::SetSceneViewAspectMode(SceneViewAspectMode mode)
+    {
+        pe::SetSceneViewAspectMode(mode);
+    }
+
     std::string GUI::QueryEditorActions()
     {
         auto &globalSettings = Settings::Get<SceneSettings>();
@@ -1003,6 +1286,7 @@ namespace pe
             {"viewport_floating", GUIState::s_sceneViewFloating},
             {"viewport_aspect", SceneViewAspectId(globalSettings.scene_view_aspect_mode)},
             {"style", StyleId(GUIState::s_guiStyle)},
+            {"compact_density", GUIState::s_compactDensity},
             {"font_scale", ImGui::GetIO().FontGlobalScale},
             {"render_enabled", m_render},
             {"editor_mode", s_agentMode ? "agent" : "normal"},
@@ -1058,16 +1342,17 @@ namespace pe
         addWindow("Dear ImGui Demo", m_show_demo_window, false);
 
         auto &undoRedo = UndoRedo::Instance();
-        addAction("file.load_model", "Load ModelAsset", "File", "command", !GUIState::s_modelLoading.load(), false, false);
+        addAction("file.load_model", "Add Model to Scene", "File", "command", !GUIState::s_modelLoading.load(), false, false);
         addAction("file.new_scene", "New Scene", "File", "command", true, false, false);
         addAction("file.load_scene", "Load Scene", "File", "command", true, false, false);
         addAction("file.save_scene", "Save Scene", "File", "command", true, false, false);
         addAction("file.save_scene_as", "Save Scene As", "File", "command", true, false, false);
+        addAction("file.build_game", "Build Game...", "File", "command", GetWidget<BuildGameDialog>() != nullptr, false, false);
 #if defined(PE_WEB)
-        addAction("file.export_scene", "Export Scene", "File", "command", true, false, false);
+        addAction("file.export_scene", "Download Scene (.pescene)", "File", "command", true, false, false);
 #endif
 #if !defined(PE_WEB)
-        addAction("file.reload_module", "Reload Module", "File", "command", true, false, false);
+        addAction("file.reload_module", "Reload Module", "Tools", "command", true, false, false);
         addAction("editor.module_info", "Editor Module Build (loaded vs on disk)", "Editor", "query", true, false, false);
 #endif
         addAction("file.exit", "Exit", "File", "command", true, false, false);
@@ -1153,12 +1438,54 @@ namespace pe
 
         addAction("status.console_errors", "Show Console Errors", "Status", "command", GetWidget<Console>() != nullptr, false, false);
         addAction("status.console_warnings", "Show Console Warnings", "Status", "command", GetWidget<Console>() != nullptr, false, false);
-        addAction("help.imgui_demo", "Dear ImGui Demo", "Help", "toggle", true, m_show_demo_window, true);
+        addAction("help.imgui_demo", "Dear ImGui Demo", "Tools", "toggle", true, m_show_demo_window, true);
 
         auto *scriptSystem = GetGlobalSystem<ScriptSystem>();
         const bool hasScriptTests = scriptSystem && !scriptSystem->GetTestScriptPaths().empty();
-        addAction("help.run_script_tests_all", "Run All Script Tests", "Help", "command", hasScriptTests, false, false);
+        addAction("help.run_script_tests_all", "Run All Script Tests", "Tools", "command", hasScriptTests, false, false);
         addAction("editor.render.toggle", "Toggle Editor Rendering", "Editor", "toggle", true, m_render, true);
+
+        const bool hasAskPhasma = GetWidget<AskPhasma>() != nullptr;
+
+        auto addAskPhasmaAction = [&](const std::string &id, const std::string &label, bool requiresArgs)
+        {
+            nlohmann::json action = {
+                {"id", id},
+                {"label", label},
+                {"category", "Tools"},
+                {"kind", "query"},
+                {"enabled", hasAskPhasma},
+            };
+            if (requiresArgs)
+                action["requires_args"] = true;
+
+            result["actions"].push_back(std::move(action));
+        };
+
+        addAskPhasmaAction("ask_phasma.diagnostics", "Ask Phasma: Run Diagnostics", false);
+        addAskPhasmaAction("ask_phasma.ask", "Ask Phasma: Ask Prompt", true);
+        addAskPhasmaAction("ask_phasma.apply", "Ask Phasma: Apply Previewed Plan", false);
+        addAskPhasmaAction("ask_phasma.cancel", "Ask Phasma: Cancel Previewed Plan", false);
+
+        result["settings"] = BuildSettingsSearchEntries(globalSettings, *this);
+        result["assets"] = BuildAssetSearchEntries();
+        result["help"] = nlohmann::json::array({
+            {
+                {"id", "help.editor"},
+                {"label", "Editor Help & Shortcuts"},
+                {"category", "Help"},
+                {"aliases", "getting started keyboard hotkeys controls guide manual"},
+                {"args", nlohmann::json::object()},
+            },
+            {
+                {"id", "window.ask_phasma"},
+                {"label", "Ask Phasma: Diagnose Scene & Selection"},
+                {"category", "Tools"},
+                {"enabled", hasAskPhasma},
+                {"aliases", "ask phasma assistant diagnose why dark explain selection camera setup"},
+                {"args", nlohmann::json::object()},
+            },
+        });
 
         return result.dump();
     }
@@ -1239,6 +1566,96 @@ namespace pe
             extra["action"] = action;
             return extra.dump();
         };
+
+        if (action == "window.settings" &&
+            (args.contains("group") || args.contains("section") || args.contains("key")))
+        {
+            auto *settingsBrowser = GetWidget<SettingsBrowser>();
+            if (!settingsBrowser)
+                return R"({"error":"Settings not available"})";
+
+            const std::string group = args.value("group", "");
+            const std::string section = args.value("section", "");
+            const std::string key = args.value("key", "");
+            settingsBrowser->OpenTo(group, section, key);
+            return ok({{"open", true}, {"group", group}, {"section", section}, {"key", key}});
+        }
+
+        if (action == "file.reveal_asset")
+        {
+            auto *browser = GetWidget<FileBrowser>();
+            if (!browser)
+                return R"({"error":"File Browser not available"})";
+
+            const std::string relPath = args.value("path", "");
+            const std::filesystem::path rel(reinterpret_cast<const char8_t *>(relPath.c_str()));
+            if (relPath.empty() || rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+                return R"({"error":"invalid asset path"})";
+
+            std::filesystem::path root = std::filesystem::path(Path::Assets).lexically_normal();
+            if (root.filename().empty() && root.has_parent_path())
+                root = root.parent_path();
+
+            const std::filesystem::path target = (root / rel).lexically_normal();
+            const std::filesystem::path relative = target.lexically_relative(root);
+            if (relative.empty() || *relative.begin() == "..")
+                return R"({"error":"invalid asset path"})";
+
+            std::error_code ec;
+            if (!std::filesystem::exists(target, ec))
+                return nlohmann::json{{"error", "asset not found: " + relPath}}.dump();
+
+            *browser->GetOpen() = true;
+            browser->RevealPath(target);
+            ImGui::SetWindowFocus(browser->GetName().c_str());
+            return ok({{"path", relPath}});
+        }
+
+        if (action == "help.editor")
+        {
+            m_showEditorHelp = true;
+            return ok({{"open", true}});
+        }
+
+        if (action == "window.ask_phasma")
+        {
+            auto *ask = GetWidget<AskPhasma>();
+            if (!ask)
+                return R"({"error":"Ask Phasma not available"})";
+
+            bool shouldOpen = true;
+            if (args.contains("open") || args.contains("state"))
+            {
+                std::string error;
+                if (!ResolveRequestedBool(*ask->GetOpen(), args, shouldOpen, error))
+                    return nlohmann::json{{"error", error}}.dump();
+            }
+
+            if (!shouldOpen)
+            {
+                *ask->GetOpen() = false;
+                return ok({{"status", "ok"}, {"open", false}});
+            }
+
+            ask->Open();
+
+            if (args.contains("prompt") && args["prompt"].is_string() && !args["prompt"].get<std::string>().empty())
+                return ask->HandleAction("ask_phasma.ask", argsJson);
+
+            return ok({{"status", "ok"}, {"open", true}});
+        }
+
+        if (action == "ask_phasma.diagnostics" ||
+            action == "ask_phasma.ask" ||
+            action == "ask_phasma.apply" ||
+            action == "ask_phasma.cancel")
+        {
+            auto *ask = GetWidget<AskPhasma>();
+            if (!ask)
+                return R"({"error":"Ask Phasma not available"})";
+
+            return ask->HandleAction(action, argsJson);
+        }
 
         if (action.rfind("window.", 0) == 0)
             return SetEditorWindowOpen(action, argsJson);
@@ -1452,6 +1869,22 @@ namespace pe
         {
             ShowSaveSceneMenuItem_Action();
             return ok({{"status", "dialog_opened"}});
+        }
+
+        if (action == "file.build_game")
+        {
+            auto *dialog = GetWidget<BuildGameDialog>();
+            if (!dialog)
+                return R"({"error":"Build Game dialog not available"})";
+
+            const std::string output = args.value("output", "");
+            const bool run = args.value("run", false);
+            const bool started = dialog->OpenAndConfigure(output, run);
+            nlohmann::json result = {{"open", true}, {"output", output}, {"run", run}, {"started", started}};
+            if (run && !started)
+                result["blocking_errors"] = dialog->GetBlockingErrors();
+
+            return ok(result);
         }
 
 #if defined(PE_WEB)
@@ -1735,7 +2168,7 @@ namespace pe
 
     void GUI::ShowLoadModelMenuItem()
     {
-        if (ImGui::MenuItem("Load Cooked Mesh...", "Load a .pemesh"))
+        if (ImGui::MenuItem("Add Model to Scene...", ".pemesh"))
         {
             if (GUIState::s_modelLoading)
                 return;
@@ -1768,22 +2201,26 @@ namespace pe
                     ThreadPool::GUI.Enqueue(loadAsync); return true; }, exts);
             }
         }
-        ui::ItemTooltip("Load a cooked .pemesh asset into the current scene.");
+        ui::ItemTooltip("Add an imported .pemesh model to the current scene.");
     }
 
     void GUI::ShowImportModelMenuItem()
     {
         const bool importOpen = ImGui::BeginMenu("Import");
-        ui::ItemTooltip("Cook source model assets into engine-ready .pemesh files.");
+        ui::ItemTooltip("Convert models or copy a folder into Assets without placing objects in the scene.");
         if (!importOpen)
             return;
 
-        // Editor-only: import source models (glTF/FBX/OBJ/...) via Assimp and cook GPU-ready geometry
-        // to portable ".pemesh". The player (desktop + Android) loads only ".pemesh".
+        ShowImportChoices();
+        ImGui::EndMenu();
+    }
+
+    void GUI::ShowImportChoices()
+    {
         const bool busy = GUIState::s_modelLoading;
 
         // 1) Assets: pick one or more source models; cook each to Assets/Models/<stem>/<stem>.pemesh.
-        if (ImGui::MenuItem("Assets (cook models)...", busy ? "busy..." : nullptr, false, !busy))
+        if (ImGui::MenuItem("Model Files...", busy ? "busy..." : nullptr, false, !busy))
         {
             if (auto *fs = GetWidget<FileSelector>())
             {
@@ -1794,19 +2231,17 @@ namespace pe
                                        { ImportModelsAsync(paths); }, exts);
             }
         }
-        ui::ItemTooltip("Select one or more source model files and cook them under Assets/Models.", ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
+        ui::ItemTooltip("Convert one or more models to .pemesh files in Assets/Models. Use File > Add Model to Scene to place one.", ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
 
         // 2) Folder: mirror a folder under Assets/<name>/, cooking every source model to .pemesh in
         //    place and copying all other data verbatim (source model files are replaced, not copied).
-        if (ImGui::MenuItem("Folder (mirror + cook)...", busy ? "busy..." : nullptr, false, !busy))
+        if (ImGui::MenuItem("Entire Folder...", busy ? "busy..." : nullptr, false, !busy))
         {
             if (auto *fs = GetWidget<FileSelector>())
                 fs->OpenFolderSelection([this](const std::string &folder)
                                         { ImportFolderAsync(folder); });
         }
-        ui::ItemTooltip("Mirror a folder into Assets while cooking any source models it contains.", ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
-
-        ImGui::EndMenu();
+        ui::ItemTooltip("Copy the folder into Assets, converting models to .pemesh and copying other files unchanged.", ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
     }
 
     // Incremental import: skip a verbatim copy when the destination already mirrors the source
@@ -1998,6 +2433,157 @@ namespace pe
         return CookModelsToPemesh({{src, outPemesh}}) == 1;
     }
 
+#if !defined(PE_WEB)
+    namespace
+    {
+        std::mutex s_cookedSourceMutex;
+        std::unordered_map<std::string, std::string> s_cookedSourceByOutput;
+
+        std::string NormalizedPathKey(const std::filesystem::path &path)
+        {
+            std::error_code ec;
+            const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+            return PathUtf8(ec ? path.lexically_normal() : canonical);
+        }
+
+        void RecordCookedSourceOwner(const std::filesystem::path &src, const std::filesystem::path &outPemesh)
+        {
+            std::lock_guard lock(s_cookedSourceMutex);
+            s_cookedSourceByOutput[NormalizedPathKey(outPemesh)] = NormalizedPathKey(src);
+        }
+
+        std::filesystem::path ResolveCollisionSafePemeshPath(const std::filesystem::path &srcPath, bool &outUpToDate)
+        {
+            outUpToDate = false;
+
+            std::error_code ec;
+            const std::filesystem::path assetsRoot = PathFromUtf8(Path::Assets);
+            const std::filesystem::path normAssets =
+                std::filesystem::weakly_canonical(assetsRoot, ec);
+            const std::filesystem::path resolvedAssets = ec ? assetsRoot.lexically_normal() : normAssets;
+
+            ec.clear();
+            const std::filesystem::path normSrc = std::filesystem::weakly_canonical(srcPath, ec);
+            const std::filesystem::path resolvedSrc = ec ? srcPath.lexically_normal() : normSrc;
+
+            const std::filesystem::path relToAssets = resolvedSrc.lexically_relative(resolvedAssets);
+            const bool insideAssets = !relToAssets.empty() && *relToAssets.begin() != "..";
+            if (insideAssets)
+            {
+                std::filesystem::path alongside = srcPath;
+                alongside.replace_extension(ModelAssetCooked::kExtension);
+                outUpToDate = CookTargetUpToDate(srcPath, alongside);
+                return alongside;
+            }
+
+            const std::string srcKey = PathUtf8(resolvedSrc);
+            const std::string baseStem = PathUtf8(srcPath.stem());
+
+            for (int suffix = 0; suffix < 10000; ++suffix)
+            {
+                const std::string stemName =
+                    suffix == 0 ? baseStem : (baseStem + "_" + std::to_string(suffix));
+                const std::filesystem::path stemPath = PathFromUtf8(stemName);
+                const std::filesystem::path outDir = assetsRoot / "Models" / stemPath;
+                std::filesystem::path candidate = outDir / stemPath;
+                candidate += ModelAssetCooked::kExtension;
+
+                ec.clear();
+                if (!std::filesystem::exists(candidate, ec))
+                {
+                    outUpToDate = false;
+                    return candidate;
+                }
+
+                const std::string candidateKey = NormalizedPathKey(candidate);
+                std::string existingOwner;
+                {
+                    std::lock_guard lock(s_cookedSourceMutex);
+                    auto it = s_cookedSourceByOutput.find(candidateKey);
+                    if (it != s_cookedSourceByOutput.end())
+                        existingOwner = it->second;
+                }
+
+                if (existingOwner.empty() || existingOwner != srcKey)
+                    continue;
+
+                outUpToDate = CookTargetUpToDate(srcPath, candidate);
+                return candidate;
+            }
+
+            std::filesystem::path fallbackDir = assetsRoot / "Models" / srcPath.stem();
+            std::filesystem::path fallback = fallbackDir / srcPath.stem();
+            fallback += ModelAssetCooked::kExtension;
+            outUpToDate = CookTargetUpToDate(srcPath, fallback);
+            return fallback;
+        }
+    } // namespace
+
+    void GUI::ImportAndPlaceModelAsync(const std::filesystem::path &srcPath)
+    {
+        if (GUIState::s_modelLoading.exchange(true))
+        {
+            PE_WARN("[Import] Another model import or load is already in progress");
+            return;
+        }
+
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(srcPath, ec))
+        {
+            GUIState::s_modelLoading = false;
+            PE_WARN("[Import] Source model file not found: %s", PathUtf8(srcPath).c_str());
+            return;
+        }
+
+        ThreadPool::GUI.Enqueue([this, srcPath]()
+                                {
+            try
+            {
+                std::filesystem::path loadTarget = srcPath;
+                if (!ModelAssetCooked::IsCookedPath(srcPath))
+                {
+                    bool upToDate = false;
+                    loadTarget = ResolveCollisionSafePemeshPath(srcPath, upToDate);
+
+                    if (!upToDate)
+                    {
+                        if (!CookModelToPemesh(srcPath, loadTarget))
+                        {
+                            PE_WARN("[Import] Failed to cook model: %s", PathUtf8(srcPath).c_str());
+                            loadTarget.clear();
+                        }
+                        else
+                        {
+                            RecordCookedSourceOwner(srcPath, loadTarget);
+                        }
+                    }
+                }
+
+                if (!loadTarget.empty())
+                {
+                    if (ModelAsset *m = ModelAsset::Load(loadTarget))
+                        EventSystem::PushEvent(EventType::ModelLoaded, m);
+                    else
+                        PE_WARN("[Import] Failed to load model: %s", PathUtf8(loadTarget).c_str());
+                }
+            }
+            catch (const std::exception &e)
+            {
+                PE_WARN("[Import] Import and place failed: %s", e.what());
+            }
+            catch (...)
+            {
+                PE_WARN("[Import] Import and place failed with an unknown error");
+            }
+
+            GUIState::s_modelLoading = false;
+            QueueMainThreadAction([this]()
+                                  {
+                if (auto *fb = GetWidget<FileBrowser>())
+                    fb->RefreshCache(); }); });
+    }
+#endif
+
     void GUI::ImportModelsAsync(std::vector<std::string> paths)
     {
         if (paths.empty())
@@ -2031,6 +2617,14 @@ namespace pe
                     jobs.emplace_back(std::move(src), std::move(outPemesh));
                 }
                 const int ok = CookModelsToPemesh(jobs); // one PhasmaCook process for the whole set
+#if !defined(PE_WEB)
+                std::error_code ownerEc;
+                for (const auto &job : jobs)
+                {
+                    if (std::filesystem::exists(job.second, ownerEc))
+                        RecordCookedSourceOwner(job.first, job.second);
+                }
+#endif
                 PE_INFO("[Import] Cooked %d, skipped %d up-to-date / %zu model(s)", ok, skipped, paths.size());
             }
             catch (const std::exception &e)
@@ -2964,14 +3558,18 @@ namespace pe
         ImGui::DockBuilderDockWindow("Properties", dockRight);
         ImGui::DockBuilderDockWindow("Camera", dockRight);
 
-        // Bottom - Console and File Browser (Tabbed)
-        ImGui::DockBuilderDockWindow("Console", dockBottom);
         ImGui::DockBuilderDockWindow("File Browser", dockBottom);
-
+        ImGui::DockBuilderDockWindow("Console", dockBottom);
         ImGui::DockBuilderFinish(dockspace);
 
-        // Make Console the active tab
-        ImGui::SetWindowFocus("Console");
+        if (auto *console = GetWidget<Console>())
+            *console->GetOpen() = true;
+
+        if (auto *browser = GetWidget<FileBrowser>())
+        {
+            *browser->GetOpen() = true;
+            m_focusBrowserAfterReset = true;
+        }
     }
 
     // Floating Console in the bottom-right corner of the main window, undocked.
@@ -3048,7 +3646,7 @@ namespace pe
         {
             const std::string text = s_moduleBuild.stale
                                          ? "Module " + FormatFileTime(s_moduleBuild.loaded) + "  ->  NEW BUILD " +
-                                               FormatFileTime(s_moduleBuild.onDisk) + ": File > Reload Module"
+                                               FormatFileTime(s_moduleBuild.onDisk) + ": Tools > Reload Module"
                                          : "Module " + FormatFileTime(s_moduleBuild.loaded);
             const float pad = ImGui::GetStyle().FramePadding.x * 2.0f;
             const float w = ImGui::CalcTextSize(text.c_str()).x + pad + ImGui::CalcTextSize("MCP").x + pad + 8.f;
@@ -3061,7 +3659,7 @@ namespace pe
             ImGui::PopStyleColor();
             ui::ItemTooltip(s_moduleBuild.stale
                                 ? "A newer PhasmaEditorModule is on disk. Click to swap it in (scene and layout are kept), or restart the editor."
-                                : "Build time of the editor module this process loaded. After a rebuild use File > Reload Module or restart.",
+                                : "Build time of the editor module this process loaded. After a rebuild use Tools > Reload Module or restart.",
                             ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled);
 
             // Confirmation opens just above the button, right-aligned with it.
@@ -3119,6 +3717,12 @@ namespace pe
             ShowSaveSceneMenuItem();
             if (ImGui::MenuItem("Save Scene As..."))
                 ShowSaveSceneMenuItem_Action();
+            if (ImGui::MenuItem("Build Game..."))
+            {
+                if (auto *dialog = GetWidget<BuildGameDialog>())
+                    dialog->Open();
+            }
+            ui::ItemTooltip("Package the project into a standalone playable build.");
 #if defined(PE_WEB)
             ShowExportSceneMenuItem();
 #endif
@@ -3279,6 +3883,265 @@ namespace pe
 #endif
     }
 
+    void GUI::DrawEditorHelp()
+    {
+        struct ManualEntry
+        {
+            const char *title;
+            const char *fileName;
+            const char *summary;
+            const char *offlineFallback;
+        };
+
+        static constexpr ManualEntry kManuals[] = {
+            {"Editor Manual",
+             "editor.md",
+             "Scene editing, docking layout, gizmos, asset import, and play mode.",
+             "Use File > New/Load/Save Scene, File > Import to cook models to .pemesh, Hierarchy & Properties to "
+             "inspect nodes, and Play / Escape to test the scene."},
+            {"Launcher Manual",
+             "launcher.md",
+             "Selecting projects, graphics APIs (Vulkan / DX12), and launching targets.",
+             "PhasmaLauncher picks the active project manifest (phasma_project.json), graphics API, and target "
+             "executable (Editor, Player, Animator, or samples)."},
+            {"Scripting Manual",
+             "scripting.md",
+             "Lua hooks (init, update, on_collision), per-node isolation, and bindings.",
+             "Attach .lua scripts via Component_Script. Each node runs in an isolated sol::environment with self, "
+             "transform, mesh, and camera injected every frame."},
+            {"Cook Manual",
+             "cook.md",
+             "PhasmaCook CLI for converting source 3D models into GPU-ready .pemesh files.",
+             "PhasmaCook converts glTF/FBX/OBJ assets and embedded textures into .pemesh binaries under Assets/Models "
+             "so runtime players stay Assimp-free."},
+            {"Player Manual",
+             "player.md",
+             "Running standalone exported builds with PhasmaPlayer.",
+             "PhasmaPlayer loads the packaged startup scene and assets from its working directory without editor UI "
+             "or editor-only scripts."},
+            {"Animator Manual",
+             "animator.md",
+             "Inspecting and editing skeletal rigs and animation clips.",
+             "PhasmaAnimator previews skinned .pemesh models, inspects bone hierarchies, and saves updated clips back "
+             "to disk."},
+            {"Profiler Manual",
+             "profiler.md",
+             "Reading CPU scopes, GPU pass timings, and render-target previews.",
+             "Open Window > Profiler to inspect per-pass GPU timings, frame budgets, and live render-target "
+             "thumbnails."},
+        };
+
+        struct ManualPathCache
+        {
+            bool resolved = false;
+            std::filesystem::path paths[std::size(kManuals)];
+        };
+        static ManualPathCache s_manualCache;
+
+        auto refreshManualPaths = [&]()
+        {
+            s_manualCache.resolved = true;
+            for (auto &p : s_manualCache.paths)
+                p.clear();
+
+#if !defined(PE_WEB)
+            std::filesystem::path searchDir = PathFromUtf8(Path::Executable);
+            std::error_code ec;
+            for (int depth = 0; depth < 6 && !searchDir.empty(); ++depth)
+            {
+                const std::filesystem::path manualDir = searchDir / "docs" / "manual";
+                if (std::filesystem::is_directory(manualDir, ec))
+                {
+                    for (size_t i = 0; i < std::size(kManuals); ++i)
+                    {
+                        const std::filesystem::path candidate = manualDir / kManuals[i].fileName;
+                        if (std::filesystem::is_regular_file(candidate, ec))
+                            s_manualCache.paths[i] = candidate;
+                    }
+                    break;
+                }
+
+                const std::filesystem::path parent = searchDir.parent_path();
+                if (parent == searchDir)
+                    break;
+
+                searchDir = parent;
+            }
+#endif
+        };
+
+        if (!s_manualCache.resolved)
+            refreshManualPaths();
+
+        ImGui::SetNextWindowSize(ImVec2(580.0f, 460.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Editor Help", &m_showEditorHelp, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking))
+        {
+            if (ImGui::BeginTabBar("##EditorHelpTabs"))
+            {
+                if (ImGui::BeginTabItem("Getting Started"))
+                {
+                    ImGui::Spacing();
+                    ImGui::TextWrapped("1. Start a fresh scene or load an existing .pescene.");
+                    if (ImGui::Button("New Scene"))
+                        NewScene();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Open Assets"))
+                    {
+                        if (auto *fb = GetWidget<FileBrowser>())
+                        {
+                            *fb->GetOpen() = true;
+                            ImGui::SetWindowFocus(fb->GetName().c_str());
+                        }
+                    }
+
+                    ImGui::Spacing();
+#if !defined(PE_WEB)
+                    ImGui::TextWrapped(
+                        "2. Import source models (glTF, FBX, OBJ) into cooked .pemesh files under Assets/Models, "
+                        "or drag and drop models directly into the Viewport.");
+                    if (ImGui::Button("Import Model"))
+                    {
+                        if (!GUIState::s_modelLoading.load())
+                        {
+                            if (auto *fs = GetWidget<FileSelector>())
+                            {
+                                std::vector<std::string> exts;
+                                for (const char *ext : FileBrowser::s_modelExtensionsVec)
+                                    exts.push_back(ext);
+                                fs->OpenMultiSelection([this](const std::vector<std::string> &paths)
+                                                       { ImportModelsAsync(paths); }, exts);
+                            }
+                        }
+                    }
+#else
+                    ImGui::TextWrapped("2. Add a cooked .pemesh model to the scene and inspect it in Properties.");
+                    if (ImGui::Button("Add Model to Scene"))
+                        InvokeEditorAction("file.load_model", "{}");
+#endif
+
+                    ImGui::Spacing();
+                    ImGui::TextWrapped("3. Configure project, scene, and editor preferences.");
+                    if (ImGui::Button("Open Settings"))
+                    {
+                        if (auto *settingsBrowser = GetWidget<SettingsBrowser>())
+                            settingsBrowser->OpenTo("");
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::TextWrapped(
+                        "4. Press Play to test your scene (Escape stops Play and restores the scene), then package "
+                        "your game for distribution.");
+                    if (ImGui::Button("Build Game"))
+                    {
+                        if (auto *dialog = GetWidget<BuildGameDialog>())
+                            dialog->Open();
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::Spacing();
+                    ImGui::TextDisabled("Optional offline diagnostics:");
+                    if (ImGui::SmallButton("Open Ask Phasma (Offline Diagnostics)"))
+                    {
+                        if (auto *ask = GetWidget<AskPhasma>())
+                            ask->Open();
+                    }
+
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Keyboard Shortcuts"))
+                {
+                    ImGui::Spacing();
+                    constexpr ImGuiTableFlags tableFlags =
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
+                    if (ImGui::BeginTable("##EditorShortcutsTable", 2, tableFlags))
+                    {
+                        ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthFixed, 165.0f);
+                        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableHeadersRow();
+
+                        struct ShortcutRow
+                        {
+                            const char *keys;
+                            const char *action;
+                        };
+                        static constexpr ShortcutRow kShortcuts[] = {
+                            {"Ctrl+P", "Universal Search / Command Palette"},
+                            {"Ctrl+S", "Save Scene (or active Script / Shader Editor)"},
+                            {"Ctrl+Z", "Undo"},
+                            {"Ctrl+Y / Ctrl+Shift+Z", "Redo"},
+                            {"Delete", "Delete Selected Node, Emitter, or Asset"},
+                            {"F2", "Rename Selected Asset (File Browser)"},
+                            {"Ctrl+C / Ctrl+V", "Copy / Paste Asset (File Browser)"},
+                            {"Ctrl+Shift+L", "Reset Current Layout"},
+                            {"Ctrl+Shift+M", "Switch Normal / Agent Mode"},
+                            {"Escape", "Stop Play Mode / Close Popup or Settings"},
+                        };
+
+                        for (const ShortcutRow &row : kShortcuts)
+                        {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(row.keys);
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::TextUnformatted(row.action);
+                        }
+
+                        ImGui::EndTable();
+                    }
+
+                    ImGui::EndTabItem();
+                }
+
+                if (ImGui::BeginTabItem("Manuals"))
+                {
+                    ImGui::Spacing();
+                    if (ImGui::SmallButton("Refresh Local Manuals"))
+                        refreshManualPaths();
+                    ImGui::Separator();
+
+                    for (size_t i = 0; i < std::size(kManuals); ++i)
+                    {
+                        const ManualEntry &entry = kManuals[i];
+                        const std::filesystem::path &resolved = s_manualCache.paths[i];
+
+                        ImGui::PushID(static_cast<int>(i));
+                        ImGui::TextUnformatted(entry.title);
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(docs/manual/%s)", entry.fileName);
+
+                        ImGui::TextWrapped("%s", entry.summary);
+
+#if !defined(PE_WEB)
+                        if (!resolved.empty())
+                        {
+                            if (ImGui::SmallButton("Open"))
+                                GUIState::OpenExternalPath(PathUtf8(resolved));
+                            ui::ItemTooltip("Open this local manual file in your default viewer.");
+                        }
+                        else
+                        {
+                            ImGui::TextColored(ui::StatusColor(ui::StatusTone::Warning),
+                                               "Local manual file not found beside binary.");
+                            ImGui::TextWrapped("Offline summary: %s", entry.offlineFallback);
+                        }
+#else
+                        ImGui::TextDisabled("Offline summary: %s", entry.offlineFallback);
+#endif
+                        ImGui::Separator();
+                        ImGui::PopID();
+                    }
+
+                    ImGui::EndTabItem();
+                }
+
+                ImGui::EndTabBar();
+            }
+        }
+        ImGui::End();
+    }
+
     void GUI::Menu()
     {
         if (s_agentMode)
@@ -3305,15 +4168,16 @@ namespace pe
                 if (ImGui::MenuItem("Save Scene As..."))
                     ShowSaveSceneMenuItem_Action();
                 ui::ItemTooltip("Save the current scene to a new .pescene path.");
+                if (ImGui::MenuItem("Build Game..."))
+                {
+                    if (auto *dialog = GetWidget<BuildGameDialog>())
+                        dialog->Open();
+                }
+                ui::ItemTooltip("Package the project into a standalone playable build.");
 #if defined(PE_WEB)
                 ShowExportSceneMenuItem();
 #endif
-#if !defined(PE_WEB)
-                ImGui::Separator();
-                if (ImGui::MenuItem("Reload Module"))
-                    EventSystem::PushEvent(EventType::ReloadModule);
-                ui::ItemTooltip("Reload the hot-reload editor module.");
-#endif
+
                 ImGui::Separator();
                 ShowExitMenuItem();
                 ImGui::EndMenu();
@@ -3347,6 +4211,12 @@ namespace pe
                         palette->Open();
                 }
                 ui::ItemTooltip("Search and run any editor action.");
+                if (ImGui::MenuItem("Settings"))
+                {
+                    if (auto *settingsBrowser = GetWidget<SettingsBrowser>())
+                        settingsBrowser->OpenTo("");
+                }
+                ui::ItemTooltip("Open unified Editor, Project, Scene, and Developer settings.");
                 ImGui::EndMenu();
             }
 
@@ -3563,14 +4433,31 @@ namespace pe
                 ImGui::EndMenu();
             }
 
-            const bool helpMenuOpen = ImGui::BeginMenu("Help");
-            ui::ItemTooltip("Testing and ImGui diagnostic tools.");
-            if (helpMenuOpen)
+            if (ImGui::BeginMenu("Tools"))
             {
+                if (ImGui::MenuItem("Ask Phasma (Offline)..."))
+                {
+                    if (auto *ask = GetWidget<AskPhasma>())
+                        ask->Open();
+                }
+                ui::ItemTooltip("Open the optional offline assistant for grounded diagnostics and previewed edits.");
+                ImGui::Separator();
+#if !defined(PE_WEB)
+                if (ImGui::MenuItem("Reload Module"))
+                    EventSystem::PushEvent(EventType::ReloadModule);
+                ui::ItemTooltip("Reload the hot-reload editor module.");
+#endif
                 ShowRunScriptTestsMenu();
                 ImGui::Separator();
                 ImGui::MenuItem("Dear ImGui Demo", nullptr, &m_show_demo_window);
                 ui::ItemTooltip("Show the Dear ImGui demo window.");
+                ImGui::EndMenu();
+            }
+
+            if (ImGui::BeginMenu("Help"))
+            {
+                if (ImGui::MenuItem("Editor Help, Shortcuts & Manuals"))
+                    m_showEditorHelp = true;
                 ImGui::EndMenu();
             }
             ImGui::EndMainMenuBar();
@@ -3846,6 +4733,9 @@ namespace pe
         auto runtimeUiPalette = std::make_shared<RuntimeUiPalette>();
         auto sceneScripts = std::make_shared<SceneScripts>();
         auto commandPalette = std::make_shared<CommandPalette>();
+        auto settingsBrowser = std::make_shared<SettingsBrowser>();
+        auto buildGameDialog = std::make_shared<BuildGameDialog>();
+        auto askPhasma = std::make_shared<AskPhasma>();
 #ifdef PE_PHYSICS
         auto physicsWidget = std::make_shared<PhysicsWidget>();
 #endif
@@ -3879,6 +4769,9 @@ namespace pe
             runtimeUiPalette,
             sceneScripts,
             commandPalette,
+            settingsBrowser,
+            buildGameDialog,
+            askPhasma,
 #ifdef PE_PHYSICS
             physicsWidget,
 #endif
@@ -3908,7 +4801,8 @@ namespace pe
                                mapPainter,
                                terrainBrush,
                                runtimeUiPalette,
-                               sceneScripts};
+                               sceneScripts,
+                               settingsBrowser};
         for (auto &widget : m_widgets)
             widget->Init(this);
 
@@ -4110,7 +5004,8 @@ namespace pe
                     if (undoRedoRS && undoRedo.CanUndo())
                         undoRedo.Undo(undoRedoRS->GetScene());
                 }
-                if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Y, false))
+                if (!io.WantTextInput &&
+                    (ImGui::IsKeyPressed(ImGuiKey_Y, false) || (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false))))
                 {
                     if (undoRedoRS && undoRedo.CanRedo())
                         undoRedo.Redo(undoRedoRS->GetScene());
@@ -4128,7 +5023,7 @@ namespace pe
                 }
 
                 // Ctrl+S - save scene (asks for confirmation before overwriting)
-                if (ImGui::IsKeyPressed(ImGuiKey_S, false))
+                if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_S, false))
                 {
                     RequestSaveScene();
                 }
@@ -4218,6 +5113,9 @@ namespace pe
             return;
         }
 
+        if (m_showEditorHelp && !s_agentMode)
+            DrawEditorHelp();
+
         if (m_show_demo_window)
         {
             ApplyEditorDockedWindowClass();
@@ -4237,6 +5135,11 @@ namespace pe
                 CloseWidgetOnHovered(widget->GetName().c_str(), *widget->GetOpen());
             }
         }
+
+        // On first launch the windows do not exist until the widgets have drawn.
+        if (m_focusBrowserAfterReset && !s_agentMode)
+            ImGui::SetWindowFocus("File Browser");
+        m_focusBrowserAfterReset = false;
 
         // Undo/Redo auto-capture: detect state changes by comparing idle snapshots.
         // After any activity, keep capturing for a few idle frames to catch
@@ -4276,6 +5179,74 @@ namespace pe
         return timers;
     }
 
+    void GUI::ToolbarActions(float available)
+    {
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
+        const char *search = "Search  Ctrl+P";
+        float width = ImGui::CalcTextSize(search).x +
+                      ImGui::CalcTextSize("Settings").x +
+                      ImGui::CalcTextSize("Save").x +
+                      padding * 3 + spacing * 2;
+#if !defined(PE_WEB)
+        width += ImGui::CalcTextSize("Import").x + padding + spacing;
+#endif
+
+        const bool compact = width > available;
+        if (compact)
+            width = ImGui::CalcTextSize("More").x + padding;
+
+        const float y = (kToolbarHeight - ImGui::GetFrameHeight()) * 0.5f;
+        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - width - 8.0f, y));
+        auto *palette = GetWidget<CommandPalette>();
+        auto *settingsBrowser = GetWidget<SettingsBrowser>();
+        if (compact)
+        {
+            if (ImGui::Button("More"))
+                ImGui::OpenPopup("##ToolbarActions");
+
+            if (ImGui::BeginPopup("##ToolbarActions"))
+            {
+                if (ImGui::MenuItem("Search", "Ctrl+P") && palette)
+                    palette->Open();
+                if (ImGui::MenuItem("Settings") && settingsBrowser)
+                    settingsBrowser->OpenTo("");
+                ShowSaveSceneMenuItem();
+#if !defined(PE_WEB)
+                ShowImportModelMenuItem();
+#endif
+                if (ImGui::MenuItem("Editor Help"))
+                    m_showEditorHelp = true;
+                ImGui::EndPopup();
+            }
+            return;
+        }
+
+        if (ImGui::Button(search) && palette)
+            palette->Open();
+        ui::ItemTooltip("Search commands, settings, scene objects, assets, and help (Ctrl+P).");
+
+        ImGui::SameLine();
+        if (ImGui::Button("Settings") && settingsBrowser)
+            settingsBrowser->OpenTo("");
+        ui::ItemTooltip("Open unified Editor, Project, Scene, and Developer settings.");
+
+        ImGui::SameLine();
+        if (ImGui::Button("Save"))
+            RequestSaveScene();
+        ui::ItemTooltip("Save the current scene (Ctrl+S).");
+#if !defined(PE_WEB)
+        ImGui::SameLine();
+        if (ImGui::Button("Import"))
+            ImGui::OpenPopup("##Import");
+        if (ImGui::BeginPopup("##Import"))
+        {
+            ShowImportChoices();
+            ImGui::EndPopup();
+        }
+#endif
+    }
+
     void GUI::Toolbar()
     {
         ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNavFocus | ImGuiWindowFlags_NoBringToFrontOnFocus;
@@ -4293,6 +5264,8 @@ namespace pe
         float centerX = ImGui::GetWindowWidth() * 0.5f;
         float centerY = (kToolbarHeight - buttonSize) * 0.5f;
         float spacing = ImGui::GetStyle().ItemSpacing.x;
+
+        ToolbarActions(centerX - buttonSize - spacing * 1.5f - 8.0f);
 
         // Transparent button backgrounds
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));

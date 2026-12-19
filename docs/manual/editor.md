@@ -11,7 +11,7 @@ The default dock, restored with **Layout → Reset to Default Layout** (`Ctrl+Sh
 | Center | **Viewport** |
 | Left | **Hierarchy** |
 | Right | **Properties**, then **Camera** |
-| Bottom | **Console**, **File Browser** |
+| Bottom | **File Browser** selected, **Console** alongside it. Saved layouts keep their selected tab. |
 
 **Window** shows or hides every other panel. Drag the tabs to redock them. **Window → Viewport → Floating** pulls the view into its own window; **Redock** puts it back. **Aspect Ratio** letterboxes the view: Free (fills the panel, whatever its shape), 16:9, 9:16, 19.5:9, 9:19.5, or 1:1.
 
@@ -23,7 +23,7 @@ Each mode remembers its own dock layout and open panels, so switching never rear
 
 ## Command palette
 
-`Ctrl+P` (or **Edit → Command Palette**, **Agent → Command Palette**) searches every editor action: panels, gizmos, styles, file commands, play, mode. Type part of a name, move with Up / Down, press Enter or click. These are the same actions an MCP agent invokes, minus the ones that need arguments.
+`Ctrl+P` (or **Search**, **Edit → Command Palette**, **Agent → Command Palette**) searches commands, settings (including synonyms like “brightness”, “vsync”, “lag”, or “inspector”), scene objects, assets/scripts, and help. Type a query, move with Up / Down, then press Enter or click. Exact names come first. Picking a setting jumps straight to that section in [Settings](#settings-browser); picking an object selects it (duplicates show an index and parent). Commands that require extra arguments are not listed.
 
 ## Console input
 
@@ -35,7 +35,8 @@ As you type a name, a list of matching Lua functions opens above the line (names
 
 | Control | What it does |
 |---|---|
-| Undo / redo arrows | Undo or redo the last scene edit. The small down-arrow opens the history and jumps back or forward by more than one step. Same as **Edit → Undo** (`Ctrl+Z`) and **Redo** (`Ctrl+Y`). |
+| Undo / redo arrows | Undo or redo the last scene edit. The small down-arrow opens the history and jumps back or forward by more than one step. Same as **Edit → Undo** (`Ctrl+Z`) and **Redo** (`Ctrl+Y` or `Ctrl+Shift+Z`). |
+| Settings | Opens the unified [Settings Browser](#settings-browser). |
 | Play (green) | Enters play mode from the current scene. Scripts run. Esc or the red Stop button restores the scene, including which file it was, so a game that loads another scene cannot make `Ctrl+S` save over the wrong file. |
 | Pause | Shown during play. Freezes the simulation; press again to resume. |
 
@@ -46,6 +47,8 @@ Click to select. The gizmo on the selection is **Translate (W)**, **Rotate (E)**
 A quick **right-click** (no drag, no hold) selects what is under the cursor and opens an agent menu: **Check this**, **Explain this** and **Fix this** copy a ready-made request naming that object (or the whole scene, on empty space) to the clipboard to paste into your agent chat. **Copy reference** copies just its name and id. Agents can also read the current selection from `list_editor_actions` (`state.selected_node`).
 
 Hold the **right mouse button** in the view to look. While it is held, **WASD** moves, **Left Shift** is faster, and **Space** / **Left Ctrl** go up and down. That fly script steps aside during play, so a game's own script owns those keys. Right-drag also suspends the gizmo so you do not grab it by accident.
+
+**Drag & drop** from the File Browser works directly on the viewport and inspector: drop a `.pemesh` or source model (glTF, FBX, OBJ) into the viewport to import and place it, drop a `.peprefab` to instantiate it, drop a `.lua` script onto an object (or into Properties) to attach it, and drop textures onto Material or Mesh slots.
 
 **Gizmos** menu:
 
@@ -67,19 +70,19 @@ Hold the **right mouse button** in the view to look. While it is held, **WASD** 
 
 | Item | What it does |
 |---|---|
-| **Import → Assets (cook models)...** | Cook source models in the project into `.pemesh` through [Phasma Cook](cook.md). |
-| **Import → Folder (mirror + cook)...** | Copy a folder in and cook every model in it. |
-| **Load Cooked Mesh...** | Place an existing `.pemesh` in the scene. |
+| **Import → Model Files...** | Convert source models into `.pemesh` through [Phasma Cook](cook.md). |
+| **Import → Entire Folder...** | Copy a folder in and convert its models. |
+| **Add Model to Scene...** | Place an existing `.pemesh` in the scene. |
 | **New Scene** | Empty scene. Asks to save first if the current one is dirty. |
 | **Load Scene...** | Open a `.pescene`. |
 | **Save Scene...** | Save (`Ctrl+S`). |
 | **Save Scene As...** | Save to a new `.pescene` path. Overwriting an existing file asks first. |
-| **Reload Module** | Hot-reload `PhasmaEditorModule`. The scene, the layout and the undo history stay. If PhasmaCore itself was rebuilt, restart the editor instead. |
+| **Build Game...** | Package the project into a standalone playable build. Pick a target and sibling output folder, run preflight validation and overwrite preview, then build into a staging folder and swap atomically so the last good build stays intact on failure. Supports **Cancel**, **Retry**, and **Run Built Game**. On Web (`PE_WEB`), use **Download Scene (.pescene)** to export the current scene instead. |
 | **Exit** | Quit. |
 
 ### Edit
 
-Undo and redo, described on the toolbar, and the [Command Palette](#command-palette).
+Undo (`Ctrl+Z`), redo (`Ctrl+Y` / `Ctrl+Shift+Z`), the [Command Palette](#command-palette) (`Ctrl+P`), and [Settings](#settings-browser).
 
 ### Connection
 
@@ -97,9 +100,21 @@ Undo and redo, described on the toolbar, and the [Command Palette](#command-pale
 | **Mode** | Normal or [Agent](#agent-mode) (`Ctrl+Shift+M`). |
 | **Reset to Default Layout** | `Ctrl+Shift+L`. |
 
-### Help
+### Tools
+
+**Ask Phasma (Offline)...** opens an optional, strictly local assistant for grounded scene and selection diagnostics plus preview-before-apply guided edits. Every edit previews its diff, revalidates against stale scene state before applying, and supports 1-step Undo. It transmits no external data and stays closed unless you open it.
+
+**Reload Module** reloads `PhasmaEditorModule` while keeping the scene, layout and undo history. If PhasmaCore itself was rebuilt, restart the editor instead. In Agent mode, Reload Module is under File.
 
 **Run Script Tests** runs Lua tests found in the project (**Run All**, or one script). **Dear ImGui Demo** opens ImGui's own widget demo.
+
+### Help
+
+**Editor Help, Shortcuts & Manuals** opens tabbed help with **Getting Started** (including an optional **Open Ask Phasma** shortcut), **Keyboard Shortcuts**, and links to local **Manuals** under `docs/manual/`. On narrow windows look under **More** for toolbar actions.
+
+## Settings Browser
+
+Open from the toolbar **Settings** button, **Edit → Settings**, or a setting deep link in `Ctrl+P`. Settings are organized into four groups: **Editor** (theme, font scale, **Compact Density**, layout), **Project**, **Scene** (rendering, pipeline, **Graphics Presets** with diff preview and 1-step undo), and **Developer**. Press **Escape** to close the window.
 
 ### Status bar
 
@@ -107,7 +122,7 @@ Undo and redo, described on the toolbar, and the [Command Palette](#command-pale
 
 ## Hierarchy
 
-The scene tree. Right-click empty space, or use a node's **Add** submenu. The same list is used everywhere, so the menus cannot drift.
+The scene tree. Use the search filter at the top to narrow nodes by name, or click **Add** (or right-click empty space / a node's **Add** submenu) to create objects. The same list is used everywhere, so the menus cannot drift.
 
 | Add | What you get |
 |---|---|
@@ -129,7 +144,7 @@ Other node commands: **Focus** frames it, **Rename**, **Delete**, **Create Prefa
 
 ## Properties
 
-Select a node and this panel edits it. **Pin Properties** keeps showing that object after you select something else.
+Select a node and this panel edits it. **Pin Properties** keeps showing that object after you select something else. Use the **Filter components...** search box at the top of the panel to hide non-matching sections without discarding edits.
 
 Every spatial node has a transform (position, rotation, scale) and, except cameras and lights, a **World AABB** readout.
 
@@ -139,7 +154,7 @@ Every spatial node has a transform (position, rotation, scale) and, except camer
 | **Camera → Control** | **Rot Speed** is mouse-look speed. **Mov Speed** is fly speed. |
 | **Light** | Directional: **Color**, **Intensity**. Point: those plus **Radius**. Spot: **Color**, **Intensity**, **Range**, **Angle** (outer cone, degrees), **Falloff**. Area: **Color**, **Intensity**, **Range**, **Size**. |
 | **Mesh** | The cooked or primitive mesh, its material, and LOD. Material fields are the parameters of that material (base values, plus per-instance overrides; an override can be cleared or promoted back to the base). |
-| **Script** | The Lua file on this node, and every value that script exposes. |
+| **Script** | The Lua file on this node, and every value that script exposes. Flags missing script files inline if the `.lua` path cannot be found on disk. |
 | **Skinned Strip 2D** | The 2D skinned-strip component, when the mesh is one. |
 | **Animation Runtime** | Which clip the skinned mesh is playing. |
 | **Physics** | 3D body. See below. Needs a physics build. |
@@ -153,7 +168,7 @@ Every spatial node has a transform (position, rotation, scale) and, except camer
 | **Voxel World** | See below. |
 | **Terrain** | See below. |
 
-The component bar under the transform adds or removes **Mesh**, **Physics Body**, **Physics2D Body**, **Runtime UI**, **Sprite**, **Audio Source**, and **Lua Script**.
+The component bar under the transform adds (with a search filter) or removes **Mesh**, **Physics Body**, **Physics2D Body**, **Runtime UI**, **Sprite**, **Audio Source**, and **Lua Script**.
 
 ### Physics body
 
@@ -185,16 +200,18 @@ The component bar under the transform adds or removes **Mesh**, **Physics Body**
 
 ### Scene Settings
 
-On the Scene Settings node.
+Choose **Scene Settings** in Hierarchy, or deselect objects and use the button in Properties. **Add Scene Settings** creates the node if the scene has none. Unpin Properties first if it is locked to another selection.
 
 **Rendering**
 
 | Field | What it does |
 |---|---|
-| **Quality** | Render scale. The line above it shows the resulting pixel size. **Apply** recreates the render targets. |
-| **Present Mode** | How this scene presents frames. The launcher can override it for a run. |
+| **Render Resolution (%)** | Scales each dimension of the internal image, not the window. Compare **Active** and **Pending** sizes, then **Apply** or **Cancel**. Leaving this panel discards the draft. |
+| **Present Mode** | How frames reach the display. The choices explain refresh synchronization and possible tearing. A launcher override can change the active mode. If the display or graphics API cannot provide the mode you asked for, the scene keeps your choice and the panel shows both the requested and the active mode. |
 
-**Pipeline** is every value the pipeline script exposes. The default script is `RuntimeAssets/Scripts/Pipeline/default_pipeline.lua`. A value nested under a switch is hidden while that switch is off. A project can replace the script; the panel then shows that script's values instead.
+**Pipeline** is every value the pipeline script exposes. The default script is `RuntimeAssets/Scripts/Pipeline/default_pipeline.lua`. A value nested under a switch is hidden while that switch is off. A project can replace the script; the panel then shows that script's values instead. If the script you pick fails to load, the scene keeps its current script and values, and the Console shows the error.
+
+**Graphics Preset** sets every feature quality tier at once to Low, Medium, High or Ultra. Picking one lists each tier that would change; nothing changes until **Apply**. It reads **Custom** whenever the tiers differ. It does not touch the render path, HDR, color handling, render resolution, shadow quality, present mode or the feature switches.
 
 | Switch | What it does | Shown underneath while it is on |
 |---|---|---|
@@ -300,7 +317,7 @@ Smooth streamed terrain, one node, centred on the node.
 | Panel | What it is for |
 |---|---|
 | **File Browser** | The project Assets tree. **Open**, **Open in Prefab Viewer**, **Open in File Manager**, **Rename** (F2), **Copy** (Ctrl+C), **Paste** (Ctrl+V), **Delete** (Del), **New Folder**, **Refresh**. |
-| **Console** | Engine log, plus a [Lua input line](#console-input). The status-bar buttons filter it to errors or warnings. |
+| **Console** | Engine log, plus a [Lua input line](#console-input). Filter by severity (**Errors**, **Warnings**, **Info**), toggle **Group** to collapse repeated identical messages with a `[xN]` badge while keeping raw logs intact, and follow inline cause/recovery links. The status-bar buttons also jump to errors or warnings. |
 | **Profiler** | This editor's own frame and GPU-pass timings. It is not [Phasma Profiler](profiler.md); that one attaches to a running Player. |
 | **Script Editor** | Edit the Lua on a node, with **Show Functions** to browse what the script defines. The calls a script can make are in [Scripting](scripting.md). |
 | **Shader Editor** | Edit a shader the project overrides. Engine shaders hot-reload from the runtime assets. |
@@ -315,7 +332,7 @@ Smooth streamed terrain, one node, centred on the node.
 | Key | Action |
 |---|---|
 | Ctrl+S | Save scene |
-| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+Shift+L | Reset the dock layout |
 | Ctrl+Shift+M | Toggle agent mode |
 | Ctrl+P | Command palette |

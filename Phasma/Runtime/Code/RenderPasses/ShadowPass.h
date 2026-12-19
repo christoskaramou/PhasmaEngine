@@ -59,6 +59,7 @@ namespace pe
         [[nodiscard]] uint32_t GetShadowMapSize() const { return m_shadowMapSize; }
         static bool RequestCascadeCount(uint32_t cascadeCount);
         static std::optional<uint32_t> GetRequestedCascadeCount();
+        static void RestoreRequestedCascadeCount(std::optional<uint32_t> cascadeCount);
         // Every image the lighting passes sample: the depth maps, then the tint maps (Lighting.hlsl's Shadow[]).
         [[nodiscard]] std::vector<Image *> GetTextures() const;
         [[nodiscard]] std::vector<ImageView *> GetTextureViews() const;

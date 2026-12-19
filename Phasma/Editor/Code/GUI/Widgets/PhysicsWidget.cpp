@@ -84,20 +84,49 @@ namespace pe
             switch (desc->shapeType)
             {
             case PhysicsShapeType::Box:
-                shapeChanged |= ImGui::DragFloat3(ui::LabelAbove("Half Extents"), &desc->boxHalfExtents.x, 0.01f, 0.001f, 100.0f);
+                shapeChanged |= ImGui::DragFloat3(
+                    ui::LabelAbove("Half Extents"),
+                    &desc->boxHalfExtents.x,
+                    0.01f,
+                    0.001f,
+                    100.0f,
+                    "%.3f m",
+                    ImGuiSliderFlags_AlwaysClamp);
                 ui::ItemTooltip("Half-size of the box collider on X, Y, and Z.");
                 break;
             case PhysicsShapeType::Sphere:
-                shapeChanged |= ImGui::DragFloat(ui::LabelAbove("Radius"), &desc->sphereRadius, 0.01f, 0.001f, 100.0f);
+                shapeChanged |= ImGui::DragFloat(
+                    ui::LabelAbove("Radius"),
+                    &desc->sphereRadius,
+                    0.01f,
+                    0.001f,
+                    100.0f,
+                    "%.3f m",
+                    ImGuiSliderFlags_AlwaysClamp);
                 ui::ItemTooltip("Radius of the sphere collider.");
                 break;
             case PhysicsShapeType::Capsule:
-                shapeChanged |= ImGui::DragFloat(ui::LabelAbove("Half Height"), &desc->capsuleHalfHeight, 0.01f, 0.001f, 100.0f);
+                shapeChanged |= ImGui::DragFloat(
+                    ui::LabelAbove("Half Height"),
+                    &desc->capsuleHalfHeight,
+                    0.01f,
+                    0.001f,
+                    100.0f,
+                    "%.3f m",
+                    ImGuiSliderFlags_AlwaysClamp);
                 ui::ItemTooltip("Half the straight section height of the capsule collider.");
-                shapeChanged |= ImGui::DragFloat(ui::LabelAbove("Capsule Radius"), &desc->capsuleRadius, 0.01f, 0.001f, 100.0f);
+                shapeChanged |= ImGui::DragFloat(
+                    ui::LabelAbove("Capsule Radius"),
+                    &desc->capsuleRadius,
+                    0.01f,
+                    0.001f,
+                    100.0f,
+                    "%.3f m",
+                    ImGuiSliderFlags_AlwaysClamp);
                 ui::ItemTooltip("Radius of the rounded capsule ends.");
                 break;
             case PhysicsShapeType::ConvexHull:
+            case PhysicsShapeType::Mesh:
                 ImGui::TextDisabled("Generated from mesh geometry");
                 break;
             }
@@ -107,13 +136,36 @@ namespace pe
             ps->InvalidateShapeCache(node);
 
         if (desc->bodyType != PhysicsBodyType::Static)
-            ImGui::DragFloat(ui::LabelAbove("Mass"), &desc->mass, 0.1f, 0.001f, 10000.0f);
+        {
+            ImGui::DragFloat(
+                ui::LabelAbove("Mass"),
+                &desc->mass,
+                0.1f,
+                0.001f,
+                10000.0f,
+                "%.3f kg",
+                ImGuiSliderFlags_AlwaysClamp);
+        }
         if (desc->bodyType != PhysicsBodyType::Static)
             ui::ItemTooltip("Mass used by dynamic and kinematic body simulation.");
 
-        ImGui::DragFloat(ui::LabelAbove("Friction"), &desc->friction, 0.01f, 0.0f, 1.0f);
+        ImGui::DragFloat(
+            ui::LabelAbove("Friction"),
+            &desc->friction,
+            0.01f,
+            0.0f,
+            1.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("Surface resistance applied when this body contacts another.");
-        ImGui::DragFloat(ui::LabelAbove("Restitution"), &desc->restitution, 0.01f, 0.0f, 1.0f);
+        ImGui::DragFloat(
+            ui::LabelAbove("Restitution"),
+            &desc->restitution,
+            0.01f,
+            0.0f,
+            1.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("Bounciness applied during collisions.");
 
         // Joint edits take effect when Play starts (Lua physics.add_joint changes it live).
@@ -153,7 +205,14 @@ namespace pe
         const bool hinge = joint.type == PhysicsJointType::Hinge, slider = joint.type == PhysicsJointType::Slider;
         if (hinge || slider)
         {
-            ImGui::DragFloat3(ui::LabelAbove("Axis"), &joint.axis.x, 0.01f, -1.0f, 1.0f);
+            ImGui::DragFloat3(
+                ui::LabelAbove("Axis"),
+                &joint.axis.x,
+                0.01f,
+                -1.0f,
+                1.0f,
+                "%.3f",
+                ImGuiSliderFlags_AlwaysClamp);
             ui::ItemTooltip(hinge ? "Axis the body turns about, in this node's local space."
                                   : "Axis the body slides along, in this node's local space.");
         }
@@ -170,11 +229,27 @@ namespace pe
                             : slider ? "Limit the travel (metres, min <= 0 <= max) from the position when Play starts."
                                      : "Allow a length range (rope-like). Off keeps the starting length (a rigid rod).");
             if (joint.limitsEnabled)
-                ImGui::DragFloatRange2(ui::LabelAbove(hinge ? "Angle Range" : slider ? "Travel Range"
-                                                                                     : "Length Range"),
-                                       &joint.limitMin, &joint.limitMax, hinge ? 1.0f : 0.01f, hinge ? -180.0f : -1000.0f,
-                                       hinge ? 180.0f : 1000.0f, hinge ? "min %.0f deg" : "min %.2f m",
-                                       hinge ? "max %.0f deg" : "max %.2f m");
+            {
+                const float rangeMin = hinge ? -180.0f : slider ? -1000.0f
+                                                                : 0.0f;
+                const bool rangeChanged = ImGui::DragFloatRange2(
+                    ui::LabelAbove(hinge ? "Angle Range" : slider ? "Travel Range"
+                                                                  : "Length Range"),
+                    &joint.limitMin,
+                    &joint.limitMax,
+                    hinge ? 1.0f : 0.01f,
+                    rangeMin,
+                    hinge ? 180.0f : 1000.0f,
+                    hinge ? "min %.0f deg" : "min %.2f m",
+                    hinge ? "max %.0f deg" : "max %.2f m",
+                    ImGuiSliderFlags_AlwaysClamp);
+
+                if (rangeChanged && (hinge || slider))
+                {
+                    joint.limitMin = std::min(joint.limitMin, 0.0f);
+                    joint.limitMax = std::max(joint.limitMax, 0.0f);
+                }
+            }
         }
         if (hinge || slider)
         {
@@ -184,12 +259,24 @@ namespace pe
             {
                 ImGui::DragFloat(ui::LabelAbove("Motor Speed"), &joint.motorSpeed, hinge ? 1.0f : 0.01f, 0.0f, 0.0f,
                                  hinge ? "%.1f deg/s" : "%.2f m/s");
-                ImGui::DragFloat(ui::LabelAbove("Motor Max Force"), &joint.motorMaxForce, 1.0f, 0.0f, 1e7f,
-                                 hinge ? "%.0f N m" : "%.0f N");
+                ImGui::DragFloat(
+                    ui::LabelAbove("Motor Max Force"),
+                    &joint.motorMaxForce,
+                    1.0f,
+                    0.0f,
+                    1e7f,
+                    hinge ? "%.0f N m" : "%.0f N",
+                    ImGuiSliderFlags_AlwaysClamp);
             }
         }
-        ImGui::DragFloat(ui::LabelAbove("Break Force"), &joint.breakForce, 1.0f, 0.0f, 1e7f,
-                         joint.breakForce > 0.0f ? "%.0f N" : "unbreakable");
+        ImGui::DragFloat(
+            ui::LabelAbove("Break Force"),
+            &joint.breakForce,
+            1.0f,
+            0.0f,
+            1e7f,
+            joint.breakForce > 0.0f ? "%.0f N" : "unbreakable",
+            ImGuiSliderFlags_AlwaysClamp);
         ui::ItemTooltip("The joint breaks when it has to hold more than this force (0 = never). Lua physics.on_joint_break reports it.");
     }
 } // namespace pe

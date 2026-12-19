@@ -16,6 +16,7 @@ namespace pe
         void Update() override;
 
         void SetCurrentPath(const std::filesystem::path &path);
+        void RevealPath(const std::filesystem::path &target);
         void RefreshCache(bool forceRefresh = true);
 
         // Non-throwing: protected reparse points (e.g. C:\Users\All Users) make the throwing overloads
@@ -186,6 +187,7 @@ namespace pe
         struct DirectoryCacheEntry
         {
             bool isDirectory = false;
+            bool readFailed = false;
             bool childFoldersLoaded = false;
             bool entriesLoaded = false;
             uint64_t generation = 0;
@@ -194,6 +196,7 @@ namespace pe
             std::vector<FolderTreeChild> childFolders;
         };
         std::vector<FileEntry> m_cache;
+        bool m_readFailed = false;
         uint64_t m_cacheGeneration = 0;
         uint64_t m_directoryCacheGeneration = 0;
         std::unordered_map<std::string, DirectoryCacheEntry> m_directoryCache;
@@ -258,6 +261,9 @@ namespace pe
 
         void DrawNavBar(bool showViewMode = true);
         void DrawItemContextMenu(const std::function<void(const std::filesystem::path &)> &onOpen);
+        void DrawBreadcrumbs();
+        void DrawNewFolderButton();
+        void CreateFolder();
         void DrawBackgroundContextMenu();
         void DrawRenamePopup();
         void DrawDeleteConfirmPopup();

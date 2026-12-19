@@ -14,7 +14,14 @@ namespace pe
     {
         bool DragPositiveFloat(const char *label, float &value, float speed = 0.01f)
         {
-            return ImGui::DragFloat(ui::LabelAbove(label), &value, speed, 0.001f, 1000.0f, "%.3f");
+            return ImGui::DragFloat(
+                ui::LabelAbove(label),
+                &value,
+                speed,
+                0.001f,
+                1000.0f,
+                "%.3f m",
+                ImGuiSliderFlags_AlwaysClamp);
         }
 
         Physics2DBodyType ClampBodyType(Physics2DBodyType type)
@@ -101,17 +108,59 @@ namespace pe
         }
 
         ImGui::SeparatorText("Material");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Density"), &edit.density, 0.01f, 0.001f, 10000.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Density"),
+            &edit.density,
+            0.01f,
+            0.001f,
+            10000.0f,
+            "%.3f kg/m2",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Mass density used when Box2D computes body mass.");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Friction"), &edit.friction, 0.01f, 0.0f, 10.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Friction"),
+            &edit.friction,
+            0.01f,
+            0.0f,
+            10.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Surface resistance when this body contacts another.");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Restitution"), &edit.restitution, 0.01f, 0.0f, 10.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Restitution"),
+            &edit.restitution,
+            0.01f,
+            0.0f,
+            10.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Bounciness applied during 2D contacts.");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Linear Damping"), &edit.linearDamping, 0.01f, 0.0f, 100.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Linear Damping"),
+            &edit.linearDamping,
+            0.01f,
+            0.0f,
+            100.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Slows translational velocity over time.");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Angular Damping"), &edit.angularDamping, 0.01f, 0.0f, 100.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Angular Damping"),
+            &edit.angularDamping,
+            0.01f,
+            0.0f,
+            100.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Slows rotational velocity over time.");
-        noteEdit(ImGui::DragFloat(ui::LabelAbove("Gravity Scale"), &edit.gravityScale, 0.01f, -100.0f, 100.0f, "%.3f"));
+        noteEdit(ImGui::DragFloat(
+            ui::LabelAbove("Gravity Scale"),
+            &edit.gravityScale,
+            0.01f,
+            -100.0f,
+            100.0f,
+            "%.3f",
+            ImGuiSliderFlags_AlwaysClamp));
         ui::ItemTooltip("Multiplier for the world's gravity on this body.");
 
         ImGui::SeparatorText("Flags");

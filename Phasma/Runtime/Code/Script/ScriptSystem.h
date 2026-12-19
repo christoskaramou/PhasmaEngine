@@ -205,14 +205,15 @@ namespace pe
         const std::vector<ExposedVar> *GetPipelineValues() const { return m_pipelineLoaded ? &m_pipelineVars : nullptr; }
         sol::object GetPipelineValue(const ExposedVar &var);
         void SetPipelineValue(const ExposedVar &var, const sol::object &value);
-        // After SceneSettings::pipeline_script changes: the new script's exposed literals become the settings.
-        void ReloadPipelineScript() { LoadPipelineScript(true); }
+        // Sets SceneSettings::pipeline_script: the new script's exposed literals become the settings. A script that
+        // fails to load or initialize leaves the previous script, settings and values in place and returns false.
+        bool SwitchPipelineScript(const std::string &script);
 
     private:
         void SyncPipelineScript();
-        void LoadPipelineScript(bool applyScriptDefaults);
+        bool LoadPipelineScript(bool applyScriptDefaults); // false: the script did not load or init
         void UnloadPipelineScript();
-        void RunPipeline();
+        bool RunPipeline();
         // Lists the value for the panel (once) and returns its current value: setting, saved or fallback.
         sol::object ExposePipelineValue(const ExposedVar &var, const sol::object &fallback);
         void ExposeDefaultPipelineValues(); // a C++ pipeline's ExposeBase

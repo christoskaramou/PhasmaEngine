@@ -800,7 +800,6 @@ namespace pe
                         const PePresentMode requested = Settings::Get<SceneSettings>().preferred_present_mode;
                         surface->SetPresentMode(requested);
                         const PePresentMode effective = surface->GetPresentMode();
-                        Settings::Get<SceneSettings>().preferred_present_mode = effective;
                         if (effective != requested)
                             PE_WARN("Requested present mode %s is not supported; using %s",
                                     RHII.PresentModeToString(requested),
@@ -962,21 +961,19 @@ namespace pe
             RuntimeRhiSession rhi(window.Get(), api, false);
 
             const std::optional<PePresentMode> forcedPresentMode = ReadStartupPresentModeOverride();
-            PePresentMode effectiveStartupMode = PE_PRESENT_MODE_FIFO;
+            PePresentMode startupMode = PE_PRESENT_MODE_FIFO;
             {
                 SceneSettings &settings = Settings::Get<SceneSettings>();
                 const RuntimeStartupSceneSettings startupSceneSettings =
                     ReadRuntimeStartupSceneSettings(startupScene);
                 // Scene settings win when authored; editor_config / PE_PRESENT_MODE only fill the gap.
-                const PePresentMode startupMode =
+                startupMode =
                     startupSceneSettings.presentMode.value_or(forcedPresentMode.value_or(PE_PRESENT_MODE_FIFO));
                 settings.preferred_present_mode = startupMode;
                 RHII.GetSurface()->SetPresentMode(startupMode);
-                effectiveStartupMode = RHII.GetSurface()->GetPresentMode();
-                settings.preferred_present_mode = effectiveStartupMode;
             }
             if (RHII.GetSwapchain())
-                RHII.ChangePresentMode(effectiveStartupMode);
+                RHII.ChangePresentMode(startupMode);
             else
                 RHII.InitSwapchain();
 
@@ -1025,7 +1022,7 @@ namespace pe
                 // PresentMode event. An explicit env/config preference outranks the scene, so re-assert it
                 // before the frame pump applies the queued event.
                 if (forcedPresentMode)
-                    Settings::Get<SceneSettings>().preferred_present_mode = effectiveStartupMode;
+                    Settings::Get<SceneSettings>().preferred_present_mode = startupMode;
 
                 RuntimeSceneRenderer renderer(scene);
                 renderer.Init(nullptr);

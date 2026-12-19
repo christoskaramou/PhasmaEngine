@@ -9,6 +9,7 @@ namespace pe
     public:
         Properties() : Widget("Properties") {}
         void Update() override;
+        bool IsPinned() const { return m_pin.active; }
 
     private:
         // Inspector "pin" (lock): when active, the panel keeps showing this captured selection even as the
@@ -24,5 +25,12 @@ namespace pe
             int cameraIndex = -1;
         };
         PinnedSelection m_pin;
+
+        char m_componentFilter[64] = {};
+
+        NodeId *m_scriptCheckNode = nullptr;
+        std::string m_scriptCheckPath;
+        double m_scriptCheckTime = -1.0;
+        bool m_scriptMissing = false;
     };
 } // namespace pe
