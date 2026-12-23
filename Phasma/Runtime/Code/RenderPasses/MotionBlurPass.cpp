@@ -1,15 +1,12 @@
 #include "MotionBlurPass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
-#include "API/Shader.h"
-#include "Camera/Camera.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/FullscreenPass.h"
+#include "RenderPasses/PassInfoUtils.h"
 
 namespace pe
 {
@@ -35,6 +32,9 @@ namespace pe
 
         // Taps along each pixel's velocity; High is the motion_blur_samples default. The shader clamps to 32.
         constexpr int kMotionBlurPresetSamples[] = {6, 10, 16, 24};
+
+        // TILE_SEARCH_SAMPLES in MotionBlurPS.hlsl: below it the shader never reads the motion tiles.
+        constexpr int kTileSearchSamples = 16;
 
         int EffectiveMotionBlurSamples(const PostProcessProfile &pp)
         {
@@ -87,27 +87,13 @@ namespace pe
 
     void MotionBlurPass::UpdatePassInfo()
     {
-        if (!m_tileInfo)
-            m_tileInfo = std::make_shared<PassInfo>();
+        EnsurePassInfo(m_tileInfo);
+        RebuildComputePass(*m_tileInfo, "motionTiles_pipeline", "Shaders/MotionBlur/MotionTilesCS.hlsl", {});
 
-        m_tileInfo->name = "motionTiles_pipeline";
-        m_tileInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/MotionBlur/MotionTilesCS.hlsl",
-                                                  .entryPoint = "mainCS",
-                                                  .stage = PE_SHADER_STAGE_COMPUTE,
-                                                  .defines = std::vector<Define>{}});
-        m_tileInfo->Update();
-
-        m_passInfo->name = "motionBlur_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/MotionBlur/MotionBlurPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_displayRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        Shader *fragment = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/MotionBlur/MotionBlurPS.hlsl",
+                                           .entryPoint = "mainPS",
+                                           .stage = PE_SHADER_STAGE_FRAGMENT});
+        ConfigureFullscreenPass(*m_passInfo, "motionBlur_pipeline", fragment, m_displayRT->GetFormat());
     }
 
     void MotionBlurPass::CreateUniforms(CommandBuffer *cmd)
@@ -153,13 +139,9 @@ namespace pe
 
     void MotionBlurPass::BuildMotionTiles(CommandBuffer *cmd)
     {
-        ImageBarrierInfo barrier{};
-        barrier.image = m_velocityRT;
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        cmd->ImageBarrier(barrier);
+        MakeSampleable(cmd, m_velocityRT, PE_STAGE_COMPUTE_SHADER | PE_STAGE_FRAGMENT_SHADER);
 
+        ImageBarrierInfo barrier{};
         barrier.image = m_tiles;
         barrier.layout = PE_IMAGE_LAYOUT_GENERAL;
         barrier.stageFlags = PE_STAGE_COMPUTE_SHADER;
@@ -168,68 +150,38 @@ namespace pe
 
         cmd->BindPipeline(*m_tileInfo);
         cmd->Dispatch(m_tiles->GetWidth() / 2, m_tiles->GetHeight(), 1);
-
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        cmd->ImageBarrier(barrier);
     }
 
     void MotionBlurPass::ExecutePass(CommandBuffer *cmd)
     {
-        auto &gSettings = ActivePostProcessProfile();
+        const auto &gSettings = ActivePostProcessProfile();
         const float blend = ActivePostProcessBlend().motion_blur;
         const int samples = EffectiveMotionBlurSamples(gSettings);
         if (!m_velocityRT || samples <= 1 || gSettings.motion_blur_strength <= 0.f || blend <= 0.f)
             return;
 
-        Camera *camera = GetActiveScene()->GetActiveCamera();
-
-        // Match TAA's discontinuity rule; previous velocities cannot describe a cut.
-        const uint32_t frame = RHII.GetFrameCounter();
-        const bool continuous = camera == m_previousCamera &&
-                                frame - m_previousFrame <= 1u &&
-                                camera->IsOrthographic() == m_previousOrtho;
-        const bool cut = !continuous || dot(camera->GetFront(), m_previousFront) < 0.866f;
-        m_previousCamera = camera;
-        m_previousFront = camera->GetFront();
-        m_previousFrame = frame;
-        m_previousOrtho = camera->IsOrthographic();
-        if (cut)
+        // Previous velocities cannot describe a cut.
+        const Camera &camera = *GetActiveScene()->GetActiveCamera();
+        if (!m_cameraContinuity.Advance(camera))
             return;
 
-        const mat4 skyReprojection = camera->GetSkyReprojection();
-
-        ImageBarrierInfo frameBarrier{};
-        frameBarrier.image = m_frameImage;
-        frameBarrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        frameBarrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        frameBarrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-
         cmd->BeginDebugRegion("MotionBlurPass");
-        if (samples >= 16)
+        if (samples >= kTileSearchSamples)
             BuildMotionTiles(cmd);
-        else
-        {
-            frameBarrier.image = m_tiles;
-            cmd->ImageBarrier(frameBarrier);
-            frameBarrier.image = m_frameImage;
-        }
 
-        cmd->CopyImage(m_displayRT, m_frameImage);
-        cmd->ImageBarrier(frameBarrier);
+        MakeSampleable(cmd, m_tiles, PE_STAGE_FRAGMENT_SHADER);
+        CopyForSampling(cmd, m_displayRT, m_frameImage);
 
         cmd->BeginPass(1, m_attachments.data(), "MotionBlur");
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_displayRT->GetWidth_f(), m_displayRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
         cmd->SetConstantAt(0, 1.0f / (static_cast<float>(FrameTimer::Instance().GetDelta()) + FLT_EPSILON));
         cmd->SetConstantAt(1, gSettings.motion_blur_strength);
         cmd->SetConstantAt(2, samples);
         cmd->SetConstantAt(3, blend);
-        cmd->SetConstantAt(4, skyReprojection);
+        cmd->SetConstantAt(4, camera.GetSkyReprojection());
+        cmd->SetConstantAt(20, camera.GetProjJitter() * 0.5f);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_displayRT);
         cmd->EndPass();
 
         cmd->EndDebugRegion();

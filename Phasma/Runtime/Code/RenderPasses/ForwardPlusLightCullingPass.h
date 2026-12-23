@@ -10,7 +10,6 @@ namespace pe
     {
         mat4 viewProj = mat4(1.0f);
         vec4 cameraPosition = vec4(1.0f, 0.0f, 0.0f, 0.0f);
-        vec4 cameraUp = vec4(0.0f, 1.0f, 0.0f, 0.0f);
         vec4 framebufferAndTiles = vec4(1.0f, 1.0f, 1.0f, 1.0f);
     };
 
@@ -19,6 +18,7 @@ namespace pe
     public:
         static constexpr uint32_t TileSize = 16;
         static constexpr uint32_t MaxLightsPerTile = 128;
+        static constexpr uint32_t MaxAreaLightsPerTile = 32; // FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE
 
         void Init() override;
         void UpdatePassInfo() override;

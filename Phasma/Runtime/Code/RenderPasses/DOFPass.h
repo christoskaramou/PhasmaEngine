@@ -18,7 +18,7 @@ namespace pe
         void UpdatePassInfo() override;
         void CreateUniforms(CommandBuffer *cmd) override;
         void UpdateDescriptorSets() override;
-        void Update() override {};
+        void Update() override {}
         void DeclareInputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
@@ -30,15 +30,14 @@ namespace pe
 
         std::shared_ptr<PassInfo> m_prepassInfo;
         std::shared_ptr<PassInfo> m_dilateInfo;
+        std::shared_ptr<PassInfo> m_gatherInfo;
 
-        Image *m_frameImage = nullptr;
         Image *m_displayRT = nullptr;
         Image *m_depth = nullptr;
         Image *m_transparentDepth = nullptr;
         Image *m_opaqueDepth = nullptr;
         Image *m_packed = nullptr;
         Image *m_tiles = nullptr;
-        std::shared_ptr<PassInfo> m_gatherInfo;
         Image *m_halfGather = nullptr;
         Image *m_reach = nullptr;
     };

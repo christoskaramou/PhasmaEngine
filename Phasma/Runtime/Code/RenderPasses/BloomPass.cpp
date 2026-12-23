@@ -1,16 +1,13 @@
 #include "BloomPass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
-#include "API/Shader.h"
 #include "API/Sampler.h"
 #include "ECS/Context.h"
 #include "Project/ProjectSelection.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/FullscreenPass.h"
 
 namespace pe
 {
@@ -149,21 +146,14 @@ namespace pe
             fragment.defines.push_back({"BLOOM_LEVELS", std::to_string(m_levels)});
         }
 
-        m_passInfo->name = names[m_stage];
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
-                                                  .entryPoint = "mainVS",
-                                                  .stage = PE_SHADER_STAGE_VERTEX});
-        m_passInfo->pFragShader = Shader::Create(fragment);
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->blendEnable = m_stage == composite;
-        m_passInfo->colorBlendAttachments = {m_stage == composite ? BlendState::AdditiveColor : BlendState::Default};
+        const bool additive = m_stage == composite;
         Image *formatSource = m_output ? m_output : RequireActiveSceneRendererHost().GetRenderTarget("hdrDisplay");
-        m_passInfo->colorFormats = {formatSource->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        m_passInfo->blendEnable = additive;
+        ConfigureFullscreenPass(*m_passInfo,
+                                names[m_stage],
+                                Shader::Create(fragment),
+                                formatSource->GetFormat(),
+                                additive ? BlendState::AdditiveColor : BlendState::Default);
     }
 
     void BloomPass::CreateUniforms(CommandBuffer *)
@@ -250,9 +240,6 @@ namespace pe
         }
 
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_output->GetWidth_f(), m_output->GetHeight_f());
-        cmd->SetScissor(0, 0, m_output->GetWidth(), m_output->GetHeight());
-
         if (m_stage == 0 || m_stage >= resolve)
         {
             auto &profile = ActivePostProcessProfile();
@@ -265,7 +252,7 @@ namespace pe
             cmd->PushConstants();
         }
 
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_output);
         cmd->EndPass();
     }
 

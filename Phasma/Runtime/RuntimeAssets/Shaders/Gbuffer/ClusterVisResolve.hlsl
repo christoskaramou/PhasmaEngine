@@ -826,12 +826,8 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
     uint id = vis.x - 1u;
     bool uniformMesh = WaveActiveAllEqual(id);
     Mesh_Constants mc = LoadMeshConstants(id, uniformMesh);
-    bool openpbrActive = (pc.flags & 2u) != 0u;
 
-    if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
-        mc.clusterBvhRootCount == 0u ||
-        (mc.renderType != 1u && mc.renderType != 2u) ||
-        (mc.editorFlags & 20u) != 0u)
+    if (!PeIsClusterResolved(mc))
     {
         discard;
         return (PS_OUTPUT_ClusterThin)0;
@@ -1004,7 +1000,8 @@ PS_OUTPUT_ClusterThin mainPS(float4 pos : SV_Position)
 
     PS_OUTPUT_ClusterThin thinOut;
     // LightingPS skips direct-shaded pixels. Only the normal is present in every thin layout.
-    thinOut.normal = float4(normalWS * 0.5f + 0.5f, 0.0f);
+    const bool directShaded = PeIsClusterDirectShaded(mc, (pc.flags & 2u) != 0u);
+    thinOut.normal = float4(normalWS * 0.5f + 0.5f, directShaded ? 0.0f : 1.0f);
 
 #if defined(CLUSTER_THIN_SRM) || defined(CLUSTER_THIN_ALBEDO)
     MaterialGpuData mat = LoadMaterial(mc, uniformMesh);
@@ -1070,29 +1067,17 @@ PS_OUTPUT_Gbuffer mainPS(float4 pos : SV_Position)
     bool uniformMesh = WaveActiveAllEqual(id);
     Mesh_Constants mc = LoadMeshConstants(id, uniformMesh);
     bool linearColor = (pc.flags & 1u) != 0u;
-    bool openpbrActive = (pc.flags & 2u) != 0u;
 #ifdef CLUSTER_DEBUG_VIEW
     uint debugMode = (pc.flags >> 2u) & 7u;
     bool streamingEnabled = (pc.flags & 32u) != 0u;
-
-    if ((openpbrActive && debugMode == 0u && (mc.editorFlags & 32u) != 0u) ||
-        mc.clusterBvhRootCount == 0u ||
-        (mc.renderType != 1u && mc.renderType != 2u) ||
-        (mc.editorFlags & 20u) != 0u)
-    {
-        discard;
-        return (PS_OUTPUT_Gbuffer)0;
-    }
-#else
-    if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
-        mc.clusterBvhRootCount == 0u ||
-        (mc.renderType != 1u && mc.renderType != 2u) ||
-        (mc.editorFlags & 20u) != 0u)
-    {
-        discard;
-        return (PS_OUTPUT_Gbuffer)0;
-    }
 #endif
+
+    // MaterialX meshes too: MaterialThin replaces their surface but reads AO, velocity and transparency from here.
+    if (!PeIsClusterResolved(mc))
+    {
+        discard;
+        return (PS_OUTPUT_Gbuffer)0;
+    }
 
     uint textureMask = mc.textureMask;
     bool needTangent = HasTexture(textureMask, TEX_NORMAL_BIT);

@@ -3,6 +3,7 @@
 #include "Scene/Scene.h"
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
+#include "Render/SceneRenderGraph.h"
 #include "Render/SceneRenderTargets.h"
 #include "RenderPasses/DepthPass.h" // PushConstants_DepthPass
 #include "API/Buffer.h"
@@ -43,13 +44,15 @@ namespace pe
         struct ObjectIdDecodeCache
         {
             Image *idTarget = nullptr;
+            Image *idDepth = nullptr; // full ray tracing only: see UsesTracedDepth
             Buffer *nodeVis = nullptr;
             uint32_t width = 0;
             uint32_t height = 0;
             uint32_t nodeVisCapacity = 0;
             ::PeFormat depthFormat = PE_FORMAT_UNDEFINED;
             bool reverseDepth = false;
-            bool visibility = false; // idPI is the OpenPBR prepass variant that matches the visibility target
+            bool visibility = false;  // idPI is the OpenPBR prepass variant that matches the visibility target
+            bool tracedDepth = false; // idPI resolves its own depth and tests the traced one in the shader
             std::unique_ptr<PassInfo> idPI;
             std::unique_ptr<PassInfo> visMergePI;
             std::unique_ptr<PassInfo> clearPI;
@@ -134,18 +137,41 @@ namespace pe
             track.size = size;
         }
 
-        // The prepass's visibility target while a visibility-buffer path is active, null otherwise.
-        Image *GetVisibilityTarget()
+        bool RanThisFrame(SceneRenderGraphPassId pass)
         {
-            SceneRendererHost *host = GetActiveSceneRendererHost();
-            return SceneUsesVisibilityBuffer() && host ? host->GetRenderTarget("visibility") : nullptr;
+            const SceneRendererHost *host = GetActiveSceneRendererHost();
+            return host && host->IsPassEnabled(pass);
         }
 
-        std::unique_ptr<PassInfo> CreateObjectIdPassInfo(::PeFormat depthFormat, bool reverseDepth, bool visibility)
+        // Full ray tracing stores traced depth, which never matches rasterized depth bit for bit: an equality test against
+        // it loses most pixels. The id pass then sorts the meshes in a depth buffer of its own.
+        bool UsesTracedDepth()
+        {
+            return RanThisFrame(SceneRenderGraphPassId::RTDepthResolve);
+        }
+
+        // The prepass's visibility target, or null when no visibility-buffer path is active or full ray tracing
+        // skipped the prepass and left an older frame's ids in it.
+        Image *GetVisibilityTarget()
+        {
+            if (!SceneUsesVisibilityBuffer() || !RanThisFrame(SceneRenderGraphPassId::Depth))
+                return nullptr;
+
+            return GetActiveSceneRendererHost()->GetRenderTarget("visibility");
+        }
+
+        std::unique_ptr<PassInfo> CreateObjectIdPassInfo(::PeFormat depthFormat,
+                                                         bool reverseDepth,
+                                                         bool visibility,
+                                                         bool tracedDepth)
         {
             // The visibility variant is the prepass's own vertex stage, so deformed skins land on the same depth.
             const std::vector<Define> defines = visibility ? std::vector<Define>{Define{"VISIBILITY", "1"}}
                                                            : std::vector<Define>{};
+            std::vector<Define> pixelDefines = defines;
+            if (tracedDepth)
+                pixelDefines.push_back(Define{"TRACED_DEPTH", "1"});
+
             auto passInfo = std::make_unique<PassInfo>();
             passInfo->name = "ObjectIdDecode_pipeline";
             passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Depth/DepthVS.hlsl",
@@ -155,14 +181,14 @@ namespace pe
             passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Perception/ObjectIdPS.hlsl",
                                                     .entryPoint = "mainPS",
                                                     .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                    .defines = defines});
+                                                    .defines = pixelDefines});
             passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
             passInfo->cullMode = PE_CULL_MODE_NONE;
             passInfo->colorBlendAttachments = {BlendState::Default};
             passInfo->colorFormats = {PE_FORMAT_R32G32_UINT};
             passInfo->depthFormat = depthFormat;
             passInfo->depthTestEnable = true;
-            passInfo->depthWriteEnable = false;
+            passInfo->depthWriteEnable = tracedDepth;
             passInfo->depthCompareOp = reverseDepth ? PE_COMPARE_OP_GREATER_OR_EQUAL : PE_COMPARE_OP_LESS_OR_EQUAL;
             passInfo->Update();
             return passInfo;
@@ -205,12 +231,23 @@ namespace pe
             return passInfo;
         }
 
-        bool EnsureObjectIdDecodeResources(ObjectIdDecodeCache &cache, Image *depth, bool visibility, uint32_t meshCount,
+        bool EnsureObjectIdDecodeResources(ObjectIdDecodeCache &cache,
+                                           const Scene &scene,
+                                           Image *depth,
+                                           bool visibility,
+                                           uint32_t meshCount,
                                            std::string &outError)
         {
             if (!depth)
             {
                 outError = "depth target not available";
+                return false;
+            }
+
+            // ponytail: only the prepass draws clustered meshes. Draw it on demand if this mode must support them.
+            if (!visibility && SceneUsesClusterVisBuffer() && scene.HasClusterGeometry())
+            {
+                outError = "full ray tracing drew no object ids for clustered geometry; enable TAA or the grid, or use raster mode";
                 return false;
             }
 
@@ -225,6 +262,7 @@ namespace pe
             if (!cache.idTarget || cache.width != width || cache.height != height)
             {
                 Image::Destroy(cache.idTarget);
+                Image::Destroy(cache.idDepth);
                 cache.width = width;
                 cache.height = height;
 
@@ -238,6 +276,20 @@ namespace pe
                 });
                 cache.idTarget->CreateRTV();
                 cache.idTarget->CreateSRV(PE_IMAGE_VIEW_TYPE_2D);
+            }
+
+            const bool tracedDepth = UsesTracedDepth();
+            if (tracedDepth && !cache.idDepth)
+            {
+                cache.idDepth = Image::Create({
+                    .width = width,
+                    .height = height,
+                    .format = depth->GetFormat(),
+                    .usage = PE_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+                    .clearColor = depth->GetClearColor(),
+                    .name = "ObjectIdDepth",
+                });
+                cache.idDepth->CreateRTV();
             }
 
             const uint32_t requiredCapacity = NextPow2(meshCount);
@@ -258,13 +310,15 @@ namespace pe
             const bool stalePipeline = !cache.idPI ||
                                        cache.depthFormat != depthFormat ||
                                        cache.reverseDepth != reverseDepth ||
-                                       cache.visibility != visibility;
+                                       cache.visibility != visibility ||
+                                       cache.tracedDepth != tracedDepth;
             if (stalePipeline)
             {
-                cache.idPI = CreateObjectIdPassInfo(depthFormat, reverseDepth, visibility);
+                cache.idPI = CreateObjectIdPassInfo(depthFormat, reverseDepth, visibility, tracedDepth);
                 cache.depthFormat = depthFormat;
                 cache.reverseDepth = reverseDepth;
                 cache.visibility = visibility;
+                cache.tracedDepth = tracedDepth;
             }
             if (visibility && !cache.visMergePI)
                 cache.visMergePI = CreateObjectIdVisMergePassInfo();
@@ -301,6 +355,9 @@ namespace pe
             idSetUniforms->Update();
             idSetTextures->SetBuffer(0, scene.GetMeshConstants());
             idSetTextures->SetSampler(1, scene.GetDefaultSampler());
+            if (idSetTextures->HasBinding(2))
+                idSetTextures->SetImageView(2, depth->GetSRV());
+
             idSetTextures->Update();
 
             if (visibility && cache.visMergePI)
@@ -332,12 +389,20 @@ namespace pe
                 cmd->ImageBarrier(visibilityRead);
             }
 
+            if (cache.tracedDepth)
+            {
+                cmd->ImageBarrier({.image = depth,
+                                   .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                                   .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+            }
+
             Attachment attachments[2]{};
             attachments[0].image = cache.idTarget;
             attachments[0].loadOp = PE_LOAD_OP_CLEAR;
             attachments[0].storeOp = PE_STORE_OP_STORE;
-            attachments[1].image = depth;
-            attachments[1].loadOp = PE_LOAD_OP_LOAD;
+            attachments[1].image = cache.tracedDepth ? cache.idDepth : depth;
+            attachments[1].loadOp = cache.tracedDepth ? PE_LOAD_OP_CLEAR : PE_LOAD_OP_LOAD;
             attachments[1].storeOp = PE_STORE_OP_STORE;
 
             PushConstants_DepthPass idConstants{};
@@ -438,7 +503,7 @@ namespace pe
         Image *visibility = GetVisibilityTarget();
         ObjectIdDecodeCache &cache = GetObjectIdDecodeCache();
         std::string error;
-        if (!EnsureObjectIdDecodeResources(cache, depth, visibility != nullptr, meshCount, error))
+        if (!EnsureObjectIdDecodeResources(cache, scene, depth, visibility != nullptr, meshCount, error))
         {
             out.error = error;
             return out;
@@ -622,7 +687,7 @@ namespace pe
         Image *visibility = GetVisibilityTarget();
         ObjectIdDecodeCache &cache = GetObjectIdDecodeCache();
         std::string error;
-        if (!EnsureObjectIdDecodeResources(cache, depth, visibility != nullptr, std::max(meshCount, 1u), error))
+        if (!EnsureObjectIdDecodeResources(cache, scene, depth, visibility != nullptr, std::max(meshCount, 1u), error))
         {
             out.error = error;
             return out;
@@ -743,7 +808,7 @@ namespace pe
     {
         // The same creators EnsureObjectIdDecodeResources uses, so the keys match; the PassInfos free their shaders.
         // The web profile has no OpenPBR, so only the variant without VISIBILITY.
-        CreateObjectIdPassInfo(RHII.GetDepthFormat(), Settings::Get<SceneSettings>().reverse_depth, false);
+        CreateObjectIdPassInfo(RHII.GetDepthFormat(), Settings::Get<SceneSettings>().reverse_depth, false, false);
         CreateObjectIdComputePassInfo("ObjectIdClear_pipeline",
                                       Path::RuntimeAssets + "Shaders/Perception/ObjectIdClearCS.hlsl",
                                       "clearCS");
@@ -756,6 +821,7 @@ namespace pe
     {
         ObjectIdDecodeCache &cache = GetObjectIdDecodeCache();
         Image::Destroy(cache.idTarget);
+        Image::Destroy(cache.idDepth);
         Buffer::Destroy(cache.nodeVis);
         cache = {};
     }

@@ -1,13 +1,13 @@
 #pragma once
 
 #include "Render/RenderPassShaderReload.h"
+#include "RenderPasses/CameraContinuity.h"
 
 namespace pe
 {
     struct PostProcessProfile;
     std::string TAAQualityDetail(const PostProcessProfile &pp);
 
-    class Camera;
     class Image;
 
     class TAAPass : public IRenderPassComponent
@@ -36,7 +36,6 @@ namespace pe
     private:
         Image *OutputImage() const;
         void BindResolveImages(Image *taaOutput);
-        bool ConsumeHistoryValid(const Camera &camera);
 
         Image *m_viewportRT = nullptr;
         Image *m_displayRT = nullptr;
@@ -57,10 +56,7 @@ namespace pe
         int m_jitterPhaseCount = 0;
         int m_jitterIndex = 0;
         uint32_t m_jitterFrame = UINT32_MAX; // Frame the Halton index last advanced on
-        bool m_historyOrthographic = false;
-        bool m_resetHistory{false};
-        const Camera *m_historyCamera = nullptr;
-        vec3 m_historyFront{0.f};
-        uint32_t m_historyFrame = 0;
+        bool m_resetHistory = false;
+        CameraContinuity m_cameraContinuity;
     };
 } // namespace pe

@@ -891,6 +891,7 @@ namespace pe
                     m_indexStore.insert(m_indexStore.end(), simplified.begin(), simplified.begin() + resCount);
                     mesh.lodIndexOffset[lod] = off;
                     mesh.lodIndexCount[lod] = static_cast<uint32_t>(resCount);
+                    mesh.lodError[lod] = err;
                     mesh.lodCount = lod + 1;
                     prevCount = static_cast<uint32_t>(resCount);
                 }
@@ -1733,7 +1734,7 @@ namespace pe
             uint32_t nodeCount = 0u;
             uint32_t maxVisibleInstances = 0u;
             uint32_t enableFrustumCulling = 0u;
-            uint32_t enableHiZ = 0u;
+            uint32_t unused = 0u;
             alignas(16) vec4 frustumPlanes[6]{};
         } bvhPc{};
         static_assert(sizeof(PushConstants_InstanceBvhCull) == 112,
@@ -1742,7 +1743,6 @@ namespace pe
         bvhPc.nodeCount = m_instanceBvh.GetNodeCount();
         bvhPc.maxVisibleInstances = m_meshIndirectCapacity;
         bvhPc.enableFrustumCulling = 1u;
-        bvhPc.enableHiZ = 0u;
         for (int i = 0; i < 6; ++i)
             bvhPc.frustumPlanes[i] = frustumPlanes[i];
 

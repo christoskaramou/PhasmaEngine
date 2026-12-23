@@ -75,6 +75,7 @@ namespace pe
         static constexpr uint32_t kMaxLods = 4;
         uint32_t lodIndexOffset[kMaxLods] = {0, 0, 0, 0};
         uint32_t lodIndexCount[kMaxLods] = {0, 0, 0, 0};
+        float lodError[kMaxLods] = {1.0f, 1.0f, 1.0f, 1.0f}; // relative to the mesh extent; 1 = never measured
         uint32_t lodCount = 1;
         uint32_t clusterOffset = 0;
         uint32_t clusterCount = 0;

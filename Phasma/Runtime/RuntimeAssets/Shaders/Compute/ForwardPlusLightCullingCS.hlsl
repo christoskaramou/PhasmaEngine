@@ -29,11 +29,12 @@
 {
     float4x4 cb_viewProj;
     float4 cb_cameraPosition;
-    float4 cb_cameraUp;
     float4 cb_framebufferAndTiles; // xy: framebuffer size, zw: tile counts
 };
 
 [[vk::binding(5, 0)]] ByteAddressBuffer LightsBuffer : register(t5, space0);
+
+#define FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE 32u // ForwardPlusLightCullingPass::MaxAreaLightsPerTile, Lighting.hlsl
 
 groupshared uint gs_pointCount;
 groupshared uint gs_spotCount;
@@ -134,7 +135,8 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
         }
     }
 
-    const uint areaBase = tileCountX * tileCountY * FORWARD_PLUS_MAX_LIGHTS_PER_TILE + tileIndex * 32u;
+    const uint areaBase = tileCountX * tileCountY * FORWARD_PLUS_MAX_LIGHTS_PER_TILE +
+                          tileIndex * FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE;
     for (uint k = groupThreadId.x; k < cb_numAreaLights; k += 64)
     {
         uint offset = cb_offsetAreaLights + k * 64;
@@ -144,7 +146,7 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
         {
             uint slot;
             InterlockedAdd(gs_areaCount, 1, slot);
-            if (slot < 32u)
+            if (slot < FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE)
                 SpotLightIndices[areaBase + slot] = ClusterEntry(k, position.xyz, radius);
         }
     }
@@ -154,13 +156,14 @@ void mainCS(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     if (groupThreadId.x == 0)
     {
         const uint limit = FORWARD_PLUS_MAX_LIGHTS_PER_TILE;
+        const uint areaCount = min(gs_areaCount, FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE);
         uint mask = gs_pointCount > limit || cb_numPointLights > 65536u ? 1u : 0u;
         mask |= gs_spotCount > limit || cb_numSpotLights > 65536u ? 2u : 0u;
-        mask |= gs_areaCount > 32u || cb_numAreaLights > 65536u ? 4u : 0u;
+        mask |= gs_areaCount > FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE || cb_numAreaLights > 65536u ? 4u : 0u;
         uint spills = gs_pointCount - min(gs_pointCount, limit);
         spills += gs_spotCount - min(gs_spotCount, limit);
-        spills += gs_areaCount - min(gs_areaCount, 32u);
-        mask |= min(gs_areaCount, 32u) << 8;
+        spills += gs_areaCount - areaCount;
+        mask |= areaCount << 8;
         TileLightData[tileIndex] = uint4(min(gs_pointCount, limit), min(gs_spotCount, limit), mask, spills);
     }
 }

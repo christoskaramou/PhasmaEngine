@@ -119,7 +119,6 @@ namespace pe
         Camera *camera = scene.GetActiveCamera();
         m_ubo.viewProj = camera->GetViewProjection();
         m_ubo.cameraPosition = vec4(camera->GetPosition(), 0.0f);
-        m_ubo.cameraUp = vec4(camera->GetUp(), 0.0f);
         m_ubo.framebufferAndTiles = vec4(m_viewportRT->GetWidth_f(),
                                          m_viewportRT->GetHeight_f(),
                                          static_cast<float>(m_tileCountX),
@@ -150,33 +149,25 @@ namespace pe
 
         std::vector<BufferBarrierInfo> barriers;
         barriers.reserve(6);
-        auto addBarrier = [&](Buffer *buffer, PeBarrierSync stage, PeBarrierAccess access)
+        const auto addBarrier = [&barriers](Buffer *buffer, PeBarrierAccess access)
         {
             if (!buffer)
                 return;
 
             BufferBarrierInfo barrier{};
             barrier.buffer = buffer;
-            barrier.stageMask = stage;
+            barrier.stageMask = PE_STAGE_COMPUTE_SHADER;
             barrier.accessMask = access;
-            barrier.size = PE_WHOLE_SIZE;
             barriers.push_back(barrier);
         };
 
-        addBarrier(scene.GetLightUniform(frame), PE_STAGE_COMPUTE_SHADER, PE_ACCESS_UNIFORM_READ);
-        addBarrier(m_uniforms[frame], PE_STAGE_COMPUTE_SHADER, PE_ACCESS_UNIFORM_READ);
-        addBarrier(scene.GetLightStorage(frame),
-                   PE_STAGE_COMPUTE_SHADER,
-                   PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addBarrier(m_tileLightData[frame],
-                   PE_STAGE_COMPUTE_SHADER,
-                   PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE);
-        addBarrier(m_pointLightIndices[frame],
-                   PE_STAGE_COMPUTE_SHADER,
-                   PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE);
-        addBarrier(m_spotLightIndices[frame],
-                   PE_STAGE_COMPUTE_SHADER,
-                   PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE);
+        const PeBarrierAccess storageWrite = PE_ACCESS_SHADER_WRITE | PE_ACCESS_SHADER_STORAGE_WRITE;
+        addBarrier(scene.GetLightUniform(frame), PE_ACCESS_UNIFORM_READ);
+        addBarrier(m_uniforms[frame], PE_ACCESS_UNIFORM_READ);
+        addBarrier(scene.GetLightStorage(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addBarrier(m_tileLightData[frame], storageWrite);
+        addBarrier(m_pointLightIndices[frame], storageWrite);
+        addBarrier(m_spotLightIndices[frame], storageWrite);
         cmd->BufferBarriers(barriers);
 
         cmd->BeginDebugRegion("ForwardPlusLightCullingPass");
@@ -266,6 +257,7 @@ namespace pe
         const size_t tileCount = TileCount();
         const size_t tileDataSize = tileCount * sizeof(uvec4);
         const size_t lightIndexSize = tileCount * MaxLightsPerTile * sizeof(uint32_t);
+        const size_t areaIndexSize = tileCount * MaxAreaLightsPerTile * sizeof(uint32_t);
 
         auto createBufferVec = [&](const std::string &name, size_t size)
         {
@@ -284,7 +276,7 @@ namespace pe
 
         m_tileLightData = createBufferVec("forward_plus_tile_light_data_", tileDataSize);
         m_pointLightIndices = createBufferVec("forward_plus_point_light_indices_", lightIndexSize);
-        m_spotLightIndices = createBufferVec("forward_plus_spot_light_indices_", lightIndexSize + tileCount * 32u * sizeof(uint32_t));
+        m_spotLightIndices = createBufferVec("forward_plus_spot_light_indices_", lightIndexSize + areaIndexSize);
     }
 
     void ForwardPlusLightCullingPass::DestroyBuffers()

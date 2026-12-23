@@ -9,11 +9,11 @@ namespace pe
     class CommandBuffer;
     class PassInfo;
     class Scene;
+    struct SceneSettings;
 
-    // Screen-space selection outline (x-ray). Two steps in one pass:
-    //   1) draw the frustum-culled selected indirect bucket (CullingCS slot 4) into an R8 mask,
-    //   2) fullscreen composite samples the mask, edge-detects with smoothstep inner/outer fade,
-    //      and alpha-blends the outline color over "display". Runs after Grid, before Particle.
+    // Screen-space selection outline (x-ray), two steps in one pass:
+    //   1) draw the frustum-culled selected indirect bucket into an R8 mask,
+    //   2) find the mask's edge and blend the outline over "viewport", before TAA so it is de-jittered with the scene.
     class SelectionOutlinePass : public IRenderPassComponent
     {
     public:
@@ -37,6 +37,9 @@ namespace pe
         void SetScene(Scene *scene) { m_scene = scene; }
 
     private:
+        void DrawMask(CommandBuffer *cmd, Scene &scene);
+        void CompositeOutline(CommandBuffer *cmd, const SceneSettings &gs);
+
         std::shared_ptr<PassInfo> m_passInfoMask;
 
         Image *m_colorRT = nullptr;

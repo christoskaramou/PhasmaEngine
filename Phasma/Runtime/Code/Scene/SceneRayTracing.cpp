@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <span>
 #include <utility>
 #include <vector>
 
@@ -140,208 +139,67 @@ namespace pe
         }
 #endif
 
-        constexpr uint32_t kMinClusterProxyTriangles = 512u;
-        constexpr float kRootClusterErrorThreshold = 1e30f;
-
-        enum class BlasProxyKind
-        {
-            Base,
-            ClusterRoot,
-            LodFallback,
-        };
+        constexpr uint32_t kMinProxyTriangles = 512u;
+        // Largest simplification error a ray traced stand-in may have, relative to the mesh extent.
+        constexpr float kMaxProxyError = 0.005f;
 
         struct BlasIndexSlice
         {
             uint64_t indexByteOffset = 0;
             uint32_t indexCount = 0;
-            BlasProxyKind kind = BlasProxyKind::Base;
         };
 
-        struct BlasProxyContext
+        bool CanUseProxy(const Mesh &mesh)
         {
-            bool clustersEnabled = false;
-            const ClusterStreamingManager *streaming = nullptr;
-            uint32_t uploadedOrdinaryIndexCount = 0;
-            uint32_t indicesCount = 0;
-            std::span<const GeometryClusterGPU> clusters;
-            std::span<const ClusterPageRefGPU> pageRefs;
-            std::span<const uint8_t> streamedClusterVertices;
-        };
-
-        bool CollectRootClusterSlices(const BlasProxyContext &ctx,
-                                      const Mesh &mesh,
-                                      std::vector<std::pair<uint64_t, uint32_t>> &outSlices)
-        {
-            if (mesh.clusterOffset > ctx.clusters.size() ||
-                mesh.clusterCount > ctx.clusters.size() - mesh.clusterOffset)
-            {
-                return false;
-            }
-
-            const bool streamingActive = ctx.streaming && ctx.streaming->IsActive();
-            const std::vector<uint32_t> *gpuPageTable =
-                streamingActive ? &ctx.streaming->GetGpuPageTable() : nullptr;
-            const uint32_t pageCount = streamingActive ? ctx.streaming->GetPageCount() : 0u;
-
-            outSlices.clear();
-
-            for (uint32_t k = 0; k < mesh.clusterCount; ++k)
-            {
-                const uint32_t clusterIdx = mesh.clusterOffset + k;
-                const GeometryClusterGPU &cluster = ctx.clusters[clusterIdx];
-                if (cluster.coarserError < kRootClusterErrorThreshold)
-                    continue;
-
-                if (cluster.indexCount == 0u || (cluster.indexCount % 3u) != 0u)
-                    return false;
-
-                uint64_t uintOffset = 0;
-                if (streamingActive)
-                {
-                    if (clusterIdx >= ctx.pageRefs.size())
-                        return false;
-
-                    const uint32_t pageId = ctx.pageRefs[clusterIdx].myPageId;
-                    if (pageId >= pageCount || !gpuPageTable || pageId >= gpuPageTable->size())
-                        return false;
-
-                    const uint32_t physicalSlot = (*gpuPageTable)[pageId];
-                    if (physicalSlot == kClusterPageInvalid)
-                        return false;
-
-                    uintOffset = static_cast<uint64_t>(ctx.uploadedOrdinaryIndexCount) +
-                                 static_cast<uint64_t>(physicalSlot) * kClusterPageIndices +
-                                 static_cast<uint64_t>(cluster.firstIndex);
-                }
-                else
-                {
-                    uintOffset = static_cast<uint64_t>(ctx.uploadedOrdinaryIndexCount) +
-                                 static_cast<uint64_t>(cluster.firstIndex);
-                }
-
-                if (uintOffset > ctx.indicesCount || cluster.indexCount > ctx.indicesCount - uintOffset)
-                    return false;
-
-                outSlices.emplace_back(uintOffset * sizeof(uint32_t), cluster.indexCount);
-            }
-
-            return !outSlices.empty();
-        }
-
-        bool TryResolveRootClusterSlice(const BlasProxyContext &ctx,
-                                        const Mesh &mesh,
-                                        std::vector<std::pair<uint64_t, uint32_t>> &scratchSlices,
-                                        BlasIndexSlice &outSlice)
-        {
-            if (!CollectRootClusterSlices(ctx, mesh, scratchSlices))
-                return false;
-
-            std::sort(scratchSlices.begin(),
-                      scratchSlices.end(),
-                      [](const std::pair<uint64_t, uint32_t> &a, const std::pair<uint64_t, uint32_t> &b)
-                      {
-                          return a.first < b.first;
-                      });
-
-            const uint64_t startByteOffset = scratchSlices[0].first;
-            uint64_t totalIndices = 0;
-
-            for (const auto &[sliceByteOffset, sliceCount] : scratchSlices)
-            {
-                if (sliceByteOffset != startByteOffset + totalIndices * sizeof(uint32_t))
-                    return false;
-
-                totalIndices += sliceCount;
-            }
-
-            const bool validTotal = totalIndices > 0 &&
-                                    totalIndices < mesh.indexCount &&
-                                    (totalIndices % 3u) == 0u &&
-                                    startByteOffset <= UINT32_MAX;
-            if (!validTotal)
-                return false;
-
-            outSlice = {
-                .indexByteOffset = startByteOffset,
-                .indexCount = static_cast<uint32_t>(totalIndices),
-                .kind = BlasProxyKind::ClusterRoot,
-            };
-
-            return true;
-        }
-
-        bool TryResolveCoarsestLodSlice(const BlasProxyContext &ctx, const Mesh &mesh, BlasIndexSlice &outSlice)
-        {
-            if (mesh.lodCount <= 1u || mesh.lodCount > Mesh::kMaxLods)
-                return false;
-
-            const uint32_t coarsestLod = mesh.lodCount - 1u;
-            const uint32_t lodIndexOffset = mesh.lodIndexOffset[coarsestLod];
-            const uint32_t lodIndexCount = mesh.lodIndexCount[coarsestLod];
-            const uint64_t lodByteOffset = static_cast<uint64_t>(lodIndexOffset) * sizeof(uint32_t);
-            const bool validRange = lodIndexCount > 0u &&
-                                    (lodIndexCount % 3u) == 0u &&
-                                    lodIndexCount < mesh.indexCount &&
-                                    lodIndexOffset <= ctx.uploadedOrdinaryIndexCount &&
-                                    lodIndexCount <= ctx.uploadedOrdinaryIndexCount - lodIndexOffset &&
-                                    lodByteOffset <= UINT32_MAX;
-            if (!validRange)
-                return false;
-
-            outSlice = {
-                .indexByteOffset = lodByteOffset,
-                .indexCount = lodIndexCount,
-                .kind = BlasProxyKind::LodFallback,
-            };
-
-            return true;
-        }
-
-        BlasIndexSlice ResolveBlasIndexSlice(const BlasProxyContext &ctx,
-                                             int meshIndex,
-                                             const Mesh &mesh,
-                                             std::vector<std::pair<uint64_t, uint32_t>> &scratchSlices)
-        {
-            const BlasIndexSlice base{
-                .indexByteOffset = static_cast<uint64_t>(mesh.indexOffset) * sizeof(uint32_t),
-                .indexCount = mesh.indexCount,
-                .kind = BlasProxyKind::Base,
-            };
-
             const bool terrainMesh = mesh.material && mesh.material->terrain;
             const bool proxyRenderType = mesh.renderType == RenderType::Opaque ||
                                          mesh.renderType == RenderType::AlphaCut ||
                                          mesh.renderType == RenderType::AlphaBlend;
-            const bool eligibleProxyMesh = ctx.clustersEnabled &&
-                                           mesh.live &&
-                                           !mesh.skinned &&
-                                           proxyRenderType &&
-                                           !terrainMesh &&
-                                           (mesh.indexCount / 3u) >= kMinClusterProxyTriangles;
-            if (!eligibleProxyMesh)
-                return base;
 
-            BlasIndexSlice proxy{};
-            const bool streamedVertices = meshIndex >= 0 &&
-                                          static_cast<size_t>(meshIndex) < ctx.streamedClusterVertices.size() &&
-                                          ctx.streamedClusterVertices[static_cast<size_t>(meshIndex)] != 0u;
-            const bool clusterProxyRenderType = mesh.renderType == RenderType::Opaque ||
-                                                mesh.renderType == RenderType::AlphaCut;
-            if (!streamedVertices &&
-                clusterProxyRenderType &&
-                mesh.clusterCount > 0u &&
-                TryResolveRootClusterSlice(ctx, mesh, scratchSlices, proxy))
+            return mesh.live &&
+                   !mesh.skinned &&
+                   proxyRenderType &&
+                   !terrainMesh &&
+                   mesh.indexCount / 3u >= kMinProxyTriangles &&
+                   mesh.lodCount <= Mesh::kMaxLods;
+        }
+
+        bool IsValidLodRange(const Mesh &mesh, uint32_t lod, uint32_t uploadedIndexCount)
+        {
+            const uint32_t offset = mesh.lodIndexOffset[lod];
+            const uint32_t count = mesh.lodIndexCount[lod];
+
+            return count > 0u &&
+                   count % 3u == 0u &&
+                   count < mesh.indexCount &&
+                   offset <= uploadedIndexCount &&
+                   count <= uploadedIndexCount - offset &&
+                   offset <= UINT32_MAX / sizeof(uint32_t); // the shaders read a 32-bit byte offset
+        }
+
+        // The coarsest LOD that still looks like the mesh, or the mesh itself. Root clusters are cheaper still, but the
+        // error stored with them does not bound their real deviation: a sphere became 127 of its 2048 triangles.
+        BlasIndexSlice ResolveBlasIndexSlice(const Mesh &mesh, bool useProxies, uint32_t uploadedIndexCount)
+        {
+            uint32_t indexOffset = mesh.indexOffset;
+            uint32_t indexCount = mesh.indexCount;
+
+            if (useProxies && CanUseProxy(mesh))
             {
-                return proxy;
+                for (uint32_t lod = 1u; lod < mesh.lodCount; ++lod)
+                {
+                    if (mesh.lodError[lod] > kMaxProxyError || !IsValidLodRange(mesh, lod, uploadedIndexCount))
+                        continue;
+
+                    indexOffset = mesh.lodIndexOffset[lod];
+                    indexCount = mesh.lodIndexCount[lod];
+                }
             }
 
-            // ponytail: RTCommon.hlsl::GetIndices reads one contiguous indexOffset slice in m_buffer; when
-            // a mesh has non-contiguous root clusters or no cluster hierarchy (e.g. large AlphaBlend foliage),
-            // fall back to its coarsest discrete LOD in m_buffer (upgrade: pack non-contiguous root indices).
-            if (TryResolveCoarsestLodSlice(ctx, mesh, proxy))
-                return proxy;
-
-            return base;
+            return {
+                .indexByteOffset = static_cast<uint64_t>(indexOffset) * sizeof(uint32_t),
+                .indexCount = indexCount,
+            };
         }
     } // namespace
 
@@ -553,20 +411,9 @@ namespace pe
         std::map<std::tuple<uint32_t, uint32_t, uint64_t, uint32_t, bool>, int> firstMeshByGeometry;
         std::vector<std::pair<int, int>> blasAliases; // (duplicate mesh, first mesh)
 
-        const BlasProxyContext proxyCtx{
-            .clustersEnabled = m_clustersEnabled,
-            .streaming = m_clusterStreaming.get(),
-            .uploadedOrdinaryIndexCount = m_uploadedOrdinaryIndexCount,
-            .indicesCount = m_indicesCount,
-            .clusters = m_clusterStore,
-            .pageRefs = m_clusterPageRefStore,
-            .streamedClusterVertices = m_meshClusterStreamedVertices,
-        };
-        std::vector<std::pair<uint64_t, uint32_t>> scratchSlices;
         uint64_t totalBaseTris = 0;
         uint64_t totalProxyTris = 0;
-        size_t clusterProxyCount = 0;
-        size_t lodFallbackCount = 0;
+        size_t proxyCount = 0;
 
         for (int meshIndex = 0; meshIndex < static_cast<int>(m_meshes.size()); meshIndex++)
         {
@@ -581,7 +428,7 @@ namespace pe
             BlasBuildReq req{};
             req.meshIndex = meshIndex;
 
-            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, meshIndex, mesh, scratchSlices);
+            const BlasIndexSlice slice = ResolveBlasIndexSlice(mesh, m_clustersEnabled, m_uploadedOrdinaryIndexCount);
             const bool isTransparent = RtTransparent(mesh.renderType);
             const auto geometryKey = std::make_tuple(mesh.vertexOffset,
                                                      mesh.vertexCount,
@@ -596,10 +443,8 @@ namespace pe
 
             totalBaseTris += mesh.indexCount / 3u;
             totalProxyTris += slice.indexCount / 3u;
-            if (slice.kind == BlasProxyKind::ClusterRoot)
-                ++clusterProxyCount;
-            else if (slice.kind == BlasProxyKind::LodFallback)
-                ++lodFallbackCount;
+            if (slice.indexCount != mesh.indexCount)
+                ++proxyCount;
 
 #if defined(PE_VULKAN)
             if (IsVulkanSceneRayTracing())
@@ -734,12 +579,11 @@ namespace pe
             m_blasTransparent[duplicate] = m_blasTransparent[first];
         }
 
-        if (proxyCtx.clustersEnabled)
+        if (m_clustersEnabled)
         {
-            PE_INFO("Scene::BuildAllBLASes: %zu BLASes (%zu cluster-proxy, %zu lod-proxy), %llu -> %llu tris",
+            PE_INFO("Scene::BuildAllBLASes: %zu BLASes (%zu proxies), %llu -> %llu tris",
                     buildReqs.size(),
-                    clusterProxyCount,
-                    lodFallbackCount,
+                    proxyCount,
                     static_cast<unsigned long long>(totalBaseTris),
                     static_cast<unsigned long long>(totalProxyTris));
         }
@@ -1186,17 +1030,6 @@ namespace pe
         static_assert(sizeof(MeshInfoGPU) == 40);
         auto *meshInfosGPU = (MeshInfoGPU *)m_meshInfoBuffer->Data();
 
-        const BlasProxyContext proxyCtx{
-            .clustersEnabled = m_clustersEnabled,
-            .streaming = m_clusterStreaming.get(),
-            .uploadedOrdinaryIndexCount = m_uploadedOrdinaryIndexCount,
-            .indicesCount = m_indicesCount,
-            .clusters = m_clusterStore,
-            .pageRefs = m_clusterPageRefStore,
-            .streamedClusterVertices = m_meshClusterStreamedVertices,
-        };
-        std::vector<std::pair<uint64_t, uint32_t>> scratchSlices;
-
         for (size_t i = 0; i < m_rtInstances.size(); i++)
         {
             const RtInstanceRecord &record = m_rtInstances[i];
@@ -1204,7 +1037,7 @@ namespace pe
 
             const Mesh &mesh = m_meshes[record.meshIndex];
             const MeshRuntime &meshRt = m_meshRuntimes[record.meshIndex];
-            const BlasIndexSlice slice = ResolveBlasIndexSlice(proxyCtx, record.meshIndex, mesh, scratchSlices);
+            const BlasIndexSlice slice = ResolveBlasIndexSlice(mesh, m_clustersEnabled, m_uploadedOrdinaryIndexCount);
 
             meshInfoGPU.indexOffset = static_cast<uint32_t>(slice.indexByteOffset);
             meshInfoGPU.vertexOffset =

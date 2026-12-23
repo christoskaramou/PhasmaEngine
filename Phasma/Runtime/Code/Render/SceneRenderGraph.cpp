@@ -58,102 +58,117 @@ namespace pe
 {
     namespace
     {
+        using Pass = SceneRenderGraphPassId;
+        using Components = SceneRenderGraphPassComponents;
+
         struct SceneRenderGraphPassDesc
         {
-            SceneRenderGraphPassId id;
+            Pass id;
             uint32_t order;
             const char *name;
-            IRenderPassComponent *SceneRenderGraphPassComponents::*component;
+            IRenderPassComponent *Components::*component;
+            bool needsRayTracing; // created only for a device that can trace
+
+            void (*create)(OrderedMap<size_t, IRenderPassComponent *> &);
+            IRenderPassComponent *(*find)();
+            void (*setScene)(IRenderPassComponent *, Scene &); // null: the pass keeps no scene
         };
 
+        constexpr bool kNeedsRayTracing = true;
+
+        template <class T>
+        constexpr SceneRenderGraphPassDesc Describe(Pass id,
+                                                    uint32_t order,
+                                                    const char *name,
+                                                    IRenderPassComponent *Components::*component,
+                                                    bool needsRayTracing = false)
+        {
+            SceneRenderGraphPassDesc desc{id, order, name, component, needsRayTracing, nullptr, nullptr, nullptr};
+            desc.create = [](OrderedMap<size_t, IRenderPassComponent *> &created)
+            { created[ID::GetTypeID<T>()] = CreateGlobalComponent<T>(); };
+            desc.find = []() -> IRenderPassComponent *
+            { return GetGlobalComponent<T>(); };
+            if constexpr (requires(T &pass, Scene *scene) { pass.SetScene(scene); })
+            {
+                desc.setScene = [](IRenderPassComponent *pass, Scene &scene)
+                { static_cast<T *>(pass)->SetScene(&scene); };
+            }
+
+            return desc;
+        }
+
+        // Every scene pass, in HDR order; LDR moves the ones in DefaultSceneRenderGraphPassOrder.
         constexpr SceneRenderGraphPassDesc kSceneRenderGraphPasses[] = {
-            {SceneRenderGraphPassId::OpenPBRSkinning, 90, "OpenPBRSkinning", &SceneRenderGraphPassComponents::openpbrSkinning},
-            {SceneRenderGraphPassId::Culling, 50, "Culling", &SceneRenderGraphPassComponents::culling},
-            {SceneRenderGraphPassId::Shadow, 100, "Shadow", &SceneRenderGraphPassComponents::shadow},
-            {SceneRenderGraphPassId::CullPhase1, 180, "CullPhase1", &SceneRenderGraphPassComponents::cullPhase1},
-            {SceneRenderGraphPassId::Depth, 200, "Depth", &SceneRenderGraphPassComponents::depth},
-            {SceneRenderGraphPassId::DepthPyramid, 250, "DepthPyramid", &SceneRenderGraphPassComponents::depthPyramid},
-            {SceneRenderGraphPassId::OcclusionCulling, 260, "CullPhase2", &SceneRenderGraphPassComponents::occlusionCulling},
-            {SceneRenderGraphPassId::DepthLate, 270, "DepthLate", &SceneRenderGraphPassComponents::depthLate},
-            {SceneRenderGraphPassId::GBufferOpaque, 300, "GBufferOpaque", &SceneRenderGraphPassComponents::gbufferOpaque},
-            {SceneRenderGraphPassId::ClusterVisResolve, 303, "ClusterVisResolve", &SceneRenderGraphPassComponents::clusterVisResolve},
-            {SceneRenderGraphPassId::VoxelHiZ, 310, "VoxelHiZ", &SceneRenderGraphPassComponents::voxelHiZPyramid},
-            {SceneRenderGraphPassId::SSAO, 400, "SSAO", &SceneRenderGraphPassComponents::ssao},
-            {SceneRenderGraphPassId::GTAO, 400, "GTAO", &SceneRenderGraphPassComponents::gtao},
-            {SceneRenderGraphPassId::VisibilityDebug, 305, "VisibilityDebug", &SceneRenderGraphPassComponents::visibilityDebug},
-            {SceneRenderGraphPassId::MaterialThin, 307, "MaterialThin", &SceneRenderGraphPassComponents::materialThin},
-            {SceneRenderGraphPassId::ForwardPlusLightCulling, 450, "ForwardPlusLightCulling",
-             &SceneRenderGraphPassComponents::forwardPlusLightCulling},
-            {SceneRenderGraphPassId::VirtualShadowMap, 450, "VirtualShadowMap",
-             &SceneRenderGraphPassComponents::virtualShadowMap},
-            {SceneRenderGraphPassId::LightOpaque, 500, "LightOpaque", &SceneRenderGraphPassComponents::lightOpaque},
-            {SceneRenderGraphPassId::MaterialShade, 510, "MaterialShade", &SceneRenderGraphPassComponents::materialShade},
-            {SceneRenderGraphPassId::GlobalIllumination, 460, "GlobalIllumination", &SceneRenderGraphPassComponents::globalIllumination},
-            {SceneRenderGraphPassId::ScreenProbes, 470, "ScreenProbes", &SceneRenderGraphPassComponents::screenProbes},
-            {SceneRenderGraphPassId::Reflections, 480, "Reflections", &SceneRenderGraphPassComponents::reflections},
-            {SceneRenderGraphPassId::GBufferTransparent, 600, "GBufferTransparent",
-             &SceneRenderGraphPassComponents::gbufferTransparent},
-            {SceneRenderGraphPassId::LightTransparent, 700, "LightTransparent",
-             &SceneRenderGraphPassComponents::lightTransparent},
+            Describe<CullingPass>(Pass::Culling, 50, "Culling", &Components::culling),
+            Describe<OpenPBRSkinningPass>(Pass::OpenPBRSkinning, 90, "OpenPBRSkinning", &Components::openpbrSkinning),
+            Describe<ShadowPass>(Pass::Shadow, 100, "Shadow", &Components::shadow),
+            Describe<CullPhase1Pass>(Pass::CullPhase1, 180, "CullPhase1", &Components::cullPhase1),
+            Describe<DepthPass>(Pass::Depth, 200, "Depth", &Components::depth),
+            Describe<DepthPyramidPass>(Pass::DepthPyramid, 250, "DepthPyramid", &Components::depthPyramid),
+            Describe<OcclusionCullingPass>(Pass::OcclusionCulling, 260, "CullPhase2", &Components::occlusionCulling),
+            Describe<DepthLatePass>(Pass::DepthLate, 270, "DepthLate", &Components::depthLate),
+            Describe<GbufferOpaquePass>(Pass::GBufferOpaque, 300, "GBufferOpaque", &Components::gbufferOpaque),
+            Describe<ClusterVisResolvePass>(Pass::ClusterVisResolve, 303, "ClusterVisResolve", &Components::clusterVisResolve),
+            Describe<VisibilityDebugPass>(Pass::VisibilityDebug, 305, "VisibilityDebug", &Components::visibilityDebug),
+            Describe<MaterialThinPass>(Pass::MaterialThin, 307, "MaterialThin", &Components::materialThin),
+            Describe<VoxelHiZPyramidPass>(Pass::VoxelHiZ, 310, "VoxelHiZ", &Components::voxelHiZPyramid),
+            Describe<SSAOPass>(Pass::SSAO, 400, "SSAO", &Components::ssao),
+            Describe<GTAOPass>(Pass::GTAO, 400, "GTAO", &Components::gtao),
+            Describe<ForwardPlusLightCullingPass>(Pass::ForwardPlusLightCulling, 450, "ForwardPlusLightCulling", &Components::forwardPlusLightCulling),
+            Describe<VirtualShadowMapPass>(Pass::VirtualShadowMap, 450, "VirtualShadowMap", &Components::virtualShadowMap),
+            Describe<GlobalIlluminationPass>(Pass::GlobalIllumination, 460, "GlobalIllumination", &Components::globalIllumination, kNeedsRayTracing),
+            Describe<ScreenProbePass>(Pass::ScreenProbes, 470, "ScreenProbes", &Components::screenProbes, kNeedsRayTracing),
+            Describe<ReflectionPass>(Pass::Reflections, 480, "Reflections", &Components::reflections, kNeedsRayTracing),
+            Describe<LightOpaquePass>(Pass::LightOpaque, 500, "LightOpaque", &Components::lightOpaque),
+            Describe<MaterialShadePass>(Pass::MaterialShade, 510, "MaterialShade", &Components::materialShade),
+            Describe<GbufferTransparentPass>(Pass::GBufferTransparent, 600, "GBufferTransparent", &Components::gbufferTransparent),
+            Describe<LightTransparentPass>(Pass::LightTransparent, 700, "LightTransparent", &Components::lightTransparent),
             // Replace deferred specular before Hybrid and forward glass composite over it
             // and before forward coverage changes the deferred transparency mask.
-            {SceneRenderGraphPassId::Atmosphere, 820, "Atmosphere", &SceneRenderGraphPassComponents::atmosphere},
-            {SceneRenderGraphPassId::SSR, 750, "SSR", &SceneRenderGraphPassComponents::ssr},
-            {SceneRenderGraphPassId::OpenPBRForward, 805, "OpenPBRForward",
-             &SceneRenderGraphPassComponents::openpbrForward},
+            Describe<SSRPass>(Pass::SSR, 750, "SSR", &Components::ssr),
+            Describe<RayTracingPass>(Pass::RayTracing, 800, "RayTracing", &Components::rayTracing, kNeedsRayTracing),
+            Describe<OpenPBRForwardPass>(Pass::OpenPBRForward, 805, "OpenPBRForward", &Components::openpbrForward),
             // After Hybrid's transparent trace and the MaterialX forward pass, which both write glass over the viewport:
             // a line in front of any glass draws over it, one behind it fails its depth (as behind legacy glass).
-            {SceneRenderGraphPassId::Lines, 806, "Lines", &SceneRenderGraphPassComponents::lines},
-            {SceneRenderGraphPassId::RayTracing, 800, "RayTracing", &SceneRenderGraphPassComponents::rayTracing},
-            {SceneRenderGraphPassId::RTDepthResolve, 810, "RTDepthResolve", &SceneRenderGraphPassComponents::rtDepthResolve},
-            {SceneRenderGraphPassId::ParticleCompute, 900, "ParticleCompute",
-             &SceneRenderGraphPassComponents::particleCompute},
-            {SceneRenderGraphPassId::Aabbs, 1200, "Aabbs", &SceneRenderGraphPassComponents::aabbs},
-            {SceneRenderGraphPassId::TAA, 1300, "TAA", &SceneRenderGraphPassComponents::taa},
-            {SceneRenderGraphPassId::Upsample, 1500, "Upsample", &SceneRenderGraphPassComponents::upsample},
-            {SceneRenderGraphPassId::Tonemap, 2150, "Tonemap", &SceneRenderGraphPassComponents::tonemap},
-            {SceneRenderGraphPassId::Sharpen, 2160, "Sharpen", &SceneRenderGraphPassComponents::sharpen},
-            {SceneRenderGraphPassId::FXAA, 2170, "FXAA", &SceneRenderGraphPassComponents::fxaa},
-            {SceneRenderGraphPassId::BloomBF, 1700, "BloomBF", &SceneRenderGraphPassComponents::bloomBrightFilter},
-            {SceneRenderGraphPassId::BloomDown2, 1720, "BloomDown2", &SceneRenderGraphPassComponents::bloomDown2},
-            {SceneRenderGraphPassId::BloomDown3, 1740, "BloomDown3", &SceneRenderGraphPassComponents::bloomDown3},
-            {SceneRenderGraphPassId::BloomDown4, 1760, "BloomDown4", &SceneRenderGraphPassComponents::bloomDown4},
-            {SceneRenderGraphPassId::BloomH, 1800, "BloomH",
-             &SceneRenderGraphPassComponents::bloomGaussianBlurHorizontal},
-            {SceneRenderGraphPassId::BloomV, 1900, "BloomV",
-             &SceneRenderGraphPassComponents::bloomGaussianBlurVertical},
-            {SceneRenderGraphPassId::ColorGrading, 2180, "ColorGrading", &SceneRenderGraphPassComponents::colorGrading},
-            {SceneRenderGraphPassId::DOF, 2000, "DOF", &SceneRenderGraphPassComponents::dof},
-            {SceneRenderGraphPassId::MotionBlur, 2100, "MotionBlur", &SceneRenderGraphPassComponents::motionBlur},
-            {SceneRenderGraphPassId::Grid, 2200, "Grid", &SceneRenderGraphPassComponents::grid},
-            {SceneRenderGraphPassId::ProbeGizmos, 2210, "ProbeGizmos", &SceneRenderGraphPassComponents::probeGizmos},
-            {SceneRenderGraphPassId::Particle, 2300, "Particle", &SceneRenderGraphPassComponents::particle},
+            Describe<LinesPass>(Pass::Lines, 806, "Lines", &Components::lines),
+            Describe<RTDepthResolvePass>(Pass::RTDepthResolve, 810, "RTDepthResolve", &Components::rtDepthResolve, kNeedsRayTracing),
+            Describe<AtmospherePass>(Pass::Atmosphere, 820, "Atmosphere", &Components::atmosphere),
+            Describe<ParticleComputePass>(Pass::ParticleCompute, 900, "ParticleCompute", &Components::particleCompute),
+            Describe<AabbsPass>(Pass::Aabbs, 1200, "Aabbs", &Components::aabbs),
             // Before TAA (1300): the temporal resolve de-jitters the outline with the scene.
-            {SceneRenderGraphPassId::SelectionOutline, 1250, "SelectionOutline",
-             &SceneRenderGraphPassComponents::selectionOutline},
+            Describe<SelectionOutlinePass>(Pass::SelectionOutline, 1250, "SelectionOutline", &Components::selectionOutline),
+            Describe<TAAPass>(Pass::TAA, 1300, "TAA", &Components::taa),
+            Describe<UpsamplePass>(Pass::Upsample, 1500, "Upsample", &Components::upsample),
+            Describe<BloomStage<0>>(Pass::BloomBF, 1700, "BloomBF", &Components::bloomBrightFilter),
+            Describe<BloomStage<1>>(Pass::BloomDown2, 1720, "BloomDown2", &Components::bloomDown2),
+            Describe<BloomStage<2>>(Pass::BloomDown3, 1740, "BloomDown3", &Components::bloomDown3),
+            Describe<BloomStage<3>>(Pass::BloomDown4, 1760, "BloomDown4", &Components::bloomDown4),
+            Describe<BloomStage<4>>(Pass::BloomH, 1800, "BloomH", &Components::bloomGaussianBlurHorizontal),
+            Describe<BloomStage<5>>(Pass::BloomV, 1900, "BloomV", &Components::bloomGaussianBlurVertical),
+            Describe<DOFPass>(Pass::DOF, 2000, "DOF", &Components::dof),
+            Describe<MotionBlurPass>(Pass::MotionBlur, 2100, "MotionBlur", &Components::motionBlur),
+            Describe<TonemapPass>(Pass::Tonemap, 2150, "Tonemap", &Components::tonemap),
+            Describe<SharpenPass>(Pass::Sharpen, 2160, "Sharpen", &Components::sharpen),
+            Describe<FXAAPass>(Pass::FXAA, 2170, "FXAA", &Components::fxaa),
+            Describe<ColorGradingPass>(Pass::ColorGrading, 2180, "ColorGrading", &Components::colorGrading),
+            Describe<GridPass>(Pass::Grid, 2200, "Grid", &Components::grid),
+            Describe<ProbeGizmosPass>(Pass::ProbeGizmos, 2210, "ProbeGizmos", &Components::probeGizmos),
+            Describe<ParticlePass>(Pass::Particle, 2300, "Particle", &Components::particle),
         };
 
-        bool UsesDx12RenderOrchestration()
+        const SceneRenderGraphPassDesc &FindPassDesc(Pass id)
         {
-            return RHII.GetApi() == PE_GRAPHICS_API_DX12;
+            const auto desc = std::find_if(std::begin(kSceneRenderGraphPasses),
+                                           std::end(kSceneRenderGraphPasses),
+                                           [id](const SceneRenderGraphPassDesc &candidate)
+                                           { return candidate.id == id; });
+            PE_ASSERT(desc != std::end(kSceneRenderGraphPasses), "Scene pass missing from kSceneRenderGraphPasses");
+            return *desc;
         }
 
         void SetPassEnabled(std::span<bool> passEnabled, SceneRenderGraphPassId passId, bool enabled)
         {
             passEnabled[static_cast<size_t>(passId)] = enabled;
-        }
-
-        template <class T>
-        void CreateSceneRenderGraphPassComponent(OrderedMap<size_t, IRenderPassComponent *> &renderPassComponents)
-        {
-            renderPassComponents[ID::GetTypeID<T>()] = CreateGlobalComponent<T>();
-        }
-
-        template <class T>
-        void SetPassScene(IRenderPassComponent *component, Scene &scene)
-        {
-            if (component)
-                static_cast<T *>(component)->SetScene(&scene);
         }
 
         // The passes a game switches with render settings (screen-space effects and shadows), all of which the web
@@ -207,115 +222,10 @@ namespace pe
             component->CreateUniforms(cmd);
         }
 
-        bool ShouldUpdateSceneRenderGraphPass(const SceneRenderGraphPassComponents &components,
-                                              const SceneRenderGraphPassCondition &isPassEnabled,
-                                              IRenderPassComponent *component)
+        bool ShouldUpdatePass(const Components &components, const SceneRenderGraphPassCondition &isPassEnabled, Pass id)
         {
-            if (!component || !component->IsEnabled())
-                return false;
-
-            if (component == components.openpbrSkinning)
-                return isPassEnabled(SceneRenderGraphPassId::OpenPBRSkinning);
-            if (component == components.culling)
-                return isPassEnabled(SceneRenderGraphPassId::Culling);
-            if (component == components.shadow)
-                return isPassEnabled(SceneRenderGraphPassId::Shadow);
-            if (component == components.cullPhase1)
-                return isPassEnabled(SceneRenderGraphPassId::CullPhase1);
-            if (component == components.depth)
-                return isPassEnabled(SceneRenderGraphPassId::Depth);
-            if (component == components.depthPyramid)
-                return isPassEnabled(SceneRenderGraphPassId::DepthPyramid);
-            if (component == components.voxelHiZPyramid)
-                return isPassEnabled(SceneRenderGraphPassId::VoxelHiZ);
-            if (component == components.occlusionCulling)
-                return isPassEnabled(SceneRenderGraphPassId::OcclusionCulling);
-            if (component == components.depthLate)
-                return isPassEnabled(SceneRenderGraphPassId::DepthLate);
-            if (component == components.gbufferOpaque)
-                return isPassEnabled(SceneRenderGraphPassId::GBufferOpaque);
-            if (component == components.clusterVisResolve)
-                return isPassEnabled(SceneRenderGraphPassId::ClusterVisResolve);
-            if (component == components.gbufferTransparent)
-                return isPassEnabled(SceneRenderGraphPassId::GBufferTransparent);
-            if (component == components.ssao)
-                return isPassEnabled(SceneRenderGraphPassId::SSAO);
-            if (component == components.gtao)
-                return isPassEnabled(SceneRenderGraphPassId::GTAO);
-            if (component == components.forwardPlusLightCulling)
-                return isPassEnabled(SceneRenderGraphPassId::ForwardPlusLightCulling);
-            if (component == components.virtualShadowMap)
-                return isPassEnabled(SceneRenderGraphPassId::VirtualShadowMap);
-            if (component == components.lightOpaque)
-                return isPassEnabled(SceneRenderGraphPassId::LightOpaque);
-            if (component == components.lightTransparent)
-                return isPassEnabled(SceneRenderGraphPassId::LightTransparent);
-            if (component == components.lines)
-                return isPassEnabled(SceneRenderGraphPassId::Lines);
-            if (component == components.globalIllumination)
-                return isPassEnabled(SceneRenderGraphPassId::GlobalIllumination);
-            if (component == components.screenProbes)
-                return isPassEnabled(SceneRenderGraphPassId::ScreenProbes);
-            if (component == components.reflections)
-                return isPassEnabled(SceneRenderGraphPassId::Reflections);
-            if (component == components.rayTracing)
-                return isPassEnabled(SceneRenderGraphPassId::RayTracing);
-            if (component == components.rtDepthResolve)
-                return isPassEnabled(SceneRenderGraphPassId::RTDepthResolve);
-            if (component == components.particleCompute || component == components.particle)
-                return isPassEnabled(SceneRenderGraphPassId::ParticleCompute) ||
-                       isPassEnabled(SceneRenderGraphPassId::Particle);
-            if (component == components.atmosphere)
-                return isPassEnabled(SceneRenderGraphPassId::Atmosphere);
-            if (component == components.ssr)
-                return isPassEnabled(SceneRenderGraphPassId::SSR);
-            if (component == components.fxaa)
-                return isPassEnabled(SceneRenderGraphPassId::FXAA);
-            if (component == components.aabbs)
-                return isPassEnabled(SceneRenderGraphPassId::Aabbs);
-            if (component == components.taa)
-                return isPassEnabled(SceneRenderGraphPassId::TAA);
-            if (component == components.sharpen)
-                return isPassEnabled(SceneRenderGraphPassId::Sharpen);
-            if (component == components.upsample)
-                return isPassEnabled(SceneRenderGraphPassId::Upsample);
-            if (component == components.tonemap)
-                return isPassEnabled(SceneRenderGraphPassId::Tonemap);
-            if (component == components.colorGrading)
-                return isPassEnabled(SceneRenderGraphPassId::ColorGrading);
-            if (component == components.bloomDown2 || component == components.bloomDown3 ||
-                component == components.bloomDown4 ||
-                component == components.bloomBrightFilter || component == components.bloomGaussianBlurHorizontal ||
-                component == components.bloomGaussianBlurVertical)
-            {
-                return isPassEnabled(SceneRenderGraphPassId::BloomBF) ||
-                       isPassEnabled(SceneRenderGraphPassId::BloomH) ||
-                       isPassEnabled(SceneRenderGraphPassId::BloomV);
-            }
-            if (component == components.dof)
-                return isPassEnabled(SceneRenderGraphPassId::DOF);
-            if (component == components.motionBlur)
-                return isPassEnabled(SceneRenderGraphPassId::MotionBlur);
-            if (component == components.grid)
-                return isPassEnabled(SceneRenderGraphPassId::Grid);
-            if (component == components.probeGizmos)
-                return isPassEnabled(SceneRenderGraphPassId::ProbeGizmos);
-            if (component == components.selectionOutline)
-                return isPassEnabled(SceneRenderGraphPassId::SelectionOutline);
-
-            if (component == components.visibilityDebug)
-                return isPassEnabled(SceneRenderGraphPassId::VisibilityDebug);
-
-            if (component == components.materialThin)
-                return isPassEnabled(SceneRenderGraphPassId::MaterialThin);
-
-            if (component == components.materialShade)
-                return isPassEnabled(SceneRenderGraphPassId::MaterialShade);
-
-            if (component == components.openpbrForward)
-                return isPassEnabled(SceneRenderGraphPassId::OpenPBRForward);
-
-            return true;
+            const IRenderPassComponent *component = components.*FindPassDesc(id).component;
+            return component && component->IsEnabled() && isPassEnabled(id);
         }
 
         // Passes whose shader the browser's bake lacks: off for the rest of the session (IsSceneRenderGraphPassUnavailable).
@@ -409,10 +319,8 @@ namespace pe
             if (passId == SceneRenderGraphPassId::ColorGrading)
                 return 1950;
         }
-        for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
-            if (desc.id == passId)
-                return desc.order;
-        return 0;
+
+        return FindPassDesc(passId).order;
     }
 
     void AddSceneRenderGraphPasses(RenderGraph &renderGraph,
@@ -444,58 +352,10 @@ namespace pe
     void CreateSceneRenderGraphPassComponents(OrderedMap<size_t, IRenderPassComponent *> &renderPassComponents,
                                               bool includeRayTracingPass)
     {
-        CreateSceneRenderGraphPassComponent<CullingPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<OpenPBRSkinningPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ShadowPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<CullPhase1Pass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<DepthPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<DepthPyramidPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<VoxelHiZPyramidPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<OcclusionCullingPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<DepthLatePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<GbufferOpaquePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ClusterVisResolvePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<GbufferTransparentPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<SSAOPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<GTAOPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ForwardPlusLightCullingPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<VirtualShadowMapPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<LightOpaquePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<LightTransparentPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<LinesPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ParticleComputePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ParticlePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<AtmospherePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<SSRPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<FXAAPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<AabbsPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<TAAPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<SharpenPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<UpsamplePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<TonemapPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ColorGradingPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<0>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<1>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<2>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<3>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<4>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<BloomStage<5>>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<DOFPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<MotionBlurPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<GridPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<ProbeGizmosPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<SelectionOutlinePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<VisibilityDebugPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<MaterialThinPass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<MaterialShadePass>(renderPassComponents);
-        CreateSceneRenderGraphPassComponent<OpenPBRForwardPass>(renderPassComponents);
-        if (includeRayTracingPass)
+        for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
         {
-            CreateSceneRenderGraphPassComponent<GlobalIlluminationPass>(renderPassComponents);
-            CreateSceneRenderGraphPassComponent<ScreenProbePass>(renderPassComponents);
-            CreateSceneRenderGraphPassComponent<ReflectionPass>(renderPassComponents);
-            CreateSceneRenderGraphPassComponent<RayTracingPass>(renderPassComponents);
-            CreateSceneRenderGraphPassComponent<RTDepthResolvePass>(renderPassComponents);
+            if (includeRayTracingPass || !desc.needsRayTracing)
+                desc.create(renderPassComponents);
         }
     }
 
@@ -650,63 +510,14 @@ namespace pe
     SceneRenderGraphPassComponents GetGlobalSceneRenderGraphPassComponents()
     {
         SceneRenderGraphPassComponents scenePasses{};
-        scenePasses.culling = GetGlobalComponent<CullingPass>();
-        scenePasses.openpbrSkinning = GetGlobalComponent<OpenPBRSkinningPass>();
-        scenePasses.shadow = GetGlobalComponent<ShadowPass>();
-        scenePasses.cullPhase1 = GetGlobalComponent<CullPhase1Pass>();
-        scenePasses.depth = GetGlobalComponent<DepthPass>();
-        scenePasses.depthPyramid = GetGlobalComponent<DepthPyramidPass>();
-        scenePasses.voxelHiZPyramid = GetGlobalComponent<VoxelHiZPyramidPass>();
-        scenePasses.occlusionCulling = GetGlobalComponent<OcclusionCullingPass>();
-        scenePasses.depthLate = GetGlobalComponent<DepthLatePass>();
-        scenePasses.gbufferOpaque = GetGlobalComponent<GbufferOpaquePass>();
-        scenePasses.clusterVisResolve = GetGlobalComponent<ClusterVisResolvePass>();
-        scenePasses.ssao = GetGlobalComponent<SSAOPass>();
-        scenePasses.gtao = GetGlobalComponent<GTAOPass>();
-        scenePasses.forwardPlusLightCulling = GetGlobalComponent<ForwardPlusLightCullingPass>();
-        scenePasses.virtualShadowMap = GetGlobalComponent<VirtualShadowMapPass>();
-        scenePasses.lightOpaque = GetGlobalComponent<LightOpaquePass>();
-        scenePasses.gbufferTransparent = GetGlobalComponent<GbufferTransparentPass>();
-        scenePasses.lightTransparent = GetGlobalComponent<LightTransparentPass>();
-        scenePasses.lines = GetGlobalComponent<LinesPass>();
-        scenePasses.globalIllumination = GetGlobalComponent<GlobalIlluminationPass>();
-        scenePasses.screenProbes = GetGlobalComponent<ScreenProbePass>();
-        scenePasses.reflections = GetGlobalComponent<ReflectionPass>();
-        scenePasses.rayTracing = GetGlobalComponent<RayTracingPass>();
-        scenePasses.rtDepthResolve = GetGlobalComponent<RTDepthResolvePass>();
-        scenePasses.particleCompute = GetGlobalComponent<ParticleComputePass>();
-        scenePasses.particle = GetGlobalComponent<ParticlePass>();
-        scenePasses.atmosphere = GetGlobalComponent<AtmospherePass>();
-        scenePasses.ssr = GetGlobalComponent<SSRPass>();
-        scenePasses.fxaa = GetGlobalComponent<FXAAPass>();
-        scenePasses.aabbs = GetGlobalComponent<AabbsPass>();
-        scenePasses.taa = GetGlobalComponent<TAAPass>();
-        scenePasses.sharpen = GetGlobalComponent<SharpenPass>();
-        scenePasses.upsample = GetGlobalComponent<UpsamplePass>();
-        scenePasses.tonemap = GetGlobalComponent<TonemapPass>();
-        scenePasses.colorGrading = GetGlobalComponent<ColorGradingPass>();
-        scenePasses.bloomBrightFilter = GetGlobalComponent<BloomStage<0>>();
-        scenePasses.bloomDown2 = GetGlobalComponent<BloomStage<1>>();
-        scenePasses.bloomDown3 = GetGlobalComponent<BloomStage<2>>();
-        scenePasses.bloomDown4 = GetGlobalComponent<BloomStage<3>>();
-        scenePasses.bloomGaussianBlurHorizontal = GetGlobalComponent<BloomStage<4>>();
-        scenePasses.bloomGaussianBlurVertical = GetGlobalComponent<BloomStage<5>>();
-        scenePasses.dof = GetGlobalComponent<DOFPass>();
-        scenePasses.motionBlur = GetGlobalComponent<MotionBlurPass>();
-        scenePasses.grid = GetGlobalComponent<GridPass>();
-        scenePasses.probeGizmos = GetGlobalComponent<ProbeGizmosPass>();
-        scenePasses.selectionOutline = GetGlobalComponent<SelectionOutlinePass>();
-        scenePasses.visibilityDebug = GetGlobalComponent<VisibilityDebugPass>();
-        scenePasses.materialThin = GetGlobalComponent<MaterialThinPass>();
-        scenePasses.materialShade = GetGlobalComponent<MaterialShadePass>();
-        scenePasses.openpbrForward = GetGlobalComponent<OpenPBRForwardPass>();
+        for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
+            scenePasses.*desc.component = desc.find();
+
         return scenePasses;
     }
 
     namespace
     {
-        using Pass = SceneRenderGraphPassId;
-
         std::string TierLabel(int tier)
         {
             constexpr const char *names[] = {"Low", "Medium", "High", "Ultra", "Custom"};
@@ -749,13 +560,7 @@ namespace pe
                 if (!scene)
                     return "No active scene";
                 if (IsSceneRenderGraphPassUnavailable(id))
-                {
-                    for (const auto &desc : kSceneRenderGraphPasses)
-                    {
-                        if (desc.id == id)
-                            return std::string(desc.name) + ": Web shader unavailable";
-                    }
-                }
+                    return std::string(FindPassDesc(id).name) + ": Web shader unavailable";
                 if (gate && *gate)
                     return gate;
 
@@ -937,7 +742,17 @@ namespace pe
                         row.detail = "Linear blit";
                     }
                     else
+                    {
+                        if (pass && pass->IsUnfiltered())
+                        {
+                            auto &row = rows.back();
+                            row.effective = "Native";
+                            row.reason = "Matching dimensions";
+                            row.detail = "Unfiltered; removes invalid pixels";
+                        }
+
                         CheckVariant<UpsamplePass>(Pass::Upsample);
+                    }
                 }
 
                 auto fxaa = FXAAQualityDetail(pp, Scheduled(Pass::TAA));
@@ -1333,12 +1148,13 @@ namespace pe
         hasRayTracingGeometry = hasRayTracingGeometry && RHII.GetCaps().rayTracing;
         const bool renderRaster = !IsFullRayTracing(gs.render_mode) || !hasRayTracingGeometry;
         const bool renderRayTracing = (gs.render_mode != RenderMode::Raster) && hasRayTracingGeometry;
-        const bool traceSkins = renderRayTracing || (gs.NeedsProbeTracing() && hasRayTracingGeometry);
+        const bool probeTracing = gs.NeedsProbeTracing() && hasRayTracingGeometry;
+        const bool traceSkins = renderRayTracing || probeTracing;
         const bool bounce = !hasRayTracingGeometry && SSRPass::NeedsScreenBounce();
         const bool renderSSR = (pp.ssr || bounce) && renderRaster;
         // As in Unreal, Lumen reflections (ReflectionPass, on with GI unless rt_reflections is off) replace
         // screen-space reflections. Off, lighting keeps its cubemap specular (LightPass ActiveReflections).
-        const bool lumenReflections = gs.NeedsProbeTracing() && gs.rt_reflections && hasRayTracingGeometry;
+        const bool lumenReflections = probeTracing && gs.rt_reflections;
 #if defined(PE_ANDROID)
         const bool gtaoEnabled = false;
         const bool ssaoEnabled = pp.ssao || pp.gtao;
@@ -1346,17 +1162,15 @@ namespace pe
         const bool gtaoEnabled = pp.gtao;
         const bool ssaoEnabled = pp.ssao && !gtaoEnabled;
 #endif
-        const bool renderGTAO = gtaoEnabled && renderRaster;
-        const bool renderSSAO = ssaoEnabled && renderRaster;
         const bool probeGizmoToggled = gs.draw_gi_probes || gs.draw_screen_probes;
-        const bool showProbes = gs.global_illumination && gs.NeedsProbeTracing();
-        const bool probeGizmos = showProbes && hasRayTracingGeometry && probeGizmoToggled;
+        const bool probeGizmos = gs.global_illumination && probeTracing && probeGizmoToggled;
         const bool editorOverlays = gs.draw_aabbs || gs.draw_grid || probeGizmos;
         // Full RT supplies motion and depth, but TAA still reads the G-buffer's emissive and transparency masks.
         const bool needGBuffer = renderRaster || pp.taa;
         const bool pathTracing = renderRayTracing && IsPathTracing(gs.render_mode);
         const bool postDof = pp.dof && !pathTracing;
-        const bool needDepth = needGBuffer || postDof || editorOverlays;
+        // Post passes add nothing here: in full RT, RTDepthResolve overwrites the raster depth before they read it.
+        const bool needDepth = needGBuffer || editorOverlays;
 
         const bool sky = settingsActive && (gs.atmosphere || gs.clouds || gs.shafts);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Atmosphere, sky);
@@ -1378,146 +1192,78 @@ namespace pe
             useVsm = PrepareVirtualShadowMaps(kVsmAtlasSize, vsm && vsm->GetPhysicalAtlas());
         }
 
-        if (UsesDx12RenderOrchestration())
-        {
-            const bool dx12RayTracing = renderRayTracing;
-            const bool dx12RenderRaster = renderRaster || !dx12RayTracing;
-            const bool dx12RtOnly = dx12RayTracing && !dx12RenderRaster;
-            const bool dx12RenderTAA = pp.taa && (dx12RenderRaster || dx12RtOnly);
-            const bool dx12NeedDepth = needGBuffer || editorOverlays;
-
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Culling, true);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && (dx12NeedDepth || traceSkins));
-            SetPassEnabled(passEnabled,
-                           SceneRenderGraphPassId::Shadow,
-                           settingsActive && gs.shadows && dx12RenderRaster && !useVsm);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VirtualShadowMap, useVsm && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && dx12NeedDepth);
-            // Phase 2 + late depth gate on needDepth (not renderRaster): whenever the depth prepass
-            // draws set A only, set B must be added back so depth-only consumers (DOF/motion/etc) see
-            // a complete depth buffer.
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && dx12NeedDepth);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
-                           SceneUsesClusterVisBuffer() && needGBuffer);
-            SetPassEnabled(passEnabled,
-                           SceneRenderGraphPassId::VoxelHiZ,
-                           gs.occlusion_culling && dx12NeedDepth && hasArenaVoxels);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, ssaoEnabled && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling,
-                           gs.forward_plus && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.NeedsProbeTracing() && hasRayTracingGeometry);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.NeedsProbeTracing() && hasRayTracingGeometry && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Lines, dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::RayTracing, dx12RayTracing);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::RTDepthResolve, dx12RtOnly);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ParticleCompute, true);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Particle, true);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, renderSSR && dx12RenderRaster && !lumenReflections);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Aabbs, gs.draw_aabbs);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, dx12RenderTAA);
-            // One sharpening stage after whichever resolve ran (TAA or Upsample; exactly one always does).
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.cas_sharpening);
-            SetPassEnabled(passEnabled,
-                           SceneRenderGraphPassId::Upsample,
-                           (!pp.taa && dx12RenderRaster) || (dx12RtOnly && !dx12RenderTAA));
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, postDof);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::ProbeGizmos, probeGizmos);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::SelectionOutline,
-                           gs.selection_outline && (dx12RenderRaster || dx12RayTracing));
-
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::VisibilityDebug, SceneUsesOpenPBRDebug() && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialThin,
-                           materialModules && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialShade,
-                           materialModules && dx12RenderRaster);
-            SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRForward,
-                           forwardModules && dx12RenderRaster);
-
-            return;
-        }
-
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Culling, true);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && (needDepth || traceSkins));
         SetPassEnabled(passEnabled,
                        SceneRenderGraphPassId::Shadow,
                        settingsActive && gs.shadows && renderRaster && !useVsm);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::VirtualShadowMap, useVsm && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && needDepth);
+
+        // Phase 2 and the late depth follow the prepass, not renderRaster: with occlusion culling the prepass draws
+        // only last frame's visible set, so a depth-only frame needs the rest added back too.
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Depth, needDepth);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::CullPhase1, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthPyramid, gs.occlusion_culling && needDepth);
-        // Phase 2 + late depth gate on needDepth (not renderRaster): whenever the depth prepass draws
-        // set A only, set B must be added back so depth-only consumers see a complete depth buffer.
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::OcclusionCulling, gs.occlusion_culling && needDepth);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::DepthLate, gs.occlusion_culling && needDepth);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ClusterVisResolve,
-                       SceneUsesClusterVisBuffer() && needGBuffer);
         SetPassEnabled(passEnabled,
                        SceneRenderGraphPassId::VoxelHiZ,
                        gs.occlusion_culling && needDepth && hasArenaVoxels);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, renderSSAO);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, renderGTAO);
+
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferOpaque, needGBuffer);
+        SetPassEnabled(passEnabled,
+                       SceneRenderGraphPassId::ClusterVisResolve,
+                       SceneUsesClusterVisBuffer() && needGBuffer);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VisibilityDebug, SceneUsesOpenPBRDebug() && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialThin, materialModules && renderRaster);
+
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSAO, ssaoEnabled && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GTAO, gtaoEnabled && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ForwardPlusLightCulling, gs.forward_plus && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, gs.NeedsProbeTracing() && hasRayTracingGeometry);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, gs.NeedsProbeTracing() && hasRayTracingGeometry && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::GlobalIllumination, probeTracing);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ScreenProbes, probeTracing && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Reflections, lumenReflections && renderRaster);
+
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightOpaque, renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialShade, materialModules && renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::GBufferTransparent, renderRaster);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::LightTransparent, renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Lines, renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, renderSSR && !lumenReflections);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::RayTracing, renderRayTracing);
-        // Full RT only: raster never writes depth that frame, so the ray-traced primary-hit depth
-        // must be stamped in for the depth-testing overlays (grid, lines, selection outline).
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRForward, forwardModules && renderRaster);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Lines, renderRaster);
+        // Full RT only: the traced primary-hit depth replaces the raster depth for the depth-testing overlays, DOF
+        // and motion blur.
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::RTDepthResolve, renderRayTracing && !renderRaster);
+
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ParticleCompute, true);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Particle, true);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::SSR, renderSSR && !lumenReflections);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Aabbs, gs.draw_aabbs);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, pp.taa);
-        // One sharpening stage after whichever resolve ran (TAA or Upsample).
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.cas_sharpening);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Upsample, !pp.taa);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, postDof);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
+        // Composites into "viewport" before TAA/Upsample, over either the raster or the traced image.
+        SetPassEnabled(passEnabled,
+                       SceneRenderGraphPassId::SelectionOutline,
+                       gs.selection_outline && (renderRaster || renderRayTracing));
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::Grid, gs.draw_grid);
         SetPassEnabled(passEnabled, SceneRenderGraphPassId::ProbeGizmos, probeGizmos);
-        // Outline composites into "viewport" (x-ray mask, no depth) before TAA/Upsample, so it works
-        // over either the raster or the ray-traced image -- gate on "did any color producer write
-        // viewport", not raster-only, else full RT (renderRaster == false) silently drops the outline.
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::SelectionOutline,
-                       gs.selection_outline && (renderRaster || renderRayTracing));
 
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRSkinning, skinning && (needDepth || traceSkins));
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::VisibilityDebug, SceneUsesOpenPBRDebug() && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialThin,
-                       materialModules && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MaterialShade,
-                       materialModules && renderRaster);
-        SetPassEnabled(passEnabled, SceneRenderGraphPassId::OpenPBRForward,
-                       forwardModules && renderRaster);
+        // One resolve always runs, then one sharpening stage.
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::TAA, pp.taa);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Upsample, !pp.taa);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Sharpen, pp.cas_sharpening);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::FXAA, pp.fxaa);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::DOF, postDof);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::MotionBlur, pp.motion_blur);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::Tonemap, SceneUsesHDR() || pp.tonemapping);
+        SetPassEnabled(passEnabled, SceneRenderGraphPassId::ColorGrading, pp.color_grading);
     }
 
-    void UpdateSceneRenderGraphPassComponents(const OrderedMap<size_t, IRenderPassComponent *> &renderPassComponents,
-                                              const SceneRenderGraphPassComponents &components,
+    void UpdateSceneRenderGraphPassComponents(const SceneRenderGraphPassComponents &components,
                                               const SceneRenderGraphPassCondition &isPassEnabled)
     {
-        if (components.screenProbes && isPassEnabled(SceneRenderGraphPassId::ScreenProbes))
+        const auto shouldUpdate = [&](Pass id)
+        { return ShouldUpdatePass(components, isPassEnabled, id); };
+
+        if (components.screenProbes && isPassEnabled(Pass::ScreenProbes))
             static_cast<ScreenProbePass *>(components.screenProbes)->SyncGrid();
 
         // Publish one immutable fallback for quality reporting and all parallel lighting updates.
@@ -1527,65 +1273,36 @@ namespace pe
         // Pipeline creation follows dirty-built module IDs before concurrent descriptor updates.
         if (Scene *scene = GetActiveScene())
         {
-            if (components.depthPyramid)
-            {
-                const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.depthPyramid);
-                static_cast<DepthPyramidPass *>(components.depthPyramid)->SyncPingPongTarget(*scene, enabled);
-            }
+            if (auto *pyramid = static_cast<DepthPyramidPass *>(components.depthPyramid))
+                pyramid->SyncPingPongTarget(*scene, shouldUpdate(Pass::DepthPyramid));
 
-            if (components.depth)
+            const auto syncMasks = [&]<class T>(IRenderPassComponent *component, Pass id)
             {
-                const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.depth);
-                static_cast<DepthPass *>(components.depth)->SyncMaskModules(*scene, enabled);
-            }
-
-            if (components.depthLate)
-            {
-                const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.depthLate);
-                static_cast<DepthLatePass *>(components.depthLate)->SyncMaskModules(*scene, enabled);
-            }
-
-            if (components.shadow)
-            {
-                const bool enabled = ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, components.shadow);
-                static_cast<ShadowPass *>(components.shadow)->SyncMaskModules(*scene, enabled);
-            }
-
-            if (components.virtualShadowMap)
-            {
-                auto *vsm = static_cast<VirtualShadowMapPass *>(components.virtualShadowMap);
-                vsm->SyncMaskModules(*scene, ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, vsm));
-            }
+                if (component)
+                    static_cast<T *>(component)->SyncMaskModules(*scene, shouldUpdate(id));
+            };
+            syncMasks.template operator()<DepthPass>(components.depth, Pass::Depth);
+            syncMasks.template operator()<DepthLatePass>(components.depthLate, Pass::DepthLate);
+            syncMasks.template operator()<ShadowPass>(components.shadow, Pass::Shadow);
+            syncMasks.template operator()<VirtualShadowMapPass>(components.virtualShadowMap, Pass::VirtualShadowMap);
         }
 
         // Publish shadow cascades, then reflection descriptor readiness, before lighting reads them.
-        for (auto *pass : {components.shadow, components.reflections})
-        {
-            if (!pass || !ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, pass))
-                continue;
-
-            for (auto &rc : renderPassComponents)
-            {
-                if (rc == pass)
-                {
-                    rc->Update();
-                    break;
-                }
-            }
-        }
+        if (shouldUpdate(Pass::Shadow))
+            components.shadow->Update();
+        if (shouldUpdate(Pass::Reflections))
+            components.reflections->Update();
 
         std::vector<std::shared_future<void>> futures;
-        futures.reserve(renderPassComponents.size());
-        for (auto &rc : renderPassComponents)
+        futures.reserve(kSceneRenderGraphPassCount);
+        for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
         {
-            if (rc == components.shadow || rc == components.reflections)
+            if (desc.id == Pass::Shadow || desc.id == Pass::Reflections || !shouldUpdate(desc.id))
                 continue;
 
-            if (!ShouldUpdateSceneRenderGraphPass(components, isPassEnabled, rc))
-                continue;
-
-            futures.push_back(ThreadPool::Update.Enqueue([rc]()
-                                                         { rc->Update(); }));
+            IRenderPassComponent *component = components.*desc.component;
+            futures.push_back(ThreadPool::Update.Enqueue([component]()
+                                                         { component->Update(); }));
         }
 
         for (auto &future : futures)
@@ -1594,29 +1311,11 @@ namespace pe
 
     void SetSceneRenderGraphPassScene(const SceneRenderGraphPassComponents &components, Scene &scene)
     {
-        SetPassScene<CullingPass>(components.culling, scene);
-        SetPassScene<ShadowPass>(components.shadow, scene);
-        SetPassScene<VirtualShadowMapPass>(components.virtualShadowMap, scene);
-        SetPassScene<CullPhase1Pass>(components.cullPhase1, scene);
-        SetPassScene<DepthPass>(components.depth, scene);
-        SetPassScene<DepthPyramidPass>(components.depthPyramid, scene);
-        SetPassScene<OcclusionCullingPass>(components.occlusionCulling, scene);
-        SetPassScene<DepthLatePass>(components.depthLate, scene);
-        SetPassScene<GbufferOpaquePass>(components.gbufferOpaque, scene);
-        SetPassScene<ClusterVisResolvePass>(components.clusterVisResolve, scene);
-        SetPassScene<VoxelHiZPyramidPass>(components.voxelHiZPyramid, scene);
-        SetPassScene<GbufferTransparentPass>(components.gbufferTransparent, scene);
-        SetPassScene<GlobalIlluminationPass>(components.globalIllumination, scene);
-        SetPassScene<ScreenProbePass>(components.screenProbes, scene);
-        SetPassScene<ReflectionPass>(components.reflections, scene);
-        SetPassScene<RayTracingPass>(components.rayTracing, scene);
-        SetPassScene<RTDepthResolvePass>(components.rtDepthResolve, scene);
-        SetPassScene<ParticleComputePass>(components.particleCompute, scene);
-        SetPassScene<ParticlePass>(components.particle, scene);
-        SetPassScene<GridPass>(components.grid, scene);
-        SetPassScene<ProbeGizmosPass>(components.probeGizmos, scene);
-        SetPassScene<AabbsPass>(components.aabbs, scene);
-        SetPassScene<LinesPass>(components.lines, scene);
-        SetPassScene<SelectionOutlinePass>(components.selectionOutline, scene);
+        for (const SceneRenderGraphPassDesc &desc : kSceneRenderGraphPasses)
+        {
+            IRenderPassComponent *component = components.*desc.component;
+            if (component && desc.setScene)
+                desc.setScene(component, scene);
+        }
     }
 } // namespace pe

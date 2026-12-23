@@ -36,15 +36,6 @@ struct PushConstants_f2
     float2 values;
 };
 
-struct PushConstants_MotionBlur
-{
-    float oneOverDelta;
-    float strength;
-    int samples;
-    float blend; // volume blend factor (0..1): lerp the blurred result back toward the sharp input
-    float4x4 skyReprojection;
-};
-
 struct PushConstants_Shadows
 {
     float4x4 vp;
@@ -97,12 +88,6 @@ struct PushConstants_Bloom
 {
     float range;
     float strength;
-};
-
-struct PushConstants_Bloom_Combine
-{
-    float strength;
-    float blend; // volume blend factor (0..1): scales the bloom contribution added to the scene
 };
 
 struct PushConstants_ColorGrading

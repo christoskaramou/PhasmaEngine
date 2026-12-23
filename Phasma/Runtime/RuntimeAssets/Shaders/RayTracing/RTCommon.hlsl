@@ -632,180 +632,153 @@ float3 TraceAreaShadow(float3 origin, float3 centre)
     return TraceShadowRay(origin, toCentre / max(dist, 1e-6), dist * 0.99);
 }
 
-float3 RT_DirectLight(DirectionalLight light, float3 worldPos, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 shadow, float3 energyCompensation)
+// Diffuse and specular reflectance toward V for light from L, without the cosine: NoL and NoV only keep it finite.
+float3 RT_SurfaceBrdf(float3 N,
+                      float3 V,
+                      float3 L,
+                      float3 albedo,
+                      float metallic,
+                      float roughness,
+                      float3 F0,
+                      float occlusion,
+                      float3 energyCompensation)
 {
-    roughness = max(roughness, 0.04);
-
-    float3 lightDir = RotateVectorByQuat(float3(0, 0, -1), light.rotation); // Ray direction (from light)
-    float3 L        = normalize(-lightDir); // To-light vector for PBR
-    float3 H        = normalize(V + L);
-
-    float NoV_clamped = clamp(dot(materialNormal, V), 0.001, 1.0);
-    float NoL_raw = dot(materialNormal, L);
-    float NoL_clamped = clamp(NoL_raw, 0.001, 1.0);
+    float3 H = normalize(V + L);
+    float NoV = clamp(dot(N, V), 0.001, 1.0);
+    float NoL = clamp(dot(N, L), 0.001, 1.0);
     float HoV = clamp(dot(H, V), 0.001, 1.0);
+    float3 fresnel = Fresnel(F0, HoV);
 
-    float intensity = light.color.w;
-
-    float3 specularFresnel = Fresnel(F0, HoV);
-
-    float NoL_sat = saturate(NoL_raw);
-
-    float3 specRef;
-    if (cb_use_Disney_PBR != 0u)
-        specRef = light.color.rgb * intensity * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-    else
-        specRef = light.color.rgb * intensity * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-
-    specRef *= energyCompensation;
-
-    float3 diffRef;
+    float3 specular;
+    float3 diffuse;
     if (cb_use_Disney_PBR != 0u)
     {
         float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
-        diffRef = light.color.rgb * intensity * NoL_sat * shadow * (1.0 - specularFresnel) * disneyDiffuse;
+        specular = CookTorranceSpecular_Disney(N, H, NoL, NoV, fresnel, roughness);
+        diffuse = DisneyDiffuse(albedo, NoV, NoL, LoH, roughness);
     }
     else
     {
-        diffRef = light.color.rgb * intensity * NoL_sat * shadow * (1.0 - specularFresnel) * (albedo / PI);
+        specular = CookTorranceSpecular_GSchlick(N, H, NoL, NoV, fresnel, roughness);
+        diffuse = albedo / PI;
     }
 
-    float3 diffuseLight = diffRef * (1.0 - metallic) * occlusion;
-
-    return diffuseLight + specRef;
+    return specular * energyCompensation + diffuse * (1.0 - fresnel) * (1.0 - metallic) * occlusion;
 }
 
-float3 RT_ComputePointLight(int index, float3 worldPos, float3 shadowOrigin, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 energyCompensation)
+float3 RT_ComputeSunLight(uint index,
+                          float3 shadowOrigin,
+                          float3 N,
+                          float3 V,
+                          float3 albedo,
+                          float metallic,
+                          float roughness,
+                          float3 F0,
+                          float occlusion,
+                          float3 energyCompensation)
 {
-    roughness = max(roughness, 0.04);
+    DirectionalLight light = LoadDirectionalLight(index);
+    float3 L = normalize(RotateVectorByQuat(float3(0, 0, 1), light.rotation));
+    float NoL = dot(N, L);
+    if (NoL <= 0.0 || light.color.w <= 0.0)
+        return 0.0.xxx;
 
+    float3 visibility = 1.0.xxx;
+#ifndef PATH_TRACING
+    // ponytail: only the first sun casts a shadow, as in the raster lighting.
+    if (index == 0u)
+#endif
+        visibility = TraceSunShadow(shadowOrigin, L, N);
+
+    float3 irradiance = light.color.rgb * light.color.w * NoL * visibility;
+    return irradiance * RT_SurfaceBrdf(N, V, L, albedo, metallic, roughness, F0, occlusion, energyCompensation);
+}
+
+float3 RT_ComputePointLight(uint index,
+                            float3 worldPos,
+                            float3 shadowOrigin,
+                            float3 N,
+                            float3 V,
+                            float3 albedo,
+                            float metallic,
+                            float roughness,
+                            float3 F0,
+                            float occlusion,
+                            float3 energyCompensation)
+{
     PointLight light = LoadPointLight(index);
-    float3 lightPos = light.position.xyz; // .xyz
-    float3 lightDirFull = worldPos - lightPos;
-    float dist = length(lightDirFull);
-    float range = light.position.w; // radius is .w
+    float3 toLight = light.position.xyz - worldPos;
+    float dist = length(toLight);
+    float range = light.position.w;
+    if (light.color.w <= 0.0 || dist >= range)
+        return 0.0.xxx;
 
-    if (dist > range) return 0.0;
+    float3 L = normalize(toLight);
+    float NoL = dot(N, L);
+    if (NoL <= 0.0)
+        return 0.0.xxx;
 
-    float3 L = normalize(-lightDirFull);
-    float3 H = normalize(V + L);
-
-    float attenuation = 1.0 - (dist / range);
-    attenuation = RT_DistanceFalloff(dist, range, attenuation * attenuation); // Quadratic
-
-    // Shadow
-    float3 shadow = TraceShadowRay(shadowOrigin, L, dist);
-
-    float NoV_clamped = clamp(dot(materialNormal, V), 0.001, 1.0);
-    float NoL_raw = dot(materialNormal, L);
-    float NoL_clamped = clamp(NoL_raw, 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-
-    float intensity = light.color.w;
-
-    float3 specularFresnel = Fresnel(F0, HoV);
-
-    float NoL_sat = saturate(NoL_raw);
-
-    float3 specRef;
-    if (cb_use_Disney_PBR != 0u)
-        specRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-    else
-        specRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-
-    specRef *= energyCompensation;
-
-    float3 diffRef;
-    if (cb_use_Disney_PBR != 0u)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
-        diffRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = light.color.rgb * intensity * attenuation * NoL_sat * shadow * (1.0 - specularFresnel) * (albedo / PI);
-    }
-
-    float3 diffuseLight = diffRef * (1.0 - metallic) * occlusion;
-
-    return diffuseLight + specRef;
+    float falloff = 1.0 - dist / range;
+    float attenuation = RT_DistanceFalloff(dist, range, falloff * falloff);
+    float3 visibility = TraceShadowRay(shadowOrigin, L, dist);
+    float3 irradiance = light.color.rgb * light.color.w * attenuation * NoL * visibility;
+    return irradiance * RT_SurfaceBrdf(N, V, L, albedo, metallic, roughness, F0, occlusion, energyCompensation);
 }
 
-float3 RT_ComputeSpotLight(int index, float3 worldPos, float3 shadowOrigin, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 energyCompensation)
+float3 RT_ComputeSpotLight(uint index,
+                           float3 worldPos,
+                           float3 shadowOrigin,
+                           float3 N,
+                           float3 V,
+                           float3 albedo,
+                           float metallic,
+                           float roughness,
+                           float3 F0,
+                           float occlusion,
+                           float3 energyCompensation)
 {
-    roughness = max(roughness, 0.04);
-
     SpotLight light = LoadSpotLight(index);
-    float3 lightPos = light.position.xyz; // .xyz
-    float3 lightDirFull = worldPos - lightPos;
-    float dist = length(lightDirFull);
-    float range = light.position.w; // range is .w
+    float3 toLight = light.position.xyz - worldPos;
+    float dist = length(toLight);
+    float range = light.position.w;
+    if (light.color.w <= 0.0 || dist > range)
+        return 0.0.xxx;
 
-    if (dist > range) return 0.0;
-
-    // Convert to Direction Vector using Quaternion
+    float3 L = normalize(toLight);
+    float NoL = dot(N, L);
     float3 spotDir = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
-    float3 L = normalize(-lightDirFull);
     float theta = dot(-L, spotDir);
+    float cutoffCos = cos(radians(light.params.x));
+    float outerCutoffCos = cos(radians(light.params.x + light.params.y));
+    if (NoL <= 0.0 || theta < outerCutoffCos)
+        return 0.0.xxx;
 
-    float cutoffCos = cos(radians(light.params.x)); // angle is params.x
-    float outerCutoffCos = cos(radians(light.params.x + light.params.y)); // falloff is params.y
-
-    if (theta < outerCutoffCos) return 0.0;
-
-    float spotIntensity = smoothstep(outerCutoffCos, cutoffCos, theta);
-
-    float attenuation = 1.0 - (dist / range);
-    attenuation = RT_DistanceFalloff(dist, range, max(0.0, attenuation * attenuation));
-
-    // Shadow
-    float3 shadow = TraceShadowRay(shadowOrigin, L, dist);
-
-    float intensity = light.color.w; // intensity is .w
-
-    // PBR calc
-    float3 H = normalize(V + L);
-    float NoV_clamped = clamp(dot(materialNormal, V), 0.001, 1.0);
-    float NoL_raw = dot(materialNormal, L);
-    float NoL_clamped = clamp(NoL_raw, 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-
-    float3 specularFresnel = Fresnel(F0, HoV);
-    float NoL_sat = saturate(NoL_raw);
-
-    float3 specRef;
-    if (cb_use_Disney_PBR != 0u)
-        specRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * CookTorranceSpecular_Disney(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-    else
-        specRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * CookTorranceSpecular_GSchlick(materialNormal, H, NoL_clamped, NoV_clamped, specularFresnel, roughness);
-
-    specRef *= energyCompensation;
-
-    float3 diffRef;
-    if (cb_use_Disney_PBR != 0u)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(albedo, NoV_clamped, NoL_clamped, LoH, roughness);
-        diffRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = light.color.rgb * intensity * attenuation * spotIntensity * NoL_sat * shadow * (1.0 - specularFresnel) * (albedo / PI);
-    }
-
-    float3 diffuseLight = diffRef * (1.0 - metallic) * occlusion;
-
-    return diffuseLight + specRef;
+    float falloff = 1.0 - dist / range;
+    float attenuation = RT_DistanceFalloff(dist, range, falloff * falloff);
+    attenuation *= smoothstep(outerCutoffCos, cutoffCos, theta);
+    float3 visibility = TraceShadowRay(shadowOrigin, L, dist);
+    float3 irradiance = light.color.rgb * light.color.w * attenuation * NoL * visibility;
+    return irradiance * RT_SurfaceBrdf(N, V, L, albedo, metallic, roughness, F0, occlusion, energyCompensation);
 }
 
-float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, float3 materialNormal, float3 V, float3 albedo, float metallic, float roughness, float3 F0, float occlusion, float3 energyCompensation,
-                           bool candidate = false, float3 panelPoint = 0.0.xxx)
+float3 RT_ComputeAreaLight(uint index,
+                           float3 worldPos,
+                           float3 shadowOrigin,
+                           float3 N,
+                           float3 V,
+                           float3 albedo,
+                           float metallic,
+                           float roughness,
+                           float3 F0,
+                           float occlusion,
+                           float3 energyCompensation,
+                           bool candidate = false,
+                           float3 panelPoint = 0.0.xxx)
 {
-    roughness = max(roughness, 0.04);
-
     AreaLight light = LoadAreaLight(index);
+    if (light.color.w <= 0.0)
+        return 0.0.xxx;
+
     float3 lightPos = light.position.xyz;
     float  range    = light.position.w;
     float width     = light.size.x;
@@ -814,12 +787,11 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
     // Light Vectors using Quaternion
     float3 lightForward = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
 #ifdef PATH_TRACING
-    float3 N = materialNormal;
     float3 targetPoint = panelPoint;
     float weight = 1.0;
     if (!candidate)
         weight = PtPanel(light, worldPos, N, V, lightForward, roughness,
-                           PtCameraPair(15u + uint(index)), targetPoint);
+                           PtCameraPair(15u + index), targetPoint);
     float closestDist = distance(worldPos, targetPoint);
     if (closestDist >= range || closestDist <= 0.001)
         return 0.0.xxx;
@@ -847,7 +819,6 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
         return 0.0;
 
     // 3. Specular Representative Point (Karis)
-    float3 N = materialNormal;
     float3 R = reflect(-V, N);
 
     // Intersect reflection ray with plane
@@ -909,42 +880,55 @@ float3 RT_ComputeAreaLight(int index, float3 worldPos, float3 shadowOrigin, floa
 
     float3 areaColor = light.color.xyz * light.color.w * attenuation * lightOutputCos;
 
-    // Standard PBR ...
-    float3 H = normalize(V + L);
-
-    float NoV = clamp(dot(N, V), 0.001, 1.0);
     float NoL = clamp(dot(N, L), 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-
-    float3 specularFresnel  = Fresnel(F0, HoV);
-
-    float3 specRef;
-    if (cb_use_Disney_PBR != 0u)
-        specRef = NoL * shadow * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
-    else
-        specRef = NoL * shadow * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
-    specRef *= energyCompensation;
-
-    float3 diffRef;
-    if (cb_use_Disney_PBR != 0u)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(albedo, NoV, NoL, LoH, roughness);
-        diffRef = NoL * shadow * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = NoL * shadow * (1.0 - specularFresnel) * (albedo / PI);
-    }
-
-    float3 reflectedLight   = specRef;
-    float3 diffuseLight     = diffRef * (1.0 - metallic) * occlusion;
-
-    return areaColor * (reflectedLight + diffuseLight);
+    return areaColor * (NoL * shadow) * RT_SurfaceBrdf(N, V, L, albedo, metallic, roughness, F0, occlusion, energyCompensation);
 }
 
-// MaterialX GI-probe hits (MaterialHitMain.slang) light their surface as the legacy closest-hit does. These helpers are a copy
-// of its fold and lighting (RayTrace.hlsl), which keeps its inline code so legacy shader binaries stay unchanged: change both.
+// Every analytic light on a surface, each with its shadow ray.
+float3 RT_LightDirect(float3 P,
+                      float3 shadowOrigin,
+                      float3 N,
+                      float3 V,
+                      float3 albedo,
+                      float metallic,
+                      float roughness,
+                      float3 F0,
+                      float occlusion,
+                      float3 energyCompensation,
+                      bool skipArea = false)
+{
+    roughness = max(roughness, 0.04);
+    float3 lighting = 0.0.xxx;
+
+    for (uint i = 0; i < cb_numDirectionalLights; i++)
+    {
+        lighting += RT_ComputeSunLight(i, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
+                                       energyCompensation);
+    }
+
+    for (uint p = 0; p < cb_numPointLights; p++)
+    {
+        lighting += RT_ComputePointLight(p, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
+                                         energyCompensation);
+    }
+
+    for (uint j = 0; j < cb_numSpotLights; j++)
+    {
+        lighting += RT_ComputeSpotLight(j, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
+                                        energyCompensation);
+    }
+
+    if (skipArea)
+        return lighting;
+
+    for (uint k = 0; k < cb_numAreaLights; k++)
+    {
+        lighting += RT_ComputeAreaLight(k, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
+                                        energyCompensation);
+    }
+
+    return lighting;
+}
 
 // GI and reflection rays light their hits as Lumen's surface cache does: diffuse only, the specular colour folded into the
 // albedo as Unreal's EnvBRDFApproxFullyRough (diffuse + 0.45 x specular colour). A sharp highlight on a mirror would
@@ -1001,68 +985,17 @@ float3 RT_LightOpaque(float3 P,
     lighting *= occlusion;
 #endif
 
-    // Direct Lighting
-#ifdef PATH_TRACING
-    for (uint i = 0; i < cb_numDirectionalLights; i++)
-    {
-        DirectionalLight sun = LoadDirectionalLight(i);
-        float3 L = normalize(RotateVectorByQuat(float3(0, 0, 1), sun.rotation));
-        if (dot(N, L) <= 0.0 || sun.color.w <= 0.0)
-            continue;
-
-        float3 visibility = TraceSunShadow(shadowOrigin, L, N);
-        lighting += RT_DirectLight(sun, P, N, V, albedo, metallic, roughness, F0, occlusion,
-                                   visibility, energyCompensation);
-    }
-#else
-    // Assuming single sun for now, or loop for multiple
-    DirectionalLight sun = LoadDirectionalLight(0);
-    float3 sunDir = normalize(RotateVectorByQuat(float3(0, 0, -1), sun.rotation));
-    float3 L = normalize(-sunDir); // Negate: direction is ray dir, L is to-light
-    float3 sunShadow = TraceSunShadow(shadowOrigin, L, N);
-    for (uint i = 0; i < cb_numDirectionalLights; i++)
-    {
-        // Only shadowing the first one for now as per previous logic (or optimize shadow tracing)
-        float3 s = (i == 0) ? sunShadow : float3(1.0, 1.0, 1.0);
-        lighting += RT_DirectLight(LoadDirectionalLight(i), P, N, V, albedo, metallic, roughness, F0, occlusion, s,
-                                   energyCompensation);
-    }
-#endif
-
-    // Point Lights
-    for (uint p = 0; p < cb_numPointLights; p++)
-    {
-        if (LoadPointLight(p).color.w > 0.0) // intensity is .w
-        {
-            float dist = distance(P, LoadPointLight(p).position.xyz); // position is .xyz
-            if (dist < LoadPointLight(p).position.w) // radius is .w
-            {
-                lighting += RT_ComputePointLight(p, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
-                                                 energyCompensation);
-            }
-        }
-    }
-
-    // Spot Lights
-    for (uint j = 0; j < cb_numSpotLights; j++)
-    {
-        if (LoadSpotLight(j).color.w > 0.0) // intensity is .w
-            lighting += RT_ComputeSpotLight(j, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
-                                            energyCompensation);
-    }
-
-    if (skipArea)
-        return lighting;
-
-    // Area Lights
-    for (uint k = 0; k < cb_numAreaLights; k++)
-    {
-        if (LoadAreaLight(k).color.w > 0.0)
-            lighting += RT_ComputeAreaLight(k, P, shadowOrigin, N, V, albedo, metallic, roughness, F0, occlusion,
-                                            energyCompensation);
-    }
-
-    return lighting;
+    return lighting + RT_LightDirect(P,
+                                     shadowOrigin,
+                                     N,
+                                     V,
+                                     albedo,
+                                     metallic,
+                                     roughness,
+                                     F0,
+                                     occlusion,
+                                     energyCompensation,
+                                     skipArea);
 }
 
 #ifdef PATH_TRACING

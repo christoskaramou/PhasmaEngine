@@ -1,9 +1,7 @@
 #ifndef PBR_H_
 #define PBR_H_
 
-#ifndef PI
-#define PI 3.1415628
-#endif
+#include "../Common/Common.hlsl"
 
 float DGGX(float roughness, float3 N, float3 H)
 {
@@ -25,7 +23,8 @@ float GSchlick(float roughness, float NoV, float NoL)
 
 float V_SmithGGXCorrelated(float NoV, float NoL, float roughness)
 {
-    float a2 = roughness * roughness;
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha;
     float GGXV = NoL * sqrt(NoV * NoV * (1.0 - a2) + a2);
     float GGXL = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
     return 0.5 / (GGXV + GGXL);
@@ -56,29 +55,14 @@ float3 CookTorranceSpecular_GSchlick(float3 N, float3 H, float NoL, float NoV, f
     return specular * G * D;
 }
 
-float3 CookTorranceSpecular(float3 N, float3 H, float NoL, float NoV, float3 specular, float roughness)
-{
-    return CookTorranceSpecular_Disney(N, H, NoL, NoV, specular, roughness);
-}
-
 float3 Fresnel(float3 F0, float HoV)
 {
     return lerp(F0, 1.0, pow((1.0 - HoV), 5.0));
 }
 
-float3 FresnelIBL(float3 F0, float cosTheta, float roughness)
-{
-    return F0 + (max(1.0 - roughness, F0) - F0) * pow(1.0 - cosTheta, 5.0);
-}
-
 float3 ComputeF0(float3 base_color, float metallic)
 {
     return lerp(0.04, base_color, metallic);
-}
-
-float GetSpecularOcclusion(float NoV, float roughness, float ao)
-{
-    return saturate(pow(NoV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
 }
 
 #endif

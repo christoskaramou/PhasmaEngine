@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "API/Shader.h"
 #include "OpenPBRMask.h"
 
 namespace pe
@@ -14,6 +15,7 @@ namespace pe
     class Camera;
     class CommandBuffer;
     class Image;
+    struct Mesh;
     struct NodeId;
     class PassInfo;
     class Scene;
@@ -77,7 +79,26 @@ namespace pe
     static_assert(sizeof(VsmUniforms) <= 16384, "VsmUniforms must fit within 16 KB UBO limit");
 
     void BuildLocalShadowViews(Scene &scene, Camera *camera, VsmUniforms &out);
+
+    // Counter slots ShadowCullCS writes for its indirect lists.
+    constexpr uint32_t kShadowRegularCounter = 0u;
+    constexpr uint32_t kShadowVoxelCounter = 1u;
+    constexpr uint32_t kShadowAlphaCutCounter = 3u; // legacy cutouts and generated masks
+    constexpr uint32_t kShadowTintCounter = 4u;
+
+    // Setup shared by the cascade and the virtual shadow passes.
+    void ConfigureShadowRasterPassInfo(std::shared_ptr<PassInfo> &passInfo,
+                                       const std::string &name,
+                                       const std::string &shaderPath,
+                                       const std::vector<Define> &vertDefines = {},
+                                       const std::string &fragShaderPath = {});
     void ConfigureAlphaCutShadow(std::shared_ptr<PassInfo> &info, const char *name, bool generated, bool pull);
+    void ConfigureComputePassInfo(std::shared_ptr<PassInfo> &info,
+                                  const std::string &name,
+                                  const std::string &shaderPath,
+                                  const std::vector<Define> &defines = {});
+    void SetShadowDepthBias(CommandBuffer *cmd);
+    [[nodiscard]] std::array<vec4, 6> ExtractFrustumPlanes(const mat4 &m);
 
     struct VsmStats
     {
@@ -91,6 +112,34 @@ namespace pe
         uint32_t staticPagesCached = 0;
         uint32_t dynamicPagesComposited = 0;
         uint64_t totalDynamicComposites = 0;
+    };
+
+    // Settings baked into every cached page: a change to any of them redraws the whole atlas.
+    struct VsmRasterSettings
+    {
+        std::array<float, 3> depthBias{};
+        float shadowLodBias = -1.0f;
+        float clusterErrorPixels = -1.0f;
+        bool clusterGeometry = false;
+        bool lodEnabled = false;
+        float lodBias = -1.0f;
+        std::array<float, 3> lodDistances{};
+
+        bool operator==(const VsmRasterSettings &) const = default;
+    };
+
+    // Inclusive page rectangle of one level, in pages from the level's current origin.
+    struct VsmPageRange
+    {
+        int64_t minX;
+        int64_t maxX;
+        int64_t minY;
+        int64_t maxY;
+
+        bool Contains(int64_t x, int64_t y) const
+        {
+            return minX <= x && x <= maxX && minY <= y && y <= maxY;
+        }
     };
 
     class VirtualShadowMapPass : public IRenderPassComponent
@@ -149,11 +198,28 @@ namespace pe
             bool fallbackOnly = false;
             bool staticValid = false;
             bool dynamicDirty = false;
-            bool hasDynamicOverlay = false;
             uint32_t level = 0;
             int32_t worldPageX = 0;
             int32_t worldPageY = 0;
             uint64_t lastUsedFrame = 0;
+        };
+
+        using LevelSlots = std::array<std::vector<uint32_t>, kVsmTotalLevels>;
+
+        // What moved since the last frame, as world bounds.
+        struct CasterChanges
+        {
+            std::vector<AABB> staticBounds;       // pages here are freed
+            std::vector<AABB> dynamicBounds;      // pages here get their moving casters again
+            std::vector<AABB> matchedBounds;      // scene dirty bounds already covered; without the WPO pad, like them
+            std::vector<AABB> posedInPlaceBounds; // skinned nodes whose bounds did not change
+            bool dynamicSetChanged = false;
+        };
+
+        struct WpoCaster
+        {
+            AABB bounds;
+            float pad = 0.0f;
         };
 
         struct DynamicDrawItem
@@ -189,6 +255,7 @@ namespace pe
             int32_t worldX = 0;
             int32_t worldY = 0;
             bool fallbackOnly = false;
+            bool visible = false; // asked for by a pixel, not only kept ready for camera turns
         };
 
         struct SpotLightCacheState
@@ -221,7 +288,36 @@ namespace pe
             uint64_t projectionGeneration = 0ull;
         };
 
-        struct CachedMeshConstantsVersion
+        // How a light differs from the one its page-table slot cached.
+        struct LocalLightChange
+        {
+            bool owner = false;         // another light took the slot
+            bool projection = false;    // the cached pages no longer match the view
+            bool discontinuous = false; // requests recorded for the old view are useless
+        };
+
+        // Everything a page request readback depends on. Requests recorded under an equal state still name the same pages.
+        struct RequestState
+        {
+            uint64_t gridGeneration = 0ull;
+            uint64_t pageRemovalVersion = 0ull;
+            std::array<int32_t, kVsmClipmapCount> originX{};
+            std::array<int32_t, kVsmClipmapCount> originY{};
+            std::array<uint64_t, kVsmMaxSpotLights> spotOwners{};
+            std::array<uint64_t, kVsmMaxSpotLights> spotProjections{};
+            std::array<uint64_t, kVsmMaxPointLights> pointOwners{};
+            std::array<uint64_t, kVsmMaxPointLights> pointProjections{};
+
+            bool operator==(const RequestState &) const = default;
+        };
+
+        struct RecordedRequests
+        {
+            bool valid = false;
+            RequestState state{};
+        };
+
+        struct MeshConstantsVersion
         {
             uint64_t staticMaskVersion = 0ull;
             uint64_t meshConstantsVersion = 0ull;
@@ -229,21 +325,82 @@ namespace pe
             uint32_t meshCount = 0u;
             bool valid = false;
 
-            bool operator==(const CachedMeshConstantsVersion &other) const noexcept
-            {
-                return valid &&
-                       other.valid &&
-                       staticMaskVersion == other.staticMaskVersion &&
-                       meshConstantsVersion == other.meshConstantsVersion &&
-                       sourceBufferId == other.sourceBufferId &&
-                       meshCount == other.meshCount;
-            }
+            bool operator==(const MeshConstantsVersion &) const = default;
+        };
+
+        // Per-frame copies of the scene's mesh constants with either the static or the dynamic casters hidden.
+        struct MaskedMeshConstants
+        {
+            const char *name;
+            std::vector<Buffer *> buffers;
+            std::vector<MeshConstantsVersion> synced;
+        };
+
+        // The static and the dynamic page draws use the same shaders but own separate descriptor sets.
+        struct CasterPipelines
+        {
+            PassInfo *cull = nullptr;
+            PassInfo *traverse = nullptr;
+            PassInfo *emit = nullptr;
+            PassInfo *opaque = nullptr;
+            PassInfo *opaquePull = nullptr;
+            PassInfo *alphaCut = nullptr;
+            PassInfo *alphaCutPull = nullptr;
+            PassInfo *binOpaque = nullptr;
+            PassInfo *binAlphaCut = nullptr;
+        };
+
+        struct CasterPipelineUse
+        {
+            bool opaque = false;
+            bool opaquePull = false;
+            bool alphaCut = false;
+            bool alphaCutPull = false;
+
+            void Add(bool clusterPull, bool drawsOpaque, bool drawsAlphaCut);
         };
 
         struct ClusterPullDecision
         {
             bool runClusterTraversal = false;
             bool useClusterPull = false;
+        };
+
+        // One culled indirect list. A binned list draws each page from its own bin and replays the whole list only for
+        // pages whose bin overflowed.
+        struct CasterList
+        {
+            Buffer *indirect = nullptr;
+            Buffer *counters = nullptr;
+            uint32_t counterIndex = 0u;
+            Buffer *binIndirect = nullptr;
+            Buffer *binCounters = nullptr;
+            uint32_t maxDrawsPerPage = 0u;
+            bool binned = false;
+        };
+
+        struct LevelCasterLists
+        {
+            CasterList opaque;
+            CasterList alphaCut;
+        };
+
+        struct LevelCaster
+        {
+            uint32_t item = 0u; // index into m_dynamicDrawItems
+            VsmPageRange pages{};
+            uint32_t firstIndex = 0u;
+            uint32_t indexCount = 0u;
+        };
+
+        struct DynamicPageBatch
+        {
+            std::vector<DirtyPage> pages;
+            std::vector<uint8_t> hasOpaque;
+            std::vector<uint8_t> hasAlphaCut;
+            bool anyOpaque = false;
+            bool anyAlphaCut = false;
+            ClusterPullDecision cluster{};
         };
 
         [[nodiscard]] const mat4 &LevelViewProj(uint32_t level) const;
@@ -254,105 +411,158 @@ namespace pe
         [[nodiscard]] int32_t LevelOriginY(uint32_t level) const;
         [[nodiscard]] float LevelTexelSizeWorld(uint32_t level) const;
 
+        [[nodiscard]] static uint32_t PhysicalSlot(const DirtyPage &page) { return page.physY * kVsmAtlasPagesPerAxis + page.physX; }
+        [[nodiscard]] bool LocalPageOf(const PhysicalPageSlot &slot, DirtyPage &page) const;
+        [[nodiscard]] mat4 PageViewProj(uint32_t level, const DirtyPage &page) const;
+        [[nodiscard]] std::array<vec4, 6> PageAreaPlanes(uint32_t level, const std::vector<DirtyPage> &pages) const;
+
+        // Setup
+        [[nodiscard]] std::array<std::shared_ptr<PassInfo> *, 21> OwnedPassInfos();
         void EnsurePerFrameBuffers();
         void DestroyPerFrameBuffers();
         void EnsureBinBuffers();
         void DestroyBinBuffers();
         void EnsureAlphaCutBinBuffers();
         void DestroyAlphaCutBinBuffers();
-        void DestroyStaticMeshConstants();
-        void DestroyDynamicMeshConstants();
-        void RefreshAlphaCutCasterPresence();
+        void ResetCacheState();
+        void BindScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
+        void BindAlphaCutScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
+        void UpdateFrameDescriptors(uint32_t frame, Scene *scene);
+
+        // Views
         void CalculateClipmaps(Camera *camera);
+        void UpdateMarkingUniforms(Camera &camera);
+        void PlaceClipmapLevel(uint32_t level,
+                               float levelWidth,
+                               const mat4 &lightRotation,
+                               const vec4 &cameraLightSpace);
         friend void BuildLocalShadowViews(Scene &scene, Camera *camera, VsmUniforms &out);
         static uint32_t SelectSpotViews(Scene *scene,
                                         std::array<SpotLightCacheState, kVsmMaxSpotLights> &nextStates,
                                         float resolution);
-
+        [[nodiscard]] static LocalLightChange CompareSpot(const SpotLightCacheState &next, const SpotLightCacheState &prev);
+        [[nodiscard]] static LocalLightChange ComparePoint(const PointLightCacheState &next, const PointLightCacheState &prev);
         void CalculateSpotLights(Scene *scene);
+        [[nodiscard]] std::array<PointLightCacheState, kVsmMaxPointLights> AssignPointSlots(Scene *scene, Camera *camera) const;
         void CalculatePointLights(Scene *scene, Camera *camera);
-        void InvalidateSpotSlot(uint32_t spotSlot);
-        void InvalidatePointSlot(uint32_t pointSlot);
-        void BindScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
-        void BindAlphaCutScene(PassInfo &info, Scene &scene, uint32_t frame, Buffer *meshConstants);
-        void DrawMaskCasters(CommandBuffer *cmd,
-                             const OpenPBRMask &masks,
-                             const mat4 &vp,
-                             uint32_t frame,
-                             uint32_t page,
-                             bool binned,
-                             Buffer *alphaCutIndirect,
-                             Buffer *counters) const;
-        void UpdateFrameDescriptors(uint32_t frame, Scene *scene);
-        [[nodiscard]] ClusterPullDecision EvaluateClusterPull(float texelSizeWorld,
-                                                              const PassInfo *cullPass,
-                                                              const PassInfo *traversePass,
-                                                              const PassInfo *emitPass,
-                                                              const PassInfo *pullOpaquePass,
-                                                              const PassInfo *pullAlphaCutPass,
-                                                              bool needsAlphaCut) const;
-        void InvalidateCache(const vec3 &lightDir,
-                             float depthCenterZ,
-                             float shadowDistance,
-                             const std::array<float, 3> &depthBias,
-                             float shadowLodBias,
-                             float clusterErrorPixels,
-                             bool clusterGeometry,
-                             bool lodEnabled,
-                             float lodBias,
-                             const std::array<float, 3> &lodDistances,
-                             uint64_t fullInvVersion,
-                             uint64_t transformVersion);
+
+        // Cache invalidation
+        void InvalidateLevels(uint32_t firstLevel, uint32_t levelCount);
+        void AdoptPendingClipmapView();
+        void InvalidateCache(uint64_t fullInvVersion, uint64_t transformVersion);
+        void InvalidateChangedPages(uint64_t transformVersion, bool clipmapsChanged);
+        [[nodiscard]] bool ApplyPendingInvalidation();
         void RebuildDynamicNodeTracking();
         void RebuildDynamicSlots();
         void ProcessTransformUpdates();
+        void TrackCasterNode(uint32_t nodeIndex, CasterChanges &changes);
+        [[nodiscard]] std::vector<WpoCaster> GatherWpoCasters() const;
+        template <class Predicate>
+        [[nodiscard]] LevelSlots CollectLevelSlots(Predicate &&wanted) const;
+        template <class Visit>
+        void VisitCasterPages(const AABB &bounds, uint32_t level, std::vector<uint32_t> &levelSlots, Visit &&visit);
         void InvalidateWpoDynamicPages();
         void InvalidatePagesInBounds(const std::vector<AABB> &bounds, bool staticInvalidate);
+
+        // Page requests
+        [[nodiscard]] RequestState CurrentRequestState() const;
+        bool RequestPage(uint32_t level, uint32_t localX, uint32_t localY, bool fallbackOnly, bool visible);
+        uint32_t PinCoarseClipmapPages();
+        uint32_t ScanClipmapRequests(const uint32_t *requests, const RequestState &recorded);
+        uint32_t ScanLocalRequests(const uint32_t *requests, uint32_t level);
+        uint32_t ApplyRecordedRequests(uint32_t frame, bool invalidate);
+        uint32_t AllocateMissingPages();
+        void AssignPage(uint32_t physSlot, const RequestedMiss &miss);
+        void ScheduleDynamicComposites();
         void ProcessPageRequests(uint32_t frame, bool invalidate);
         uint32_t AllocateOrEvictSlot(bool allowEvictFallback);
         uint32_t AllocateOldestFallbackSlot();
         void RebuildCpuPageTable();
         void UploadPageTableIfDirty(CommandBuffer *cmd);
-        bool PrepareBinLevelBuffers(CommandBuffer *cmd,
-                                    uint32_t level,
-                                    const std::vector<DirtyPage> &dirtyPages,
-                                    uint32_t frame,
-                                    Buffer *srcIndirect,
-                                    Buffer *srcCounters,
-                                    Buffer *dstCounters,
-                                    Buffer *dstIndirect,
-                                    bool uploadDirtyPages,
-                                    uint32_t dirtyPageSlotOffset = 0u);
-        bool BinBucketDraws(CommandBuffer *cmd,
-                            PassInfo &binPassInfo,
-                            uint32_t level,
-                            const std::vector<DirtyPage> &dirtyPages,
-                            uint32_t frame,
-                            Buffer *srcIndirect,
-                            Buffer *srcCounters,
-                            uint32_t srcCounterIndex,
-                            uint32_t maxInputDraws,
-                            Buffer *dstCounters,
-                            Buffer *dstIndirect,
-                            uint32_t maxDrawsPerPage,
-                            bool uploadDirtyPages,
-                            Buffer *meshConstantsOverride = nullptr,
-                            uint32_t dirtyPageSlotOffset = 0u);
-        Buffer *SyncStaticMeshConstants(CommandBuffer *cmd, uint32_t frame);
-        Buffer *SyncDynamicMeshConstants(CommandBuffer *cmd, uint32_t frame);
+
+        // Shared by the static and the dynamic page draws
+        [[nodiscard]] CasterPipelines StaticPipelines() const;
+        [[nodiscard]] CasterPipelines DynamicPipelines() const;
+        [[nodiscard]] ClusterPullDecision EvaluateClusterPull(float texelSizeWorld,
+                                                              const CasterPipelines &pipelines,
+                                                              bool needsAlphaCut) const;
+        void BindUsedPipelines(const CasterPipelines &pipelines,
+                               const CasterPipelineUse &use,
+                               uint32_t frame,
+                               Buffer *meshConstants);
+        [[nodiscard]] static bool EnsureMeshConstantsCopy(MaskedMeshConstants &copies, uint32_t frame, size_t bytes);
+        static void DestroyMeshConstants(MaskedMeshConstants &copies);
+        Buffer *SyncMaskedMeshConstants(CommandBuffer *cmd,
+                                        MaskedMeshConstants &copies,
+                                        uint32_t frame,
+                                        bool hideDynamicCasters);
+        void CullLevelCasters(CommandBuffer *cmd,
+                              uint32_t level,
+                              const std::vector<DirtyPage> &pages,
+                              const CasterPipelines &pipelines,
+                              bool runClusterTraversal,
+                              float texelSizeWorld,
+                              Buffer *meshConstants);
+        [[nodiscard]] LevelCasterLists BinLevelCasters(CommandBuffer *cmd,
+                                                       uint32_t level,
+                                                       const std::vector<DirtyPage> &pages,
+                                                       uint32_t frame,
+                                                       const CasterPipelines &pipelines,
+                                                       bool binOpaque,
+                                                       bool binAlphaCut,
+                                                       Buffer *meshConstants,
+                                                       uint32_t dirtyPageOffset);
+        bool BinCasterList(CommandBuffer *cmd,
+                           PassInfo &binPass,
+                           uint32_t level,
+                           const std::vector<DirtyPage> &pages,
+                           uint32_t frame,
+                           const CasterList &list,
+                           Buffer *meshConstants,
+                           uint32_t dirtyPageOffset,
+                           bool uploadDirtyPages);
+        void UploadBinPages(uint32_t frame, const std::vector<DirtyPage> &pages, uint32_t dirtyPageOffset);
+        void BindCasterGeometry(CommandBuffer *cmd, bool clusterPull) const;
+        void PushPageConstants(CommandBuffer *cmd, const mat4 &pageViewProj) const;
+        void DrawCasterList(CommandBuffer *cmd, const CasterList &list, uint32_t page) const;
+        void DrawMaskCasters(CommandBuffer *cmd,
+                             const OpenPBRMask &masks,
+                             const mat4 &pageViewProj,
+                             const CasterList &list,
+                             uint32_t page) const;
+
+        // Static pages
+        void RenderStaticPages(CommandBuffer *cmd, uint32_t frame);
         void RenderDirtyLevelPages(CommandBuffer *cmd,
                                    uint32_t level,
                                    const std::vector<DirtyPage> &dirtyPages,
+                                   const CasterPipelines &pipelines,
                                    uint32_t frame,
                                    uint32_t regularCount,
-                                   bool hasVoxels,
                                    uint32_t voxelCount,
                                    Buffer *staticMc);
+
+        // Composite pages: the static tile plus the moving casters
+        bool GatherCompositePages();
         void GatherDynamicDrawItems();
-        void CompositeAndDrawDynamicPages(CommandBuffer *cmd,
-                                          const std::array<std::vector<DirtyPage>, kVsmTotalLevels> &compositePagesByLevel,
-                                          uint32_t frame);
+        [[nodiscard]] static DynamicDrawItem MakeDynamicDrawItem(const Mesh &mesh, uint32_t slot, const AABB &bounds);
+        bool GatherLevelCasters();
+        void CopyStaticTiles(CommandBuffer *cmd);
+        void CompositeAndDrawDynamicPages(CommandBuffer *cmd, uint32_t frame);
+        bool BatchDynamicPages(bool drawAlphaCut);
+        void DrawDynamicCastersIndirect(CommandBuffer *cmd, uint32_t frame);
+        void RenderDynamicLevel(CommandBuffer *cmd,
+                                uint32_t level,
+                                const CasterPipelines &pipelines,
+                                uint32_t frame,
+                                Buffer *dynamicMc);
+        void SelectDirectLods(uint32_t level);
+        void DrawDynamicCastersDirect(CommandBuffer *cmd, uint32_t frame);
+
+        void ClearEmptyScene(CommandBuffer *cmd, uint32_t frame);
+        void ClearAtlasesIfNeeded(CommandBuffer *cmd);
         void RecordPageMarking(CommandBuffer *cmd, uint32_t frame);
+        void PublishCounters();
 
         Image *m_physicalAtlas = nullptr;
         Image *m_staticPhysicalAtlas = nullptr;
@@ -366,19 +576,9 @@ namespace pe
         std::vector<Buffer *> m_binIndirect;
         std::vector<Buffer *> m_binAlphaCutCounters;
         std::vector<Buffer *> m_binAlphaCutIndirect;
-        std::vector<Buffer *> m_staticMeshConstants;
-        std::vector<CachedMeshConstantsVersion> m_staticMcSyncedVersion;
-        std::vector<Buffer *> m_dynamicMeshConstants;
-        std::vector<CachedMeshConstantsVersion> m_dynamicMcSyncedVersion;
-        std::vector<bool> m_requestsRecorded;
-        std::vector<uint64_t> m_recordedGridGeneration;
-        std::vector<uint64_t> m_recordedPageRemovalVersion;
-        std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginX;
-        std::vector<std::array<int32_t, kVsmClipmapCount>> m_recordedOriginY;
-        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotOwnerGenerations;
-        std::vector<std::array<uint64_t, kVsmMaxSpotLights>> m_recordedSpotProjectionGenerations;
-        std::vector<std::array<uint64_t, kVsmMaxPointLights>> m_recordedPointOwnerGenerations;
-        std::vector<std::array<uint64_t, kVsmMaxPointLights>> m_recordedPointProjectionGenerations;
+        MaskedMeshConstants m_staticMeshConstants{"VsmStaticMeshConstants_"};
+        MaskedMeshConstants m_dynamicMeshConstants{"VsmDynamicMeshConstants_"};
+        std::vector<RecordedRequests> m_recordedRequests;
 
         std::shared_ptr<PassInfo> m_clusterPullPassInfo;
         std::shared_ptr<PassInfo> m_alphaCutPassInfo;
@@ -408,26 +608,12 @@ namespace pe
 
         vec3 m_lightDir = vec3(0.f, -1.f, 0.f);
         vec3 m_lastLightDir = vec3(0.f, -1.f, 0.f);
-        float m_camLightZ = 0.f;
         float m_depthCenterZ = 0.f;
         float m_pendingDepthCenterZ = 0.f;
-        float m_maxCasterDepth = 250.f;
         float m_lastShadowDistance = 0.f;
         float m_pendingShadowDistance = 0.f;
-        std::array<float, 3> m_cachedDepthBias{0.0f, 0.0f, 0.0f};
-        std::array<float, 3> m_pendingDepthBias{0.0f, 0.0f, 0.0f};
-        float m_cachedShadowLodBias = -1.0f;
-        float m_pendingShadowLodBias = -1.0f;
-        float m_cachedClusterErrorPixels = -1.0f;
-        float m_pendingClusterErrorPixels = -1.0f;
-        bool m_cachedClusterGeometry = false;
-        bool m_pendingClusterGeometry = false;
-        bool m_cachedLodEnabled = false;
-        bool m_pendingLodEnabled = false;
-        float m_cachedLodBias = -1.0f;
-        float m_pendingLodBias = -1.0f;
-        std::array<float, 3> m_cachedLodDistances{0.0f, 0.0f, 0.0f};
-        std::array<float, 3> m_pendingLodDistances{0.0f, 0.0f, 0.0f};
+        VsmRasterSettings m_cachedRasterSettings{};
+        VsmRasterSettings m_pendingRasterSettings{};
         std::array<int32_t, kVsmClipmapCount> m_originPageX{};
         std::array<int32_t, kVsmClipmapCount> m_originPageY{};
 
@@ -452,6 +638,9 @@ namespace pe
         std::vector<uint32_t> m_dynamicNodeIndices;
         std::vector<uint32_t> m_dynamicSlotList;
         std::vector<DynamicDrawItem> m_dynamicDrawItems;
+        std::array<std::vector<DirtyPage>, kVsmTotalLevels> m_compositePagesByLevel;
+        std::array<std::vector<LevelCaster>, kVsmTotalLevels> m_levelCasters;
+        std::array<DynamicPageBatch, kVsmTotalLevels> m_dynamicBatches;
 
         uint64_t m_frameCounter = 0;
         uint64_t m_lastExecuteFrameCounter = ~0ull;
@@ -460,11 +649,7 @@ namespace pe
         uint64_t m_staticMaskVersion = 1ull;
         uint64_t m_lastFullInvalidationVersion = ~0ull;
         uint64_t m_lastTransformVersion = ~0ull;
-        uint64_t m_alphaCutPresenceGeoVersion = ~0ull;
-        uint64_t m_alphaCutPresenceFullInvVersion = ~0ull;
-        uint64_t m_alphaCutPresenceMeshConstantsVersion = ~0ull;
         uint32_t m_lastReqScanHits = 0u;
-        bool m_hasAlphaCutCasters = false;
         OpenPBRMask m_masks;        // static pages: VsmStaticMeshConstants hides dynamic casters
         OpenPBRMask m_dynamicMasks; // dynamic pages: VsmDynamicMeshConstants hides static casters
         bool m_maskEnabled = false;
@@ -473,6 +658,7 @@ namespace pe
         bool m_pendingFullInvalidate = false;
         bool m_pendingSceneInvalidated = false;
         bool m_pendingGridChanged = false;
+        bool m_pendingClipmapInvalidate = false;
         bool m_atlasNeedsFullClear = true;
         bool m_pageTableUploadedOnce = false;
         bool m_cpuPageTableDirty = true;

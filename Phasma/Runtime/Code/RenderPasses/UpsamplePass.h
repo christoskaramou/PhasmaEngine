@@ -39,8 +39,17 @@ namespace pe
             return m_viewportRT && output && output != m_viewportRT && CopiesInput(output);
         }
 
+        // HDR at native size: the shader only removes infinite and NaN pixels.
+        bool IsUnfiltered() const
+        {
+            const Image *output = OutputImage();
+            return m_viewportRT && output && IsNativeSize(*output);
+        }
+
     private:
-        Image *OutputImage();
+        Image *OutputImage() const;
+        bool IsNativeSize(const Image &output) const;
+        int RequestedFilter(const PostProcessProfile &profile) const;
         bool CopiesInput(Image *output) const;
 
         Image *m_viewportRT = nullptr;

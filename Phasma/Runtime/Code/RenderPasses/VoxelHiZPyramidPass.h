@@ -1,11 +1,12 @@
 #pragma once
 
+#include "RenderPasses/HiZPyramid.h"
+
 namespace pe
 {
     class CommandBuffer;
     class Camera;
     class Image;
-    class Descriptor;
     class PassInfo;
     class RGBuilder;
     class Scene;
@@ -33,21 +34,18 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         void SetScene(Scene *scene);
-        Image *GetPyramid() const { return m_pyramid; }
+        Image *GetPyramid() const { return m_pyramid.GetImage(); }
         bool HasValidHistoryFor(const Scene *scene) const;
         const mat4 &GetLastWrittenViewProjection() const { return m_lastWrittenViewProj; }
 
     private:
         void AcquireTargets();
-        void DestroyDescriptors();
         void InvalidateHistory();
 
         Scene *m_scene = nullptr;
         Image *m_depth = nullptr;
-        Image *m_pyramid = nullptr;
+        HiZPyramid m_pyramid;
         std::shared_ptr<PassInfo> m_copyPassInfo; // scene depth (sampled) -> pyramid mip 0
-        Descriptor *m_copySet = nullptr;          // {sampled depth, storage mip 0}
-        std::vector<Descriptor *> m_reduceSets;   // {storage mip i, storage mip i+1}, i = 0..N-2
         uint64_t m_lastWrittenFrameCounter = ~0ull;
         const Scene *m_lastWrittenScene = nullptr;
         uint32_t m_lastWrittenSceneGeneration = 0;

@@ -38,7 +38,7 @@ uint PtPanelKey(AreaLight light, uint index, float3 pointWS)
 void PtStream(inout PtReservoir r, PtSurface s, uint key, float3 pointWS, float factor, float u)
 {
     float3 color = RT_ComputeAreaLight(key >> 24, s.P, s.origin, s.N, s.V, s.albedo, s.metallic,
-                                       s.roughness, s.F0, 1.0, 1.0.xxx, true, pointWS);
+                                       s.roughness, s.F0, 1.0, s.energyCompensation, true, pointWS);
     color = all(isfinite(color)) ? max(color, 0.0) : 0.0.xxx;
 
     // Keep support even across a moving terminator. The floor cancels in W, not added to radiance.

@@ -185,8 +185,7 @@ namespace pe
     // True once a pass failed to build because the browser's shader bake lacks a module it needs; it stays off.
     [[nodiscard]] bool IsSceneRenderGraphPassUnavailable(SceneRenderGraphPassId passId);
 
-    void UpdateSceneRenderGraphPassComponents(const OrderedMap<size_t, IRenderPassComponent *> &renderPassComponents,
-                                              const SceneRenderGraphPassComponents &components,
+    void UpdateSceneRenderGraphPassComponents(const SceneRenderGraphPassComponents &components,
                                               const SceneRenderGraphPassCondition &isPassEnabled);
 
     void SetSceneRenderGraphPassScene(const SceneRenderGraphPassComponents &components, Scene &scene);

@@ -29,7 +29,7 @@ namespace pe
         void SetFrameDisplayOverride(Image *image) { m_frameDisplayOverride = image; }
         Image *GetViewportRT() const { return m_viewportRT; }
         Image *GetDepthStencilRT() const { return m_depthStencil; }
-        Image *GetScreenshotRT() const { return m_screenshotRT; }
+        Image *GetScreenshotRT(); // created by the first screenshot, freed with the render targets
         const SkyBox &GetSkyBox() const { return m_skyBox; }
         Image *GetIBL_LUT() const { return m_ibl_brdf_lut; }
 

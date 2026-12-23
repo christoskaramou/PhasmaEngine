@@ -1,41 +1,6 @@
 #ifndef TONEMAPPING_H_
 #define TONEMAPPING_H_
 
-float3 Reinhard(float3 hdr)
-{
-    float k = 1.0;
-    return hdr / (hdr + k);
-}
-
-float3 ReinhardInverse(float3 sdr)
-{
-    float k = 1.0;
-    return k * sdr / (k - sdr);
-}
-
-float3 ToneMapReinhard(float3 color, float exposure)
-{
-    return 1.0 - exp(-color * exposure);
-}
-
-static const float A = 0.15;
-static const float B = 0.50;
-static const float C = 0.10;
-static const float D = 0.20;
-static const float E = 0.02;
-static const float F = 0.30;
-static const float W = 11.2;
-float3 Uncharted2(float3 x)
-{
-    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
-}
-
-float3 TonemapFilmic(float3 color, float exposure)
-{
-    float3 col = Uncharted2(color * exposure) * (1.0 / Uncharted2(W));
-    return pow(col, 1.0f / 2.2f);
-}
-
 //== ACESFitted ===========================
 //  Baking Lab
 //  by MJP and David Neubelt
@@ -77,16 +42,6 @@ float3 ACESFitted(float3 color)
     color = clamp(color, 0.0, 1.0);
 
     return color;
-}
-
-float3 ACESFilm(float3 x)
-{
-    float a = 2.51f;
-    float b = 0.03f;
-    float c = 2.43f;
-    float d = 0.59f;
-    float e = 0.14f;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
 #endif

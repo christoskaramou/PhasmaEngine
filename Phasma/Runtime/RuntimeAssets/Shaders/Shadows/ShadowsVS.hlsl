@@ -179,6 +179,75 @@ float4x4 LoadMatrix(uint offset)
 float4x4 GetMeshMatrix(uint id)               { return LoadMatrix(constants[id].meshDataOffset); }
 float4x4 GetJointMatrix(uint id, uint index)  { return LoadMatrix(constants[id].meshDataOffset + MESH_DATA_SIZE + index * MATRIX_SIZE); }
 
+struct ShadowVertex
+{
+    float3 position;
+    float2 uv;
+    uint4 joints;
+    float4 weights;
+};
+
+ShadowVertex PeLoadShadowVertex(PE_SHADOW_VS_INPUT input)
+{
+    ShadowVertex vertex;
+#ifdef PE_CLUSTER_VERTEX_PULL
+    PePullShadowVertex(input, vertex.position, vertex.uv, vertex.joints, vertex.weights);
+#else
+    vertex.position = input.position;
+    vertex.uv = input.uv;
+    vertex.joints = input.joints;
+    vertex.weights = input.weights;
+#endif
+    return vertex;
+}
+
+// A sprite frame blend stores its second frame in the joints, so it is never skinned or moved by WPO.
+bool PeIsSpriteFrameBlend(ShadowVertex vertex)
+{
+    return vertex.joints.w == SPRITE_FRAME_BLEND_MARKER;
+}
+
+float4x4 PeShadowJointTransform(uint id, ShadowVertex vertex)
+{
+    if (pc.jointsCount == 0u || PeIsSpriteFrameBlend(vertex))
+        return identity_mat;
+
+    // Non-skinned nodes allocate no joint tail; zero weights keep them from loading past NodeGpuData.
+    const float4 weights = vertex.weights;
+    const float weightSum = weights[0] + weights[1] + weights[2] + weights[3];
+    if (weightSum <= 0.0)
+        return identity_mat;
+
+    return mul(GetJointMatrix(id, vertex.joints[0]), weights[0]) +
+           mul(GetJointMatrix(id, vertex.joints[1]), weights[1]) +
+           mul(GetJointMatrix(id, vertex.joints[2]), weights[2]) +
+           mul(GetJointMatrix(id, vertex.joints[3]), weights[3]);
+}
+
+float4 PeShadowClipPosition(uint id, ShadowVertex vertex)
+{
+    const Mesh_Constants mesh = constants[id];
+    const float4x4 world = mul(PeShadowJointTransform(id, vertex), GetMeshMatrix(id));
+    const bool hasWpo = !PeIsSpriteFrameBlend(vertex) && (mesh.editorFlags & PE_EDITOR_FLAG_WPO) != 0u;
+
+    float4 positionCS;
+    if (hasWpo)
+    {
+        const float4 wpoTime = PeLoadWpoTime(data);
+        float3 worldPosition = mul(float4(vertex.position, 1.0f), world).xyz;
+        worldPosition += PeEvaluateWpoOffset(worldPosition, vertex.position, mesh, wpoTime.x, wpoTime.zw);
+        positionCS = mul(float4(worldPosition, 1.0f), pc.vp);
+    }
+    else
+    {
+        positionCS = mul(float4(vertex.position, 1.0), mul(world, pc.vp));
+    }
+
+    return ApplyViewportYConvention(positionCS);
+}
+
+// Outside the reverse-Z clip range: the caster's triangles are dropped.
+static const float4 PE_CULLED_POSITION = float4(0.0, 0.0, -1.0, 1.0);
 
 #ifdef PE_VSM_ALPHA_CUT
 VS_OUTPUT_Position_Uv_ID mainVS(PE_SHADOW_VS_INPUT input)
@@ -191,66 +260,23 @@ VS_OUTPUT_Position_Uv_ID mainVS(PE_SHADOW_VS_INPUT input)
 
     if (PeSkipsShadowCaster(constants[id]))
     {
-        output.position = float4(0.0, 0.0, -1.0, 1.0);
+        output.position = PE_CULLED_POSITION;
         return output;
     }
 
-#ifdef PE_CLUSTER_VERTEX_PULL
-    float3 inPos;
-    float2 inUv;
-    uint4 inJoints;
-    float4 inWeights;
-    PePullShadowVertex(input, inPos, inUv, inJoints, inWeights);
-#else
-    float3 inPos = input.position;
-    float2 inUv = input.uv;
-    uint4 inJoints = input.joints;
-    float4 inWeights = input.weights;
-#endif
-
-    output.uv = inUv;
+    const ShadowVertex vertex = PeLoadShadowVertex(input);
+    output.uv = vertex.uv;
 #ifdef PE_SHADOW_MASK_ELIGIBILITY
     // VsmAlphaCutPS leaves eligible triangles of generated-mask casters to the module's shadow pass.
-    const bool maskEligible = PeUsesGeneratedMask(constants[id]) && PeShadowMaskEligible(input, inWeights, inJoints);
+    const bool maskEligible = PeUsesGeneratedMask(constants[id]) &&
+                              PeShadowMaskEligible(input, vertex.weights, vertex.joints);
     output.visEligible = maskEligible ? 1u : 0u;
 #endif
-    const bool spriteFrameBlend = inJoints.w == SPRITE_FRAME_BLEND_MARKER;
-    output.nextUv = spriteFrameBlend ? float2(asfloat(inJoints.x), asfloat(inJoints.y)) : inUv;
-    output.spriteBlend = spriteFrameBlend ? asfloat(inJoints.z) : 0.0f;
 
-    float4x4 jointTransform = identity_mat;
-    bool jointSkinning = pc.jointsCount > 0 && !spriteFrameBlend;
-    if (jointSkinning)
-    {
-        float weightSum = inWeights[0] + inWeights[1] + inWeights[2] + inWeights[3];
-        // Non-skinned nodes allocate no joint tail; zero weights keep them from loading past NodeGpuData.
-        if (weightSum > 0.0)
-        {
-            jointTransform = mul(GetJointMatrix(id, inJoints[0]), inWeights[0]) +
-                             mul(GetJointMatrix(id, inJoints[1]), inWeights[1]) +
-                             mul(GetJointMatrix(id, inJoints[2]), inWeights[2]) +
-                             mul(GetJointMatrix(id, inJoints[3]), inWeights[3]);
-        }
-    }
-
-    Mesh_Constants mcShadow = constants[id];
-    float4x4 combinedMatrix = mul(jointTransform, GetMeshMatrix(id));
-    float4 positionCS;
-    if (!spriteFrameBlend && (mcShadow.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-    {
-        float4 wpoTime = PeLoadWpoTime(data);
-        float3 wp = mul(float4(inPos, 1.0f), combinedMatrix).xyz;
-        wp += PeEvaluateWpoOffset(wp, inPos, mcShadow, wpoTime.x, wpoTime.zw);
-        positionCS = mul(float4(wp, 1.0f), pc.vp);
-    }
-    else
-    {
-        float4x4 final = mul(combinedMatrix, pc.vp);
-        positionCS = mul(float4(inPos, 1.0), final);
-    }
-
-    output.position = ApplyViewportYConvention(positionCS);
-
+    const bool spriteFrameBlend = PeIsSpriteFrameBlend(vertex);
+    output.nextUv = spriteFrameBlend ? asfloat(vertex.joints.xy) : vertex.uv;
+    output.spriteBlend = spriteFrameBlend ? asfloat(vertex.joints.z) : 0.0f;
+    output.position = PeShadowClipPosition(id, vertex);
     return output;
 }
 #else
@@ -262,70 +288,28 @@ VS_OUTPUT_Position_Uv mainVS(PE_SHADOW_VS_INPUT input)
 
     if (PeSkipsShadowCaster(constants[id]))
     {
-        output.position = float4(0.0, 0.0, -1.0, 1.0);
+        output.position = PE_CULLED_POSITION;
         return output;
     }
+
 #ifdef PE_SHADOW_TINT
     output.transmittance = materials[constants[id].materialId].shadowTransmittance.rgb;
 #endif
 
 #ifdef PE_GENERATED_MASK
-    const bool generatedMask = PeUsesGeneratedMask(constants[id]);
-    if (generatedMask)
+    if (PeUsesGeneratedMask(constants[id]))
     {
-        output.position = float4(0.0, 0.0, -1.0, 1.0);
+        output.position = PE_CULLED_POSITION;
         return output;
     }
 #endif
 
-#ifdef PE_CLUSTER_VERTEX_PULL
-    float3 inPos;
-    float2 inUv;
-    uint4 inJoints;
-    float4 inWeights;
-    PePullShadowVertex(input, inPos, inUv, inJoints, inWeights);
-#else
-    float3 inPos = input.position;
-    float2 inUv = input.uv;
-    uint4 inJoints = input.joints;
-    float4 inWeights = input.weights;
+    const ShadowVertex vertex = PeLoadShadowVertex(input);
+#ifndef PE_CLUSTER_VERTEX_PULL
     // Keep UV live: reflection derives the packed depth-stream stride from vertex inputs.
-    output.uv = inUv;
+    output.uv = vertex.uv;
 #endif
-
-    float4x4 jointTransform = identity_mat;
-    bool jointSkinning = pc.jointsCount > 0;
-    if (jointSkinning)
-    {
-        float weightSum = inWeights[0] + inWeights[1] + inWeights[2] + inWeights[3];
-        // Non-skinned nodes allocate no joint tail; zero weights keep them from loading past NodeGpuData.
-        if (weightSum > 0.0)
-        {
-            jointTransform = mul(GetJointMatrix(id, inJoints[0]), inWeights[0]) +
-                             mul(GetJointMatrix(id, inJoints[1]), inWeights[1]) +
-                             mul(GetJointMatrix(id, inJoints[2]), inWeights[2]) +
-                             mul(GetJointMatrix(id, inJoints[3]), inWeights[3]);
-        }
-    }
-
-    Mesh_Constants mcShadow = constants[id];
-    float4x4 combinedMatrix = mul(jointTransform, GetMeshMatrix(id));
-    float4 positionCS;
-    if (inJoints.w != SPRITE_FRAME_BLEND_MARKER && (mcShadow.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-    {
-        float4 wpoTime = PeLoadWpoTime(data);
-        float3 wp = mul(float4(inPos, 1.0f), combinedMatrix).xyz;
-        wp += PeEvaluateWpoOffset(wp, inPos, mcShadow, wpoTime.x, wpoTime.zw);
-        positionCS = mul(float4(wp, 1.0f), pc.vp);
-    }
-    else
-    {
-        float4x4 final = mul(combinedMatrix, pc.vp);
-        positionCS = mul(float4(inPos, 1.0), final);
-    }
-
-    output.position = ApplyViewportYConvention(positionCS);
-
+    output.position = PeShadowClipPosition(id, vertex);
     return output;
 }
 #endif

@@ -24,6 +24,7 @@ namespace pe
         shadergen.emitScopeBegin(stage);
         shadergen.emitLine("float3 peRadiance", stage);
         shadergen.emitLine("pe_light_sample(peLight, " + prefix + mx::HW::T_POSITION_WORLD + ", L, peRadiance, occlusion)", stage);
+        shadergen.emitLine("if (all(peRadiance == float3(0.0, 0.0, 0.0))) continue", stage);
 
         if (bsdf->hasClassification(mx::ShaderNode::Classification::BSDF_R))
         {

@@ -42,9 +42,17 @@ namespace pe
     void AabbsPass::UpdatePassInfo()
     {
         m_passInfo->name = "AABBs_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsVS.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_LINE_WIDTH, PE_DYNAMIC_STATE_DEPTH_TEST_ENABLE, PE_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
+        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsVS.hlsl",
+                                                  .entryPoint = "mainVS",
+                                                  .stage = PE_SHADER_STAGE_VERTEX});
+        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AABBsPS.hlsl",
+                                                  .entryPoint = "mainPS",
+                                                  .stage = PE_SHADER_STAGE_FRAGMENT});
+        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT,
+                                     PE_DYNAMIC_STATE_SCISSOR,
+                                     PE_DYNAMIC_STATE_LINE_WIDTH,
+                                     PE_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+                                     PE_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
         const bool expandEdges = RHII.GetApi() == PE_GRAPHICS_API_DX12;
         m_passInfo->topology = expandEdges ? PE_TOPOLOGY_TRIANGLE_STRIP : PE_TOPOLOGY_LINE_LIST;
         if (expandEdges)
@@ -59,9 +67,6 @@ namespace pe
 
     void AabbsPass::Update()
     {
-        if (!Settings::Get<SceneSettings>().draw_aabbs)
-            return;
-
         Scene &scene = *GetActiveScene();
         if (scene.GetMeshCount() == 0)
             return;

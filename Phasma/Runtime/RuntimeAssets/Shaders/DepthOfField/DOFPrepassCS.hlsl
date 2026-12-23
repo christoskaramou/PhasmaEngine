@@ -13,25 +13,31 @@
 
 groupshared uint g_tileRadius;
 
-// Depth can be at the render scale while the frame is at the display's size.
-int2 DepthTexel(Texture2D<float> tex, uint2 pixel, float2 frameSize)
+// Depth is jittered and can be at the render scale, while the frame is neither.
+float2 DepthPosition(Texture2D<float> tex, uint2 pixel, float2 frameSize)
 {
     uint width, height;
     tex.GetDimensions(width, height);
-    return int2((float2(pixel) + 0.5) * float2(width, height) / frameSize);
+    const float2 size = float2(width, height);
+    return clamp(((float2(pixel) + 0.5) / frameSize + pc.jitter) * size, 0.5, size - 0.5);
+}
+
+float LoadDepth(Texture2D<float> tex, uint2 pixel, float2 frameSize)
+{
+    return tex.Load(int3(DepthPosition(tex, pixel, frameSize), 0));
 }
 
 // The perspective projection is infinite reverse-Z (d = near / z), so d / near is the inverse view depth.
 float InverseDepth(uint2 pixel, float2 frameSize)
 {
-    float d = Depth.Load(int3(DepthTexel(Depth, pixel, frameSize), 0));
+    float d = LoadDepth(Depth, pixel, frameSize);
 
     // The forward pass writes depth for its own surfaces, faint panes included: when it ran, take the scene depth
     // from before it, and the transparent surfaces that hide what is behind them, which it leaves in TransparentDepth.
     if ((pc.flags & DOF_TRANSPARENT_DEPTH) != 0u)
     {
-        const float opaque = OpaqueDepth.Load(int3(DepthTexel(OpaqueDepth, pixel, frameSize), 0));
-        d = max(opaque, TransparentDepth.Load(int3(DepthTexel(TransparentDepth, pixel, frameSize), 0)));
+        const float opaque = LoadDepth(OpaqueDepth, pixel, frameSize);
+        d = max(opaque, LoadDepth(TransparentDepth, pixel, frameSize));
     }
 
     return d / pc.nearPlane;
@@ -50,7 +56,7 @@ float ResolveNearDepth(uint2 pixel, uint2 size, float depth, float focus, float 
     if (depth > focus || all(pixel == size / 2))
         return depth;
 
-    float2 st = (float2(pixel) + 0.5) * float2(width, height) / float2(size);
+    float2 st = DepthPosition(Depth, pixel, float2(size));
     int2 stepDir = int2(sign(frac(st) - 0.5));
     uint2 adjacent = uint2(clamp(int2(pixel) + stepDir, 0, int2(size) - 1));
     float nearDepth = max(InverseDepth(uint2(adjacent.x, pixel.y), float2(size)),

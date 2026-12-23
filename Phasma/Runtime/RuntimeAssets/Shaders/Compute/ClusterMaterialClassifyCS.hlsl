@@ -63,11 +63,7 @@ void mainClassifyCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, ui
             }
 
             const Mesh_Constants mc = pe_constants[vis.x - 1u];
-            const bool ineligible = (openpbrActive && (mc.editorFlags & 32u) != 0u) ||
-                                    mc.clusterBvhRootCount == 0u ||
-                                    (mc.renderType != 1u && mc.renderType != 2u) ||
-                                    (mc.editorFlags & 20u) != 0u;
-            if (ineligible)
+            if (!PeIsClusterDirectShaded(mc, openpbrActive))
                 continue;
 
             localMask |= 2u;

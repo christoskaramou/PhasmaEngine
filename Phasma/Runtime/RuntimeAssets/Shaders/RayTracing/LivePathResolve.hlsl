@@ -11,6 +11,7 @@ struct ResolveConstants
 [[vk::binding(0, 0)]] Texture2D<float4> ptHistory : register(t0);
 [[vk::binding(1, 0)]] Texture2D<float4> normalRough : register(t1);
 [[vk::binding(2, 0)]] Texture2D<float4> motionDepth : register(t2);
+// a: PtSurfaceGuides' response. rgb: albedo when it is 0, otherwise the camera hit's own emission, which ptHistory lacks.
 [[vk::binding(3, 0)]] Texture2D<float4> albedoReactive : register(t3);
 [[vk::binding(4, 0)]] Texture2D<float4> prevColor : register(t4);
 [[vk::binding(5, 0)]] Texture2D<float4> prevGeometry : register(t5);
@@ -29,10 +30,12 @@ float Peak(float3 c)
     return max(c.r, max(c.g, c.b));
 }
 
-float4 GatherHistory(int2 p, int2 size, float4 motion, float4 nr, float reactive)
+// Bilinear history of the same surface. Stored depth is positive for ResolveSurface and negative for ResolveWhileStill,
+// so `depthSign` keeps the two apart; pixels without either store zero and match neither.
+float4 GatherHistory(int2 p, int2 size, float4 motion, float3 normal, float minNormalDot, float depthSign)
 {
     float2 pos = float2(p) + motion.xy * size;
-    if (pc.historyValid == 0 || motion.z <= 0.0 || reactive > 0.0)
+    if (pc.historyValid == 0 || motion.z <= 0.0)
         return 0.0;
 
     if (any(pos < -0.5) || any(pos >= float2(size) - 0.5))
@@ -42,10 +45,8 @@ float4 GatherHistory(int2 p, int2 size, float4 motion, float4 nr, float reactive
     float2 f = frac(pos);
     float4 sum = 0.0;
     float coverage = 0.0;
-    float roughFactor = smoothstep(0.25, 0.85, nr.w);
-    float minNormalDot = lerp(0.93, 0.78, roughFactor);
 
-    // Reject individual taps before interpolation. Reactive surfaces leave a zero geometry guide.
+    // Reject individual taps before interpolation.
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -55,7 +56,7 @@ float4 GatherHistory(int2 p, int2 size, float4 motion, float4 nr, float reactive
             continue;
 
         float4 g = prevGeometry[q];
-        if (abs(g.w - motion.z) > motion.z * 0.015 || dot(g.xyz, nr.xyz) <= minNormalDot)
+        if (abs(g.w * depthSign - motion.z) > motion.z * 0.015 || dot(g.xyz, normal) <= minNormalDot)
             continue;
 
         float2 w = lerp(1.0 - f, f, float2(offset));
@@ -90,7 +91,7 @@ Neighborhood FilterCurrent(int2 p, int2 size, float depth, float4 nr, float4 mat
     float normalMin = lerp(0.90, 0.70, roughFactor);
     float invNormalSpan = rcp(max(1.0 - normalMin, 0.05));
     float centerLum = dot(material.rgb, luma);
-    float demodFactor = roughFactor * (1.0 - material.a) * smoothstep(0.03, 0.12, centerLum);
+    float demodFactor = roughFactor * smoothstep(0.03, 0.12, centerLum);
     float albedoEdge = lerp(12.0, 3.0, demodFactor);
     float distFalloff = lerp(0.18, 0.09, roughFactor);
     bool wideOuter = roughFactor > 0.5;
@@ -148,7 +149,7 @@ Neighborhood FilterCurrent(int2 p, int2 size, float depth, float4 nr, float4 mat
     // A lone diffuse bounce may be the only light in a footprint. Limit HDR outliers,
     // not ordinary hits with no neighboring contribution this frame.
     float limit = max(1.0, Peak(4.0 * mean + 5.0 * sigma));
-    float strength = saturate(weights - 2.0) * (1.0 - material.a);
+    float strength = saturate(weights - 2.0);
     float scale = lerp(1.0, saturate(limit / max(Peak(brightest.rgb), 0.001)), strength);
 
     Neighborhood result;
@@ -167,14 +168,15 @@ Neighborhood FilterCurrent(int2 p, int2 size, float depth, float4 nr, float4 mat
 
 float4 ResolveSurface(int2 p, int2 size, float4 motion, float4 nr, float4 material, float3 center)
 {
-    float4 history = GatherHistory(p, size, motion, nr, material.a);
+    float roughFactor = smoothstep(0.25, 0.85, nr.w);
+    float4 history = GatherHistory(p, size, motion, nr.xyz, lerp(0.93, 0.78, roughFactor), 1.0);
+
     Neighborhood local = FilterCurrent(p, size, motion.w, nr, material, center);
 
     float speed = length(motion.xy * size);
     // Keep diffuse history during a pan. Only moving glossy reflections need a shorter lifetime.
     float glossy = 1.0 - smoothstep(0.05, 0.5, nr.w);
-    float roughFactor = smoothstep(0.25, 0.85, nr.w);
-    float unstable = max(material.a, saturate((speed - 1.0) / 7.0) * glossy);
+    float unstable = saturate((speed - 1.0) / 7.0) * glossy;
     float floorWidth = lerp(0.01, 0.10, nr.w * saturate(1.0 - speed));
     float3 extent = local.sigma * lerp(2.0, 0.75, unstable) + local.mean * 0.25 + floorWidth;
     float3 delta = history.rgb - local.mean;
@@ -184,55 +186,14 @@ float4 ResolveSurface(int2 p, int2 size, float4 motion, float4 nr, float4 materi
     float age = min(history.a, lerp(stillCap, 9.0, saturate(speed / 8.0)));
     age *= confidence * (1.0 - 0.35 * unstable);
 
-    float spatial = lerp(0.95, 0.72, saturate(age / 24.0)) * (1.0 - material.a);
+    float spatial = lerp(0.95, 0.72, saturate(age / 24.0));
     float3 current = lerp(local.center, local.mean, spatial);
     float3 clipped = local.mean + delta / max(1.0, distanceRatio);
     return float4(lerp(current, clipped, age / (age + 1.0)), age + 1.0);
 }
 
-float4 GatherTransmissiveHistory(int2 p, int2 size, float4 motion, float3 normal)
-{
-    float2 pos = float2(p) + motion.xy * size;
-    if (pc.historyValid == 0 || motion.z <= 0.0)
-        return 0.0;
-
-    if (any(pos < -0.5) || any(pos >= float2(size) - 0.5))
-        return 0.0;
-
-    int2 base = int2(floor(pos));
-    float2 f = frac(pos);
-    float4 sum = 0.0;
-    float coverage = 0.0;
-
-    [unroll]
-    for (int i = 0; i < 4; ++i)
-    {
-        int2 offset = int2(i & 1, i >> 1);
-        int2 q = base + offset;
-        if (any(q < 0) || any(q >= size))
-            continue;
-
-        float4 g = prevGeometry[q];
-        if (g.w >= 0.0)
-            continue;
-
-        float prevDepth = -g.w;
-        if (abs(prevDepth - motion.z) > motion.z * 0.015 || dot(g.xyz, normal) <= 0.95)
-            continue;
-
-        float2 w = lerp(1.0 - f, f, float2(offset));
-        float weight = w.x * w.y;
-        sum += weight * prevColor[q];
-        coverage += weight;
-    }
-
-    if (coverage < 0.1 || !all(isfinite(sum)))
-        return 0.0;
-
-    return float4(sum.rgb / coverage, sum.a * min(1.0, coverage * 1.4));
-}
-
-float4 ResolveTransmissive(int2 p, int2 size, float4 motion, float4 nr, float3 center)
+// Glass, blended sheets and lit emitters: history only while the picture is still.
+float4 ResolveWhileStill(int2 p, int2 size, float4 motion, float4 nr, float3 center)
 {
     float3 sum = 0.0;
     float3 squares = 0.0;
@@ -281,7 +242,7 @@ float4 ResolveTransmissive(int2 p, int2 size, float4 motion, float4 nr, float3 c
     float3 cleanCenter = Peak(center) == Peak(brightest.rgb) ? center * scale : center;
     float3 cleanMean = (sum + brightest.rgb * scale * brightest.a) / (weights + brightest.a);
 
-    float4 history = GatherTransmissiveHistory(p, size, motion, nr.xyz);
+    float4 history = GatherHistory(p, size, motion, nr.xyz, 0.95, -1.0);
     float speed = length(motion.xy * size);
     float motionFade = saturate(1.0 - speed * 0.5);
     float3 extent = sigma * 2.5 + cleanMean * 0.35 + 0.05;
@@ -313,23 +274,25 @@ void mainCS(uint3 id : SV_DispatchThreadID)
     float4 geometry = 0.0;
 
     bool valid = all(isfinite(motion)) && all(isfinite(nr)) && all(isfinite(material));
-    if (valid && motion.w > 0.0 && dot(nr.xyz, nr.xyz) > 0.5)
+    if (valid && motion.w > 0.0 && dot(nr.xyz, nr.xyz) > 0.5 && material.a < 1.0)
     {
         if (material.a < 0.0)
         {
-            color = ResolveTransmissive(p, int2(width, height), motion, nr, center);
+            color = ResolveWhileStill(p, int2(width, height), motion, nr, center);
             geometry = float4(nr.xyz, -motion.w);
         }
-        else if (material.a < 1.0)
+        else
         {
             color = ResolveSurface(p, int2(width, height), motion, nr, material, center);
-            if (material.a == 0.0)
-                geometry = float4(nr.xyz, motion.w);
+            geometry = float4(nr.xyz, motion.w);
         }
     }
 
     color.rgb = clamp(color.rgb, 0.0, 65504.0);
     nextColor[p] = color;
     nextGeometry[p] = geometry;
-    display[p] = float4(pc.linearColor != 0 ? color.rgb : LinearToSrgb(color.rgb), 1.0);
+
+    float3 emission = valid && material.a != 0.0 ? material.rgb : 0.0;
+    float3 shown = min(color.rgb + emission, 65504.0);
+    display[p] = float4(pc.linearColor != 0 ? shown : LinearToSrgb(shown), 1.0);
 }

@@ -64,13 +64,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
             coarse = max(coarse, SampleMask(input.uv + d, texel));
     }
     if (integrateCoverage ? coarse <= 0.0 : coarse < 0.5)
-    {
-        // No selected silhouette in reach: leave the frame untouched (do NOT write a
-        // transparent texel — that would replace display if blend is disabled).
         discard;
-        output.color = float4(0.0, 0.0, 0.0, 0.0);
-        return output;
-    }
 
     // Keep unit mask steps so a thin silhouette cannot fall between display-spaced samples.
     bool inside = center > 0.5;

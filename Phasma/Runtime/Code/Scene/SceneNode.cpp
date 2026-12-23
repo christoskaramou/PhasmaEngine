@@ -1929,7 +1929,11 @@ namespace pe
             ++m_transformVersion;
             if (hadPrevAabb)
                 RecordDirtyShadowBounds(prevAabb);
-            RecordDirtyShadowBounds(rt.worldAABB);
+
+            // Queued poses still grow this box; UpdateNodeMatrices records it once it is whole.
+            const bool posesQueued = !s_skinPoses.empty() && s_skinPoses.back().node == idx;
+            if (!posesQueued)
+                RecordDirtyShadowBounds(rt.worldAABB);
         }
         else if (hadPrevAabb)
         {
@@ -2002,7 +2006,11 @@ namespace pe
                 rt.worldAABB.max = max(rt.worldAABB.max, posed[i].max);
                 rt.skinBoundsGpu[0] = vec4(rt.worldAABB.min, 0.f);
                 rt.skinBoundsGpu[1] = vec4(rt.worldAABB.max, 0.f);
-                RecordDirtyShadowBounds(rt.worldAABB);
+
+                // A node's poses are consecutive. A partial box would match no caster and redraw static shadow pages.
+                const bool lastPose = i + 1 == s_skinPoses.size() || s_skinPoses[i + 1].node != s_skinPoses[i].node;
+                if (lastPose)
+                    RecordDirtyShadowBounds(rt.worldAABB);
             }
             s_skinPoses.clear();
         }

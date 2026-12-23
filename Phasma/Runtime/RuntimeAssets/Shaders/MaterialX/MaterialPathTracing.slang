@@ -1,6 +1,6 @@
-// Zero-spill, single-call-site OpenPBR BSDF path tracing for MaterialX RT hits (MaterialHitMain.slang).
-// Every heavy helper (PtOpenPBREvalDirect, PtOpenPBRFresnel, TraceShadowRay) has a single call site, and
-// PtOpenPBR + PeSurfaceInputs die completely before any TraceRay executes so RT stack spills stay minimal.
+// OpenPBR BSDF path tracing for MaterialX RT hits (MaterialHitMain.slang).
+// PtOpenPBREvalDirect and TraceShadowRay are inlined once each: keep a single call site. PtOpenPBR and PeSurfaceInputs
+// die before any TraceRay executes, so RT stack spills stay minimal.
 
 struct PtOpenPBR
 {
@@ -28,6 +28,7 @@ struct PtOpenPBR
     float modulatedEta;
     float2 specAlpha;
     float specAniso;
+    float2 specAlbedoFit;
 
     float transmissionWeight;
     float3 transTint;
@@ -51,6 +52,7 @@ struct PtOpenPBR
     float coatIor;
     float2 coatAlpha;
     float coatAniso;
+    float2 coatAlbedoFit;
 
     float thinFilmWeight;
     float thinFilmThicknessNm;
@@ -99,12 +101,26 @@ float3 PtOrthoTangent(float3 N, float3 hintT)
     return normalize(t);
 }
 
-float PtFastDirAlbedo(float cosTheta, float alpha, float f0)
+// GGX directional albedo as (scale, bias) of F0: one fit serves every F0 of a lobe. MaterialX's scale is up to 9% low
+// on smooth lobes near grazing, so it comes from PtGgxLoss instead: scale + bias is what a white lobe keeps.
+float2 PtAlbedoFit(float cosTheta, float2 alpha)
 {
-    float x = 1.0 - saturate(cosTheta);
-    float x2 = x * x;
-    float fresnel = f0 + (1.0 - f0) * (x2 * x2 * x);
-    return saturate(lerp(fresnel, f0 + (1.0 - f0) * 0.25, alpha * 0.65));
+    float a = 0.5 * (alpha.x + alpha.y);
+    float bias = mx_ggx_dir_albedo(cosTheta, a, 0.0.xxx, 1.0.xxx).x;
+    return float2(max(1.0 - PtGgxLoss(cosTheta, a) - bias, 0.0), bias);
+}
+
+// Turquin's compensation, as mx_ggx_energy_compensation: the light GGX loses between microfacets, tinted by F.
+float3 PtMultiScatter(float3 F, float2 albedoFit)
+{
+    float single = albedoFit.x + albedoFit.y;
+    return 1.0.xxx + F * ((1.0 - single) / max(single, 1e-3));
+}
+
+float PtLobeAlbedo(float f0, float2 albedoFit)
+{
+    float single = f0 * albedoFit.x + albedoFit.y;
+    return saturate(single * PtMultiScatter(f0.xxx, albedoFit).x);
 }
 
 float PtAnisoLambda(float3 v, float2 alpha)
@@ -127,58 +143,70 @@ float PtAnisoG2OverG1(float3 v, float3 l, float2 alpha)
 }
 
 // Single-pass spectral thin-film Fresnel (Airy first-order interference, Belcour-Barla approximation).
-float3 PtFastThinFilmFresnel(float cosTheta, float3 baseF, float3 eta3, float thicknessNm, float tfIor)
+float3 PtFastThinFilmFresnel(float cosTheta,
+                             float cosThetaT,
+                             float3 r23,
+                             float3 eta3,
+                             float thicknessNm,
+                             float eta2)
 {
-    float eta2 = max(tfIor, 1.001);
-    float sin2T = (1.0 - cosTheta * cosTheta) / (eta2 * eta2);
-    float cosThetaT = sqrt(max(1.0 - sin2T, 0.0));
+    const float3x3 XYZ_TO_RGB = float3x3(2.3706743, -0.5138850, 0.0052982,
+                                         -0.9000405, 1.4253036, -0.0146949,
+                                         -0.4706338, 0.0885814, 1.0093968);
 
     float R12 = mx_fresnel_dielectric(cosTheta, eta2);
     float T121 = 1.0 - R12;
-    float3 R23 = baseF;
-    float3 r123 = sqrt(max(R12 * R23, 0.0));
+    float3 r123 = sqrt(max(R12 * r23, 0.0));
 
-    float phi21 = cosTheta < cos(atan(eta2)) ? 0.0 : PI;
     float3 phi23 = float3(eta3.x < eta2 ? PI : 0.0,
                           eta3.y < eta2 ? PI : 0.0,
                           eta3.z < eta2 ? PI : 0.0);
-    float3 phaseShift = phi21 + phi23;
+    float3 phaseShift = PI + phi23;
 
-    float opdNm = 2.0 * eta2 * cosThetaT * thicknessNm;
-    const float3 invLambda = float3(1.0 / 650.0, 1.0 / 535.0, 1.0 / 455.0);
-    float3 phase = (2.0 * PI * opdNm) * invLambda + phaseShift;
-    float3 decoherence = exp(-0.2 * (opdNm * invLambda) * (opdNm * invLambda));
+    float opd = 2.0 * eta2 * cosThetaT * (thicknessNm * 1.0e-9);
+    float3 smRgb = mx_matrix_mul(XYZ_TO_RGB, 2.0 * mx_eval_sensitivity(opd, phaseShift));
 
-    float3 Rs = (T121 * T121 * R23) / max(1.0.xxx - R12 * R23, 1e-4);
+    float3 Rs = (T121 * T121 * r23) / max(1.0.xxx - R12 * r23, 1e-4);
     float3 C1 = (Rs - T121) * r123;
-    return saturate(R12.xxx + Rs + 2.0 * C1 * cos(phase) * decoherence);
+    return saturate(R12.xxx + Rs + C1 * smRgb);
 }
 
-// Evaluates blended metallic + dielectric Fresnel with a single thin-film call site.
-float3 PtOpenPBRSpecFresnel(PtOpenPBR m, float cosTheta, float eta, float metalMix, bool allowThinFilm)
+// Blended metallic + dielectric reflectance, multiple scattering included, with a single thin-film call site.
+// Each side takes its own tint and compensation before the blend, as the bounce samples them apart.
+float3 PtOpenPBRSpecReflectance(PtOpenPBR m, float cosTheta, float eta, float metalMix, bool allowThinFilm)
 {
     float c = clamp(cosTheta, 0.001, 1.0);
     float3 dielecF = mx_fresnel_dielectric(c, eta).xxx;
-    float3 f = dielecF;
+    float3 reflectance = saturate(dielecF * m.specColor) * PtMultiScatter(dielecF, m.specAlbedoFit);
     float3 eta3 = eta.xxx;
+    FresnelData metalFd = (FresnelData)0;
 
     if (metalMix > 1e-4)
     {
         float3 f0 = saturate(m.baseColor * m.baseWeight);
-        FresnelData fd = mx_init_fresnel_schlick(f0, m.specColor, 1.0.xxx, 5.0, 0.0, 1.5);
-        float3 metalF = mx_fresnel_hoffman_schlick(c, fd);
-        f = lerp(dielecF, metalF, metalMix);
+        metalFd = mx_init_fresnel_schlick(f0, m.specColor, 1.0.xxx, 5.0, 0.0, 1.5);
+        float3 metalF = mx_fresnel_hoffman_schlick(c, metalFd);
+        float3 metalReflectance = metalF * m.specWeight * PtMultiScatter(metalF, m.specAlbedoFit);
+        reflectance = lerp(reflectance, metalReflectance, metalMix);
         eta3 = lerp(eta3, mx_f0_to_ior(f0), metalMix);
     }
 
     if (allowThinFilm && m.thinFilmWeight > 1e-4 && m.thinFilmThicknessNm > 1e-4)
     {
-        float3 fTf = PtFastThinFilmFresnel(c, f, eta3, m.thinFilmThicknessNm, m.thinFilmIor);
-        f = lerp(f, fTf, m.thinFilmWeight);
+        float eta2 = max(m.thinFilmIor, 1.001);
+        float sin2T = (1.0 - c * c) / (eta2 * eta2);
+        float cosThetaT = sqrt(max(1.0 - sin2T, 0.0));
+        float3 r23 = mx_fresnel_dielectric(cosThetaT, eta / eta2).xxx;
+        if (metalMix > 1e-4)
+            r23 = lerp(r23, mx_fresnel_hoffman_schlick(cosThetaT, metalFd), metalMix);
+
+        float3 fTf = PtFastThinFilmFresnel(c, cosThetaT, r23, eta3, m.thinFilmThicknessNm, eta2);
+        float3 tint = lerp(m.specColor, m.specWeight.xxx, metalMix);
+        float3 filmReflectance = saturate(fTf * tint) * PtMultiScatter(fTf, m.specAlbedoFit);
+        reflectance = lerp(reflectance, filmReflectance, m.thinFilmWeight);
     }
 
-    float3 tint = lerp(m.specColor, m.specWeight.xxx, metalMix);
-    return saturate(f * tint);
+    return reflectance;
 }
 
 float3 PtOpenPBREvalGGX(float3 N, float3 T, float3 V, float3 L, float NoV, float2 alpha, bool aniso, float3 F)
@@ -277,7 +305,8 @@ PtOpenPBR PtOpenPBRInit(PeSurfaceInputs inputs, PeSurfacePoint sp, uint renderTy
 
         float coatF0Sqrt = (m.coatIor - 1.0) / (m.coatIor + 1.0);
         coatF0 = coatF0Sqrt * coatF0Sqrt;
-        m.coatDirAlbedo = PtFastDirAlbedo(m.NcoV, 0.5 * (m.coatAlpha.x + m.coatAlpha.y), coatF0);
+        m.coatAlbedoFit = PtAlbedoFit(m.NcoV, m.coatAlpha);
+        m.coatDirAlbedo = PtLobeAlbedo(coatF0, m.coatAlbedoFit);
         coatAtten = lerp(1.0.xxx, m.coatColor, m.coatWeight);
 
         float kCoat = 1.0 - (1.0 - coatF0) / (m.coatIor * m.coatIor);
@@ -306,6 +335,8 @@ PtOpenPBR PtOpenPBRInit(PeSurfaceInputs inputs, PeSurfacePoint sp, uint renderTy
         float sa = max(m.specRoughness * m.specRoughness, 0.001);
         m.specAlpha = float2(sa, sa);
     }
+
+    m.specAlbedoFit = PtAlbedoFit(m.NoV, m.specAlpha);
 
     float etaSqrt = (etaS - 1.0) / (etaS + 1.0);
     float scaledF0 = clamp(m.specWeight * etaSqrt * etaSqrt, 0.0, 0.99999);
@@ -353,14 +384,13 @@ PtOpenPBR PtOpenPBRInit(PeSurfaceInputs inputs, PeSurfacePoint sp, uint renderTy
     m.coatLayerThrough = fuzzThrough.xxx;
     m.substrateThrough = fuzzThrough * (1.0 - m.coatWeight * m.coatDirAlbedo) * coatAtten * coatDark;
 
-    float avgAlpha = 0.5 * (m.specAlpha.x + m.specAlpha.y);
     float dielecF0 = scaledF0;
     if (m.thinFilmWeight > 1e-4 && m.thinFilmThicknessNm > 1e-4)
         dielecF0 = max(dielecF0, 0.15 * m.thinFilmWeight);
 
     float specReflEst = (abs(m.modulatedEta - 1.0) <= 1e-4 && m.thinFilmWeight <= 1e-4)
                             ? 0.0
-                            : PtFastDirAlbedo(m.NoV, avgAlpha, dielecF0);
+                            : PtLobeAlbedo(dielecF0, m.specAlbedoFit);
     m.specThrough = saturate(1.0.xxx - specReflEst * m.specColor);
 
     float3 rawEmission = max(inputs.emission_color * inputs.emission_luminance, 0.0);
@@ -401,10 +431,11 @@ float3 PtOpenPBREvalDirect(PtOpenPBR m, float3 L, bool allowBackside)
         {
             float3 Hc = normalize(m.V + L);
             float VcoH = clamp(dot(m.V, Hc), 0.001, 1.0);
-            float fCoat = mx_fresnel_dielectric(VcoH, m.coatIor);
+            float3 fCoat = mx_fresnel_dielectric(VcoH, m.coatIor).xxx;
+            fCoat *= PtMultiScatter(fCoat, m.coatAlbedoFit);
             float2 dCoatAlpha = max(m.coatAlpha, 0.0016);
             total += m.coatLayerThrough * m.coatWeight *
-                     PtOpenPBREvalGGX(m.Nc, m.Tc, m.V, L, m.NcoV, dCoatAlpha, m.coatAniso > 1e-4, fCoat.xxx);
+                     PtOpenPBREvalGGX(m.Nc, m.Tc, m.V, L, m.NcoV, dCoatAlpha, m.coatAniso > 1e-4, fCoat);
         }
     }
 
@@ -416,7 +447,7 @@ float3 PtOpenPBREvalDirect(PtOpenPBR m, float3 L, bool allowBackside)
         {
             float3 H = normalize(m.V + L);
             float VoH = clamp(dot(m.V, H), 0.001, 1.0);
-            float3 F = PtOpenPBRSpecFresnel(m, VoH, m.modulatedEta, m.metallic, true);
+            float3 F = PtOpenPBRSpecReflectance(m, VoH, m.modulatedEta, m.metallic, true);
             float2 dSpecAlpha = max(m.specAlpha, 0.0016);
             substrate += PtOpenPBREvalGGX(m.N, m.T, m.V, L, m.NoV, dSpecAlpha, m.specAniso > 1e-4, F);
         }
@@ -466,8 +497,125 @@ float3 PtOpenPBREvalDirect(PtOpenPBR m, float3 L, bool allowBackside)
     return all(isfinite(total)) ? max(total, 0.0) : 0.0.xxx;
 }
 
+// Light arriving at a surface point from one sampled light, before its shadow ray. No radiance: nothing to trace.
+struct PtLightSample
+{
+    float3 L;
+    float3 shadowDir;
+    float dist;
+    float3 radiance;
+};
+
+PtLightSample PtSampleSun(uint index)
+{
+    PtLightSample s = (PtLightSample)0;
+    DirectionalLight sun = LoadDirectionalLight(index);
+    if (sun.color.w <= 0.0)
+        return s;
+
+    float3 L = normalize(RotateVectorByQuat(float3(0.0, 0.0, 1.0), sun.rotation));
+    s.L = L;
+    s.radiance = sun.color.rgb * sun.color.w;
+    s.shadowDir = L;
+    s.dist = 10000.0;
+    if (cb_sunTanHalfAngle > 0.0)
+    {
+        float3 tangent = abs(L.y) < 0.99 ? normalize(cross(L, float3(0.0, 1.0, 0.0)))
+                                         : normalize(cross(L, float3(1.0, 0.0, 0.0)));
+        float3 bitangent = cross(L, tangent);
+        float2 u = PtCameraPair(14u);
+        float r = sqrt(u.x) * cb_sunTanHalfAngle;
+        float a = 2.0 * PI * u.y;
+        s.shadowDir = normalize(L + (tangent * cos(a) + bitangent * sin(a)) * r);
+    }
+
+    return s;
+}
+
+PtLightSample PtSamplePoint(uint index, float3 P)
+{
+    PtLightSample s = (PtLightSample)0;
+    PointLight light = LoadPointLight(index);
+    float3 toLight = light.position.xyz - P;
+    float dist = length(toLight);
+    float range = light.position.w;
+    if (light.color.w > 0.0 && dist < range && dist > 1e-4)
+    {
+        s.L = toLight / dist;
+        float falloff = 1.0 - dist / range;
+        s.radiance = light.color.rgb * light.color.w * RT_DistanceFalloff(dist, range, falloff * falloff);
+        s.shadowDir = s.L;
+        s.dist = dist;
+    }
+
+    return s;
+}
+
+PtLightSample PtSampleSpot(uint index, float3 P)
+{
+    PtLightSample s = (PtLightSample)0;
+    SpotLight light = LoadSpotLight(index);
+    float3 toLight = light.position.xyz - P;
+    float dist = length(toLight);
+    float range = light.position.w;
+    if (light.color.w > 0.0 && dist < range && dist > 1e-4)
+    {
+        s.L = toLight / dist;
+        float3 spotDir = normalize(RotateVectorByQuat(float3(0.0, 0.0, -1.0), light.rotation));
+        float theta = dot(-s.L, spotDir);
+        float cutoffCos = cos(radians(light.params.x));
+        float outerCos = cos(radians(light.params.x + light.params.y));
+        if (theta >= outerCos)
+        {
+            float falloff = 1.0 - dist / range;
+            float atten = RT_DistanceFalloff(dist, range, max(0.0, falloff * falloff));
+            s.radiance = light.color.rgb * light.color.w * atten * smoothstep(outerCos, cutoffCos, theta);
+            s.shadowDir = s.L;
+            s.dist = dist;
+        }
+    }
+
+    return s;
+}
+
+PtLightSample PtSampleArea(uint index, PtOpenPBR m)
+{
+    PtLightSample s = (PtLightSample)0;
+    AreaLight light = LoadAreaLight(index);
+    if (light.color.w > 0.0)
+    {
+        float3 lightForward = normalize(RotateVectorByQuat(float3(0.0, 0.0, -1.0), light.rotation));
+        float range = light.position.w;
+        float guideRough = max(min(m.specRoughness, m.coatWeight > 0.25 ? m.coatRoughness : 1.0), 0.04);
+        float3 areaTarget;
+        float weight = PtPanel(light, m.P, m.N, m.V, lightForward, guideRough,
+                               PtCameraPair(15u + index), areaTarget);
+        float closestDist = distance(m.P, areaTarget);
+        if (closestDist < range && closestDist > 0.001 && weight > 0.0)
+        {
+            float3 toTarget = areaTarget - m.P;
+            float dist = length(toTarget);
+            s.L = toTarget / dist;
+            float outputCos = dot(-s.L, lightForward);
+            if (outputCos > 0.0)
+            {
+                float ratio = closestDist / range;
+                float atten = max(0.0, 1.0 - ratio * ratio);
+                atten *= atten;
+                atten /= cb_physicalFalloff != 0u ? max(dist * dist, 1e-4) : dist * dist + 1.0;
+                s.radiance = light.color.rgb * light.color.w * atten * outputCos * weight;
+                s.shadowDir = s.L;
+                s.dist = max(dist - 0.02, 0.001);
+            }
+        }
+    }
+
+    return s;
+}
+
 // Plans a single unbiased direct-light sample (single PtOpenPBREvalDirect call site, single shadow ray).
-PtShadowPlan PtOpenPBRPlanDirect(PtOpenPBR m, bool skipArea, uint seedPair)
+// The coverage test shares seedPair.x: a hit it accepted has uLight.x below acceptedBelow, so rescale it to [0, 1).
+PtShadowPlan PtOpenPBRPlanDirect(PtOpenPBR m, bool skipArea, uint seedPair, float acceptedBelow)
 {
     PtShadowPlan plan = (PtShadowPlan)0;
     uint nDir = cb_numDirectionalLights;
@@ -479,124 +627,42 @@ PtShadowPlan PtOpenPBRPlanDirect(PtOpenPBR m, bool skipArea, uint seedPair)
         return plan;
 
     float2 uLight = PtCameraPair(seedPair);
+    uLight.x /= acceptedBelow;
     bool pickDir = nLocal == 0u || (nDir > 0u && uLight.x < 0.5);
     float lightScale = (nDir > 0u && nLocal > 0u) ? 2.0 : 1.0;
 
-    float3 L = 0.0.xxx;
-    float3 shadowDir = 0.0.xxx;
-    float3 rad = 0.0.xxx;
-    float sDist = 10000.0;
-
+    PtLightSample light;
     if (pickDir)
     {
-        uint dIdx = nDir > 1u ? min(uint(uLight.y * float(nDir)), nDir - 1u) : 0u;
-        DirectionalLight sun = LoadDirectionalLight(dIdx);
-        if (sun.color.w <= 0.0)
-            return plan;
-
-        L = normalize(RotateVectorByQuat(float3(0.0, 0.0, 1.0), sun.rotation));
-        rad = sun.color.rgb * (sun.color.w * float(nDir) * lightScale);
-        shadowDir = L;
-        if (cb_sunTanHalfAngle > 0.0)
-        {
-            float3 tangent = abs(L.y) < 0.99 ? normalize(cross(L, float3(0.0, 1.0, 0.0)))
-                                             : normalize(cross(L, float3(1.0, 0.0, 0.0)));
-            float3 bitangent = cross(L, tangent);
-            float2 u = PtCameraPair(14u);
-            float r = sqrt(u.x) * cb_sunTanHalfAngle;
-            float a = 2.0 * PI * u.y;
-            shadowDir = normalize(L + (tangent * cos(a) + bitangent * sin(a)) * r);
-        }
+        uint sunIndex = nDir > 1u ? min(uint(uLight.y * float(nDir)), nDir - 1u) : 0u;
+        light = PtSampleSun(sunIndex);
+        light.radiance *= float(nDir) * lightScale;
     }
     else
     {
-        uint lIdx = nLocal > 1u ? min(uint(uLight.y * float(nLocal)), nLocal - 1u) : 0u;
-        if (lIdx < nPt)
-        {
-            PointLight light = LoadPointLight(lIdx);
-            float3 toLight = light.position.xyz - m.P;
-            float dist = length(toLight);
-            float range = light.position.w;
-            if (light.color.w > 0.0 && dist < range && dist > 1e-4)
-            {
-                L = toLight / dist;
-                float falloff = 1.0 - dist / range;
-                rad = light.color.rgb * light.color.w * RT_DistanceFalloff(dist, range, falloff * falloff);
-                shadowDir = L;
-                sDist = dist;
-            }
-        }
-        else if (lIdx < nPt + nSpot)
-        {
-            SpotLight light = LoadSpotLight(lIdx - nPt);
-            float3 toLight = light.position.xyz - m.P;
-            float dist = length(toLight);
-            float range = light.position.w;
-            if (light.color.w > 0.0 && dist < range && dist > 1e-4)
-            {
-                L = toLight / dist;
-                float3 spotDir = normalize(RotateVectorByQuat(float3(0.0, 0.0, -1.0), light.rotation));
-                float theta = dot(-L, spotDir);
-                float cutoffCos = cos(radians(light.params.x));
-                float outerCos = cos(radians(light.params.x + light.params.y));
-                if (theta >= outerCos)
-                {
-                    float falloff = 1.0 - dist / range;
-                    float atten = RT_DistanceFalloff(dist, range, max(0.0, falloff * falloff));
-                    rad = light.color.rgb * light.color.w * atten * smoothstep(outerCos, cutoffCos, theta);
-                    shadowDir = L;
-                    sDist = dist;
-                }
-            }
-        }
+        uint localIndex = nLocal > 1u ? min(uint(uLight.y * float(nLocal)), nLocal - 1u) : 0u;
+        if (localIndex < nPt)
+            light = PtSamplePoint(localIndex, m.P);
+        else if (localIndex < nPt + nSpot)
+            light = PtSampleSpot(localIndex - nPt, m.P);
         else
-        {
-            uint areaIdx = lIdx - nPt - nSpot;
-            AreaLight light = LoadAreaLight(areaIdx);
-            if (light.color.w > 0.0)
-            {
-                float3 lightForward = normalize(RotateVectorByQuat(float3(0.0, 0.0, -1.0), light.rotation));
-                float range = light.position.w;
-                float guideRough = max(min(m.specRoughness, m.coatWeight > 0.25 ? m.coatRoughness : 1.0), 0.04);
-                float3 areaTarget;
-                float weight = PtPanel(light, m.P, m.N, m.V, lightForward, guideRough,
-                                       PtCameraPair(15u + areaIdx), areaTarget);
-                float closestDist = distance(m.P, areaTarget);
-                if (closestDist < range && closestDist > 0.001 && weight > 0.0)
-                {
-                    float3 toTarget = areaTarget - m.P;
-                    float dist = length(toTarget);
-                    L = toTarget / dist;
-                    float outputCos = dot(-L, lightForward);
-                    if (outputCos > 0.0)
-                    {
-                        float ratio = closestDist / range;
-                        float atten = max(0.0, 1.0 - ratio * ratio);
-                        atten *= atten;
-                        atten /= cb_physicalFalloff != 0u ? max(dist * dist, 1e-4) : dist * dist + 1.0;
-                        rad = light.color.rgb * light.color.w * atten * outputCos * weight;
-                        shadowDir = L;
-                        sDist = max(dist - 0.02, 0.001);
-                    }
-                }
-            }
-        }
+            light = PtSampleArea(localIndex - nPt - nSpot, m);
 
-        rad *= float(nLocal) * lightScale;
+        light.radiance *= float(nLocal) * lightScale;
     }
 
-    if (!any(rad > 0.0))
+    if (!any(light.radiance > 0.0))
         return plan;
 
     bool allowBack = m.sssWeight > 1e-4 && m.thin;
-    float3 brdf = PtOpenPBREvalDirect(m, L, allowBack);
+    float3 brdf = PtOpenPBREvalDirect(m, light.L, allowBack);
     if (!any(brdf > 0.0))
         return plan;
 
-    plan.origin = (dot(m.N, L) < 0.0 && m.thin) ? (m.P - m.Ng * 0.002) : m.origin;
-    plan.dir = shadowDir;
-    plan.dist = sDist;
-    plan.radiance = rad * brdf;
+    plan.origin = (dot(m.N, light.L) < 0.0 && m.thin) ? (m.P - m.Ng * 0.002) : m.origin;
+    plan.dir = light.shadowDir;
+    plan.dist = light.dist;
+    plan.radiance = light.radiance * brdf;
     plan.valid = true;
     return plan;
 }
@@ -630,6 +696,8 @@ float PtOpenPBRGGXWeight(float3 N, float3 T, float3 V, float3 L, float NoV, floa
     return (1.0 + lv) / (lv + ll);
 }
 
+// Both faces bend by specular_ior: coat and specular_weight only change how much reflects (modulatedEta), and a
+// different index on each side would turn the light in a flat pane. A negative uDisp means no dispersion.
 void PtOpenPBRPlanRefract(PtOpenPBR m,
                           float3 H,
                           float uDisp,
@@ -638,16 +706,21 @@ void PtOpenPBRPlanRefract(PtOpenPBR m,
                           out float3 Lrefr,
                           out bool validRefr)
 {
-    eta = m.exiting ? m.specIor : m.modulatedEta;
+    eta = m.specIor;
     dispWeight = 1.0.xxx;
-    if (!m.exiting && !m.thin && m.dispersionScale > 1e-4 && m.dispersionAbbe > 0.0)
+    if (uDisp >= 0.0 && !m.thin && m.dispersionScale > 1e-4 && m.dispersionAbbe > 0.0)
     {
         uint channel = min(uint(uDisp * 3.0), 2u);
         float shift = channel == 0u ? -0.3519 : (channel == 1u ? 0.0 : 0.6481);
         eta = max(eta + m.dispersionScale * ((eta - 1.0) / max(m.dispersionAbbe, 1.0)) * shift, 1.001);
-        dispWeight = channel == 0u
-                         ? float3(3.0, 0.0, 0.0)
-                         : (channel == 1u ? float3(0.0, 3.0, 0.0) : float3(0.0, 0.0, 3.0));
+
+        // The entry already kept one channel; the exit only bends it.
+        if (!m.exiting)
+        {
+            dispWeight = channel == 0u
+                             ? float3(3.0, 0.0, 0.0)
+                             : (channel == 1u ? float3(0.0, 3.0, 0.0) : float3(0.0, 0.0, 3.0));
+        }
     }
 
     if (m.thin)
@@ -666,194 +739,141 @@ void PtOpenPBRPlanRefract(PtOpenPBR m,
     }
 }
 
-PtBounce PtOpenPBRPlanBounce(PtOpenPBR m, uint pairIndex, bool pureGlass)
+// Glass faces: a pure glass entry, or any exit from inside. Fresnel picks reflection or refraction.
+PtBounce PtOpenPBRPlanGlass(PtOpenPBR m, uint pairIndex, float2 uDir, float2 uLobe, bool pureGlass)
 {
     PtBounce b0 = (PtBounce)0;
-
-    float2 uDir = PtCameraPair(pairIndex);
-    float2 uLobe = PtCameraPair(pairIndex + 1u);
     bool aniso = m.specAniso > 1e-4;
+    float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
+    float eta;
+    float3 dispWeight;
+    float3 Lrefr;
+    bool validRefr;
 
-    if (m.exiting || pureGlass)
+    // ponytail: the exit repeats the previous vertex's channel draw, which is the entry unless the path bounced
+    // inside; carry the channel in HitPayload if internal reflections need exact dispersion.
+    float uDisp = uLobe.x;
+    if (m.exiting)
     {
-        float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
-        float eta;
-        float3 dispWeight;
-        float3 Lrefr;
-        bool validRefr;
-        PtOpenPBRPlanRefract(m, H, uLobe.x, eta, dispWeight, Lrefr, validRefr);
+        const float2 uEntry = PtCameraPair(pairIndex - 2u);
+        uDisp = pairIndex < 6u ? -1.0 : (pureGlass ? uEntry.x : uEntry.y);
+    }
 
-        float VoH = clamp(dot(m.V, H), 0.001, 1.0);
-        float3 F = m.exiting
-                       ? mx_fresnel_dielectric(VoH, rcp(eta)).xxx
-                       : PtOpenPBRSpecFresnel(m, VoH, eta, 0.0, true);
-        float3 Lrefl = reflect(-m.V, H);
-        bool validRefl = dot(Lrefl, m.N) > 1e-4;
-        float gRefl = validRefl ? PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefl, m.NoV, m.specAlpha, aniso) : 0.0;
-        float gRefr = validRefr ? PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefr, m.NoV, m.specAlpha, aniso) : 0.0;
+    PtOpenPBRPlanRefract(m, H, uDisp, eta, dispWeight, Lrefr, validRefr);
 
-        if (!validRefr)
+    float VoH = clamp(dot(m.V, H), 0.001, 1.0);
+    float3 F = m.exiting
+                   ? mx_fresnel_dielectric(VoH, rcp(eta)).xxx
+                   : PtOpenPBRSpecReflectance(m, VoH, m.modulatedEta, 0.0, true);
+    float3 Lrefl = reflect(-m.V, H);
+    bool validRefl = dot(Lrefl, m.N) > 1e-4;
+    float gRefl = validRefl ? PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefl, m.NoV, m.specAlpha, aniso) : 0.0;
+    float gRefr = validRefr ? PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefr, m.NoV, m.specAlpha, aniso) : 0.0;
+
+    if (!validRefr)
+    {
+        if (validRefl)
         {
-            if (validRefl)
-            {
-                b0.origin = m.P;
-                b0.dir = Lrefl;
-                b0.weight = dispWeight * gRefl;
-                b0.absorption = m.exiting ? m.absorption : 0.0.xxx;
-                b0.valid = true;
-            }
-
-            return b0;
-        }
-
-        float fMax = max(F.r, max(F.g, F.b));
-        float pRefl = validRefl && fMax > 1e-4 ? clamp(fMax, 0.05, 0.95) : 0.0;
-        if (uLobe.y < pRefl)
-        {
-            b0.origin = m.exiting ? m.P : m.origin;
+            b0.origin = m.P;
             b0.dir = Lrefl;
-            b0.weight = dispWeight * (F / pRefl) * gRefl;
+            b0.weight = dispWeight * F * gRefl;
             b0.absorption = m.exiting ? m.absorption : 0.0.xxx;
             b0.valid = true;
-            return b0;
         }
 
-        float3 oneMinusF = max(1.0.xxx - F, 0.0);
-        b0.origin = m.P;
-        b0.dir = Lrefr;
-        b0.weight = dispWeight * (oneMinusF / max(1.0 - pRefl, 1e-4)) * gRefr;
-        if (!m.exiting)
-        {
-            b0.weight *= m.transTint;
-            b0.absorption = m.absorption;
-        }
+        return b0;
+    }
 
+    float fMax = max(F.r, max(F.g, F.b));
+    float pRefl = validRefl && fMax > 1e-4 ? clamp(fMax, 0.05, 0.95) : 0.0;
+    if (uLobe.y < pRefl)
+    {
+        b0.origin = m.exiting ? m.P : m.origin;
+        b0.dir = Lrefl;
+        b0.weight = dispWeight * (F / pRefl) * gRefl;
+        b0.absorption = m.exiting ? m.absorption : 0.0.xxx;
         b0.valid = true;
         return b0;
     }
 
-    const float3 luma = float3(0.2126, 0.7152, 0.0722);
-    float wFuzz = dot(m.fuzzWeight * m.fuzzColor * m.fuzzDirAlbedo, luma);
-    float wCoat = dot(m.coatLayerThrough * m.coatWeight * m.coatDirAlbedo, luma);
-    float wMetal = dot(m.substrateThrough * m.metallic * m.specWeight * m.baseColor * m.baseWeight, luma);
+    float3 oneMinusF = max(1.0.xxx - F, 0.0);
+    b0.origin = m.P;
+    b0.dir = Lrefr;
+    b0.weight = dispWeight * (oneMinusF / max(1.0 - pRefl, 1e-4)) * gRefr;
+    if (!m.exiting)
+    {
+        b0.weight *= m.transTint;
+        b0.absorption = m.absorption;
+    }
+
+    b0.valid = true;
+    return b0;
+}
+
+static const float3 PT_LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// How often each lobe is sampled, from its estimated reflectance. A zero total means the surface returns nothing.
+struct PtLobeWeights
+{
+    float fuzz;
+    float coat;
+    float metal;
+    float spec;
+    float trans;
+    float diff;
+    float total;
+};
+
+float PtFloorLobe(float weight, float floorWeight)
+{
+    return weight > 1e-6 ? max(weight, floorWeight) : weight;
+}
+
+PtLobeWeights PtOpenPBRLobeWeights(PtOpenPBR m)
+{
+    PtLobeWeights w = (PtLobeWeights)0;
+    w.fuzz = dot(m.fuzzWeight * m.fuzzColor * m.fuzzDirAlbedo, PT_LUMA);
+    w.coat = dot(m.coatLayerThrough * m.coatWeight * m.coatDirAlbedo, PT_LUMA);
+    float3 metalAlbedo = saturate(m.baseColor * m.baseWeight) * m.specAlbedoFit.x + m.specAlbedoFit.y;
+    w.metal = dot(m.substrateThrough * m.metallic * m.specWeight * metalAlbedo, PT_LUMA);
 
     float dielecWeight = 1.0 - m.metallic;
     float3 dielecReflEst = max(1.0.xxx - m.specThrough, 0.0);
-    float wSpec = dot(m.substrateThrough * dielecWeight * dielecReflEst, luma);
-    float wTrans = dot(m.substrateThrough * dielecWeight * m.specThrough * m.transmissionWeight * m.transTint, luma);
+    w.spec = dot(m.substrateThrough * dielecWeight * dielecReflEst, PT_LUMA);
+    w.trans = dot(m.substrateThrough * dielecWeight * m.specThrough * m.transmissionWeight * m.transTint, PT_LUMA);
 
     float opaqueWeight = 1.0 - m.transmissionWeight;
     float3 diffAlbedo = (1.0 - m.sssWeight) * m.baseWeight * m.baseColor + m.sssWeight * m.sssColor;
-    float wDiff = dot(m.substrateThrough * dielecWeight * m.specThrough * opaqueWeight * diffAlbedo, luma);
+    w.diff = dot(m.substrateThrough * dielecWeight * m.specThrough * opaqueWeight * diffAlbedo, PT_LUMA);
 
-    float wSum = wFuzz + wCoat + wMetal + wSpec + wTrans + wDiff;
-    if (wSum <= 1e-6)
-        return b0;
+    float sum = w.fuzz + w.coat + w.metal + w.spec + w.trans + w.diff;
+    if (sum <= 1e-6)
+        return w;
 
     // Floor every active lobe's sampling weight so grazing Fresnel or weak lobes cannot divide by tiny p.
-    float minW = 0.06 * wSum;
-    if (wFuzz > 1e-6)
-        wFuzz = max(wFuzz, minW);
-    if (wCoat > 1e-6)
-        wCoat = max(wCoat, minW);
-    if (wMetal > 1e-6)
-        wMetal = max(wMetal, minW);
-    if (wSpec > 1e-6)
-        wSpec = max(wSpec, minW);
-    if (wTrans > 1e-6)
-        wTrans = max(wTrans, minW);
-    if (wDiff > 1e-6)
-        wDiff = max(wDiff, minW);
+    float floorWeight = 0.06 * sum;
+    w.fuzz = PtFloorLobe(w.fuzz, floorWeight);
+    w.coat = PtFloorLobe(w.coat, floorWeight);
+    w.metal = PtFloorLobe(w.metal, floorWeight);
+    w.spec = PtFloorLobe(w.spec, floorWeight);
+    w.trans = PtFloorLobe(w.trans, floorWeight);
+    w.diff = PtFloorLobe(w.diff, floorWeight);
+    w.total = w.fuzz + w.coat + w.metal + w.spec + w.trans + w.diff;
+    return w;
+}
 
-    float wTotal = wFuzz + wCoat + wMetal + wSpec + wTrans + wDiff;
-
-    float pick = uLobe.x * wTotal;
-    if (pick < wFuzz)
-    {
-        float p = wFuzz / wTotal;
-        float pdf;
-        float3 L = mx_zeltner_sheen_importance_sample(uDir, m.V, m.N, m.fuzzRoughness, pdf);
-        if (dot(m.N, L) <= 1e-4)
-            return b0;
-
-        b0.origin = m.origin;
-        b0.dir = L;
-        b0.weight = (m.fuzzWeight * m.fuzzColor * m.fuzzDirAlbedo) / p;
-        b0.valid = true;
-        return b0;
-    }
-
-    pick -= wFuzz;
-    if (pick < wCoat)
-    {
-        float p = wCoat / wTotal;
-        bool cAniso = m.coatAniso > 1e-4;
-        float3 H = PtOpenPBRSampleHalf(m.Nc, m.Tc, m.V, m.coatAlpha, cAniso, uDir);
-        float3 L = reflect(-m.V, H);
-        float VcoH = saturate(dot(m.V, H));
-        if (dot(m.Nc, L) <= 1e-4 || VcoH <= 1e-4)
-            return b0;
-
-        float fCoat = mx_fresnel_dielectric(VcoH, m.coatIor);
-        float g = PtOpenPBRGGXWeight(m.Nc, m.Tc, m.V, L, m.NcoV, m.coatAlpha, cAniso);
-        b0.origin = m.origin;
-        b0.dir = L;
-        b0.weight = m.coatLayerThrough * (m.coatWeight * fCoat * g / p);
-        b0.valid = true;
-        return b0;
-    }
-
-    pick -= wCoat;
-    if (pick < wMetal + wSpec)
-    {
-        bool isMetal = pick < wMetal;
-        float p = (isMetal ? wMetal : wSpec) / wTotal;
-        float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
-        float3 L = reflect(-m.V, H);
-        float VoH = saturate(dot(m.V, H));
-        if (dot(m.N, L) <= 1e-4 || VoH <= 1e-4)
-            return b0;
-
-        float3 F = PtOpenPBRSpecFresnel(m, VoH, m.modulatedEta, isMetal ? 1.0 : 0.0, true);
-        float g = PtOpenPBRGGXWeight(m.N, m.T, m.V, L, m.NoV, m.specAlpha, aniso);
-        float scale = isMetal ? (m.metallic / p) : (dielecWeight / p);
-        b0.origin = m.origin;
-        b0.dir = L;
-        b0.weight = m.substrateThrough * scale * F * g;
-        b0.valid = true;
-        return b0;
-    }
-
-    pick -= (wMetal + wSpec);
-    if (pick < wTrans)
-    {
-        float p = wTrans / wTotal;
-        float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
-        float eta;
-        float3 dispWeight;
-        float3 Lrefr;
-        bool validRefr;
-        PtOpenPBRPlanRefract(m, H, uLobe.y, eta, dispWeight, Lrefr, validRefr);
-        if (!validRefr)
-            return b0;
-
-        float gRefr = PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefr, m.NoV, m.specAlpha, aniso);
-        b0.origin = m.P;
-        b0.dir = Lrefr;
-        b0.weight = m.substrateThrough * (dielecWeight * m.transmissionWeight / p) * m.specThrough *
-                    m.transTint * dispWeight * gRefr;
-        b0.absorption = m.absorption;
-        b0.valid = true;
-        return b0;
-    }
-
-    float p = wDiff / wTotal;
+// Diffuse and subsurface, cosine sampled. Thin subsurface also leaves through the back.
+PtBounce PtOpenPBRPlanDiffuse(PtOpenPBR m, float2 uDir, float uBack, float p)
+{
+    PtBounce b0 = (PtBounce)0;
+    float dielecWeight = 1.0 - m.metallic;
+    float opaqueWeight = 1.0 - m.transmissionWeight;
     if (m.sssWeight > 1e-4 && m.thin)
     {
-        float diffLuma = dot((1.0 - m.sssWeight) * m.baseWeight * m.baseColor, luma);
-        float sssLuma = dot(m.sssWeight * m.sssColor, luma);
+        float diffLuma = dot((1.0 - m.sssWeight) * m.baseWeight * m.baseColor, PT_LUMA);
+        float sssLuma = dot(m.sssWeight * m.sssColor, PT_LUMA);
         float pBack = (sssLuma / max(diffLuma + sssLuma, 1e-6)) * (0.5 * (1.0 + m.sssAnisotropy));
-        if (uLobe.y < pBack)
+        if (uBack < pBack)
         {
             float backCos = sqrt(1.0 - uDir.x);
             b0.origin = m.P - m.Ng * 0.002;
@@ -893,6 +913,106 @@ PtBounce PtOpenPBRPlanBounce(PtOpenPBR m, uint pairIndex, bool pureGlass)
     return b0;
 }
 
+PtBounce PtOpenPBRPlanBounce(PtOpenPBR m, uint pairIndex, bool pureGlass)
+{
+    PtBounce b0 = (PtBounce)0;
+
+    float2 uDir = PtCameraPair(pairIndex);
+    float2 uLobe = PtCameraPair(pairIndex + 1u);
+    bool aniso = m.specAniso > 1e-4;
+
+    if (m.exiting || pureGlass)
+        return PtOpenPBRPlanGlass(m, pairIndex, uDir, uLobe, pureGlass);
+
+    float dielecWeight = 1.0 - m.metallic;
+    PtLobeWeights w = PtOpenPBRLobeWeights(m);
+    if (w.total <= 0.0)
+        return b0;
+
+    float pick = uLobe.x * w.total;
+    if (pick < w.fuzz)
+    {
+        float p = w.fuzz / w.total;
+        float pdf;
+        float3 L = mx_zeltner_sheen_importance_sample(uDir, m.V, m.N, m.fuzzRoughness, pdf);
+        if (dot(m.N, L) <= 1e-4)
+            return b0;
+
+        b0.origin = m.origin;
+        b0.dir = L;
+        b0.weight = (m.fuzzWeight * m.fuzzColor * m.fuzzDirAlbedo) / p;
+        b0.valid = true;
+        return b0;
+    }
+
+    pick -= w.fuzz;
+    if (pick < w.coat)
+    {
+        float p = w.coat / w.total;
+        bool cAniso = m.coatAniso > 1e-4;
+        float3 H = PtOpenPBRSampleHalf(m.Nc, m.Tc, m.V, m.coatAlpha, cAniso, uDir);
+        float3 L = reflect(-m.V, H);
+        float VcoH = saturate(dot(m.V, H));
+        if (dot(m.Nc, L) <= 1e-4 || VcoH <= 1e-4)
+            return b0;
+
+        float3 fCoat = mx_fresnel_dielectric(VcoH, m.coatIor).xxx;
+        fCoat *= PtMultiScatter(fCoat, m.coatAlbedoFit);
+        float g = PtOpenPBRGGXWeight(m.Nc, m.Tc, m.V, L, m.NcoV, m.coatAlpha, cAniso);
+        b0.origin = m.origin;
+        b0.dir = L;
+        b0.weight = m.coatLayerThrough * fCoat * (m.coatWeight * g / p);
+        b0.valid = true;
+        return b0;
+    }
+
+    pick -= w.coat;
+    if (pick < w.metal + w.spec)
+    {
+        bool isMetal = pick < w.metal;
+        float p = (isMetal ? w.metal : w.spec) / w.total;
+        float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
+        float3 L = reflect(-m.V, H);
+        float VoH = saturate(dot(m.V, H));
+        if (dot(m.N, L) <= 1e-4 || VoH <= 1e-4)
+            return b0;
+
+        float3 F = PtOpenPBRSpecReflectance(m, VoH, m.modulatedEta, isMetal ? 1.0 : 0.0, true);
+        float g = PtOpenPBRGGXWeight(m.N, m.T, m.V, L, m.NoV, m.specAlpha, aniso);
+        float scale = isMetal ? (m.metallic / p) : (dielecWeight / p);
+        b0.origin = m.origin;
+        b0.dir = L;
+        b0.weight = m.substrateThrough * scale * F * g;
+        b0.valid = true;
+        return b0;
+    }
+
+    pick -= (w.metal + w.spec);
+    if (pick < w.trans)
+    {
+        float p = w.trans / w.total;
+        float3 H = PtOpenPBRSampleHalf(m.N, m.T, m.V, m.specAlpha, aniso, uDir);
+        float eta;
+        float3 dispWeight;
+        float3 Lrefr;
+        bool validRefr;
+        PtOpenPBRPlanRefract(m, H, uLobe.y, eta, dispWeight, Lrefr, validRefr);
+        if (!validRefr)
+            return b0;
+
+        float gRefr = PtOpenPBRGGXWeight(m.N, m.T, m.V, Lrefr, m.NoV, m.specAlpha, aniso);
+        b0.origin = m.P;
+        b0.dir = Lrefr;
+        b0.weight = m.substrateThrough * (dielecWeight * m.transmissionWeight / p) * m.specThrough *
+                    m.transTint * dispWeight * gRefr;
+        b0.absorption = m.absorption;
+        b0.valid = true;
+        return b0;
+    }
+
+    return PtOpenPBRPlanDiffuse(m, uDir, uLobe.y, w.diff / w.total);
+}
+
 float3 PtOpenPBRShade(PeSurfaceInputs inputs,
                       PeSurfacePoint sp,
                       HitPayload parent,
@@ -922,11 +1042,14 @@ float3 PtOpenPBRShade(PeSurfaceInputs inputs,
         guide.albedo = saturate(baseGuide + m.fuzzWeight * m.fuzzColor * m.fuzzDirAlbedo);
         guide.metallic = m.metallic;
         float f = (m.specIor - 1.0) / (m.specIor + 1.0);
-        guide.F0 = lerp(saturate(f * f * m.specColor * m.specWeight), guide.albedo, m.metallic);
+        guide.F0 = lerp(saturate(f * f * m.specColor), guide.albedo, m.metallic) * m.specWeight;
+        guide.energyCompensation = PtEnergyCompensation(m.NoV, guide.roughness, guide.F0);
         guide.transmission = m.transmissionWeight;
         guide.emission = m.emission;
         guide.coverage = m.coverage;
+        guide.exiting = m.exiting;
         PtSurfaceGuides(guide, renderType);
+        m.emission = 0.0.xxx;
         if (useReservoir)
             result += PtResamplePanels(guide, parent.previousXYW);
         else
@@ -943,11 +1066,15 @@ float3 PtOpenPBRShade(PeSurfaceInputs inputs,
 
     PtShadowPlan shadowPlan = (PtShadowPlan)0;
     PtBounce b0 = (PtBounce)0;
+    const bool pureGlass = m.transmissionWeight >= 0.999 &&
+                           m.metallic <= 1e-4 &&
+                           m.coatWeight <= 1e-4 &&
+                           m.fuzzWeight <= 1e-4;
 
     if (m.exiting)
     {
         if (parent.depth < 3u)
-            b0 = PtOpenPBRPlanBounce(m, pairIndex + 1u, true);
+            b0 = PtOpenPBRPlanBounce(m, pairIndex + 1u, pureGlass);
     }
     else if (!splitCoverage && coverage < 1.0 && PtCameraPair(pairIndex).x >= coverage)
     {
@@ -960,12 +1087,8 @@ float3 PtOpenPBRShade(PeSurfaceInputs inputs,
     else
     {
         result += m.emission;
-        shadowPlan = PtOpenPBRPlanDirect(m, useReservoir, pairIndex);
+        shadowPlan = PtOpenPBRPlanDirect(m, useReservoir, pairIndex, splitCoverage ? 1.0 : coverage);
 
-        bool pureGlass = m.transmissionWeight >= 0.999 &&
-                         m.metallic <= 1e-4 &&
-                         m.coatWeight <= 1e-4 &&
-                         m.fuzzWeight <= 1e-4;
         if (parent.depth < 3u)
         {
             b0 = PtOpenPBRPlanBounce(m, pairIndex + 1u, pureGlass);

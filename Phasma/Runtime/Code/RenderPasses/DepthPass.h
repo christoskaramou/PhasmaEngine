@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DepthRaster.h"
 #include "OpenPBRMask.h"
 
 #include <memory>
@@ -12,7 +13,6 @@ namespace pe
     class CommandBuffer;
     class PassInfo;
     class Scene;
-    struct BlendState;
 
     // A capsule a script keeps visible (phasma::World::SetCutawayVolume, render_graph.set_cutaway): the depth
     // prepass opens the meshes marked for it (Material::cutaway) where they stand between the camera and the capsule,
@@ -42,11 +42,12 @@ namespace pe
     struct PushConstants_DepthPass
     {
         uint32_t jointsCount = 0;
-        float padding[3] = {};
+        uint32_t positionsOffset = 0;
+        uint32_t unused[2] = {};
         CutawayConstants cutaway;
     };
 
-    // What DepthPass and DepthLatePass push: the joint count and the cutaway for that depth target.
+    // What DepthPass and DepthLatePass push: the geometry offsets and the cutaway for that depth target.
     PushConstants_DepthPass MakeDepthPassConstants(const Scene &scene, const Image &depth);
 
     void BindSubjectDepth(Descriptor &set);
@@ -63,30 +64,7 @@ namespace pe
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
-        std::vector<PassInfo *> GetPassInfos() noexcept override
-        {
-            std::vector<PassInfo *> passInfos{m_passInfo.get()};
-            if (m_passInfoDS)
-                passInfos.push_back(m_passInfoDS.get());
-            if (m_subjectSS)
-                passInfos.push_back(m_subjectSS.get());
-            if (m_subjectDS)
-                passInfos.push_back(m_subjectDS.get());
-            if (m_clusterPullPassInfo)
-                passInfos.push_back(m_clusterPullPassInfo.get());
-            if (m_clusterPullPassInfoDS)
-                passInfos.push_back(m_clusterPullPassInfoDS.get());
-            if (m_swRasterPassInfo)
-                passInfos.push_back(m_swRasterPassInfo.get());
-            if (m_swResolvePassInfo)
-                passInfos.push_back(m_swResolvePassInfo.get());
-            if (m_clusterMeshPassInfo)
-                passInfos.push_back(m_clusterMeshPassInfo.get());
-            if (m_clusterMeshPassInfoDS)
-                passInfos.push_back(m_clusterMeshPassInfoDS.get());
-            m_masks.AppendPassInfos(passInfos);
-            return passInfos;
-        }
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         void SetScene(Scene *scene) { m_scene = scene; }
         OpenPBRMask &GetMasks() { return m_masks; }
@@ -106,67 +84,16 @@ namespace pe
 
     private:
         void SyncSubjectDepth(const Scene &scene);
-        void ConfigurePasses(bool subjectsOnly);
+        void RebuildSubjectPipelines();
+        void DrawSubjectDepth(CommandBuffer *cmd, const PushConstants_DepthPass &constants, const MeshDrawLists &lists);
+        static MeshDrawSet GetDrawSet();
 
-        std::shared_ptr<PassInfo> m_subjectSS;
-        std::shared_ptr<PassInfo> m_subjectDS;
-        Image *m_subjectDepth = nullptr;
+        DepthRaster m_raster;
+        SidedPassInfos m_subjects;
         OpenPBRMask m_masks{true}; // Early depth also replays generated subject silhouettes.
-        std::shared_ptr<PassInfo> m_passInfoDS;
-        std::shared_ptr<PassInfo> m_clusterPullPassInfo;
-        std::shared_ptr<PassInfo> m_clusterPullPassInfoDS;
-        std::shared_ptr<PassInfo> m_swRasterPassInfo;
-        std::shared_ptr<PassInfo> m_swResolvePassInfo;
-        std::shared_ptr<PassInfo> m_clusterMeshPassInfo;
-        std::shared_ptr<PassInfo> m_clusterMeshPassInfoDS;
-
-        Image *m_depthStencil;
+        Image *m_subjectDepth = nullptr;
+        Image *m_depthStencil = nullptr;
         Image *m_visibility = nullptr;
         Scene *m_scene = nullptr;
-        uint64_t m_lastGeometryVersion = 0;
-        bool m_openpbrActive = false;
     };
-
-    // Integer visibility attachments overwrite; write=false preserves the prepass payload in the G-buffer.
-    BlendState VisibilityBlendState(bool write);
-
-    void UpdateClusterSwPassInfos(bool enableSwRaster,
-                                  std::shared_ptr<PassInfo> &swRasterPassInfo,
-                                  std::shared_ptr<PassInfo> &swResolvePassInfo,
-                                  const std::string &namePrefix);
-
-    void DestroyClusterSwPassInfos(std::shared_ptr<PassInfo> &swRasterPassInfo,
-                                   std::shared_ptr<PassInfo> &swResolvePassInfo);
-
-    void UpdateClusterMeshPassInfos(bool enableMeshShaders,
-                                    bool visibility,
-                                    bool openpbrActive,
-                                    std::shared_ptr<PassInfo> &meshPassInfo,
-                                    std::shared_ptr<PassInfo> &meshPassInfoDS,
-                                    const std::string &namePrefix);
-
-    void DestroyClusterMeshPassInfos(std::shared_ptr<PassInfo> &meshPassInfo,
-                                     std::shared_ptr<PassInfo> &meshPassInfoDS);
-
-    void UpdateClusterMeshSet1(Scene &scene,
-                               uint32_t frameCount,
-                               std::shared_ptr<PassInfo> &meshPassInfo,
-                               std::shared_ptr<PassInfo> &meshPassInfoDS);
-
-    void UpdateClusterMeshSet0(Scene &scene,
-                               uint32_t frame,
-                               bool occlusion,
-                               bool isLatePass,
-                               std::shared_ptr<PassInfo> &meshPassInfo,
-                               std::shared_ptr<PassInfo> &meshPassInfoDS);
-
-    void DrawClusterMeshBucket(CommandBuffer *cmd,
-                               PassInfo &passInfo,
-                               const PushConstants_DepthPass &baseConstants,
-                               const Image &depthTarget,
-                               Buffer *counters,
-                               uint32_t counterIdx,
-                               uint32_t indirectArgSlot,
-                               uint32_t clusterCap,
-                               uint32_t positionsOffset);
 } // namespace pe

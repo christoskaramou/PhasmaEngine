@@ -18,7 +18,6 @@ namespace pe
         Image *depthStencil = nullptr;
         Image *viewport = nullptr;
         Image *display = nullptr;
-        Image *screenshot = nullptr;
     };
 
     // Velocity follows active TAA/motion blur and backend raster requirements.
@@ -62,6 +61,9 @@ namespace pe
                                    bool useMips = false,
                                    vec4 clearColor = Color::Transparent,
                                    bool storage = true);
+
+    // The SDR copy a screenshot is read back from.
+    Image *CreateScreenshotTarget(SceneRenderTargetMap &renderTargets);
 
     Image *CreateSceneDepthStencilTarget(SceneRenderTargetMap &depthStencilTargets,
                                          const std::string &name,

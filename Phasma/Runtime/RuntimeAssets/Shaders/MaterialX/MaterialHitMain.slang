@@ -296,11 +296,7 @@ void pe_hit_any(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         ? PeHitLodBase(tri, RT_ConeWidthAtHit(payload))
         : -1000.0;
     const uint offset = constants[constantsId].materialByteOffset + PE_OPENPBR_INPUTS_OFFSET;
-#ifdef PATH_TRACING
-    const float opacity = pe_material_mask(shape, pe_materialBytes, offset, sp, float2(0.0, 0.0), 0.0);
-#else
     const float opacity = pe_material_mask(shape, pe_materialBytes, offset, sp, sp.nextUv, sp.spriteBlend);
-#endif
     if (blended)
     {
         if (!(opacity >= 0.001)) // MaterialX's transparent-surface threshold, as the forward pass discards

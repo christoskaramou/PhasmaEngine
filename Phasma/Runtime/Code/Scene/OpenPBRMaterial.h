@@ -5,8 +5,8 @@
 
 namespace pe
 {
-    // 10: forward-pass traced refraction in mx_environment_fis.glsl (5a692877).
-    inline constexpr uint32_t kOpenPBRModuleAbi = 10;
+    // 11: lights that add no radiance skip the BSDFs.
+    inline constexpr uint32_t kOpenPBRModuleAbi = 11;
 
     struct Mesh;
     class Scene;

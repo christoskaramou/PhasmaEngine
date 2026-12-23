@@ -2,7 +2,6 @@
 #include "API/Buffer.h"
 #include "API/Command.h"
 #include "Base/Timer.h"
-#include "Camera/Camera.h"
 #include "Project/ProjectSelection.h"
 #include "Render/RenderPassShaderReload.h"
 #include "Scene/Scene.h"
@@ -18,6 +17,8 @@
 #include "Render/SceneRenderTargets.h"
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/CameraContinuity.h"
+#include "RenderPasses/FullscreenPass.h"
 
 namespace pe
 {
@@ -27,7 +28,9 @@ namespace pe
         uint32_t linearColor;
         float exposure; // exp2(exposure_ev)
         float headroom;
+        float dither; // one output code, 0 when the target keeps enough precision
     };
+
     void TonemapPass::Init()
     {
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
@@ -72,29 +75,10 @@ namespace pe
         return Shader::Create(desc);
     }
 
-    static void ConfigureTonemap(PassInfo &info, ::PeFormat format, bool automatic, bool output = false)
+    static void ConfigureTonemap(PassInfo &info, ::PeFormat format, bool automatic)
     {
-        info.name = automatic ? "tonemap_auto_pipeline" : "tonemap_pipeline";
-        info.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
-                                           .entryPoint = "mainVS",
-                                           .stage = PE_SHADER_STAGE_VERTEX});
-        if (output)
-        {
-            info.name = "display_output";
-            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Tonemap/DisplayPS.hlsl",
-                                               .entryPoint = "mainPS",
-                                               .stage = PE_SHADER_STAGE_FRAGMENT});
-        }
-        else
-            info.pFragShader = TonemapShader(automatic);
-        info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        info.cullMode = PE_CULL_MODE_NONE;
-        info.colorBlendAttachments = {BlendState::Default};
-        info.colorFormats = {format};
-        info.depthTestEnable = false;
-        info.depthWriteEnable = false;
-        info.stencilTestEnable = false;
-        info.Update();
+        const char *name = automatic ? "tonemap_auto_pipeline" : "tonemap_pipeline";
+        ConfigureFullscreenPass(info, name, TonemapShader(automatic), format);
     }
 
     void DrawDisplayOutput(std::shared_ptr<PassInfo> &pipeline, CommandBuffer *cmd,
@@ -103,30 +87,26 @@ namespace pe
         if (!pipeline)
         {
             pipeline = std::make_shared<PassInfo>();
-            ConfigureTonemap(*pipeline, target->GetFormat(), false, true);
+            Shader *fragment = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Tonemap/DisplayPS.hlsl",
+                                               .entryPoint = "mainPS",
+                                               .stage = PE_SHADER_STAGE_FRAGMENT});
+            ConfigureFullscreenPass(*pipeline, "display_output", fragment, target->GetFormat());
         }
 
         auto *set = pipeline->GetDescriptors(RHII.GetFrameIndex())[0];
         set->SetImageView(0, source->GetSRV(), source->GetSampler());
         set->Update();
 
-        ImageBarrierInfo barrier{};
-        barrier.image = source;
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        cmd->ImageBarrier(barrier);
+        MakeSampleable(cmd, source, PE_STAGE_FRAGMENT_SHADER);
 
         Attachment attachment{};
         attachment.image = target;
         attachment.loadOp = PE_LOAD_OP_DONT_CARE;
         cmd->BeginPass(1, &attachment, "DisplayOutput");
         cmd->BindPipeline(*pipeline);
-        cmd->SetViewport(0.f, 0.f, target->GetWidth_f(), target->GetHeight_f());
-        cmd->SetScissor(0, 0, target->GetWidth(), target->GetHeight());
         cmd->SetConstantAt(0, peakNits);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *target);
         cmd->EndPass();
     }
 
@@ -170,13 +150,9 @@ namespace pe
         Buffer *bins = nullptr;
         Buffer *exposure = nullptr;
         Scene *scene = nullptr;
-        Camera *camera = nullptr;
+        CameraContinuity camera;
         uint32_t generation = 0;
-        uint32_t frame = 0;
-        vec3 position{};
-        vec3 front{};
         float projectionScale = 0.f;
-        bool orthographic = false;
         bool linear = false;
 
         ~Meter()
@@ -237,29 +213,21 @@ namespace pe
             Camera *view = current ? current->GetActiveCamera() : nullptr;
             if (!view)
             {
-                camera = nullptr;
+                scene = nullptr;
                 return true;
             }
 
-            // ponytail: no authored cut signal; detect one-frame jumps, not cumulative movement.
-            const vec3 delta = view->GetPosition() - position;
-            const bool cut = dot(front, view->GetFront()) < 0.8660254f || dot(delta, delta) > 100.f;
-            const bool changed = current != scene || current->GetGeneration() != generation || camera != view;
-            const bool mode = orthographic != view->IsOrthographic() || linear != SceneUsesLinearColor();
             const float scale = std::abs(view->GetProjectionNoJitter()[1][1]);
             const bool lensCut = scale > projectionScale * 1.5f || projectionScale > scale * 1.5f;
-            projectionScale = scale;
-            const bool gap = RHII.GetFrameCounter() - frame > 1u;
+            const bool sceneChanged = current != scene || current->GetGeneration() != generation;
+            const bool spaceChanged = linear != SceneUsesLinearColor();
+            const bool continuous = camera.Advance(*view);
 
             scene = current;
             generation = current->GetGeneration();
-            camera = view;
-            frame = RHII.GetFrameCounter();
-            position = view->GetPosition();
-            front = view->GetFront();
-            orthographic = view->IsOrthographic();
+            projectionScale = scale;
             linear = SceneUsesLinearColor();
-            return changed || mode || cut || lensCut || gap;
+            return !continuous || sceneChanged || spaceChanged || lensCut;
         }
 
         void Dispatch(CommandBuffer *cmd, Image *input, const AutoExposureSettings &settings)
@@ -376,7 +344,7 @@ namespace pe
         if (!ActivePostProcessProfile().auto_exposure)
         {
             if (m_meter)
-                m_meter->camera = nullptr;
+                m_meter->scene = nullptr;
 
             if (!m_failure.empty())
                 m_failure.clear();
@@ -456,10 +424,7 @@ namespace pe
             const auto stages = ActivePostProcessProfile().auto_exposure
                                     ? PE_STAGE_FRAGMENT_SHADER | PE_STAGE_COMPUTE_SHADER
                                     : PE_STAGE_FRAGMENT_SHADER;
-            cmd->ImageBarrier({.image = m_resolvedImage,
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = stages,
-                               .accessMask = PE_ACCESS_SHADER_READ});
+            MakeSampleable(cmd, m_resolvedImage, stages);
         }
 
         PassInfo &pipeline = MeterScene(cmd) ? m_meter->apply : *m_passInfo;
@@ -468,14 +433,14 @@ namespace pe
         pc.headroom = RHII.GetSwapchain() ? RHII.GetSwapchain()->GetHdrPeakNits() / 203.f : 0.f;
         pc.linearColor = SceneUsesLinearColor() ? 1u : 0u;
         pc.exposure = std::exp2(ActivePostProcessProfile().exposure_ev);
+        const bool quantizesHdr = m_usesHdr && m_displayRT->GetFormat() != PE_FORMAT_R16G16B16A16_SFLOAT;
+        pc.dither = quantizesHdr ? 1.f / 255.f : 0.f;
 
         cmd->BeginPass(1, m_attachments.data(), "Tonemap");
         cmd->BindPipeline(pipeline);
-        cmd->SetViewport(0.f, 0.f, m_displayRT->GetWidth_f(), m_displayRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
         cmd->SetConstants(pc);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_displayRT);
         cmd->EndPass();
 
         cmd->EndDebugRegion();

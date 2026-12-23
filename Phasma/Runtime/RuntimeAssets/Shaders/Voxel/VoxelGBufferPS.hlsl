@@ -2,8 +2,8 @@
 //
 // Spike 0B / Task 8 artifact. Declares the block atlas as a Texture2DArray and
 // samples the layer chosen by the vertex shader's flat tileLayer (sourced from
-// joints[0]). The uv is frac()-tiled so a greedy-merged quad whose uv spans
-// 0..w / 0..h repeats the tile once per block. Writes the same six GBuffer MRT
+// joints[0]). The sampler repeats, so a greedy-merged quad whose uv spans
+// 0..w / 0..h shows the tile once per block. Writes the same six GBuffer MRT
 // targets as the stock GBuffer PS so voxel chunks composite identically.
 //
 // Texture2DArray binding: the engine reflector is dimension-agnostic
@@ -38,8 +38,8 @@ PS_OUTPUT_Gbuffer mainPS(PS_INPUT_Voxel input)
 {
     PS_OUTPUT_Gbuffer output;
 
-    // frac() tiles the atlas layer once per block across a merged quad.
-    float3 sampleCoord = float3(frac(input.uv), (float)input.tileLayer);
+    // Keep the uv unwrapped: frac() jumps at every block edge and the derivatives there pick the smallest mip.
+    float3 sampleCoord = float3(input.uv, (float)input.tileLayer);
     float4 albedo = gVoxelAtlas.Sample(voxel_sampler, sampleCoord);
 
     float4 vertexColor = input.color; // reserved for Phase 3 light/AO

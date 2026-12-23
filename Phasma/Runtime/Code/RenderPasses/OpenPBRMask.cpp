@@ -82,9 +82,7 @@ namespace pe
             else if (!subject)
             {
                 info.colorFormats = {PE_FORMAT_R32G32B32A32_UINT};
-                info.colorBlendAttachments = {BlendState(false, PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ZERO,
-                                                         PE_BLEND_OP_ADD, PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ZERO,
-                                                         PE_BLEND_OP_ADD, PE_COLOR_COMPONENT_RGBA)};
+                info.colorBlendAttachments = {VisibilityBlendState(true)};
             }
 
             info.Update();

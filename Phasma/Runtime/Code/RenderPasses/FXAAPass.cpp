@@ -1,14 +1,11 @@
 #include "FXAAPass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
 #include "API/RHI.h"
-#include "API/Shader.h"
 #include "Project/ProjectSelection.h"
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/FullscreenPass.h"
 
 namespace pe
 {
@@ -108,17 +105,7 @@ namespace pe
         if (!m_passInfo->pFragShader)
             m_compiledSteps = EffectiveFxaaSteps(ActivePostProcessProfile());
 
-        m_passInfo->name = "fxaa_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = createShader(m_compiledSteps);
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_viewportRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        ConfigureFullscreenPass(*m_passInfo, "fxaa_pipeline", createShader(m_compiledSteps), m_viewportRT->GetFormat());
     }
 
     void FXAAPass::CreateUniforms(CommandBuffer *cmd)
@@ -138,27 +125,26 @@ namespace pe
 
     void FXAAPass::ExecutePass(CommandBuffer *cmd)
     {
+        // Without the setting this pass stands in for an unavailable TAA and takes its volume blend.
+        const auto &profile = ActivePostProcessProfile();
+        const auto &volume = ActivePostProcessBlend();
+        const float blend = profile.fxaa ? volume.fxaa : volume.taa;
+        if (blend <= 0.f)
+            return;
+
         // The search length is compiled into the shader, so a tier change swaps the pipeline here.
         SwitchRenderPassVariant(*this,
                                 m_compiledSteps,
-                                EffectiveFxaaSteps(ActivePostProcessProfile()),
+                                EffectiveFxaaSteps(profile),
                                 m_failedVariant);
 
-        ImageBarrierInfo barrier{};
-        barrier.image = m_frameImage;
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-
         cmd->BeginDebugRegion("FXAAPass");
-        cmd->CopyImage(m_viewportRT, m_frameImage);
-        cmd->ImageBarrier(barrier);
+        CopyForSampling(cmd, m_viewportRT, m_frameImage);
 
         FXAABlendPC pc{};
-        const auto &blend = ActivePostProcessBlend();
-        pc.blend = ActivePostProcessProfile().fxaa ? blend.fxaa : blend.taa;
+        pc.blend = blend;
         const bool stacked = RequireActiveSceneRendererHost().IsPassEnabled(SceneRenderGraphPassId::TAA);
-        pc.subpixel = EffectiveFxaaSubpixel(ActivePostProcessProfile(), stacked);
+        pc.subpixel = EffectiveFxaaSubpixel(profile, stacked);
 
         // After upscaling, a single live ray can cover several display pixels.
         // Scale subpixel coverage without changing the display-space edge search.
@@ -171,11 +157,9 @@ namespace pe
 
         cmd->BeginPass(1, m_attachments.data(), "FXAA");
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
         cmd->SetConstants(pc);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_viewportRT);
         cmd->EndPass();
         cmd->EndDebugRegion();
     }

@@ -29,9 +29,29 @@ struct PushConstants_ClusterSwRaster
 };
 [[vk::push_constant]] PushConstants_ClusterSwRaster pc;
 
-bool IsTopLeftEdge(float2 a, float2 b)
+bool IsTopLeftEdge(int2 a, int2 b)
 {
     return (b.y > a.y) || (b.y == a.y && b.x < a.x);
+}
+
+// The hardware's viewport transform and vertex snapping, so both rasterizers agree on a shared edge.
+int2 SnapToRasterGrid(float2 screen)
+{
+    return int2(round(screen * float(PE_RASTER_SUBPIXELS)));
+}
+
+// Twice the signed area of (a, b, p). Exact: ClusterEmitCS bounds a routed cluster's screen box, which keeps both
+// products in 32 bits.
+int EdgeFunction(int2 a, int2 b, int2 p)
+{
+    const int2 edge = b - a;
+    const int2 offset = p - a;
+    return edge.x * offset.y - edge.y * offset.x;
+}
+
+bool IsInsideEdge(int edgeValue, bool topLeft)
+{
+    return edgeValue < 0 || (edgeValue == 0 && topLeft);
 }
 
 groupshared uint gs_instanceIdx;
@@ -323,30 +343,35 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         return;
 
     float2 viewportSize = float2(pc.viewportWidth, pc.viewportHeight);
-    float2 s0 = (c0.xy / c0.w * 0.5 + 0.5) * viewportSize;
-    float2 s1 = (c1.xy / c1.w * 0.5 + 0.5) * viewportSize;
-    float2 s2 = (c2.xy / c2.w * 0.5 + 0.5) * viewportSize;
+    float2 halfViewport = viewportSize * 0.5;
+    float2 screen0 = c0.xy / c0.w * halfViewport + halfViewport;
+    float2 screen1 = c1.xy / c1.w * halfViewport + halfViewport;
+    float2 screen2 = c2.xy / c2.w * halfViewport + halfViewport;
 
-    float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
-    if (!doubleSided)
-    {
-        if (area >= 0.0 || abs(area) < 1e-6)
-            return;
-    }
-    else if (abs(area) < 1e-6)
-    {
+    // Off-screen positions may not fit the integer grid.
+    if (any(max(screen0, max(screen1, screen2)) < 0.0) ||
+        any(min(screen0, min(screen1, screen2)) > viewportSize))
         return;
-    }
 
-    float minSx = min(s0.x, min(s1.x, s2.x));
-    float maxSx = max(s0.x, max(s1.x, s2.x));
-    float minSy = min(s0.y, min(s1.y, s2.y));
-    float maxSy = max(s0.y, max(s1.y, s2.y));
+    int2 s0 = SnapToRasterGrid(screen0);
+    int2 s1 = SnapToRasterGrid(screen1);
+    int2 s2 = SnapToRasterGrid(screen2);
 
-    int minX = max(0, int(ceil(minSx - 0.5)));
-    int maxX = min(int(pc.viewportWidth) - 1, int(floor(maxSx - 0.5)));
-    int minY = max(0, int(ceil(minSy - 0.5)));
-    int maxY = min(int(pc.viewportHeight) - 1, int(floor(maxSy - 0.5)));
+    int area = EdgeFunction(s0, s1, s2);
+    bool backFacing = area > 0;
+    if (area == 0 || (backFacing && !doubleSided))
+        return;
+
+    const int halfPixel = PE_RASTER_SUBPIXELS / 2;
+    int2 minSnapped = min(s0, min(s1, s2));
+    int2 maxSnapped = max(s0, max(s1, s2));
+    int2 firstPixel = int2(ceil(float2(minSnapped - halfPixel) / float(PE_RASTER_SUBPIXELS)));
+    int2 lastPixel = int2(floor(float2(maxSnapped - halfPixel) / float(PE_RASTER_SUBPIXELS)));
+
+    int minX = max(0, firstPixel.x);
+    int maxX = min(int(pc.viewportWidth) - 1, lastPixel.x);
+    int minY = max(0, firstPixel.y);
+    int maxY = min(int(pc.viewportHeight) - 1, lastPixel.y);
     if (minX > maxX || minY > maxY)
         return;
 
@@ -359,9 +384,9 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float cw0 = c0.w;
     float cw1 = c1.w;
     float cw2 = c2.w;
-    if (area > 0.0)
+    if (backFacing)
     {
-        float2 tmpS = s1;
+        int2 tmpS = s1;
         s1 = s2;
         s2 = tmpS;
 
@@ -380,28 +405,23 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         area = -area;
     }
 
-    float invArea = 1.0 / area;
+    float invArea = 1.0 / float(area);
     bool tl12 = IsTopLeftEdge(s1, s2);
     bool tl20 = IsTopLeftEdge(s2, s0);
     bool tl01 = IsTopLeftEdge(s0, s1);
 
-    float2 d12 = s2 - s1;
-    float2 d20 = s0 - s2;
-    float2 d01 = s1 - s0;
+    int stepX12 = (s1.y - s2.y) * PE_RASTER_SUBPIXELS;
+    int stepX20 = (s2.y - s0.y) * PE_RASTER_SUBPIXELS;
+    int stepX01 = (s0.y - s1.y) * PE_RASTER_SUBPIXELS;
 
-    float stepX12 = -d12.y;
-    float stepX20 = -d20.y;
-    float stepX01 = -d01.y;
+    int stepY12 = (s2.x - s1.x) * PE_RASTER_SUBPIXELS;
+    int stepY20 = (s0.x - s2.x) * PE_RASTER_SUBPIXELS;
+    int stepY01 = (s1.x - s0.x) * PE_RASTER_SUBPIXELS;
 
-    float stepY12 = d12.x;
-    float stepY20 = d20.x;
-    float stepY01 = d01.x;
-
-    float startX = float(minX) + 0.5;
-    float startY = float(minY) + 0.5;
-    float rowE12 = d12.x * (startY - s1.y) - d12.y * (startX - s1.x);
-    float rowE20 = d20.x * (startY - s2.y) - d20.y * (startX - s2.x);
-    float rowE01 = d01.x * (startY - s0.y) - d01.y * (startX - s0.x);
+    int2 firstCentre = int2(minX, minY) * PE_RASTER_SUBPIXELS + halfPixel;
+    int rowE12 = EdgeFunction(s1, s2, firstCentre);
+    int rowE20 = EdgeFunction(s2, s0, firstCentre);
+    int rowE01 = EdgeFunction(s0, s1, firstCentre);
 
     float dz0 = (z0 - z2) * invArea;
     float dz1 = (z1 - z2) * invArea;
@@ -437,27 +457,24 @@ void mainCS(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 
     for (int y = minY; y <= maxY; ++y)
     {
-        float e12 = rowE12;
-        float e20 = rowE20;
-        float e01 = rowE01;
+        int e12 = rowE12;
+        int e20 = rowE20;
+        int e01 = rowE01;
         uint rowOffset = uint(y) * pc.viewportWidth;
 
         for (int x = minX; x <= maxX; ++x)
         {
-            bool pass12 = (e12 < 0.0) || (e12 == 0.0 && tl12);
-            bool pass20 = (e20 < 0.0) || (e20 == 0.0 && tl20);
-            bool pass01 = (e01 < 0.0) || (e01 == 0.0 && tl01);
-            if (pass12 && pass20 && pass01)
+            if (IsInsideEdge(e12, tl12) && IsInsideEdge(e20, tl20) && IsInsideEdge(e01, tl01))
             {
-                float z = z2 + e12 * dz0 + e20 * dz1;
+                float z = z2 + float(e12) * dz0 + float(e20) * dz1;
                 if (z > 0.0 && z <= 1.0)
                 {
                     bool alphaPass = true;
                     if (isAlphaCut)
                     {
-                        float w0 = e12 * b0Factor;
-                        float w1 = e20 * b1Factor;
-                        float w2 = e01 * b2Factor;
+                        float w0 = float(e12) * b0Factor;
+                        float w1 = float(e20) * b1Factor;
+                        float w2 = float(e01) * b2Factor;
                         float invSum = 1.0f / max(w0 + w1 + w2, 1e-12f);
                         float2 uv = (w0 * uv0 + w1 * uv1 + w2 * uv2) * invSum;
                         float2 ddxUv = (dUvNumDx - uv * dSumDx) * invSum;

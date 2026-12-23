@@ -4,8 +4,8 @@ namespace pe
 {
     class Scene;
     class RenderGraph;
-
     class Buffer;
+    class Camera;
     class Image;
 
     class ParticlePass : public IRenderPassComponent
@@ -31,7 +31,8 @@ namespace pe
 
     private:
         bool UsesEmissionTarget() const;
-        void ResolveEmission(CommandBuffer *cmd, Image *depth, const vec2 &jitter);
+        void SyncOutputState(::PeFormat format);
+        void ResolveEmission(CommandBuffer *cmd, Image *depth, const Camera *camera);
 
         Image *m_reduced = nullptr;
         std::shared_ptr<PassInfo> m_resolveInfo;

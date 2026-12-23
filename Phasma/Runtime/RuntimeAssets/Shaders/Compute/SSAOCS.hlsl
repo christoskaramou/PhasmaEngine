@@ -15,7 +15,7 @@
 // Depth/normal are sampled at full resolution throughout so occlusion stays accurate; the
 // depth weighting in passes 2 and 3 keeps silhouettes sharp (no bleed across edges).
 // Within a sample the occluder only needs its view-space Z (distance from camera), so
-// ViewZAbs() recovers it with two dot products instead of a full inverse-projection
+// ViewZ() recovers it with two dot products instead of a full inverse-projection
 // matrix-vector reconstruct. Sample count is a uniform so the editor can trade quality
 // for speed live.
 
@@ -73,9 +73,10 @@ float3 ViewPosFromDepth(float2 uv, float depth, SSAOUniforms constants)
     return GetPosFromUV(uv, depth, constants.invProjection);
 }
 
-// View-space distance from camera (|z|), sign-agnostic. Recovers only the z/w of the
-// inverse-projection transform (two dot products) rather than the full xyz reconstruct.
-float ViewZAbs(float2 uv, float depth, SSAOUniforms constants)
+// View depth, growing away from the camera: an orthographic view also sees surfaces behind the eye plane, at
+// negative depth. Recovers only the z/w of the inverse-projection transform (two dot products) rather than the
+// full xyz reconstruct.
+float ViewZ(float2 uv, float depth, SSAOUniforms constants)
 {
     float4 ndc = float4(UvToNdc(uv), depth, 1.0f);
     float4 colZ = float4(constants.invProjection._m02, constants.invProjection._m12,
@@ -86,12 +87,12 @@ float ViewZAbs(float2 uv, float depth, SSAOUniforms constants)
     float w = dot(ndc, colW);
     if (abs(w) < FLT_EPSILON)
         w = FLT_EPSILON;
-    return abs(z / w);
+    return z / w;
 }
 
 float BlurDepthWeight(float centerDistance, float sampleDistance)
 {
-    float sigma = max(centerDistance * 0.015f, 0.025f);
+    float sigma = max(abs(centerDistance) * 0.015f, 0.025f);
     float diff = abs(centerDistance - sampleDistance);
     return exp(-(diff * diff) / max(2.0f * sigma * sigma, 1e-5f));
 }
@@ -138,7 +139,7 @@ float ComputeAO(uint2 halfPixel)
     float power = cb.params.w;
     uint sampleCount = max(1u, uint(cb.misc.x));
 
-    float centerDist = max(abs(viewPos.z), FLT_EPSILON);
+    float centerDist = viewPos.z;
 
     // Per-pixel tangent basis: rotate the fixed kernel about the normal (Gram-Schmidt).
     float ang = HashPixel(float2(fullPixel)).x * (2.0f * PI);
@@ -170,8 +171,8 @@ float ComputeAO(uint2 halfPixel)
             continue;
 
         // Distance (from camera) of the real surface seen at this screen location vs. our sample.
-        float sceneDist = ViewZAbs(sampleUv, sampleDepth, cb);
-        float sampleDist = abs(sampleView.z);
+        float sceneDist = ViewZ(sampleUv, sampleDepth, cb);
+        float sampleDist = sampleView.z;
 
         // Occluded when the real surface sits in front of the sample (closer to camera).
         float occluded = (sceneDist <= sampleDist - bias) ? 1.0f : 0.0f;
@@ -208,7 +209,7 @@ float BilateralDenoiseHalf(uint2 halfPixel)
     if (centerDepth == cb.misc.y)
         return 1.0f;
 
-    float centerDistance = ViewZAbs(uv, centerDepth, cb);
+    float centerDistance = ViewZ(uv, centerDepth, cb);
     int2 halfDimsMax = int2(int(cb.framebuffer.x) - 1, int(cb.framebuffer.y) - 1);
 
     float weightedAO = 0.0f;
@@ -227,7 +228,7 @@ float BilateralDenoiseHalf(uint2 halfPixel)
             if (sampleDepth == cb.misc.y)
                 continue;
 
-            float sampleDistance = ViewZAbs(sampleUv, sampleDepth, cb);
+            float sampleDistance = ViewZ(sampleUv, sampleDepth, cb);
             float spatial = exp(-float(x * x + y * y) * 0.25f);
             float weight = spatial * BlurDepthWeight(centerDistance, sampleDistance);
             weightedAO += FilterInput[uint2(q)] * weight;
@@ -259,7 +260,7 @@ float JointBilateralUpsample(uint2 fullPixel)
         return 1.0f;
 
     float2 uv = PixelToUv(fullPixel, cb.fullFramebuffer.zw);
-    float centerDistance = ViewZAbs(uv, centerDepth, cb);
+    float centerDistance = ViewZ(uv, centerDepth, cb);
 
     int2 halfDimsMax = int2(int(cb.framebuffer.x) - 1, int(cb.framebuffer.y) - 1);
     float2 f = float2(fullPixel) * 0.5f;
@@ -283,7 +284,7 @@ float JointBilateralUpsample(uint2 fullPixel)
             if (sampleDepth == cb.misc.y)
                 continue;
 
-            float sampleDistance = ViewZAbs(sampleUv, sampleDepth, cb);
+            float sampleDistance = ViewZ(sampleUv, sampleDepth, cb);
             float weight = bilinear * BlurDepthWeight(centerDistance, sampleDistance);
             weightedAO += FilterInput[uint2(q)] * weight;
             weightSum += weight;

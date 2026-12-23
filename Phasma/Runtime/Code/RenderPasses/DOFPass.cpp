@@ -1,15 +1,12 @@
 #include "DOFPass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
-#include "API/Queue.h"
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
-#include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/FullscreenPass.h"
 #include "RenderPasses/LightPass.h"
+#include "RenderPasses/PassInfoUtils.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -19,6 +16,10 @@ namespace pe
     {
         constexpr uint32_t kTileSize = 16;       // DOF_TILE in DOF.hlsl, the prepass group size
         constexpr uint32_t kDilateGroupSize = 8; // DOFTileDilateCS numthreads
+
+        // DOF_* flags in DOF.hlsl.
+        constexpr uint32_t kPerspective = 1u;
+        constexpr uint32_t kTransparentDepth = 2u;
 
         // DOFParams in DOF.hlsl.
         struct DOFPushConstants
@@ -33,6 +34,7 @@ namespace pe
             float imageHeight;
             uint32_t flags;
             uint32_t outerSamples;
+            vec2 jitter;
         };
 
         constexpr int kDofPresetSamples[] = {48, 96, 160, 256};
@@ -56,7 +58,7 @@ namespace pe
 
             OpenPBRForwardPass *forward = GetGlobalComponent<OpenPBRForwardPass>();
             if (transparentDepth && forward && forward->GetTransparentDepth() == transparentDepth)
-                pc.flags |= 2u; // DOF_TRANSPARENT_DEPTH
+                pc.flags |= kTransparentDepth;
 
             Scene *scene = GetActiveScene();
             Camera *camera = scene ? scene->GetActiveCamera() : nullptr;
@@ -68,7 +70,8 @@ namespace pe
                 pc.fStop = camera->GetFStop();
                 pc.focusDistance = camera->GetFocusDistance();
                 pc.nearPlane = camera->GetNearPlane();
-                pc.flags |= 1u; // DOF_PERSPECTIVE
+                pc.jitter = camera->GetProjJitter() * 0.5f;
+                pc.flags |= kPerspective;
             }
 
             return pc;
@@ -94,38 +97,28 @@ namespace pe
             return image;
         }
 
-        void Barrier(CommandBuffer *cmd, Image *image, PeImageLayout layout, PeBarrierSync stage, PeBarrierAccess access)
+        void MakeWritable(CommandBuffer *cmd, Image *image)
         {
             ImageBarrierInfo barrier{};
             barrier.image = image;
-            barrier.layout = layout;
-            barrier.stageFlags = stage;
-            barrier.accessMask = access;
+            barrier.layout = PE_IMAGE_LAYOUT_GENERAL;
+            barrier.stageFlags = PE_STAGE_COMPUTE_SHADER;
+            barrier.accessMask = PE_ACCESS_SHADER_WRITE;
             cmd->ImageBarrier(barrier);
         }
 
-        void ReadBarrier(CommandBuffer *cmd, Image *image, PeBarrierSync stage)
+        void RebuildStage(std::shared_ptr<PassInfo> &info, const char *name, const char *shader)
         {
-            Barrier(cmd, image, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stage, PE_ACCESS_SHADER_SAMPLED_READ);
+            EnsurePassInfo(info);
+            RebuildComputePass(*info, name, shader, {});
         }
 
-        void WriteBarrier(CommandBuffer *cmd, Image *image)
+        void DispatchStage(CommandBuffer *cmd, PassInfo &info, const DOFPushConstants &pc, uint32_t groupsX, uint32_t groupsY)
         {
-            Barrier(cmd, image, PE_IMAGE_LAYOUT_GENERAL, PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_WRITE);
-        }
-
-        std::shared_ptr<PassInfo> ComputePassInfo(std::shared_ptr<PassInfo> info, const char *name, const char *source)
-        {
-            if (!info)
-                info = std::make_shared<PassInfo>();
-
-            info->name = name;
-            info->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + source,
-                                                .entryPoint = "mainCS",
-                                                .stage = PE_SHADER_STAGE_COMPUTE,
-                                                .defines = std::vector<Define>{}});
-            info->Update();
-            return info;
+            cmd->BindPipeline(info);
+            cmd->SetConstants(pc);
+            cmd->PushConstants();
+            cmd->Dispatch(groupsX, groupsY, 1);
         }
 
         void DestroyComputePassInfo(std::shared_ptr<PassInfo> &info)
@@ -151,7 +144,6 @@ namespace pe
         m_depth = rs->GetDepthStencilTarget("depthStencil");
         m_transparentDepth = rs->GetRenderTarget("transparentDepth"); // OpenPBR scenes only
         m_opaqueDepth = rs->GetRenderTarget("opaqueDepth");           // with it: the depth before the forward draws
-        m_frameImage = rs->CreateFSSampledImage(m_displayRT);
 
         // Pass-owned, at the display's size: the frame packed with inverse depth, and each tile's largest blur before
         // and after spreading it over the blur cap.
@@ -174,30 +166,24 @@ namespace pe
 
     void DOFPass::UpdatePassInfo()
     {
-        m_prepassInfo = ComputePassInfo(m_prepassInfo, "dof_prepass_pipeline", "Shaders/DepthOfField/DOFPrepassCS.hlsl");
-        m_gatherInfo = ComputePassInfo(m_gatherInfo, "dof_half_pipeline", "Shaders/DepthOfField/DOFGatherCS.hlsl");
-        m_dilateInfo = ComputePassInfo(m_dilateInfo, "dof_dilate_pipeline", "Shaders/DepthOfField/DOFTileDilateCS.hlsl");
-
-        m_passInfo->name = "dof_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/DepthOfField/DOFPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
+        RebuildStage(m_prepassInfo, "dof_prepass_pipeline", "Shaders/DepthOfField/DOFPrepassCS.hlsl");
+        RebuildStage(m_gatherInfo, "dof_half_pipeline", "Shaders/DepthOfField/DOFGatherCS.hlsl");
+        RebuildStage(m_dilateInfo, "dof_dilate_pipeline", "Shaders/DepthOfField/DOFTileDilateCS.hlsl");
 
         // Colour only: the packed frame's alpha holds depth, and the display target keeps its own.
-        m_passInfo->colorBlendAttachments = {BlendState(false,
-                                                        PE_BLEND_FACTOR_ONE,
-                                                        PE_BLEND_FACTOR_ZERO,
-                                                        PE_BLEND_OP_ADD,
-                                                        PE_BLEND_FACTOR_ONE,
-                                                        PE_BLEND_FACTOR_ZERO,
-                                                        PE_BLEND_OP_ADD,
-                                                        PE_COLOR_COMPONENT_R | PE_COLOR_COMPONENT_G | PE_COLOR_COMPONENT_B)};
-        m_passInfo->colorFormats = {m_displayRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        constexpr BlendState keepAlpha(false,
+                                       PE_BLEND_FACTOR_ONE,
+                                       PE_BLEND_FACTOR_ZERO,
+                                       PE_BLEND_OP_ADD,
+                                       PE_BLEND_FACTOR_ONE,
+                                       PE_BLEND_FACTOR_ZERO,
+                                       PE_BLEND_OP_ADD,
+                                       PE_COLOR_COMPONENT_R | PE_COLOR_COMPONENT_G | PE_COLOR_COMPONENT_B);
+
+        Shader *fragment = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/DepthOfField/DOFPS.hlsl",
+                                           .entryPoint = "mainPS",
+                                           .stage = PE_SHADER_STAGE_FRAGMENT});
+        ConfigureFullscreenPass(*m_passInfo, "dof_pipeline", fragment, m_displayRT->GetFormat(), keepAlpha);
     }
 
     void DOFPass::CreateUniforms(CommandBuffer *cmd)
@@ -215,7 +201,7 @@ namespace pe
         for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             Descriptor *prepass = m_prepassInfo->GetDescriptors(i)[0];
-            prepass->SetImageView(0, m_frameImage->GetSRV());
+            prepass->SetImageView(0, m_displayRT->GetSRV());
             prepass->SetImageView(1, m_depth->GetSRV());
             prepass->SetImageView(2, transparentDepth->GetSRV());
             prepass->SetImageView(3, m_packed->GetUAV(0));
@@ -250,26 +236,26 @@ namespace pe
     void DOFPass::ExecutePass(CommandBuffer *cmd)
     {
         const DOFPushConstants pc = MakePushConstants(m_displayRT, m_transparentDepth);
+        const bool hasLens = (pc.flags & kPerspective) != 0u;
+        if (!hasLens || pc.blend <= 0.f)
+            return;
+
         const uint32_t tilesX = m_tiles->GetWidth();
         const uint32_t tilesY = m_tiles->GetHeight();
 
         cmd->BeginDebugRegion("DOFPass");
-        cmd->CopyImage(m_displayRT, m_frameImage);
 
         // Prepass. transparentDepth is not a graph read: its only writer, OpenPBRForwardPass, leaves the graph in
         // scenes without forward meshes, while the descriptor still needs the image readable.
-        ReadBarrier(cmd, m_frameImage, PE_STAGE_COMPUTE_SHADER);
-        if (m_transparentDepth)
-            ReadBarrier(cmd, m_transparentDepth, PE_STAGE_COMPUTE_SHADER);
-        if (m_opaqueDepth)
-            ReadBarrier(cmd, m_opaqueDepth, PE_STAGE_COMPUTE_SHADER);
+        for (Image *source : {m_displayRT, m_transparentDepth, m_opaqueDepth})
+        {
+            if (source)
+                MakeSampleable(cmd, source, PE_STAGE_COMPUTE_SHADER);
+        }
 
-        WriteBarrier(cmd, m_packed);
-        WriteBarrier(cmd, m_tiles);
-        cmd->BindPipeline(*m_prepassInfo);
-        cmd->SetConstants(pc);
-        cmd->PushConstants();
-        cmd->Dispatch(tilesX, tilesY, 1);
+        MakeWritable(cmd, m_packed);
+        MakeWritable(cmd, m_tiles);
+        DispatchStage(cmd, *m_prepassInfo, pc, tilesX, tilesY);
 
         // Dilate: the tiles stay storage images, so a memory barrier orders the read after the prepass's writes.
         MemoryBarrierInfo tilesWritten{};
@@ -279,30 +265,23 @@ namespace pe
         tilesWritten.dstAccessMask = PE_ACCESS_SHADER_READ;
         cmd->MemoryBarrier(tilesWritten);
 
-        WriteBarrier(cmd, m_reach);
-        cmd->BindPipeline(*m_dilateInfo);
-        cmd->SetConstants(pc);
-        cmd->PushConstants();
-        cmd->Dispatch(DivideRoundUp(tilesX, kDilateGroupSize), DivideRoundUp(tilesY, kDilateGroupSize), 1);
+        MakeWritable(cmd, m_reach);
+        DispatchStage(cmd, *m_dilateInfo, pc, DivideRoundUp(tilesX, kDilateGroupSize), DivideRoundUp(tilesY, kDilateGroupSize));
 
-        ReadBarrier(cmd, m_packed, PE_STAGE_COMPUTE_SHADER);
-        ReadBarrier(cmd, m_reach, PE_STAGE_COMPUTE_SHADER);
-        WriteBarrier(cmd, m_halfGather);
-        cmd->BindPipeline(*m_gatherInfo);
-        cmd->SetConstants(pc);
-        cmd->PushConstants();
-        cmd->Dispatch(tilesX, tilesY, 1);
+        // Half-resolution gather, then the full-resolution composite into the display target.
+        MakeSampleable(cmd, m_packed, PE_STAGE_COMPUTE_SHADER);
+        MakeSampleable(cmd, m_reach, PE_STAGE_COMPUTE_SHADER);
+        MakeWritable(cmd, m_halfGather);
+        DispatchStage(cmd, *m_gatherInfo, pc, tilesX, tilesY);
 
-        ReadBarrier(cmd, m_halfGather, PE_STAGE_FRAGMENT_SHADER);
-        ReadBarrier(cmd, m_packed, PE_STAGE_FRAGMENT_SHADER);
-        ReadBarrier(cmd, m_reach, PE_STAGE_FRAGMENT_SHADER);
+        for (Image *source : {m_halfGather, m_packed, m_reach})
+            MakeSampleable(cmd, source, PE_STAGE_FRAGMENT_SHADER);
+
         cmd->BeginPass(1, m_attachments.data(), "DOF");
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_displayRT->GetWidth_f(), m_displayRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
         cmd->SetConstants(pc);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_displayRT);
         cmd->EndPass();
 
         cmd->EndDebugRegion();
@@ -326,20 +305,17 @@ namespace pe
     std::vector<PassInfo *> DOFPass::GetPassInfos() noexcept
     {
         std::vector<PassInfo *> passInfos{m_passInfo.get()};
-        if (m_prepassInfo)
-            passInfos.push_back(m_prepassInfo.get());
-        if (m_dilateInfo)
-            passInfos.push_back(m_dilateInfo.get());
-
-        if (m_gatherInfo)
-            passInfos.push_back(m_gatherInfo.get());
+        for (const auto &stage : {m_prepassInfo, m_dilateInfo, m_gatherInfo})
+        {
+            if (stage)
+                passInfos.push_back(stage.get());
+        }
 
         return passInfos;
     }
 
     void DOFPass::DestroyImages()
     {
-        Image::Destroy(m_frameImage);
         Image::Destroy(m_packed);
         Image::Destroy(m_tiles);
         Image::Destroy(m_halfGather);

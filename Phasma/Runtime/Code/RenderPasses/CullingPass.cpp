@@ -6,7 +6,6 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
-#include "Render/SceneRenderTargets.h"
 #include "Render/SceneRendererHost.h"
 #include "RenderPasses/VoxelHiZPyramidPass.h"
 #include "Scene/Scene.h"
@@ -16,22 +15,17 @@ namespace pe
 {
     namespace
     {
-        // Binding 14 in CullingCS.hlsl. Only VOXEL_HIZ has the damage tail.
-        struct OcclusionUBO
+        // The VOXEL_HIZ variant's cbuffer: the shared test plus the screen tiles and depth of last frame's voxel edits.
+        struct VoxelOcclusionUBO : OcclusionUBO
         {
-            mat4 viewProj;
-            uint32_t pyrWidth;
-            uint32_t pyrHeight;
-            uint32_t mipCount;
-            float bias;
             uint32_t rows[32];
             float nearestDamage;
             uint32_t padding[3];
         };
 
-        static_assert(offsetof(OcclusionUBO, rows) == 80 && sizeof(OcclusionUBO) == 224);
+        static_assert(sizeof(VoxelOcclusionUBO) == 224);
 
-        void MarkVoxelTiles(OcclusionUBO &ubo, vec2 lo, vec2 hi, float nearest)
+        void MarkVoxelTiles(VoxelOcclusionUBO &ubo, vec2 lo, vec2 hi, float nearest)
         {
             const vec2 pad = 2.f / vec2(ubo.pyrWidth, ubo.pyrHeight);
             lo -= pad;
@@ -52,7 +46,7 @@ namespace pe
             ubo.nearestDamage = std::max(ubo.nearestDamage, nearest + depthPad);
         }
 
-        void MarkVoxelDamage(OcclusionUBO &ubo, const AABB &box)
+        void MarkVoxelDamage(VoxelOcclusionUBO &ubo, const AABB &box)
         {
             vec2 lo(std::numeric_limits<float>::max());
             vec2 hi = -lo;
@@ -150,118 +144,18 @@ namespace pe
 
     void CullingPass::UpdatePassInfo()
     {
-        Shader *oldComp = m_passInfo->pCompShader;
-        m_passInfo->name = "Culling_pipeline";
-        try
-        {
-            // VOXEL_HIZ compiles the voxel-only temporal occlusion test (binding 13/14). It is a no-op
-            // at runtime unless the push flag enableVoxelOcclusion is set (a voxel pyramid was bound).
-            m_passInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/CullingCS.hlsl", .entryPoint = "mainCS", .stage = PE_SHADER_STAGE_COMPUTE, .defines = std::vector<Define>{Define{"VOXEL_HIZ", "1"}}});
-            m_passInfo->Update();
-        }
-        catch (...)
-        {
-            if (m_passInfo->pCompShader != oldComp)
-                Shader::Destroy(m_passInfo->pCompShader);
-            m_passInfo->pCompShader = oldComp;
-            throw;
-        }
-
-        Shader *oldSortComp = m_sortPassInfo->pCompShader;
-        m_sortPassInfo->name = "BitonicSort_pipeline";
-        try
-        {
-            m_sortPassInfo->pCompShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Compute/BitonicSortCS.hlsl", .entryPoint = "mainCS", .stage = PE_SHADER_STAGE_COMPUTE, .defines = std::vector<Define>{}});
-            m_sortPassInfo->Update();
-        }
-        catch (...)
-        {
-            if (m_sortPassInfo->pCompShader != oldSortComp)
-                Shader::Destroy(m_sortPassInfo->pCompShader);
-            m_sortPassInfo->pCompShader = oldSortComp;
-            throw;
-        }
-
-        auto updateComputePass = [](std::unique_ptr<PassInfo> &info,
-                                    const char *name,
-                                    const std::string &shaderPath,
-                                    const std::vector<Define> &defines)
-        {
-            if (!info)
-                info = std::make_unique<PassInfo>();
-            Shader *oldShader = info->pCompShader;
-            info->name = name;
-            try
-            {
-                info->pCompShader = Shader::Create({.sourcePath = shaderPath,
-                                                    .entryPoint = "mainCS",
-                                                    .stage = PE_SHADER_STAGE_COMPUTE,
-                                                    .defines = defines});
-                info->Update();
-            }
-            catch (...)
-            {
-                if (info->pCompShader != oldShader)
-                    Shader::Destroy(info->pCompShader);
-                info->pCompShader = oldShader;
-                throw;
-            }
-        };
-
-        if (!SceneUsesWebProfile())
-        {
-            updateComputePass(m_clusterTraversePassInfo,
-                              "ClusterBvhTraverse_pipeline",
-                              Path::RuntimeAssets + "Shaders/Compute/ClusterBvhTraverseCS.hlsl",
-                              {});
-            updateComputePass(m_clusterEmitPassInfo,
-                              "ClusterEmit_pipeline",
-                              Path::RuntimeAssets + "Shaders/Compute/ClusterEmitCS.hlsl",
-                              {});
-            updateComputePass(m_instanceBvhPassInfo,
-                              "CullingInstanceBvh_pipeline",
-                              Path::RuntimeAssets + "Shaders/Compute/InstanceBvhCullCS.hlsl",
-                              {});
-        }
-        else
-        {
-            if (m_clusterTraversePassInfo)
-            {
-                Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
-                m_clusterTraversePassInfo.reset();
-            }
-
-            if (m_clusterEmitPassInfo)
-            {
-                Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
-                m_clusterEmitPassInfo.reset();
-            }
-
-            if (m_instanceBvhPassInfo)
-            {
-                Shader::Destroy(m_instanceBvhPassInfo->pCompShader);
-                m_instanceBvhPassInfo.reset();
-            }
-        }
+        // VOXEL_HIZ compiles the voxel-only temporal occlusion test (binding 13/14). It is a no-op
+        // at runtime unless the push flag enableVoxelOcclusion is set (a voxel pyramid was bound).
+        RebuildComputePass(*m_passInfo, "Culling_pipeline", "Shaders/Compute/CullingCS.hlsl", {Define{"VOXEL_HIZ", "1"}});
+        RebuildComputePass(*m_sortPassInfo, "BitonicSort_pipeline", "Shaders/Compute/BitonicSortCS.hlsl", {});
+        m_clusterPasses.Rebuild("", {}, {});
     }
 
     void CullingPass::CreateUniforms(CommandBuffer *cmd)
     {
         (void)cmd;
-        m_occlusionUniforms.resize(RHII.GetFrameSlotCount());
-        for (auto &uniform : m_occlusionUniforms)
-        {
-            uniform = Buffer::Create({
-                .size = RHII.AlignUniform(sizeof(OcclusionUBO)),
-                .usage = PE_BUFFER_USAGE_UNIFORM_BUFFER,
-                .memoryUsage = PE_MEMORY_USAGE_CPU_TO_GPU,
-                .name = "VoxelOcclusion_uniform_buffer",
-            });
-            uniform->Map();
-            uniform->Zero();
-            uniform->Flush();
-            uniform->Unmap();
-        }
+
+        m_occlusionUniforms = CreateOcclusionUniforms(sizeof(VoxelOcclusionUBO), "VoxelOcclusion_uniform_buffer");
     }
 
     void CullingPass::Update()
@@ -275,14 +169,10 @@ namespace pe
 
         // The pyramid this frame samples was built last frame, so project AABBs with the exact
         // view-proj stored alongside it by VoxelHiZPyramidPass.
-        OcclusionUBO ubo{};
+        VoxelOcclusionUBO ubo{};
         if (hasValidHistory && m_voxelHiZ)
         {
-            ubo.viewProj = voxelHiZ->GetLastWrittenViewProjection();
-            ubo.pyrWidth = m_voxelHiZ->GetWidth();
-            ubo.pyrHeight = m_voxelHiZ->GetHeight();
-            ubo.mipCount = m_voxelHiZ->GetMipLevels();
-            ubo.bias = Settings::Get<SceneSettings>().occlusion_culling_bias;
+            static_cast<OcclusionUBO &>(ubo) = MakeOcclusionUBO(*m_voxelHiZ, voxelHiZ->GetLastWrittenViewProjection());
 
             const auto &damage = m_scene->m_uploadedVoxelDamage;
             if (damage.full)
@@ -295,7 +185,7 @@ namespace pe
         const uint32_t frame = RHII.GetFrameIndex();
         BufferRange range{};
         range.data = &ubo;
-        range.size = ubo.mipCount ? sizeof(ubo) : offsetof(OcclusionUBO, rows);
+        range.size = ubo.mipCount ? sizeof(ubo) : sizeof(OcclusionUBO);
         range.offset = 0;
         m_occlusionUniforms[frame]->Copy(1, &range, false);
     }
@@ -325,9 +215,7 @@ namespace pe
                                  m_sortPassInfo.get(),
                                  voxelOcc ? m_voxelHiZ : nullptr,
                                  voxelOcc ? m_occlusionUniforms[frame] : nullptr,
-                                 {m_clusterTraversePassInfo.get(),
-                                  m_clusterEmitPassInfo.get(),
-                                  m_instanceBvhPassInfo.get()});
+                                 m_clusterPasses.GetPipelines());
 
         cmd->EndDebugRegion();
     }
@@ -347,25 +235,9 @@ namespace pe
             Shader::Destroy(m_sortPassInfo->pCompShader);
             m_sortPassInfo.reset();
         }
-        if (m_clusterTraversePassInfo)
-        {
-            Shader::Destroy(m_clusterTraversePassInfo->pCompShader);
-            m_clusterTraversePassInfo.reset();
-        }
-        if (m_clusterEmitPassInfo)
-        {
-            Shader::Destroy(m_clusterEmitPassInfo->pCompShader);
-            m_clusterEmitPassInfo.reset();
-        }
 
-        if (m_instanceBvhPassInfo)
-        {
-            Shader::Destroy(m_instanceBvhPassInfo->pCompShader);
-            m_instanceBvhPassInfo.reset();
-        }
-        for (Buffer *b : m_occlusionUniforms)
-            Buffer::Destroy(b);
-        m_occlusionUniforms.clear();
+        m_clusterPasses.Destroy();
+        DestroyOcclusionUniforms(m_occlusionUniforms);
         m_voxelHiZ = nullptr;
     }
 } // namespace pe

@@ -1,5 +1,6 @@
 #include "../Common/Structures.hlsl"
 #include "../Common/Common.hlsl"
+#include "FiniteColor.hlsl"
 
 // Filter compiled in as UPSAMPLE_FILTER (UpsamplePass.cpp EffectiveUpsampleFilter picks it from the quality tier).
 #define UPSAMPLE_BILINEAR 0
@@ -21,23 +22,15 @@ float2 ClampUV(float2 uv, float2 size)
     return clamp(uv, halfTexel, 1.0 - halfTexel);
 }
 
-// A bit test, not isfinite: WGSL has no isnan or isinf. Negative lobes would turn an infinity into a NaN.
-float3 Sanitize(float3 color)
-{
-    const uint3 exponent = asuint(color) & 0x7F800000u;
-    const bool finite = all(exponent != 0x7F800000u);
-    return finite ? max(color, 0.0) : 0.0;
-}
-
 float3 LoadTexel(int2 p, float2 size)
 {
     const int2 last = int2(size) - 1;
-    return Sanitize(Frame.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb);
+    return FiniteColor(Frame.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb);
 }
 
 float3 SampleTap(float2 uv, float2 size)
 {
-    return Sanitize(Frame.SampleLevel(sampler_Frame, ClampUV(uv, size), 0).rgb);
+    return FiniteColor(Frame.SampleLevel(sampler_Frame, ClampUV(uv, size), 0).rgb);
 }
 
 // Catmull-Rom from five bilinear taps (the four corner taps carry little weight and are dropped), clamped to the
@@ -111,7 +104,7 @@ float3 Lanczos2(float2 uv, float2 size)
 
     float3 color = 0.0;
     float weightSum = 0.0;
-    float3 lo = 65504.0;
+    float3 lo = MAX_RADIANCE;
     float3 hi = 0.0;
     for (int y = 0; y < 4; ++y)
     {
@@ -264,7 +257,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 #elif UPSAMPLE_FILTER == UPSAMPLE_EDGE_ADAPTIVE
     const float3 color = EdgeAdaptive(input.uv, size);
 #else
-    const float3 color = bilinear.rgb;
+    const float3 color = FiniteColor(bilinear.rgb);
 #endif
 
     PS_OUTPUT_Color output;

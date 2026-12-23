@@ -20,6 +20,7 @@
 
 static const int2 grid = int2(192,108);
 static const float cloudBase = 1000;
+static const float3 beta = float3(5.8,13.5,33.1)*1e-6;
 static const float3 extinction = float3(26.8,34.5,54.1)*1e-6;
 
 float depthAtUV(float2 uv)
@@ -108,7 +109,6 @@ float visibility(float3 p)
 float3 integrate(float3 origin, float3 ray, float dist, bool sky)
 {
     float mu = dot(ray,sun.xyz);
-    float3 beta = float3(5.8,13.5,33.1)*1e-6;
     float3 T = 1;
     float3 L = 0;
     float delta = dist/(budgets.x*budgets.x);
@@ -211,12 +211,15 @@ float4 sampleSlice(float2 uv, int slice, float z)
 
 float3 optics(float2 uv,float3 ray,float z)
 {
-    if (!sun.w || sun.y<=0)
+    if (!sun.w)
         return 0;
 
+    // The sky's own extinction reddens the setting disc, and the horizon clips it.
     float mu = saturate(dot(ray,sun.xyz));
-    float disc = z==0 ? smoothstep(0.999982,0.999993,mu)*12 : 0;
-    if (!budgets.z)
+    float3 disc = 0;
+    if (z==0 && ray.y>0)
+        disc = smoothstep(0.999982,0.999993,mu)*12*exp(-(beta*8000+0.0252)/max(0.04,sun.y));
+    if (!budgets.z || sun.y<=0)
         return disc;
 
     float4 s = mul(float4(sun.xyz,0),vp);

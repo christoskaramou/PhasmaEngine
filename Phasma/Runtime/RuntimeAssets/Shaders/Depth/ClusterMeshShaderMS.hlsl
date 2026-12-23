@@ -89,6 +89,11 @@ float4x4 LoadMatrix(uint offset)
     return result;
 }
 
+float2 SnapToRasterGrid(float2 screen)
+{
+    return round(screen * float(PE_RASTER_SUBPIXELS)) / float(PE_RASTER_SUBPIXELS);
+}
+
 [outputtopology("triangle")]
 [numthreads(128, 1, 1)]
 void mainMS(uint3 gid : SV_GroupID,
@@ -96,6 +101,7 @@ void mainMS(uint3 gid : SV_GroupID,
             out vertices VS_OUTPUT_Position_Uv_ID verts[MAX_CLUSTER_VERTS],
             out indices uint3 tris[MAX_CLUSTER_PRIMS])
 {
+    const uint packedViewportSize = pc.jointsCount;
     uint counterIdx = asuint(pc.padding0);
     uint rawClusterCap = asuint(pc.padding1);
     bool streamingMode = (rawClusterCap & 0x80000000u) != 0u;
@@ -410,27 +416,23 @@ void mainMS(uint3 gid : SV_GroupID,
 
                     if (keep && c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f)
                     {
-                        float2 ndc0 = c0.xy / c0.w;
-                        float2 ndc1 = c1.xy / c1.w;
-                        float2 ndc2 = c2.xy / c2.w;
+                        // Cull what the rasterizer sees: a sliver's winding and pixels are decided after vertex snapping.
+                        const float2 halfViewport = 0.5f * float2(packedViewportSize & 0xFFFFu, packedViewportSize >> 16u);
+                        const float2 s0 = SnapToRasterGrid(c0.xy / c0.w * halfViewport + halfViewport);
+                        const float2 s1 = SnapToRasterGrid(c1.xy / c1.w * halfViewport + halfViewport);
+                        const float2 s2 = SnapToRasterGrid(c2.xy / c2.w * halfViewport + halfViewport);
 
-                        bool doubleSided = (counterIdx == 11u);
-                        float areaNdc = (ndc1.x - ndc0.x) * (ndc2.y - ndc0.y) - (ndc1.y - ndc0.y) * (ndc2.x - ndc0.x);
-                        if (!doubleSided && areaNdc >= 0.0f)
+                        const bool doubleSided = (counterIdx == 11u);
+                        const float area = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+                        if (area == 0.0f || (area > 0.0f && !doubleSided))
                             keep = false;
 
-                        float2 viewportSize = float2(pc.jointsCount & 0xFFFFu, (pc.jointsCount >> 16u) & 0xFFFFu);
-                        if (keep && viewportSize.x > 0.0f && viewportSize.y > 0.0f)
-                        {
-                            float2 s0 = (ndc0 * 0.5f + 0.5f) * viewportSize;
-                            float2 s1 = (ndc1 * 0.5f + 0.5f) * viewportSize;
-                            float2 s2 = (ndc2 * 0.5f + 0.5f) * viewportSize;
-                            float2 minPx = min(s0, min(s1, s2));
-                            float2 maxPx = max(s0, max(s1, s2));
-                            if (ceil(minPx.x - 0.5001f) > floor(maxPx.x - 0.4999f) ||
-                                ceil(minPx.y - 0.5001f) > floor(maxPx.y - 0.4999f))
-                                keep = false;
-                        }
+                        // One grid step of slack: the hardware may round a tie the other way.
+                        const float snapSlack = 1.0f / float(PE_RASTER_SUBPIXELS);
+                        const float2 firstCentre = ceil(min(s0, min(s1, s2)) - 0.5f - snapSlack);
+                        const float2 lastCentre = floor(max(s0, max(s1, s2)) - 0.5f + snapSlack);
+                        if (any(firstCentre > lastCentre))
+                            keep = false;
                     }
                 }
             }

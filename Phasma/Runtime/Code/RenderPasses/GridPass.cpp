@@ -8,6 +8,7 @@
 #include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/FullscreenPass.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -32,30 +33,19 @@ namespace pe
 
     void GridPass::UpdatePassInfo()
     {
-        m_passInfo->name = "Grid_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/GridPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
+        // Lines blend over the image and leave its alpha alone.
+        BlendState blend = BlendState::Default;
+        blend.srcAlphaBlendFactor = PE_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = PE_BLEND_FACTOR_ONE;
 
-        // Dynamic States
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR, PE_DYNAMIC_STATE_DEPTH_TEST_ENABLE, PE_DYNAMIC_STATE_DEPTH_WRITE_ENABLE};
-
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-
-        // Blending (Alpha Blend)
         m_passInfo->blendEnable = true;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorBlendAttachments[0].blendEnable = true;
-        m_passInfo->colorBlendAttachments[0].srcColorBlendFactor = PE_BLEND_FACTOR_SRC_ALPHA;
-        m_passInfo->colorBlendAttachments[0].dstColorBlendFactor = PE_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        m_passInfo->colorBlendAttachments[0].colorBlendOp = PE_BLEND_OP_ADD;
-        m_passInfo->colorBlendAttachments[0].srcAlphaBlendFactor = PE_BLEND_FACTOR_ZERO;
-        m_passInfo->colorBlendAttachments[0].dstAlphaBlendFactor = PE_BLEND_FACTOR_ONE;
-
-        m_passInfo->colorFormats = {m_viewportRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-
-        m_passInfo->Update();
+        ConfigureFullscreenPass(*m_passInfo,
+                                "Grid_pipeline",
+                                Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/GridPS.hlsl",
+                                                .entryPoint = "mainPS",
+                                                .stage = PE_SHADER_STAGE_FRAGMENT}),
+                                m_viewportRT->GetFormat(),
+                                blend);
     }
 
     void GridPass::CreateUniforms(CommandBuffer *cmd)
@@ -107,23 +97,12 @@ namespace pe
             constants.projJitter = m_scene->GetActiveCamera()->GetProjJitter();
 
         cmd->BeginDebugRegion("GridPass");
-
         cmd->BeginPass(1, m_attachments.data(), "GridPass");
-
-        cmd->SetViewport(0.f, 0.f, m_viewportRT->GetWidth_f(), m_viewportRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_viewportRT->GetWidth(), m_viewportRT->GetHeight());
-        cmd->SetDepthTestEnable(false);
-        cmd->SetDepthWriteEnable(false);
-
         cmd->BindPipeline(*m_passInfo);
         cmd->SetConstants(constants);
         cmd->PushConstants();
-
-        // Fullscreen triangle
-        cmd->Draw(3, 1, 0, 0);
-
+        DrawFullscreen(cmd, *m_viewportRT);
         cmd->EndPass();
-
         cmd->EndDebugRegion();
 
         m_scene = nullptr;

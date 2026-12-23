@@ -1,12 +1,12 @@
 #pragma once
 
+#include "RenderPasses/HiZPyramid.h"
 #include <array>
 
 namespace pe
 {
     class Camera;
     class CommandBuffer;
-    class Descriptor;
     class Image;
     class PassInfo;
     class RGBuilder;
@@ -21,11 +21,6 @@ namespace pe
     // On non-voxel cluster scenes, ping-pongs two pyramids ("depthPyramid" /
     // "depthPyramidPrev") so CullPhase1Pass and OcclusionCullingPass get PrevHiZ from
     // frame N-1 without running VoxelHiZPyramidPass@310.
-    //
-    // The whole pyramid stays in one GENERAL / UNORDERED_ACCESS state for the entire
-    // build (previous level read as a storage image, next level written as a storage
-    // image, ordered by a UAV/memory barrier) so it never needs per-subresource layout
-    // transitions, which the DX12 backend cannot express.
     class DepthPyramidPass : public IRenderPassComponent
     {
     public:
@@ -65,18 +60,13 @@ namespace pe
         uint32_t GetWriteSlot() const;
         const PyramidRecord &SelectPrevRecord() const;
         void AcquireTargets();
-        void AcquireSlot(uint32_t slot, const char *name);
         void UpdateSlotDescriptorSets(uint32_t slot);
-        void DestroySlotDescriptors(uint32_t slot);
-        void DestroyDescriptors();
         void InvalidateHistory();
 
         Scene *m_scene = nullptr;
         Image *m_depth = nullptr;
-        std::array<Image *, kPingPongCount> m_pyramids{};
+        std::array<HiZPyramid, kPingPongCount> m_pyramids;
         std::shared_ptr<PassInfo> m_copyPassInfo; // scene depth (sampled) -> pyramid mip 0
-        std::array<Descriptor *, kPingPongCount> m_copySets{};
-        std::array<std::vector<Descriptor *>, kPingPongCount> m_reduceSets{};
         PyramidRecord m_curr{};
         PyramidRecord m_prev{};
     };

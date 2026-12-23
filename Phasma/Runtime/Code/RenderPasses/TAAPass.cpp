@@ -7,7 +7,6 @@
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
-#include "Camera/Camera.h"
 #include "Project/ProjectSelection.h"
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
@@ -274,32 +273,6 @@ namespace pe
                              PE_ACCESS_TRANSFER_WRITE);
     }
 
-    // False on the frames whose history must not be blended: an explicit reset (resize, scene load, model
-    // removal), the first frame after the pass was off, a switch of active camera and a hard camera cut.
-    bool TAAPass::ConsumeHistoryValid(const Camera &camera)
-    {
-        // ponytail: a cut is a turn of more than 30 degrees in one frame; a cut that only translates relies on
-        // the shader's disocclusion test and clipping. Upgrade path: an explicit cut signal from scripts.
-        constexpr float kCutCosine = 0.866f;
-
-        const uint32_t frame = RHII.GetFrameCounter();
-        const vec3 front = camera.GetFront();
-        const bool consecutive = frame - m_historyFrame <= 1u;
-        const bool sameCamera = &camera == m_historyCamera;
-        const bool cut = dot(front, m_historyFront) < kCutCosine;
-        const bool sameProjection = camera.IsOrthographic() == m_historyOrthographic;
-        const bool continuous = consecutive && sameCamera && !cut;
-        const bool valid = !m_resetHistory && continuous && sameProjection;
-
-        m_historyOrthographic = camera.IsOrthographic();
-
-        m_resetHistory = false;
-        m_historyFrame = frame;
-        m_historyCamera = &camera;
-        m_historyFront = front;
-        return valid;
-    }
-
     void TAAPass::ExecutePass(CommandBuffer *cmd)
     {
         Image *taaOutput = OutputImage();
@@ -335,7 +308,10 @@ namespace pe
             pc.orthoNearOrigin = Settings::Get<SceneSettings>().reverse_depth ? origin : 1.0f - origin;
         }
 
-        pc.historyValid = ConsumeHistoryValid(*camera) ? 1.0f : 0.0f;
+        // A reset covers a resize, a scene load and a model removal.
+        const bool continuous = m_cameraContinuity.Advance(*camera);
+        const bool resetRequested = std::exchange(m_resetHistory, false);
+        pc.historyValid = continuous && !resetRequested ? 1.0f : 0.0f;
         pc.skyReprojection = camera->GetSkyReprojection();
         pc.previousDepthOffset = camera->GetPrevProjJitter() * 0.5f;
 

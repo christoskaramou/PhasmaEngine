@@ -275,37 +275,44 @@ namespace pe
         return true;
     }
 
-    void GlobalIlluminationPass::Update()
+    void GlobalIlluminationPass::UpdateSceneBounds(Scene *scene)
     {
-        RayTracingPass::Update();
-        Scene *scene = GetActiveScene();
-        Camera *camera = scene->GetActiveCamera();
-        const auto &settings = Settings::Get<SceneSettings>();
-        const float requested = std::isfinite(settings.gi_probe_spacing) ? std::clamp(settings.gi_probe_spacing, 0.25f, 64.f) : 2.f;
-        if (m_boundsScene != scene || m_boundsGeneration != scene->GetGeneration() || m_boundsVersion != scene->GetGeometryVersion())
+        const bool sceneChanged = m_boundsScene != scene || m_boundsGeneration != scene->GetGeneration();
+        if (!sceneChanged && m_boundsVersion == scene->GetGeometryVersion())
+            return;
+
+        // Grow-only within a scene, so meshes spawned inside the box never move or reset it.
+        // ponytail: refit on geometry changes only; static meshes moved later keep the previous fit.
+        if (sceneChanged)
+            m_sceneBounds = {vec3(FLT_MAX), vec3(-FLT_MAX)};
+
+        m_boundsScene = scene;
+        m_boundsGeneration = scene->GetGeneration();
+        m_boundsVersion = scene->GetGeometryVersion();
+
+        for (uint32_t i = 0; i < scene->GetNodeCount(); ++i)
         {
-            // Grow-only within a scene, so meshes spawned inside the box never move or reset it.
-            // ponytail: refit on geometry changes only; static meshes moved later keep the previous fit.
-            if (m_boundsScene != scene || m_boundsGeneration != scene->GetGeneration())
-                m_sceneBounds = {vec3(FLT_MAX), vec3(-FLT_MAX)};
-            m_boundsScene = scene;
-            m_boundsGeneration = scene->GetGeneration();
-            m_boundsVersion = scene->GetGeometryVersion();
-            for (uint32_t i = 0; i < scene->GetNodeCount(); ++i)
-            {
-                const NodeId *node = scene->GetNodeId(i);
-                if (!node || !(scene->GetComponentFlags(node) & Component_Mesh) || !scene->IsNodeHierarchyEnabled(node) ||
-                    !scene->IsNodeRenderVisible(node))
-                    continue;
-                const AABB &bounds = scene->GetWorldAABB(node);
-                const vec3 size = bounds.max - bounds.min;
-                if (!std::isfinite(size.x) || !std::isfinite(size.y) || !std::isfinite(size.z) || size.x < 0.f || size.y < 0.f || size.z < 0.f)
-                    continue;
-                m_sceneBounds.min = glm::min(m_sceneBounds.min, bounds.min);
-                m_sceneBounds.max = glm::max(m_sceneBounds.max, bounds.max);
-            }
-            m_sceneBoundsValid = m_sceneBounds.min.x <= m_sceneBounds.max.x;
+            const NodeId *node = scene->GetNodeId(i);
+            if (!node || !(scene->GetComponentFlags(node) & Component_Mesh) || !scene->IsNodeHierarchyEnabled(node) ||
+                !scene->IsNodeRenderVisible(node))
+                continue;
+
+            const AABB &bounds = scene->GetWorldAABB(node);
+            const vec3 size = bounds.max - bounds.min;
+            const bool finite = std::isfinite(size.x) && std::isfinite(size.y) && std::isfinite(size.z);
+            if (!finite || size.x < 0.f || size.y < 0.f || size.z < 0.f)
+                continue;
+
+            m_sceneBounds.min = glm::min(m_sceneBounds.min, bounds.min);
+            m_sceneBounds.max = glm::max(m_sceneBounds.max, bounds.max);
         }
+
+        m_sceneBoundsValid = m_sceneBounds.min.x <= m_sceneBounds.max.x;
+    }
+
+    // Returns whether the cascades keep last frame's count and spacing, so their history still fits.
+    bool GlobalIlluminationPass::PlaceCascades(const vec3 &cameraPosition, float requested)
+    {
         // A scene spanning at most 7 cells per axis at 4x the requested spacing gets one volume fitted to its bounds:
         // it never scrolls and has no edge in view, so no surface falls back to unoccluded sky light. Otherwise
         // kCascades cascades follow the camera, each snapped to its own spacing (requested x 1, 2, 4, 8: +-7 to +-56 m
@@ -320,12 +327,26 @@ namespace pe
             const float cascadeSpacing = requested * static_cast<float>(1u << c);
             const vec3 spacing = fit ? fitted : vec3(cascadeSpacing);
             const vec3 origin = fit ? m_sceneBounds.min - vec3(kPad)
-                                    : glm::floor(camera->GetPosition() / cascadeSpacing) * cascadeSpacing - vec3(3.f * cascadeSpacing);
+                                    : glm::floor(cameraPosition / cascadeSpacing) * cascadeSpacing - vec3(3.f * cascadeSpacing);
             m_probeData.spacing[c] = vec4(spacing, fit ? 0.f : 1.f);
             m_probeData.originSpacing[c] = vec4(origin, std::min({spacing.x, spacing.y, spacing.z}));
             m_probeData.historyOriginSpacing[c] = m_historyOriginSpacing[c];
             sameLayout = sameLayout && m_historySpacing[c] == m_probeData.spacing[c];
         }
+
+        return sameLayout;
+    }
+
+    void GlobalIlluminationPass::Update()
+    {
+        RayTracingPass::Update();
+        Scene *scene = GetActiveScene();
+        Camera *camera = scene->GetActiveCamera();
+        const auto &settings = Settings::Get<SceneSettings>();
+        const float requested = std::isfinite(settings.gi_probe_spacing) ? std::clamp(settings.gi_probe_spacing, 0.25f, 64.f) : 2.f;
+        UpdateSceneBounds(scene);
+        const bool sameLayout = PlaceCascades(camera->GetPosition(), requested);
+
         // A frame rendered without this pass (GI toggled off, no TLAS) leaves history that no longer matches the scene.
         bool reset = m_historyScene != scene || m_historyGeneration != scene->GetGeneration() || !sameLayout || !m_lastUpdate ||
                      RequireActiveSceneRendererHost().GetRenderedFrames() > m_lastUpdate;

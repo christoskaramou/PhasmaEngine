@@ -86,24 +86,20 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
-            if (m_clusterPullPassInfo)
-                passInfos.push_back(m_clusterPullPassInfo.get());
-            if (m_voxelPassInfo)
-                passInfos.push_back(m_voxelPassInfo.get());
-            if (m_hingePassInfo)
-                passInfos.push_back(m_hingePassInfo.get());
-            if (m_cullPassInfo)
-                passInfos.push_back(m_cullPassInfo.get());
-            if (m_clusterTraversePassInfo)
-                passInfos.push_back(m_clusterTraversePassInfo.get());
-            if (m_clusterEmitPassInfo)
-                passInfos.push_back(m_clusterEmitPassInfo.get());
-            if (m_alphaCutPassInfo)
-                passInfos.push_back(m_alphaCutPassInfo.get());
-            if (m_alphaCutPullPassInfo)
-                passInfos.push_back(m_alphaCutPullPassInfo.get());
-            if (m_tintPassInfo)
-                passInfos.push_back(m_tintPassInfo.get());
+            for (PassInfo *info : {m_clusterPullPassInfo.get(),
+                                   m_voxelPassInfo.get(),
+                                   m_hingePassInfo.get(),
+                                   m_cullPassInfo.get(),
+                                   m_clusterTraversePassInfo.get(),
+                                   m_clusterEmitPassInfo.get(),
+                                   m_alphaCutPassInfo.get(),
+                                   m_alphaCutPullPassInfo.get(),
+                                   m_tintPassInfo.get()})
+            {
+                if (info)
+                    passInfos.push_back(info);
+            }
+
             m_masks.AppendPassInfos(passInfos);
             return passInfos;
         }
@@ -147,16 +143,53 @@ namespace pe
         static void DiscardStagedResources(StagedResources &staged);
         bool RebuildResources(uint32_t desiredCascades, uint32_t desiredMapSize);
         void SyncShadowSettings();
+        void UploadViews();
+        void UpdateDesktopPassInfos(const std::vector<Define> &casterDefines);
+        void RetireDesktopPassInfos();
         void UpdateTintPassInfo();
-        void DrawTints(CommandBuffer *cmd, Image *target, uint32_t tile, bool clear,
-                       const PushConstants_Shadows &pc, bool shadowCull,
-                       uint32_t regularCount);
         void BindScene(PassInfo &info, Scene &scene);
-        void DrawAlphaCut(CommandBuffer *cmd, const PushConstants_Shadows &pc,
-                          Buffer *indirect, Buffer *counters, bool pull);
 
-        static std::array<vec4, 6> ExtractFrustumPlanes(const mat4 &vp);
-        static bool AABBInFrustum(const AABB &aabb, const std::array<vec4, 6> &planes);
+        // What this frame's casters need, the same for every view.
+        struct CasterSet
+        {
+            uint32_t meshCount = 0;    // every slot
+            uint32_t regularCount = 0; // slots before the voxel arena (every slot on the web)
+            uint32_t voxelCount = 0;
+            bool web = false; // per-slot caster draws (WebGPU RHI spec decision 9)
+            bool webVoxels = false;
+            bool masks = false;
+            bool clusters = false;
+            bool clusterPull = false; // some cluster vertices exist only in the streamed cluster buffers
+        };
+
+        // One cascade, or one spot or point-face tile of the local atlas.
+        struct ShadowView
+        {
+            mat4 viewProj;
+            std::array<vec4, 6> planes;
+            float texelSizeWorld = 0.0f;
+            Image *depth = nullptr;
+            Image *tint = nullptr;
+            uint32_t tile = 0;
+            uint32_t depthTileSize = 0;
+            uint32_t tintTileSize = 0;
+            bool clear = false;
+            std::string name;
+        };
+
+        [[nodiscard]] CasterSet GatherCasters() const;
+        [[nodiscard]] uint32_t SunViewCount() const;
+        [[nodiscard]] ShadowView MakeSunView(uint32_t cascade) const;
+        [[nodiscard]] ShadowView MakeLocalView(uint32_t index) const;
+        void RenderViews(CommandBuffer *cmd);
+        void RenderView(CommandBuffer *cmd, const ShadowView &view, const CasterSet &casters);
+        void CullCasters(CommandBuffer *cmd, const ShadowView &view, bool useClusters);
+        void DrawSolidCasters(CommandBuffer *cmd, const CasterSet &casters, bool clusterPull);
+        void DrawVoxelCasters(CommandBuffer *cmd, const CasterSet &casters);
+        void DrawHingeCasters(CommandBuffer *cmd, const ShadowView &view);
+        void DrawMaskedCasters(CommandBuffer *cmd, const ShadowView &view, bool clusterPull);
+        void DrawTints(CommandBuffer *cmd, const ShadowView &view, const CasterSet &casters);
+        void PushView(CommandBuffer *cmd, const mat4 &viewProj) const;
 
         std::vector<Buffer *> m_uniforms;
         std::vector<mat4> m_cascades;

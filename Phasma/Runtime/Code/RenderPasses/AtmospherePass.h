@@ -6,6 +6,8 @@ namespace pe
     class Buffer;
     class CommandBuffer;
 
+    struct AtmosphereData;
+
     class AtmospherePass : public IRenderPassComponent
     {
     public:
@@ -27,7 +29,18 @@ namespace pe
         }
 
     private:
+        // How far last frame's sky lookup can stand in for this one's (Sky.hlsl's controls.w).
+        enum class HistoryUse
+        {
+            None = 0,
+            SameView = 1,
+            Reproject = 2,
+        };
+
+        AtmosphereData ResolveFrame(bool hasSunDepth) const;
+        HistoryUse AdvanceHistory(const AtmosphereData &data);
         void DrawSky(CommandBuffer *cmd);
+
         std::shared_ptr<PassInfo> m_scatter = std::make_shared<PassInfo>();
         std::vector<Buffer *> m_uniforms;
         Image *m_viewportRT = nullptr;

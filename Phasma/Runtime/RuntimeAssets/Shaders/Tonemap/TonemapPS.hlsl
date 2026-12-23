@@ -8,6 +8,7 @@ struct PushConstants_TonemapBlend
     uint linearColor;
     float exposure; // exp2(exposure_ev)
     float headroom;
+    float dither; // one output code, 0 when the target keeps enough precision
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants_TonemapBlend> pc;
 
@@ -16,7 +17,15 @@ TexSamplerDecl(0, 0, Color)
 [[vk::binding(1, 0)]] StructuredBuffer<float> Exposure;
 #endif
 
-PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
+// Interleaved gradient noise (Jimenez 2014), under half a code each way: it breaks up the bands of a smooth
+// gradient in an 8-bit target and leaves a colour that already sits on a code unchanged.
+float DitherOffset(float2 pixel)
+{
+    const float noise = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    return (noise - 0.5) * 0.998 * pc.dither;
+}
+
+PS_OUTPUT_Color mainPS(PS_INPUT_UV input, float4 position : SV_Position)
 {
     PS_OUTPUT_Color output;
 
@@ -41,6 +50,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
     output.color.rgb = lerp(color.rgb, mapped, saturate(pc.blend));
     if (pc.linearColor != 0)
         output.color.rgb = LinearToSrgb(output.color.rgb); // the one display encode; later passes see display values
+    output.color.rgb += DitherOffset(position.xy);
     output.color.a = color.a;
 
     return output;

@@ -1,6 +1,7 @@
 #include "../Common/Structures.hlsl"
 #include "../Shadows/VsmCommon.hlsl"
 #include "ClusterCommon.hlsl"
+#include "../Shadows/ShadowCasterBounds.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> RegularIndirectIn;
 [[vk::binding(1, 0)]] StructuredBuffer<uint> ShadowCounters;
@@ -25,26 +26,6 @@ struct PushConstants_VsmBinDraws
     uint pad2;
 };
 [[vk::push_constant]] PushConstants_VsmBinDraws pc;
-
-void TransformAABB(float3 localMin,
-                   float3 localMax,
-                   float4x4 worldMatrix,
-                   out float3 worldMin,
-                   out float3 worldMax)
-{
-    float3 translation = float3(worldMatrix[3][0], worldMatrix[3][1], worldMatrix[3][2]);
-    worldMin = translation;
-    worldMax = translation;
-
-    for (int i = 0; i < 3; ++i)
-    {
-        float3 col = float3(worldMatrix[i][0], worldMatrix[i][1], worldMatrix[i][2]);
-        float3 a = col * localMin[i];
-        float3 b = col * localMax[i];
-        worldMin += min(a, b);
-        worldMax += max(a, b);
-    }
-}
 
 void AppendDrawToPage(uint pageIdx, DrawIndexedIndirectCommand cmd, uint totalInputDraws)
 {
@@ -156,33 +137,15 @@ void mainCS(uint3 dtid : SV_DispatchThreadID)
         }
 
         Mesh_Constants mc = MeshConstants[cmd.firstInstance];
-        float3 localMin = float3(mc.aabbMinX, mc.aabbMinY, mc.aabbMinZ);
-        float3 localMax = float3(mc.aabbMaxX, mc.aabbMaxY, mc.aabbMaxZ);
-        float4x4 world = PeLoadMatrix(NodeData, mc.meshDataOffset);
-
-        float3 aabbMin;
-        float3 aabbMax;
-        TransformAABB(localMin, localMax, world, aabbMin, aabbMax);
-
-        uint2 nodeVisibility = NodeData.Load2(mc.meshDataOffset + 128u);
-        if (nodeVisibility.y != 0u)
-        {
-            aabbMin = asfloat(NodeData.Load3(nodeVisibility.y));
-            aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
-        }
-
-        if ((mc.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-        {
-            float wpoPad = abs(mc.wpoAmplitude);
-            aabbMin -= wpoPad;
-            aabbMax += wpoPad;
-        }
+        const float4x4 world = PeLoadMatrix(NodeData, mc.meshDataOffset);
+        const uint skinBoundsOffset = NodeData.Load(mc.meshDataOffset + 132u);
+        const PeCasterBounds bounds = PeShadowCasterBounds(mc, NodeData, world, skinBoundsOffset);
 
         uint minPx;
         uint maxPx;
         uint minPy;
         uint maxPy;
-        if (!ComputeCasterPageBounds(aabbMin, aabbMax, minPx, maxPx, minPy, maxPy))
+        if (!ComputeCasterPageBounds(bounds.min, bounds.max, minPx, maxPx, minPy, maxPy))
             continue;
 
         for (uint p = 0u; p < pc.dirtyPageCount; ++p)

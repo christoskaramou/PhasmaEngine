@@ -40,6 +40,8 @@ namespace pe
             Shader *comp = nullptr;
             Shader *vert = nullptr;
             Shader *frag = nullptr;
+            Shader *task = nullptr;
+            Shader *mesh = nullptr;
             Shader *rayGen = nullptr;
             std::vector<Shader *> miss;
             std::vector<HitGroup> hitGroups;
@@ -51,6 +53,8 @@ namespace pe
                 AddUniqueShader(shaders, comp);
                 AddUniqueShader(shaders, vert);
                 AddUniqueShader(shaders, frag);
+                AddUniqueShader(shaders, task);
+                AddUniqueShader(shaders, mesh);
                 AddUniqueShader(shaders, rayGen);
                 for (Shader *shader : miss)
                     AddUniqueShader(shaders, shader);
@@ -80,6 +84,8 @@ namespace pe
                 info.pCompShader = comp;
                 info.pVertShader = vert;
                 info.pFragShader = frag;
+                info.pTaskShader = task;
+                info.pMeshShader = mesh;
                 info.acceleration.rayGen = rayGen;
                 info.acceleration.miss = miss;
                 info.acceleration.hitGroups = hitGroups;
@@ -93,6 +99,8 @@ namespace pe
             state.comp = info.pCompShader;
             state.vert = info.pVertShader;
             state.frag = info.pFragShader;
+            state.task = info.pTaskShader;
+            state.mesh = info.pMeshShader;
             state.rayGen = info.acceleration.rayGen;
             state.miss = info.acceleration.miss;
             state.hitGroups = info.acceleration.hitGroups;

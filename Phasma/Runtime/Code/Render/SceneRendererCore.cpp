@@ -108,7 +108,7 @@ namespace pe
         m_displayRT = targets.display;
         if (oldFormat != PE_FORMAT_UNDEFINED && oldFormat != m_displayRT->GetFormat())
             m_colorFormatChanged = true;
-        m_screenshotRT = targets.screenshot;
+        m_screenshotRT = nullptr;
         m_renderTargetScale = Settings::Get<SceneSettings>().render_scale;
         SetDynamicResolutionTarget(m_targetFps);
     }
@@ -888,8 +888,7 @@ namespace pe
 
     void SceneRendererCore::UpdateRenderPassComponents()
     {
-        UpdateSceneRenderGraphPassComponents(m_renderPassComponents,
-                                             m_scenePasses,
+        UpdateSceneRenderGraphPassComponents(m_scenePasses,
                                              [this](SceneRenderGraphPassId passId)
                                              { return IsPassEnabled(passId); });
     }
@@ -976,6 +975,14 @@ namespace pe
         SubmitAndPresentSceneFrame(m_cmds, m_acquireSemaphores, m_submitSemaphores, recordFrame, m_screenshotPending, saveScreenshot, labels);
     }
 
+    Image *SceneRendererCore::GetScreenshotRT()
+    {
+        if (!m_screenshotRT)
+            m_screenshotRT = CreateScreenshotTarget(m_renderTargets);
+
+        return m_screenshotRT;
+    }
+
     void SceneRendererCore::SetScreenshotPath(std::string path)
     {
         m_screenshotPath = std::move(path);
@@ -984,7 +991,7 @@ namespace pe
     void SceneRendererCore::QueueScreenshotReadback(CommandBuffer *cmd, Image *sourceImage, const std::string &stagingBufferName)
     {
         m_screenshotPending =
-            QueueSceneScreenshotReadback(cmd, sourceImage, m_screenshotRT, m_screenshotBuffer, m_screenshotRowPitch, stagingBufferName);
+            QueueSceneScreenshotReadback(cmd, sourceImage, GetScreenshotRT(), m_screenshotBuffer, m_screenshotRowPitch, stagingBufferName);
     }
 
     bool SceneRendererCore::SaveScreenshot(std::string *savedPath)

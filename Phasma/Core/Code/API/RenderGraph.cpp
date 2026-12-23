@@ -51,7 +51,9 @@ namespace pe
 
     void RGBuilder::WriteRayTracing(Image *image)
     {
-        Barrier(image, PE_IMAGE_LAYOUT_GENERAL, PE_STAGE_RAY_TRACING_SHADER_KHR, PE_ACCESS_SHADER_STORAGE_WRITE);
+        // Rays also load their target: hybrid tracing keeps the raster colour already in it.
+        Barrier(image, PE_IMAGE_LAYOUT_GENERAL, PE_STAGE_RAY_TRACING_SHADER_KHR,
+                PE_ACCESS_SHADER_STORAGE_READ | PE_ACCESS_SHADER_STORAGE_WRITE);
     }
 
     void RGBuilder::OutputColor(Image *image, bool loads)
@@ -118,253 +120,238 @@ namespace pe
 
     void RenderGraph::AddPass(PassID id, uint32_t order, std::string name, std::function<bool()> condition, IRenderPassComponent *component)
     {
-        PE_ERROR_IF(m_passIndex.find(id) != m_passIndex.end(), "RenderGraph::AddPass duplicate pass id: %u", static_cast<unsigned>(id));
-        m_passes.push_back({id, order, std::move(name), std::move(condition), component, nullptr, nullptr});
+        AddUniquePass({id, order, std::move(name), std::move(condition), component, nullptr, nullptr});
     }
 
     void RenderGraph::AddPass(PassID id, uint32_t order, std::string name, std::function<bool()> condition, PassCallback callback,
                               std::function<void(RGBuilder &)> declare)
     {
-        PE_ERROR_IF(m_passIndex.find(id) != m_passIndex.end(), "RenderGraph::AddPass duplicate pass id: %u", static_cast<unsigned>(id));
-        m_passes.push_back({id, order, std::move(name), std::move(condition), nullptr, std::move(callback), std::move(declare)});
+        AddUniquePass({id, order, std::move(name), std::move(condition), nullptr, std::move(callback), std::move(declare)});
+    }
+
+    void RenderGraph::AddUniquePass(Pass pass)
+    {
+        const bool duplicate = std::any_of(m_passes.begin(), m_passes.end(), [&](const Pass &other)
+                                           { return other.id == pass.id; });
+        PE_ERROR_IF(duplicate, "RenderGraph::AddPass duplicate pass id: %u", static_cast<unsigned>(pass.id));
+        m_passes.push_back(std::move(pass));
     }
 
     void RenderGraph::Compile(bool logProblems)
     {
-        // Sort passes by order and rebuild index
         std::sort(m_passes.begin(), m_passes.end(),
                   [](const Pass &a, const Pass &b)
                   { return a.order != b.order ? a.order < b.order : a.id < b.id; });
-        m_passIndex.clear();
-        for (size_t i = 0; i < m_passes.size(); i++)
-            m_passIndex[m_passes[i].id] = i;
 
-        m_passIO.assign(m_passes.size(), {});
-        m_dependencies.assign(m_passes.size(), {});
+        std::vector<PassIO> passIO;
+        passIO.reserve(m_passes.size());
+        for (const Pass &pass : m_passes)
+            passIO.push_back(CollectIO(pass));
+
         m_problems.clear();
+        CheckReads(passIO);
+        CheckFeedbackLoops(passIO);
+        CheckColumns(passIO);
+        CheckUndeclaredPasses();
 
-        std::unordered_map<const void *, size_t> lastWriter;
-        std::vector<std::tuple<size_t, Image *, const char *>> beforeWriter; // last-frame loads and reads, with their verb
-        std::vector<std::pair<size_t, Image *>> crossFrameHistoryReads;
-        std::unordered_set<Image *> seen;
-        auto problem = [&](const Pass &pass, const void *resource, std::string text)
+        if (!logProblems)
+            return;
+
+        for (const Problem &problem : m_problems)
+            PE_WARN("[RenderGraph] %s", problem.text.c_str());
+    }
+
+    namespace
+    {
+        template <class T>
+        bool Contains(const std::vector<T> &items, const T &item)
         {
-            if (logProblems)
-                PE_WARN("[RenderGraph] %s", text.c_str());
-            m_problems.push_back({pass.id, resource, std::move(text)});
-        };
-        // Resources the current column has touched: the pass that used one last and whether any pass wrote it.
-        struct ColumnUse
+            return std::find(items.begin(), items.end(), item) != items.end();
+        }
+
+        template <class T>
+        void AddUnique(std::vector<T> &items, const T &item)
         {
-            size_t pass;
-            bool written;
-        };
-        std::unordered_map<const void *, ColumnUse> columnUse;
-        uint32_t columnOrder = 0;
-        bool columnStarted = false;
+            if (!Contains(items, item))
+                items.push_back(item);
+        }
+    } // namespace
 
-        for (size_t i = 0; i < m_passes.size(); i++)
+    // What a pass touches this frame; empty when it is off or declares nothing.
+    RenderGraph::PassIO RenderGraph::CollectIO(const Pass &pass)
+    {
+        PassIO io;
+        if ((!pass.component && !pass.declare) || !pass.condition())
+            return io;
+
+        m_builderScratch.Reset();
+        if (pass.component)
         {
-            auto &pass = m_passes[i];
-            if ((!pass.component && !pass.declare) || !pass.condition())
-                continue;
+            pass.component->DeclareInputs(m_builderScratch);
+            pass.component->DeclareOutputs(m_builderScratch);
+        }
+        else
+        {
+            pass.declare(m_builderScratch);
+        }
 
-            m_builderScratch.Reset();
-            if (pass.component)
-            {
-                pass.component->DeclareInputs(m_builderScratch);
-                pass.component->DeclareOutputs(m_builderScratch);
-            }
-            else
-            {
-                pass.declare(m_builderScratch);
-            }
+        for (const InputInfo &input : m_builderScratch.m_inputs)
+        {
+            const Resource image{input.image, &input.image->GetName(), "image"};
+            AddUnique(IsReadOnlyAccess(input.accessMask) ? io.reads : io.writes, image);
+            if (input.layout == PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                AddUnique(io.sampled, image);
+        }
 
-            auto &io = m_passIO[i];
-            auto &deps = m_dependencies[i];
+        for (Image *image : m_builderScratch.m_crossFrameInputs)
+            AddUnique(io.history, {image, &image->GetName(), "image"});
 
-            // Collect outputs (deduplicated) from explicit outputs and write barriers
-            seen.clear();
-            for (auto &output : m_builderScratch.m_outputs)
-            {
-                if (output.image && seen.insert(output.image).second)
-                    io.outputs.push_back(output.image);
-            }
+        for (const OutputInfo &output : m_builderScratch.m_outputs)
+        {
+            const Resource image{output.image, &output.image->GetName(), "image"};
+            AddUnique(io.writes, image);
+            if (output.finalLayout == PE_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)
+                AddUnique(io.attachments, image);
+            if (output.loads)
+                AddUnique(io.loads, image);
+        }
 
-            for (auto &input : m_builderScratch.m_inputs)
+        for (Buffer *buffer : m_builderScratch.m_bufferReads)
+            AddUnique(io.reads, {buffer, &buffer->GetName(), "buffer"});
+        for (Buffer *buffer : m_builderScratch.m_bufferWrites)
+            AddUnique(io.writes, {buffer, &buffer->GetName(), "buffer"});
+
+        return io;
+    }
+
+    const RenderGraph::Pass *RenderGraph::WriterBefore(const std::vector<PassIO> &passIO, size_t index, const Resource &resource) const
+    {
+        while (index-- > 0)
+        {
+            if (Contains(passIO[index].writes, resource))
+                return &m_passes[index];
+        }
+
+        return nullptr;
+    }
+
+    const RenderGraph::Pass *RenderGraph::WriterAfter(const std::vector<PassIO> &passIO, size_t index, const Resource &resource) const
+    {
+        while (++index < passIO.size())
+        {
+            if (Contains(passIO[index].writes, resource))
+                return &m_passes[index];
+        }
+
+        return nullptr;
+    }
+
+    void RenderGraph::AddProblem(const Pass &pass, const void *resource, std::string text)
+    {
+        m_problems.push_back({pass.id, resource, pass.name + ' ' + std::move(text)});
+    }
+
+    void RenderGraph::CheckReads(const std::vector<PassIO> &passIO)
+    {
+        for (size_t i = 0; i < m_passes.size(); ++i)
+        {
+            const Pass &pass = m_passes[i];
+            const PassIO &io = passIO[i];
+            for (const Resource &read : io.reads)
             {
-                if (input.image && !IsReadOnlyAccess(input.accessMask))
+                const Pass *before = WriterBefore(passIO, i, read);
+                const Pass *after = WriterAfter(passIO, i, read);
+                const std::string name = std::string(read.kind) + " '" + *read.name + "'";
+                const bool history = Contains(io.history, read);
+                if (before)
                 {
-                    if (seen.insert(input.image).second)
-                        io.outputs.push_back(input.image);
+                    if (history)
+                        AddProblem(pass, read.handle, "reads cross-frame history " + name + " after " + before->name + " overwrites it");
                 }
-            }
-
-            // Collect inputs (deduplicated) from read-only barriers.
-            // An image can be both input and output (read then write).
-            seen.clear();
-            for (auto &input : m_builderScratch.m_inputs)
-            {
-                if (input.image && IsReadOnlyAccess(input.accessMask))
+                else if (Contains(io.writes, read))
                 {
-                    if (seen.insert(input.image).second)
-                        io.inputs.push_back(input.image);
+                    // Its own last-frame output (TAA, GI history), which is wrong only if a later pass writes it too.
+                    if (after)
+                        AddProblem(pass, read.handle, "reads " + name + " before " + after->name + " writes it");
                 }
-            }
-
-            for (auto *img : io.inputs)
-            {
-                const auto it = lastWriter.find(img);
-                const bool isCrossFrame = std::find(m_builderScratch.m_crossFrameInputs.begin(),
-                                                    m_builderScratch.m_crossFrameInputs.end(),
-                                                    img) != m_builderScratch.m_crossFrameInputs.end();
-                if (isCrossFrame)
+                else if (!history || !after)
                 {
-                    if (it != lastWriter.end())
-                    {
-                        problem(pass,
-                                img,
-                                pass.name + " reads cross-frame history image '" + img->GetName() +
-                                    "' after " + m_passes[it->second].name + " overwrites it");
-                    }
-                    else if (std::find(io.outputs.begin(), io.outputs.end(), img) != io.outputs.end())
-                    {
-                        beforeWriter.emplace_back(i, img, "reads");
-                    }
-                    else
-                    {
-                        crossFrameHistoryReads.emplace_back(i, img);
-                    }
-                    continue;
+                    AddProblem(pass, read.handle, "reads " + name + " before any pass writes it");
                 }
-
-                if (it == lastWriter.end())
-                {
-                    // An image the pass also writes holds its own last-frame output (TAA, GI history), which is
-                    // wrong only if a later pass writes it too.
-                    if (std::find(io.outputs.begin(), io.outputs.end(), img) != io.outputs.end())
-                        beforeWriter.emplace_back(i, img, "reads");
-                    else
-                        problem(pass, img, pass.name + " reads image '" + img->GetName() + "' before any pass writes it");
-                    continue;
-                }
-
-                deps.push_back(it->second);
             }
 
             // A loaded attachment keeps what an earlier pass wrote: ordering only, no barrier. With no
             // earlier writer it holds last frame's contents, which is wrong only if a later pass writes it.
-            for (const OutputInfo &output : m_builderScratch.m_outputs)
+            for (const Resource &load : io.loads)
             {
-                if (!output.loads || !output.image)
-                    continue;
-                if (const auto it = lastWriter.find(output.image); it != lastWriter.end())
-                    deps.push_back(it->second);
-                else
-                    beforeWriter.emplace_back(i, output.image, "loads");
-                if (std::find(io.inputs.begin(), io.inputs.end(), output.image) == io.inputs.end())
-                    io.inputs.push_back(output.image);
+                const Pass *after = WriterAfter(passIO, i, load);
+                if (after && !WriterBefore(passIO, i, load))
+                    AddProblem(pass, load.handle, "loads image '" + *load.name + "' before " + after->name + " writes it");
             }
+        }
+    }
 
-            for (Buffer *buffer : m_builderScratch.m_bufferReads)
+    void RenderGraph::CheckFeedbackLoops(const std::vector<PassIO> &passIO)
+    {
+        for (size_t i = 0; i < m_passes.size(); ++i)
+        {
+            for (const Resource &target : passIO[i].attachments)
             {
-                if (!lastWriter.contains(buffer))
-                    problem(pass, buffer, pass.name + " reads buffer '" + buffer->GetName() + "' before any pass writes it");
+                if (Contains(passIO[i].sampled, target))
+                    AddProblem(m_passes[i], target.handle, "samples image '" + *target.name + "' while rendering into it");
             }
+        }
+    }
 
-            for (const OutputInfo &output : m_builderScratch.m_outputs)
+    void RenderGraph::CheckColumns(const std::vector<PassIO> &passIO)
+    {
+        const auto checkPair = [&](size_t first, size_t second)
+        {
+            const PassIO &a = passIO[first];
+            const PassIO &b = passIO[second];
+            const auto uses = [](const PassIO &io, const Resource &resource)
             {
-                const auto sampled = [&](const InputInfo &input)
-                { return input.image == output.image && input.layout == PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; };
-                if (output.finalLayout == PE_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
-                    std::any_of(m_builderScratch.m_inputs.begin(), m_builderScratch.m_inputs.end(), sampled))
-                    problem(pass, output.image, pass.name + " samples image '" + output.image->GetName() + "' while rendering into it");
-            }
-
-            if (!columnStarted || pass.order != columnOrder)
-            {
-                columnUse.clear();
-                columnOrder = pass.order;
-                columnStarted = true;
-            }
-            auto useInColumn = [&](const void *resource, const std::string &name, bool writes)
-            {
-                auto [it, inserted] = columnUse.try_emplace(resource, ColumnUse{i, writes});
-                if (inserted)
-                    return;
-                if (it->second.pass != i && (writes || it->second.written))
-                    problem(pass, resource, pass.name + " and " + m_passes[it->second.pass].name + " share '" + name + "' in one column, and one of them writes it");
-                it->second.pass = i;
-                it->second.written = it->second.written || writes;
+                return Contains(io.reads, resource) || Contains(io.loads, resource) || Contains(io.writes, resource);
             };
-            for (Image *img : io.inputs)
-                useInColumn(img, img->GetName(), false);
-            for (Image *img : io.outputs)
-                useInColumn(img, img->GetName(), true);
-            for (Buffer *buffer : m_builderScratch.m_bufferReads)
-                useInColumn(buffer, buffer->GetName(), false);
-            for (Buffer *buffer : m_builderScratch.m_bufferWrites)
-                useInColumn(buffer, buffer->GetName(), true);
-
-            io.bufferReads = m_builderScratch.m_bufferReads;
-            io.bufferWrites = m_builderScratch.m_bufferWrites;
-            for (auto *img : io.outputs)
-                lastWriter[img] = i;
-            for (Buffer *buffer : m_builderScratch.m_bufferWrites)
-                lastWriter[buffer] = i;
-        }
-        for (const auto &[index, image, verb] : beforeWriter)
-            for (size_t later = index + 1; later < m_passes.size(); ++later)
+            const auto report = [&](const Resource &resource)
             {
-                const std::vector<Image *> &outputs = m_passIO[later].outputs;
-                if (std::find(outputs.begin(), outputs.end(), image) == outputs.end())
-                    continue;
-                problem(m_passes[index], image, m_passes[index].name + " " + verb + " image '" + image->GetName() + "' before " + m_passes[later].name + " writes it");
-                break;
+                AddProblem(m_passes[second],
+                           resource.handle,
+                           "and " + m_passes[first].name + " share '" + *resource.name + "' in one column, and one of them writes it");
+            };
+
+            for (const Resource &written : b.writes)
+            {
+                if (uses(a, written))
+                    report(written);
             }
 
-        for (const auto &[index, image] : crossFrameHistoryReads)
+            for (const Resource &written : a.writes)
+            {
+                if (uses(b, written) && !Contains(b.writes, written))
+                    report(written);
+            }
+        };
+
+        for (size_t second = 1; second < m_passes.size(); ++second)
         {
-            bool writtenLater = false;
-            for (size_t later = index + 1; later < m_passes.size(); ++later)
-            {
-                const std::vector<Image *> &outputs = m_passIO[later].outputs;
-                if (std::find(outputs.begin(), outputs.end(), image) != outputs.end())
-                {
-                    writtenLater = true;
-                    break;
-                }
-            }
-
-            if (!writtenLater)
-            {
-                problem(m_passes[index],
-                        image,
-                        m_passes[index].name + " reads image '" + image->GetName() + "' before any pass writes it");
-            }
+            for (size_t first = second; first-- > 0 && m_passes[first].order == m_passes[second].order;)
+                checkPair(first, second);
         }
+    }
 
-        // A script (callback) pass that declares nothing records whatever it touches out of the graph's sight, so it runs alone.
-        for (size_t begin = 0; begin < m_passes.size();)
+    // A script (callback) pass that declares nothing records whatever it touches out of the graph's sight, so it runs alone.
+    void RenderGraph::CheckUndeclaredPasses()
+    {
+        for (const Pass &script : m_passes)
         {
-            size_t end = begin + 1;
-            while (end < m_passes.size() && m_passes[end].order == m_passes[begin].order)
-                ++end;
-            const Pass *script = nullptr;
-            const Pass *other = nullptr;
-            for (size_t i = begin; i < end; ++i)
-            {
-                const Pass &candidate = m_passes[i];
-                if (!candidate.condition || !candidate.condition())
-                    continue;
-                if (candidate.callback && !candidate.declare && !script)
-                    script = &candidate;
-                else if (!other)
-                    other = &candidate;
-            }
-            if (script && other)
-                problem(*script, nullptr, script->name + " shares a column with " + other->name + "; script passes run alone");
-            begin = end;
+            if (!script.callback || script.declare || !script.condition())
+                continue;
+
+            const auto other = std::find_if(m_passes.begin(), m_passes.end(), [&](const Pass &pass)
+                                            { return pass.id != script.id && pass.order == script.order && pass.condition(); });
+            if (other != m_passes.end())
+                AddProblem(script, nullptr, "shares a column with " + other->name + "; script passes run alone");
         }
     }
 
@@ -445,6 +432,25 @@ namespace pe
         }
     }
 
+    void RenderGraph::AddColumnBarrier(const InputInfo &input)
+    {
+        const auto same = std::find_if(m_columnBarriers.begin(), m_columnBarriers.end(), [&](const InputInfo &other)
+                                       { return other.image == input.image &&
+                                                other.layout == input.layout &&
+                                                other.baseArrayLayer == input.baseArrayLayer &&
+                                                other.arrayLayers == input.arrayLayers &&
+                                                other.baseMipLevel == input.baseMipLevel &&
+                                                other.mipLevels == input.mipLevels; });
+        if (same == m_columnBarriers.end())
+        {
+            m_columnBarriers.push_back(input);
+            return;
+        }
+
+        same->stageFlags = same->stageFlags | input.stageFlags;
+        same->accessMask = same->accessMask | input.accessMask;
+    }
+
     void RenderGraph::ExecuteColumn(CommandBuffer *cmd, size_t begin, size_t end)
     {
         // The column's passes do not depend on each other (Compile reports any that do), so one barrier
@@ -452,35 +458,26 @@ namespace pe
         m_columnBarriers.clear();
         for (size_t i = begin; i < end; ++i)
         {
-            Pass &pass = m_passes[i];
+            const Pass &pass = m_passes[i];
             if ((!pass.component && !pass.declare) || !pass.condition())
                 continue;
+
             m_builderScratch.Reset();
             if (pass.component)
                 pass.component->DeclareInputs(m_builderScratch);
             else
                 pass.declare(m_builderScratch);
+
             for (const InputInfo &input : m_builderScratch.m_inputs)
-            {
-                auto same = std::find_if(m_columnBarriers.begin(), m_columnBarriers.end(), [&](const InputInfo &b)
-                                         { return b.image == input.image && b.layout == input.layout && b.baseArrayLayer == input.baseArrayLayer &&
-                                                  b.arrayLayers == input.arrayLayers && b.baseMipLevel == input.baseMipLevel && b.mipLevels == input.mipLevels; });
-                if (same == m_columnBarriers.end())
-                {
-                    m_columnBarriers.push_back(input);
-                }
-                else
-                {
-                    same->stageFlags = same->stageFlags | input.stageFlags;
-                    same->accessMask = same->accessMask | input.accessMask;
-                }
-            }
+                AddColumnBarrier(input);
         }
+
         if (!m_columnBarriers.empty())
         {
             PE_PROFILE_SCOPE("RG Column ImageBarriers");
             cmd->ImageBarriers(m_columnBarriers);
         }
+
         for (size_t i = begin; i < end; ++i)
             ExecuteSinglePass(cmd, m_passes[i], m_builderScratch, false);
     }
@@ -500,22 +497,13 @@ namespace pe
         }
     }
 
-    size_t RenderGraph::FindPassIndex(PassID passID) const
-    {
-        auto it = m_passIndex.find(passID);
-        return it != m_passIndex.end() ? it->second : m_passes.size();
-    }
-
-    bool RenderGraph::ContainsPass(PassID passID) const
-    {
-        return FindPassIndex(passID) != m_passes.size();
-    }
-
     void RenderGraph::SetPassOrders(const std::unordered_map<PassID, uint32_t> &orders)
     {
         for (Pass &pass : m_passes)
+        {
             if (const auto it = orders.find(pass.id); it != orders.end())
                 pass.order = it->second;
+        }
     }
 
     std::vector<RenderGraph::Problem> RenderGraph::NewProblems(const std::unordered_map<PassID, uint32_t> &orders) const
@@ -523,10 +511,12 @@ namespace pe
         // Compile both orders fresh: pass conditions may have changed since this graph compiled.
         RenderGraph current;
         RenderGraph moved;
-        current.m_passes = moved.m_passes = m_passes;
-        moved.SetPassOrders(orders);
+        current.m_passes = m_passes;
         current.Compile(false);
+        moved.m_passes = m_passes;
+        moved.SetPassOrders(orders);
         moved.Compile(false);
+
         std::vector<Problem> added;
         for (const Problem &found : moved.m_problems)
         {
@@ -541,8 +531,6 @@ namespace pe
     void RenderGraph::Clear()
     {
         m_passes.clear();
-        m_passIndex.clear();
-        m_passIO.clear();
-        m_dependencies.clear();
+        m_problems.clear();
     }
 } // namespace pe

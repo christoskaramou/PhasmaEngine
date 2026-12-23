@@ -21,13 +21,8 @@ void mainCS(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
 
     const Mesh_Constants mc = pe_constants[vis.x - 1u];
     const bool clusterDebugOverlay = pc.cameraPosition.w > 0.5;
-    if (clusterDebugOverlay &&
-        mc.clusterBvhRootCount != 0u &&
-        (mc.renderType == 1u || mc.renderType == 2u) &&
-        (mc.editorFlags & 20u) == 0u)
-    {
+    if (clusterDebugOverlay && PeIsClusterResolved(mc))
         return;
-    }
 
     if (!PeMatchesModule(pe_materialBytes, mc, pc.moduleIndex))
         return;

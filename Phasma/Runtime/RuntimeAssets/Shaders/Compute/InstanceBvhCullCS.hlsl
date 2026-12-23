@@ -18,24 +18,13 @@ struct InstanceBvhNode
 [[vk::binding(1, 0)]] StructuredBuffer<uint> InstanceBvhOrder;
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> VisibleInstances;
 [[vk::binding(3, 0)]] RWByteAddressBuffer VisibleDispatchArgs;
-#ifdef HIZ_OCCLUSION
-[[vk::binding(4, 0)]] Texture2D<float> HiZPyramid;
-[[vk::binding(5, 0)]] cbuffer OcclusionUBO
-{
-    float4x4 occViewProj;
-    uint occPyrWidth;
-    uint occPyrHeight;
-    uint occMipCount;
-    float occBias;
-};
-#endif
 
 struct PushConstants_InstanceBvhCull
 {
     uint nodeCount;
     uint maxVisibleInstances;
     uint enableFrustumCulling;
-    uint enableHiZ;
+    uint unused;
     float4 frustumPlanes[6];
 };
 [[vk::push_constant]] PushConstants_InstanceBvhCull pc;
@@ -45,28 +34,7 @@ groupshared uint s_stackTop;
 
 bool IsNodeVisible(InstanceBvhNode node)
 {
-    if (pc.enableFrustumCulling != 0u &&
-        !PeAABBInFrustum(node.aabbMin, node.aabbMax, pc.frustumPlanes))
-    {
-        return false;
-    }
-
-#ifdef HIZ_OCCLUSION
-    if (pc.enableHiZ != 0u &&
-        PeAABBOccluded(node.aabbMin,
-                       node.aabbMax,
-                       HiZPyramid,
-                       occViewProj,
-                       occPyrWidth,
-                       occPyrHeight,
-                       occMipCount,
-                       occBias))
-    {
-        return false;
-    }
-#endif
-
-    return true;
+    return pc.enableFrustumCulling == 0u || PeAABBInFrustum(node.aabbMin, node.aabbMax, pc.frustumPlanes);
 }
 
 void UpdateVisibleDispatchArgs(uint rawEnd)

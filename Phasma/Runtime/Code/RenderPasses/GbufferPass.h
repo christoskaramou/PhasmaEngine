@@ -1,17 +1,20 @@
 #pragma once
 
+#include "RenderPasses/GBufferTargets.h"
+#include "RenderPasses/PassInfoUtils.h"
 #include "Scene/MeshConstants.h"
+#include "Scene/Scene.h"
 
 namespace pe
 {
-    class Image;
     class Buffer;
     class CommandBuffer;
+    class HingeField;
+    class Image;
+    class ImageView;
     class PassInfo;
     class PassInfoAsset;
-    class ImageView;
     class Sampler;
-    class Scene;
 
     struct PushConstants_GBuffer
     {
@@ -29,59 +32,41 @@ namespace pe
     public:
         void Init() override;
         void UpdatePassInfo() override;
-        void CreateUniforms(CommandBuffer *cmd) override {};
+        void CreateUniforms(CommandBuffer *cmd) override {}
         void UpdateDescriptorSets() override { m_lastGeometryVersion = ~0ull; }
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
-        std::vector<PassInfo *> GetPassInfos() noexcept override
-        {
-            std::vector<PassInfo *> passInfos{m_passInfo.get()};
-            if (m_passInfoDS)
-                passInfos.push_back(m_passInfoDS.get());
-            if (m_voxelPassInfo)
-                passInfos.push_back(m_voxelPassInfo.get());
-            if (m_terrainPassInfo)
-                passInfos.push_back(m_terrainPassInfo.get());
-            if (m_hingePassInfo)
-                passInfos.push_back(m_hingePassInfo.get());
-            return passInfos;
-        }
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         void SetScene(Scene *scene) { m_scene = scene; }
-        void ClearRenderTargets(CommandBuffer *cmd);
-        void ClearDepthStencil(CommandBuffer *cmd);
 
     private:
-        void PassBarriers(CommandBuffer *cmd);
+        void UpdateTerrainTextures(Scene &scene);
+        void DrawMeshes(CommandBuffer *cmd, const PushConstants_GBuffer &constants);
+        void DrawVoxels(CommandBuffer *cmd, const PushConstants_GBuffer &constants);
+        void DrawTerrain(CommandBuffer *cmd, PushConstants_GBuffer constants);
+        void DrawHinges(CommandBuffer *cmd, HingeField &hinges);
 
-        std::shared_ptr<PassInfo> m_passInfoDS; // double-sided variant (cullMode=eNone)
-        std::shared_ptr<PassInfo> m_voxelPassInfo;
-        std::shared_ptr<PassInfo> m_terrainPassInfo; // dedicated triplanar-splat terrain pipeline
-        std::shared_ptr<PassInfo> m_hingePassInfo;   // the hinge field's boxes (no vertex buffer)
+        SidedPassInfos m_meshes;
+        std::shared_ptr<PassInfo> m_voxels;
+        std::shared_ptr<PassInfo> m_terrain;
+        std::shared_ptr<PassInfo> m_hinges; // the hinge field's boxes (no vertex buffer)
 
-        ResourceHandle<PassInfoAsset> m_passAsset;
-        ResourceHandle<PassInfoAsset> m_voxelPassAsset;
-        ResourceHandle<PassInfoAsset> m_terrainPassAsset;
-        ResourceHandle<PassInfoAsset> m_hingePassAsset;
-        Image *m_ibl_brdf_lut;
-        Image *m_normalRT;
-        Image *m_albedoRT;
-        Image *m_srmRT;
-        Image *m_velocityRT;
-        Image *m_emissiveRT;
-        Image *m_viewportRT;
-        Image *m_transparencyRT;
-        Image *m_depthStencilRT;
-        Image *m_visibilityRT = nullptr;
+        ResourceHandle<PassInfoAsset> m_meshAsset;
+        ResourceHandle<PassInfoAsset> m_voxelAsset;
+        ResourceHandle<PassInfoAsset> m_terrainAsset;
+        ResourceHandle<PassInfoAsset> m_hingeAsset;
 
+        GBufferTargets m_targets;
+        Image *m_viewport = nullptr;
         Scene *m_scene = nullptr;
-        uint64_t m_lastGeometryVersion = 0;
-        ImageView *m_lastVoxelAtlasView = nullptr;
         Sampler *m_terrainSplatSampler = nullptr;
+        ImageView *m_lastVoxelAtlasView = nullptr;
         ImageView *m_lastTerrainSplatView = nullptr;
+        uint64_t m_lastGeometryVersion = 0;
         bool m_openpbrActive = false;
     };
 
@@ -95,50 +80,41 @@ namespace pe
                        uint32_t firstIndex, int32_t vertexOffset, bool transmission);
         void Init() override;
         void UpdatePassInfo() override;
-        void CreateUniforms(CommandBuffer *cmd) override {};
+        void CreateUniforms(CommandBuffer *cmd) override {}
         void UpdateDescriptorSets() override { m_lastGeometryVersion = ~0ull; }
         void Update() override;
         void DeclareInputs(RGBuilder &builder) override;
         void ExecutePass(CommandBuffer *cmd) override;
         void Resize(uint32_t width, uint32_t height) override;
         void Destroy() override;
-        std::vector<PassInfo *> GetPassInfos() noexcept override
-        {
-            std::vector<PassInfo *> passInfos{m_passInfo.get()};
-            if (m_weighted)
-                passInfos.push_back(m_weighted.get());
-            if (m_voxelPassInfo)
-                passInfos.push_back(m_voxelPassInfo.get());
-            return passInfos;
-        }
+        std::vector<PassInfo *> GetPassInfos() noexcept override;
 
         void SetScene(Scene *scene) { m_scene = scene; }
-        void ClearRenderTargets(CommandBuffer *cmd);
-        void ClearDepthStencil(CommandBuffer *cmd);
 
     private:
-        void PassBarriers(CommandBuffer *cmd);
-
+        void RebuildWeighted(const std::string &vertexShader);
+        void SetPreblend(bool preblend);
         void DrawWeighted(CommandBuffer *cmd, const PushConstants_GBuffer &constants);
+        void DrawMeshBucket(CommandBuffer *cmd,
+                            const char *passName,
+                            const PushConstants_GBuffer &constants,
+                            Buffer *indirect,
+                            uint32_t bucket);
+        void DrawVoxelWater(CommandBuffer *cmd,
+                            const PushConstants_GBuffer &constants,
+                            const std::vector<Scene::VoxelTransparentDraw> &draws);
+
         std::shared_ptr<PassInfo> m_weighted;
+        std::shared_ptr<PassInfo> m_voxelWater;
+        ResourceHandle<PassInfoAsset> m_meshAsset;
+        ResourceHandle<PassInfoAsset> m_voxelAsset;
+
+        GBufferTargets m_targets;
         Image *m_weightedColor = nullptr;
         Image *m_weightedEmission = nullptr;
-        std::atomic<uint32_t> m_waterDrawCount{0};
-        std::shared_ptr<PassInfo> m_voxelPassInfo; // voxel water (transparent variant of voxel_gbuffer)
-        ResourceHandle<PassInfoAsset> m_passAsset;
-        ResourceHandle<PassInfoAsset> m_voxelPassAsset;
-        ImageView *m_lastVoxelAtlasView = nullptr;
-        Image *m_ibl_brdf_lut;
-        Image *m_normalRT;
-        Image *m_albedoRT;
-        Image *m_srmRT;
-        Image *m_velocityRT;
-        Image *m_emissiveRT;
-        Image *m_viewportRT;
-        Image *m_transparencyRT;
-        Image *m_depthStencilRT;
-
         Scene *m_scene = nullptr;
+        ImageView *m_lastVoxelAtlasView = nullptr;
         uint64_t m_lastGeometryVersion = 0;
+        std::atomic<uint32_t> m_waterDrawCount{0};
     };
 } // namespace pe

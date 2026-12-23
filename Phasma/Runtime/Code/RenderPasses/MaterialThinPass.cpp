@@ -10,6 +10,7 @@
 #include "Camera/Camera.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/PassInfoUtils.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 #include "Scene/OpenPBRMaterial.h"
@@ -197,27 +198,20 @@ namespace pe
         const auto &sets = info.GetDescriptors(frame);
         Descriptor *set = sets[0];
 
+        Buffer *geometry = scene->GetBuffer(); // stands in for the cluster vertex buffers while clusters are off
+        Buffer *clusterPositions = scene->GetClusterPositionBuffer() ? scene->GetClusterPositionBuffer() : geometry;
+        Buffer *clusterAttributes = scene->GetClusterAttributeBuffer() ? scene->GetClusterAttributeBuffer() : geometry;
+        SetBufferIfBound(*set, 1, geometry);
+        SetBufferIfBound(*set, 2, scene->GetUniforms(frame));
+        SetBufferIfBound(*set, 3, scene->GetMeshConstants());
+        SetBufferIfBound(*set, 4, scene->GetMaterialByteBuffer());
+        SetBufferIfBound(*set, 10, scene->GetOpenPBRSkinningBinding(frame));
+        SetBufferIfBound(*set, 11, m_bins);
+        SetBufferIfBound(*set, 12, clusterPositions);
+        SetBufferIfBound(*set, 13, clusterAttributes);
+
         if (set->HasBinding(0))
             set->SetImageView(0, m_visibility->GetSRV());
-        if (set->HasBinding(1))
-            set->SetBuffer(1, scene->GetBuffer());
-        if (set->HasBinding(2))
-            set->SetBuffer(2, scene->GetUniforms(frame));
-        if (set->HasBinding(3))
-            set->SetBuffer(3, scene->GetMeshConstants());
-        if (set->HasBinding(4))
-            set->SetBuffer(4, scene->GetMaterialByteBuffer());
-        if (set->HasBinding(10))
-            set->SetBuffer(10, scene->GetOpenPBRSkinningBinding(frame));
-        if (set->HasBinding(11))
-            set->SetBuffer(11, m_bins);
-
-        Buffer *fallback = scene->GetBuffer(); // stands in for the cluster vertex buffers while clusters are off
-        if (set->HasBinding(12))
-            set->SetBuffer(12, scene->GetClusterPositionBuffer() ? scene->GetClusterPositionBuffer() : fallback);
-        if (set->HasBinding(13))
-            set->SetBuffer(13, scene->GetClusterAttributeBuffer() ? scene->GetClusterAttributeBuffer() : fallback);
-
         if (set->HasBinding(5))
             set->SetImageView(5, m_normal->GetUAV(0));
         if (set->HasBinding(6))
@@ -226,7 +220,6 @@ namespace pe
             set->SetImageView(7, m_srm->GetUAV(0));
         if (set->HasBinding(8))
             set->SetImageView(8, m_emissive->GetUAV(0));
-
         if (set->HasBinding(9))
             set->SetSamplers(9, scene->GetOpenPBRSamplers());
 

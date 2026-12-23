@@ -43,7 +43,7 @@ struct PushConstants
 float2 SampleSphericalMap(float3 v)
 {
     float2 uv = float2(atan2(v.z, v.x), asin(v.y));
-    uv *= float2(0.1591, 0.3183);
+    uv *= float2(0.5 / PI, 1.0 / PI);
     uv += 0.5;
     return float2(uv.x, 1.0 - uv.y);
 }

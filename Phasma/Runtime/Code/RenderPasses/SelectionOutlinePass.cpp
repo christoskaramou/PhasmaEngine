@@ -9,6 +9,7 @@
 #include "API/RenderGraph.h"
 #include "API/Shader.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/FullscreenPass.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneAccess.h"
 
@@ -16,6 +17,8 @@ namespace pe
 {
     namespace
     {
+        constexpr uint32_t kSelectedBucket = 4; // CullingCS counter slot of the selected draws
+
         // Mirrors PushConstants_SelectionOutline in Structures.hlsl.
         struct PushConstants_SelectionOutline
         {
@@ -70,24 +73,13 @@ namespace pe
         m_passInfoMask->Update();
 
         // Composite pipeline: fullscreen, sample mask, alpha-blend outline over the viewport.
-        m_passInfo->name = "SelectionOutlineComposite_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
-                                                  .entryPoint = "mainVS",
-                                                  .stage = PE_SHADER_STAGE_VERTEX,
-                                                  .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Outline/OutlineCompositePS.hlsl",
-                                                  .entryPoint = "mainPS",
-                                                  .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                  .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
         m_passInfo->blendEnable = true;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_colorRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        ConfigureFullscreenPass(*m_passInfo,
+                                "SelectionOutlineComposite_pipeline",
+                                Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Outline/OutlineCompositePS.hlsl",
+                                                .entryPoint = "mainPS",
+                                                .stage = PE_SHADER_STAGE_FRAGMENT}),
+                                m_colorRT->GetFormat());
     }
 
     void SelectionOutlinePass::UpdateDescriptorSets()
@@ -139,62 +131,66 @@ namespace pe
         if (!gs.selection_outline || scene->GetMeshCount() == 0 || !scene->HasSelectedRenderableMeshes())
             return;
 
-        PushConstants_DepthPass maskConstants{};
-        maskConstants.jointsCount = static_cast<uint32_t>(scene->GetMaxJointCount());
-
-        uint32_t frame = RHII.GetFrameIndex();
-        const uint32_t mesh = scene->GetMeshCount();
-
         cmd->BeginDebugRegion("SelectionOutline");
+        DrawMask(cmd, *scene);
+        MakeSampleable(cmd, m_maskRT, PE_STAGE_FRAGMENT_SHADER);
+        CompositeOutline(cmd, gs);
+        cmd->EndDebugRegion();
+    }
 
-        // 1) Selected silhouettes -> R8 mask (cleared each frame; empty when nothing selected).
-        Attachment maskAttachment{};
-        maskAttachment.image = m_maskRT;
-        maskAttachment.loadOp = PE_LOAD_OP_CLEAR;
-        maskAttachment.storeOp = PE_STORE_OP_STORE;
+    void SelectionOutlinePass::DrawMask(CommandBuffer *cmd, Scene &scene)
+    {
+        const uint32_t frame = RHII.GetFrameIndex();
+        PushConstants_DepthPass constants{};
+        constants.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
 
-        cmd->BeginPass(1, &maskAttachment, "SelectionOutlineMask");
+        Attachment mask{};
+        mask.image = m_maskRT;
+        mask.loadOp = PE_LOAD_OP_CLEAR;
+        mask.storeOp = PE_STORE_OP_STORE;
+
+        cmd->BeginPass(1, &mask, "SelectionOutlineMask");
         cmd->SetViewport(0.f, 0.f, m_maskRT->GetWidth_f(), m_maskRT->GetHeight_f());
         cmd->SetScissor(0, 0, m_maskRT->GetWidth(), m_maskRT->GetHeight());
         cmd->BindPipeline(*m_passInfoMask);
-        cmd->BindIndexBuffer(scene->GetBuffer(), 0);
-        cmd->BindVertexBuffer(scene->GetBuffer(), scene->GetPositionsOffset());
-        scene->BindDrawIdBuffer(cmd);
-        cmd->SetConstants(maskConstants);
+        cmd->BindIndexBuffer(scene.GetBuffer(), 0);
+        cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetPositionsOffset());
+        scene.BindDrawIdBuffer(cmd);
+        cmd->SetConstants(constants);
         cmd->PushConstants();
-        scene->DrawBucket(cmd, scene->GetIndirectSelected(frame), scene->GetCullingCountersBuffer(frame), 4, mesh);
+        scene.DrawBucket(cmd,
+                         scene.GetIndirectSelected(frame),
+                         scene.GetCullingCountersBuffer(frame),
+                         kSelectedBucket,
+                         scene.GetMeshCount());
         cmd->EndPass();
+    }
 
-        // 2) Mask color-attachment -> shader read for the composite.
-        ImageBarrierInfo barrier{};
-        barrier.image = m_maskRT;
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
-        cmd->ImageBarrier(barrier);
+    void SelectionOutlinePass::CompositeOutline(CommandBuffer *cmd, const SceneSettings &gs)
+    {
+        // Widths are in display pixels: scale by the actual rounded extents on each axis.
+        const Image *display = RequireActiveSceneRendererHost().GetRenderTarget("display");
+        const float maskWidth = m_maskRT->GetWidth_f();
+        const float maskHeight = m_maskRT->GetHeight_f();
+        const vec3 color(gs.selection_outline_color_r, gs.selection_outline_color_g, gs.selection_outline_color_b);
 
-        // 3) Composite before resolve, using the actual rounded extents on each axis.
-        Image *display = RequireActiveSceneRendererHost().GetRenderTarget("display");
-        PushConstants_SelectionOutline pc{};
-        pc.color = vec4(SceneColor(vec3(gs.selection_outline_color_r, gs.selection_outline_color_g, gs.selection_outline_color_b)),
-                        gs.selection_outline_color_a);
-        pc.params0 = vec4(1.f / m_maskRT->GetWidth_f(), 1.f / m_maskRT->GetHeight_f(), gs.selection_outline_thickness,
-                          gs.selection_outline_inner_fade);
-        pc.params1 = vec4(gs.selection_outline_outer_fade,
-                          display->GetWidth_f() / m_maskRT->GetWidth_f(),
-                          display->GetHeight_f() / m_maskRT->GetHeight_f(),
-                          0.f);
+        PushConstants_SelectionOutline constants{};
+        constants.color = vec4(SceneColor(color), gs.selection_outline_color_a);
+        constants.params0 = vec4(1.f / maskWidth,
+                                 1.f / maskHeight,
+                                 gs.selection_outline_thickness,
+                                 gs.selection_outline_inner_fade);
+        constants.params1 = vec4(gs.selection_outline_outer_fade,
+                                 display->GetWidth_f() / maskWidth,
+                                 display->GetHeight_f() / maskHeight,
+                                 0.f);
 
         cmd->BeginPass(1, m_attachments.data(), "SelectionOutlineComposite");
-        cmd->SetViewport(0.f, 0.f, m_colorRT->GetWidth_f(), m_colorRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_colorRT->GetWidth(), m_colorRT->GetHeight());
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetConstants(pc);
+        cmd->SetConstants(constants);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_colorRT);
         cmd->EndPass();
-
-        cmd->EndDebugRegion();
     }
 
     void SelectionOutlinePass::Resize(uint32_t width, uint32_t height)

@@ -582,16 +582,9 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
     float3 F0 = float3(0.04, 0.04, 0.04);
     F0 = lerp(F0, combinedColor.rgb, metallic);
 #ifdef GI_PROBES
-    // GI and reflection rays light their hits as Lumen's surface cache does: diffuse only, the specular colour folded
-    // into the albedo as Unreal's EnvBRDFApproxFullyRough (diffuse + 0.45 x specular colour). A sharp highlight on a
-    // mirror would otherwise reach the probes as fireflies.
     if (!selfLitMaterial)
-    {
-        combinedColor.rgb = combinedColor.rgb * (1.0 - metallic) + F0 * 0.45;
-        metallic = 0.0;
-        roughness = 1.0;
-        F0 = 0.0.xxx;
-    }
+        RT_FoldSurfaceCache(combinedColor.rgb, metallic, roughness, F0);
+
 #endif
 
 #ifdef PATH_TRACING
@@ -622,9 +615,8 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 #else
     // Energy Compensation
     float NdV = clamp(dot(N, V), 0.001, 1.0);
-    float2 envBRDF = LutIBL.SampleLevel(material_sampler, float2(NdV, roughness), 0).xy;
-    float E = envBRDF.x + envBRDF.y;
-    float3 energyCompensation = 1.0 + F0 * (1.0 / max(E, 0.001) - 1.0);
+    float2 envBRDF;
+    float3 energyCompensation = RT_EnergyCompensation(NdV, roughness, F0, envBRDF);
 
     float3 lighting = 0.0.xxx;
 
@@ -679,46 +671,8 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
 
         lighting *= occlusion;
 
-        // Direct Lighting
-        // Assuming single sun for now, or loop for multiple
-        DirectionalLight sun = LoadDirectionalLight(0);
-        float3 sunDir = normalize(RotateVectorByQuat(float3(0, 0, -1), sun.rotation));
-        float3 L = normalize(-sunDir); // Negate: direction is ray dir, L is to-light
-        float3 sunShadow = TraceSunShadow(shadowOrigin, L, N);
-        for (uint i = 0; i < cb_numDirectionalLights; i++)
-        {
-            // Only shadowing the first one for now as per previous logic (or optimize shadow tracing)
-            float3 s = (i == 0) ? sunShadow : float3(1.0, 1.0, 1.0);
-            lighting += RT_DirectLight(LoadDirectionalLight(i), positionWorld, N, V, combinedColor.rgb, metallic, roughness, F0, occlusion, s, energyCompensation);
-        }
-
-        // Point Lights
-        for (uint p = 0; p < cb_numPointLights; p++)
-        {
-            if (LoadPointLight(p).color.w > 0.0) // intensity is .w
-            {
-                float dist = distance(positionWorld, LoadPointLight(p).position.xyz); // position is .xyz
-                if (dist < LoadPointLight(p).position.w) // radius is .w
-                    lighting += RT_ComputePointLight(p, positionWorld, shadowOrigin, N, V, combinedColor.rgb, metallic,
-                                                     roughness, F0, occlusion, energyCompensation);
-            }
-        }
-
-        // Spot Lights
-        for (uint j = 0; j < cb_numSpotLights; j++)
-        {
-            if (LoadSpotLight(j).color.w > 0.0) // intensity is .w
-                lighting += RT_ComputeSpotLight(j, positionWorld, shadowOrigin, N, V, combinedColor.rgb, metallic,
-                                                roughness, F0, occlusion, energyCompensation);
-        }
-
-        // Area Lights
-        for (uint k = 0; k < cb_numAreaLights; k++)
-        {
-            if (LoadAreaLight(k).color.w > 0.0)
-                lighting += RT_ComputeAreaLight(k, positionWorld, shadowOrigin, N, V, combinedColor.rgb, metallic,
-                                                roughness, F0, occlusion, energyCompensation);
-        }
+        lighting += RT_LightDirect(positionWorld, shadowOrigin, N, V, combinedColor.rgb, metallic, roughness, F0,
+                                   occlusion, energyCompensation);
 
         if (!isTransmissive)
             lighting += emissive;
@@ -810,9 +764,9 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
              if (thicknessFactor > 0.0)
                  dist = thicknessFactor;
 
-             if (dist > 0.0 && attenuationDistance < 10000.0)
+             if (dist > 0.0 && attenuationDistance > 0.0 && attenuationDistance < 10000.0)
              {
-                 float3 density = -log(attenuationColor) / attenuationDistance;
+                 float3 density = -log(clamp(attenuationColor, 1e-8, 1.0)) / attenuationDistance;
                  float3 transmission = exp(-density * dist);
                  transColor *= transmission;
              }
@@ -821,7 +775,7 @@ void closesthit(inout HitPayload payload, in BuiltInTriangleIntersectionAttribut
         if (isTransmissive)
         {
             // Front faces: Fresnel-weighted mix keeps the surface reflection. Interior exit hits:
-            // pure transmission â€” NdV clamps to 0.001 there, driving Fresnel to ~1 and returning
+            // pure transmission - NdV clamps to 0.001 there, driving Fresnel to ~1 and returning
             // the backface's near-black surface lighting; TIR is handled by the refract branch above.
             float3 glass = exitingSurface ? transColor : lerp(transColor, lighting, Fresnel(F0, NdV));
             lighting = lerp(lighting, glass, transmissionFactor);

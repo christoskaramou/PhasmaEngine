@@ -25,6 +25,17 @@
 [[vk::binding(4, 0)]] Texture2D<uint4> pe_visibility : register(t4, space0);
 #endif
 
+#ifdef TRACED_DEPTH
+// Full ray tracing: this pass writes its own depth, and the traced depth only hides what terrain, voxels and other
+// geometry outside the mesh draws covers. Reverse Z; one percent covers the difference between rays and triangles.
+[[vk::binding(2, 1)]] Texture2D<float> pe_tracedDepth : register(t2, space1);
+
+bool IsBehindTracedSurface(float4 position)
+{
+    return position.z < pe_tracedDepth.Load(int3(position.xy, 0)) * 0.99;
+}
+#endif
+
 // The web profile binds each material's textures at set 2 (Scene::DrawBucket), as DepthPS does.
 #ifdef PE_WEB_PROFILE
 #include "../Common/WebMaterialTextures.hlsl"
@@ -47,6 +58,11 @@ float4 GetBaseColor(uint id, float2 uv)
 uint2 mainPS(PS_INPUT_Position_Uv_ID input) : SV_TARGET0
 {
     const uint id = input.id;
+
+#ifdef TRACED_DEPTH
+    if (IsBehindTracedSurface(input.position))
+        discard;
+#endif
 
 #ifdef VISIBILITY
     // The prepass already chose this pixel's frontmost draw: match it instead of re-testing legacy alpha.

@@ -69,7 +69,12 @@ static const float PE_CLUSTER_SW_MAX_AVG_TRI_PIXELS = 10.0;
 static const float PE_CLUSTER_SW_MAX_BBOX_AREA = 9216.0;
 static const uint PE_CLUSTER_SW_TRI_GUARD_AREA = 9604u;
 static const float PE_CLUSTER_SW_TINY_PIXELS = 16.0;
+// ponytail: 8 fractional bits on the tested desktop rasterizers; read the device limit if a backend differs.
+static const int PE_RASTER_SUBPIXELS = 256;
 static const uint PE_CLUSTER_SW_PAYLOAD_OFFSET = 16u;
+static const uint PE_EDITOR_FLAG_VOXEL = 4u;                           // Mesh_Constants.editorFlags bit 2
+static const uint PE_EDITOR_FLAG_TERRAIN = 16u;                        // Mesh_Constants.editorFlags bit 4
+static const uint PE_EDITOR_FLAG_MATERIALX = 32u;                      // Mesh_Constants.editorFlags bit 5
 static const uint PE_EDITOR_FLAG_BASE_COLOR_HAS_ZERO_ALPHA = 1024u; // Mesh_Constants.editorFlags bit 10
 static const uint PE_EDITOR_FLAG_CLUSTER_PACKED_VERTICES = 2048u;     // Mesh_Constants.editorFlags bit 11
 static const uint PE_EDITOR_FLAG_DISPLACED = 4096u;                   // Mesh_Constants.editorFlags bit 12
@@ -86,6 +91,21 @@ float3 PeSafeNormalize(float3 v)
 }
 
 #ifdef STRUCTURES_H_
+// ClusterVisResolve writes this mesh's surface from the visibility payload; the raster G-buffer writes the rest.
+bool PeIsClusterResolved(Mesh_Constants mesh)
+{
+    const bool opaque = mesh.renderType == 1u || mesh.renderType == 2u;
+    const bool ownPipeline = (mesh.editorFlags & (PE_EDITOR_FLAG_VOXEL | PE_EDITOR_FLAG_TERRAIN)) != 0u;
+    return mesh.clusterBvhRootCount != 0u && opaque && !ownPipeline;
+}
+
+// The direct cluster lighting pass shades this mesh; MaterialShade shades the MaterialX ones.
+bool PeIsClusterDirectShaded(Mesh_Constants mesh, bool openpbrActive)
+{
+    const bool materialX = openpbrActive && (mesh.editorFlags & PE_EDITOR_FLAG_MATERIALX) != 0u;
+    return PeIsClusterResolved(mesh) && !materialX;
+}
+
 float PeClusterDisplacementPad(Mesh_Constants mesh, ByteAddressBuffer frameData)
 {
     // Indexed visibility can still displace a rooted mesh without a traversal dispatch.

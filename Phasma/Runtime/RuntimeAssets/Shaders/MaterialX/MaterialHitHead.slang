@@ -160,7 +160,7 @@ float PeShadowOcclusion(float3 transmittance, inout float3 radiance)
     return occlusion;
 }
 
-// The legacy hit's light terms (RT_DirectLight, RT_Compute{Point,Spot,Area}Light) without their BRDF: L points to the
+// The legacy hit's light terms (RT_Compute{Sun,Point,Spot,Area}Light) without their BRDF: L points to the
 // light, radiance excludes N.L, occlusion is the shadow ray (directional light 0 only, as the legacy hit shadows it).
 void pe_light_sample(uint i, float3 P, out float3 L, out float3 radiance, out float occlusion)
 {

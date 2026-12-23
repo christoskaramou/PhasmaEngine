@@ -18,13 +18,8 @@ bool PeShadedPixel(uint2 pixel, uint2 size, out uint4 vis)
 
     const Mesh_Constants mc = pe_constants[vis.x - 1u];
     const bool clusterDebugOverlay = (pc.shadow_debug_mode & 0x100u) != 0u;
-    if (clusterDebugOverlay &&
-        mc.clusterBvhRootCount != 0u &&
-        (mc.renderType == 1u || mc.renderType == 2u) &&
-        (mc.editorFlags & 20u) == 0u)
-    {
+    if (clusterDebugOverlay && PeIsClusterResolved(mc))
         return false;
-    }
 
     return PeMatchesModule(pe_materialBytes, mc, pc.module_index);
 }

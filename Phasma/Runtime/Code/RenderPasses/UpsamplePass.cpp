@@ -1,15 +1,12 @@
 #include "UpsamplePass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
 #include "API/RHI.h"
 #include "API/RenderGraph.h"
-#include "API/Shader.h"
 #include "Project/ProjectSelection.h"
 #include "Render/SceneRenderGraph.h"
 #include "Render/SceneRendererHost.h"
 #include "Render/SceneRenderTargets.h"
+#include "RenderPasses/FullscreenPass.h"
 
 namespace pe
 {
@@ -43,7 +40,7 @@ namespace pe
 
     bool UpsamplePass::MatchesQuality(const PostProcessProfile &profile) const
     {
-        return m_compiledFilter == EffectiveUpsampleFilter(profile);
+        return m_compiledFilter == RequestedFilter(profile);
     }
 
     std::string UpsampleQualityDetail(const PostProcessProfile &pp)
@@ -123,19 +120,12 @@ namespace pe
 #endif
 
         if (!m_passInfo->pFragShader)
-            m_compiledFilter = EffectiveUpsampleFilter(ActivePostProcessProfile());
+            m_compiledFilter = RequestedFilter(ActivePostProcessProfile());
 
-        m_passInfo->name = "upsample_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = createShader(m_compiledFilter);
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {OutputImage()->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        ConfigureFullscreenPass(*m_passInfo,
+                                "upsample_pipeline",
+                                createShader(m_compiledFilter),
+                                OutputImage()->GetFormat());
     }
 
     void UpsamplePass::CreateUniforms(CommandBuffer *cmd)
@@ -156,7 +146,7 @@ namespace pe
         }
     }
 
-    Image *UpsamplePass::OutputImage()
+    Image *UpsamplePass::OutputImage() const
     {
         SceneRendererHost &rs = RequireActiveSceneRendererHost();
         if (m_usesHdr)
@@ -174,12 +164,21 @@ namespace pe
         return m_viewportRT && OutputImage() == m_viewportRT;
     }
 
-    // Render size equals display size: a copy, no filtering.
+    bool UpsamplePass::IsNativeSize(const Image &output) const
+    {
+        return output.GetWidth() == m_viewportRT->GetWidth() && output.GetHeight() == m_viewportRT->GetHeight();
+    }
+
+    // Native size needs no filter, only the shader's removal of infinite and NaN pixels.
+    int UpsamplePass::RequestedFilter(const PostProcessProfile &profile) const
+    {
+        return IsNativeSize(*OutputImage()) ? kBilinear : EffectiveUpsampleFilter(profile);
+    }
+
+    // An 8-bit scene is always finite, so at native size it needs no shader at all.
     bool UpsamplePass::CopiesInput(Image *output) const
     {
-        const bool sameSize = output->GetWidth() == m_viewportRT->GetWidth() &&
-                              output->GetHeight() == m_viewportRT->GetHeight();
-        return sameSize && output->GetFormat() == m_viewportRT->GetFormat();
+        return !m_usesHdr && IsNativeSize(*output) && output->GetFormat() == m_viewportRT->GetFormat();
     }
 
     void UpsamplePass::DeclareInputs(RGBuilder &builder)
@@ -242,15 +241,13 @@ namespace pe
         // The filter is compiled into the shader, so a tier change swaps the pipeline here.
         SwitchRenderPassVariant(*this,
                                 m_compiledFilter,
-                                EffectiveUpsampleFilter(ActivePostProcessProfile()),
+                                RequestedFilter(ActivePostProcessProfile()),
                                 m_failedVariant);
 
         cmd->BeginDebugRegion("UpsamplePass");
         cmd->BeginPass(1, m_attachments.data(), "Upsample");
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, output->GetWidth_f(), output->GetHeight_f());
-        cmd->SetScissor(0, 0, output->GetWidth(), output->GetHeight());
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *output);
         cmd->EndPass();
         cmd->EndDebugRegion();
     }

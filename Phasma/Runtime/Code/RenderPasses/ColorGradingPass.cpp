@@ -1,12 +1,9 @@
 #include "ColorGradingPass.h"
-#include "API/Command.h"
 #include "API/Descriptor.h"
-#include "API/Image.h"
-#include "API/Pipeline.h"
 #include "API/Queue.h"
 #include "API/RHI.h"
-#include "API/Shader.h"
 #include "Render/SceneRendererHost.h"
+#include "RenderPasses/FullscreenPass.h"
 
 namespace pe
 {
@@ -42,23 +39,10 @@ namespace pe
 
     void ColorGradingPass::UpdatePassInfo()
     {
-        m_passInfo->name = "color_grading_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Common/Quad.hlsl",
-                                                  .entryPoint = "mainVS",
-                                                  .stage = PE_SHADER_STAGE_VERTEX,
-                                                  .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/ColorGrading/ColorGradingPS.hlsl",
-                                                  .entryPoint = "mainPS",
-                                                  .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                  .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_displayRT->GetFormat()};
-        m_passInfo->depthTestEnable = false;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->stencilTestEnable = false;
-        m_passInfo->Update();
+        Shader *fragment = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/ColorGrading/ColorGradingPS.hlsl",
+                                           .entryPoint = "mainPS",
+                                           .stage = PE_SHADER_STAGE_FRAGMENT});
+        ConfigureFullscreenPass(*m_passInfo, "color_grading_pipeline", fragment, m_displayRT->GetFormat());
     }
 
     void ColorGradingPass::CreateUniforms(CommandBuffer *cmd)
@@ -174,17 +158,13 @@ namespace pe
 
     void ColorGradingPass::ExecutePass(CommandBuffer *cmd)
     {
-        auto &gSettings = ActivePostProcessProfile();
-
-        ImageBarrierInfo barrier{};
-        barrier.image = m_frameImage;
-        barrier.layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        barrier.stageFlags = PE_STAGE_FRAGMENT_SHADER;
-        barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
+        const auto &gSettings = ActivePostProcessProfile();
+        const auto &blend = ActivePostProcessBlend();
+        if (gSettings.color_grading_intensity <= 0.f || blend.color_grading <= 0.f)
+            return;
 
         cmd->BeginDebugRegion("ColorGradingPass");
-        cmd->CopyImage(m_displayRT, m_frameImage);
-        cmd->ImageBarrier(barrier);
+        CopyForSampling(cmd, m_displayRT, m_frameImage);
 
         ColorGradingPushConstants pc{};
         pc.lift[0] = gSettings.color_grading_lift_r;
@@ -202,8 +182,7 @@ namespace pe
         pc.saturation = gSettings.color_grading_saturation;
         pc.contrast = gSettings.color_grading_contrast;
         pc.intensity = gSettings.color_grading_intensity;
-        pc.blend = ActivePostProcessBlend().color_grading;
-        const auto &blend = ActivePostProcessBlend();
+        pc.blend = blend.color_grading;
         for (int slot = 0; slot < 2; ++slot)
         {
             if (!m_lutImage[slot])
@@ -220,11 +199,9 @@ namespace pe
 
         cmd->BeginPass(1, m_attachments.data(), "ColorGrading");
         cmd->BindPipeline(*m_passInfo);
-        cmd->SetViewport(0.f, 0.f, m_displayRT->GetWidth_f(), m_displayRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_displayRT->GetWidth(), m_displayRT->GetHeight());
         cmd->SetConstants(pc);
         cmd->PushConstants();
-        cmd->Draw(3, 1, 0, 0);
+        DrawFullscreen(cmd, *m_displayRT);
         cmd->EndPass();
 
         cmd->EndDebugRegion();

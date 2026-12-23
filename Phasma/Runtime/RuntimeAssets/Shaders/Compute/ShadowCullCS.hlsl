@@ -2,6 +2,7 @@
 #include "../Shadows/ShadowCoverage.hlsl"
 #include "../Common/DeformedGeometry.hlsl"
 #include "ClusterCommon.hlsl"
+#include "../Shadows/ShadowCasterBounds.hlsl"
 
 [[vk::binding(0, 0)]] StructuredBuffer<DrawIndexedIndirectCommand> IndirectCommandsIn;
 [[vk::binding(1, 0)]] StructuredBuffer<Mesh_Constants> MeshConstants;
@@ -62,21 +63,17 @@ struct PushConstants
 #include "InstanceBatch.hlsl"
 #endif
 
-void TransformAABB(float3 localMin, float3 localMax, float4x4 worldMatrix,
-                   out float3 worldMin, out float3 worldMax)
+uint SelectShadowLod(Mesh_Constants mesh, float lodDist)
 {
-    float3 translation = float3(worldMatrix[3][0], worldMatrix[3][1], worldMatrix[3][2]);
-    worldMin = translation;
-    worldMax = translation;
+    uint lod = 0u;
+    if (lodDist > lodDistances.x)
+        lod = 1u;
+    if (lodDist > lodDistances.y)
+        lod = 2u;
+    if (lodDist > lodDistances.z)
+        lod = 3u;
 
-    for (int i = 0; i < 3; i++)
-    {
-        float3 col = float3(worldMatrix[i][0], worldMatrix[i][1], worldMatrix[i][2]);
-        float3 a = col * localMin[i];
-        float3 b = col * localMax[i];
-        worldMin += min(a, b);
-        worldMax += max(a, b);
-    }
+    return min(lod + mesh.lodShift, mesh.lodCount - 1u);
 }
 
 #ifndef PE_WEB_PROFILE
@@ -107,36 +104,14 @@ uint WaveAppend(uint counterIndex, bool emit)
     uint2 nodeVisibility = NodeData.Load2(constants.meshDataOffset + 128u);
     bool visible = cmd.indexCount != 0u && cmd.instanceCount != 0u && nodeVisibility.x != 0u;
 
-    float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
-    float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
-    float3 aabbMin, aabbMax;
-    TransformAABB(localMin, localMax, PeLoadMatrix(NodeData, constants.meshDataOffset), aabbMin, aabbMax);
-    if (nodeVisibility.y != 0u)
-    {
-        aabbMin = asfloat(NodeData.Load3(nodeVisibility.y));
-        aabbMax = asfloat(NodeData.Load3(nodeVisibility.y + 16u));
-    }
-
-    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-    {
-        float wpoPad = abs(constants.wpoAmplitude);
-        aabbMin -= wpoPad;
-        aabbMax += wpoPad;
-    }
-
-    visible = visible && PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes);
+    const float4x4 worldMatrix = PeLoadMatrix(NodeData, constants.meshDataOffset);
+    const PeCasterBounds bounds = PeShadowCasterBounds(constants, NodeData, worldMatrix, nodeVisibility.y);
+    visible = visible && PeAABBInFrustum(bounds.min, bounds.max, pc.frustumPlanes);
     if (lodEnabled != 0u && constants.lodMeshEnabled != 0u && constants.lodCount > 1u && pc.shadowLodBias > 0.0)
     {
-        float lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, aabbMin, aabbMax)) * lodBias * constants.lodMeshBias *
-                        pc.shadowLodBias;
-        uint lod = 0u;
-        if (lodDist > lodDistances.x)
-            lod = 1u;
-        if (lodDist > lodDistances.y)
-            lod = 2u;
-        if (lodDist > lodDistances.z)
-            lod = 3u;
-        lod = min(lod + constants.lodShift, constants.lodCount - 1u);
+        const float3 nearestPoint = clamp(pc.cameraPos, bounds.min, bounds.max);
+        const float lodDist = distance(pc.cameraPos, nearestPoint) * lodBias * constants.lodMeshBias * pc.shadowLodBias;
+        const uint lod = SelectShadowLod(constants, lodDist);
         cmd.firstIndex = constants.lodIndexOffset[lod];
         cmd.indexCount = constants.lodIndexCount[lod];
     }
@@ -161,27 +136,10 @@ uint WaveAppend(uint counterIndex, bool emit)
     if (nodeVisibility.x == 0u || (constants.editorFlags & 256u) != 0u)
         return;
 
-    float3 localMin = float3(constants.aabbMinX, constants.aabbMinY, constants.aabbMinZ);
-    float3 localMax = float3(constants.aabbMaxX, constants.aabbMaxY, constants.aabbMaxZ);
-
-    float4x4 worldMatrix = PeLoadMatrix(NodeData, constants.meshDataOffset);
-    float3 aabbMin, aabbMax;
-    TransformAABB(localMin, localMax, worldMatrix, aabbMin, aabbMax);
-    uint skinBoundsOffset = nodeVisibility.y;
-    if (skinBoundsOffset != 0u)
-    {
-        aabbMin = asfloat(NodeData.Load3(skinBoundsOffset));
-        aabbMax = asfloat(NodeData.Load3(skinBoundsOffset + 16u));
-    }
-
-    if ((constants.editorFlags & PE_EDITOR_FLAG_WPO) != 0u)
-    {
-        float wpoPad = abs(constants.wpoAmplitude);
-        aabbMin -= wpoPad;
-        aabbMax += wpoPad;
-    }
-
-    if (!PeAABBInFrustum(aabbMin, aabbMax, pc.frustumPlanes))
+    const float4x4 worldMatrix = PeLoadMatrix(NodeData, constants.meshDataOffset);
+    const uint skinBoundsOffset = nodeVisibility.y;
+    const PeCasterBounds bounds = PeShadowCasterBounds(constants, NodeData, worldMatrix, skinBoundsOffset);
+    if (!PeAABBInFrustum(bounds.min, bounds.max, pc.frustumPlanes))
         return;
 
     const bool isVoxel = idx >= pc.arenaSlotBase;
@@ -217,14 +175,11 @@ uint WaveAppend(uint counterIndex, bool emit)
         }
         else
         {
-            lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, aabbMin, aabbMax)) * lodBias *
+            lodDist = distance(pc.cameraPos, clamp(pc.cameraPos, bounds.min, bounds.max)) * lodBias *
                       constants.lodMeshBias * pc.shadowLodBias;
         }
-        uint lod = 0u;
-        if (lodDist > lodDistances.x) lod = 1u;
-        if (lodDist > lodDistances.y) lod = 2u;
-        if (lodDist > lodDistances.z) lod = 3u;
-        lod = min(lod + constants.lodShift, constants.lodCount - 1u);
+
+        const uint lod = SelectShadowLod(constants, lodDist);
         cmd.firstIndex = constants.lodIndexOffset[lod];
         cmd.indexCount = constants.lodIndexCount[lod];
     }

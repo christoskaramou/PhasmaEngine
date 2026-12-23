@@ -447,6 +447,15 @@ namespace pe
         return rt;
     }
 
+    Image *CreateScreenshotTarget(SceneRenderTargetMap &renderTargets)
+    {
+        return CreateSceneRenderTarget(renderTargets,
+                                       "screenshot",
+                                       kDisplayColorFormat,
+                                       PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
+                                       false);
+    }
+
     Image *CreateSceneDepthStencilTarget(SceneRenderTargetMap &depthStencilTargets,
                                          const std::string &name,
                                          ::PeFormat format,
@@ -602,11 +611,6 @@ namespace pe
                                                   displayFormat,
                                                   PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
                                                   false);
-        targets.screenshot = CreateSceneRenderTarget(renderTargets,
-                                                     "screenshot",
-                                                     kDisplayColorFormat,
-                                                     PE_IMAGE_USAGE_TRANSFER_SRC | PE_IMAGE_USAGE_TRANSFER_DST,
-                                                     false);
         CreateSceneRenderTarget(renderTargets, "normal", SceneNormalRTFormat());
         CreateSceneRenderTarget(renderTargets, "albedo", kDisplayColorFormat);
         CreateSceneRenderTarget(renderTargets, "srm", kDisplayColorFormat);

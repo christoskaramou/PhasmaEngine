@@ -9,15 +9,35 @@
 static const float GOLDEN_ANGLE = 2.39996323;
 static const float INNER_STEP = 0.5;   // dense spiral out to INNER_RADIUS: blurs of a few pixels are sampled finely
 static const float INNER_RADIUS = 6.0;
+static const float SEPARATE_LAYER = 1.5; // near blurs further apart than this ratio are two surfaces, not one
+
+// Samples nearer than the focus. Each blurs over its own disk, so its share of a pixel is its weight over that area.
+struct NearLayer
+{
+    float3 color;
+    float coverage;
+    float area;
+};
 
 struct Gathered
 {
     float3 color;
     float total;
-    float3 foreground;
-    float coverage;
-    float area;
+    NearLayer near;
+    NearLayer front; // disks much wider than this pixel's own near blur: they lie over it, never average with it
 };
+
+void AddDisk(inout NearLayer layer, float3 color, float coverage, float diskRadius)
+{
+    layer.color += coverage * color;
+    layer.coverage += coverage;
+    layer.area += coverage * 2.0 / max(1.0, diskRadius * diskRadius);
+}
+
+float3 Over(float3 behind, NearLayer layer)
+{
+    return lerp(behind, layer.color / max(layer.coverage, 1e-6), saturate(layer.area));
+}
 
 void Gather(inout Gathered g, float4 tap, float centreInverse, float centreRadius, float radius, float weight,
             float inverseFocus, float scale)
@@ -29,21 +49,20 @@ void Gather(inout Gathered g, float4 tap, float centreInverse, float centreRadiu
     if (tap.a < centreInverse)
         tapRadius = min(tapRadius, centreRadius * 2.0);
 
-    const bool foreground = tap.a > inverseFocus && tapRadius > 0.5;
+    // A surface that is almost sharp beside this pixel's blur is its background, even on the near side of the focus.
+    const bool nearCentre = centreInverse > inverseFocus;
+    const float finestDisk = nearCentre ? max(0.5, centreRadius / SEPARATE_LAYER) : 0.5;
+    const bool foreground = tap.a > inverseFocus && tapRadius > finestDisk;
     // Inside a defocused foreground disk, a sharp background has no tap at the
     // centre. Estimate its revealed colour from behind the disk, not the opaque centre.
-    if (!foreground && centreInverse > inverseFocus && tap.a < centreInverse)
+    if (!foreground && nearCentre && tap.a < centreInverse)
         tapRadius = max(tapRadius, centreRadius);
 
     const float m = smoothstep(radius - 0.5, radius + 0.5, tapRadius);
-    // Normalise each foreground disk by its own area, not the tile maximum.
-    if (foreground)
-    {
-        const float coverage = weight * m;
-        g.foreground += coverage * tap.rgb;
-        g.coverage += coverage;
-        g.area += coverage * 2.0 / max(1.0, tapRadius * tapRadius);
-    }
+    if (foreground && nearCentre && tapRadius > max(1.0, SEPARATE_LAYER * centreRadius))
+        AddDisk(g.front, tap.rgb, weight * m, tapRadius);
+    else if (foreground)
+        AddDisk(g.near, tap.rgb, weight * m, tapRadius);
     else
     {
         g.color += weight * m * tap.rgb;
@@ -99,9 +118,8 @@ float3 DepthOfField(int2 pixel, float4 centre, int2 size)
     // Overlapping near layers can underfill the aperture even with no background visible.
     // Limit the reveal to the background actually sampled inside the centre disk.
     if (centre.a > inverseFocus && centreRadius > 0.5)
-        g.area = max(g.area, 1.0 - 2.0 * g.total / (centreRadius * centreRadius));
+        g.near.area = max(g.near.area, 1.0 - 2.0 * g.total / (centreRadius * centreRadius));
 
     const float3 background = g.color / max(g.total, 1e-6);
-    const float3 foreground = g.foreground / max(g.coverage, 1e-6);
-    return lerp(background, foreground, saturate(g.area));
+    return Over(Over(background, g.near), g.front);
 }

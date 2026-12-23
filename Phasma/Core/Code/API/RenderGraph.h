@@ -79,14 +79,6 @@ namespace pe
             std::shared_ptr<const std::string> profileName = std::make_shared<const std::string>(name);
         };
 
-        struct PassIO
-        {
-            std::vector<Image *> inputs;
-            std::vector<Image *> outputs;
-            std::vector<Buffer *> bufferReads;
-            std::vector<Buffer *> bufferWrites;
-        };
-
         // Found by Compile: a read with no earlier writer, two passes of one column sharing a resource that
         // one of them writes, or a pass sampling an image it renders into.
         struct Problem
@@ -101,7 +93,6 @@ namespace pe
                      std::function<void(RGBuilder &)> declare = nullptr);
         void Compile(bool logProblems = true);
         void Execute(CommandBuffer *cmd);
-        bool ContainsPass(PassID passID) const;
         std::span<const Pass> GetPasses() const { return m_passes; }
         // Changes the orders of the listed passes; Compile re-sorts.
         void SetPassOrders(const std::unordered_map<PassID, uint32_t> &orders);
@@ -112,16 +103,42 @@ namespace pe
         void Clear();
 
     private:
-        size_t FindPassIndex(PassID passID) const;
+        struct Resource
+        {
+            const void *handle;
+            const std::string *name;
+            const char *kind; // "image" or "buffer", for messages
+
+            bool operator==(const Resource &other) const { return handle == other.handle; }
+        };
+
+        struct PassIO
+        {
+            std::vector<Resource> reads;
+            std::vector<Resource> history; // the reads that want last frame's contents
+            std::vector<Resource> sampled;
+            std::vector<Resource> writes;
+            std::vector<Resource> attachments; // the writes made by rendering into the image
+            std::vector<Resource> loads;       // the attachments that keep their contents
+        };
+
+        void AddUniquePass(Pass pass);
+        PassIO CollectIO(const Pass &pass);
+        const Pass *WriterBefore(const std::vector<PassIO> &passIO, size_t index, const Resource &resource) const;
+        const Pass *WriterAfter(const std::vector<PassIO> &passIO, size_t index, const Resource &resource) const;
+        void AddProblem(const Pass &pass, const void *resource, std::string text);
+        void CheckReads(const std::vector<PassIO> &passIO);
+        void CheckFeedbackLoops(const std::vector<PassIO> &passIO);
+        void CheckColumns(const std::vector<PassIO> &passIO);
+        void CheckUndeclaredPasses();
+
         void ExecuteSinglePass(CommandBuffer *cmd, Pass &pass, RGBuilder &builder, bool issueInputBarriers = true);
+        void AddColumnBarrier(const InputInfo &input);
         void ExecuteColumn(CommandBuffer *cmd, size_t begin, size_t end);
 
         std::vector<Pass> m_passes;
         std::vector<Problem> m_problems;
         std::vector<InputInfo> m_columnBarriers;
-        std::unordered_map<PassID, size_t> m_passIndex;
-        std::vector<PassIO> m_passIO;
-        std::vector<std::vector<size_t>> m_dependencies;
         RGBuilder m_builderScratch;
     };
 } // namespace pe

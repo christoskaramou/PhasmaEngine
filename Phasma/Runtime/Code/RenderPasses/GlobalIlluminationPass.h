@@ -64,6 +64,8 @@ namespace pe
         }
 
     private:
+        void UpdateSceneBounds(Scene *scene);
+        bool PlaceCascades(const vec3 &cameraPosition, float requested);
         bool PrepareDerivedDescriptorUpdate() override;
         bool UpdateDerivedDescriptorSets(uint32_t frame) override;
         void BakeProbes(Scene *scene);

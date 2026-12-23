@@ -233,6 +233,8 @@ namespace pe
 
     void SSRPass::DeclareInputs(RGBuilder &builder)
     {
+        // The frame copy that the reflection rays sample.
+        builder.Barrier(m_viewportRT, PE_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, PE_STAGE_TRANSFER, PE_ACCESS_TRANSFER_READ);
         builder.Read(m_normalRT);
         builder.Barrier(m_depth, PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         PE_STAGE_FRAGMENT_SHADER | PE_STAGE_COMPUTE_SHADER, PE_ACCESS_SHADER_SAMPLED_READ);

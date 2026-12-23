@@ -21,6 +21,8 @@
 #define FORWARD_PLUS_MAX_LIGHTS_PER_TILE 128
 #endif
 
+#define FORWARD_PLUS_MAX_AREA_LIGHTS_PER_TILE 32u
+
 [[vk::push_constant]] PushConstants_Lighting pc;
 
 // Set 0
@@ -220,25 +222,26 @@ bool ClusterContains(uint entry, uint slice)
     return slice >= ((entry >> 16) & 255u) && slice <= (entry >> 24);
 }
 
+uint ForwardPlusLightIndex(uint entry)
+{
+    return entry & 65535u;
+}
+
 uint ForwardPlusListBase(uint tileIndex)
 {
     return tileIndex * FORWARD_PLUS_MAX_LIGHTS_PER_TILE;
 }
 
-static const float2 poissonDisk[8] = {
-    float2(0.493393f, 0.394269f),
-    float2(0.798547f, 0.885922f),
-    float2(0.247322f, 0.92645f),
-    float2(0.0514542f, 0.140782f),
-    float2(0.831843f, 0.00955229f),
-    float2(0.428632f, 0.0171514f),
-    float2(0.015656f, 0.749779f),
-    float2(0.758385f, 0.49617f)
-};
+// Index the array at each sample: DXC drops NonUniform when the texture is a parameter.
+#ifdef PE_WEB_PROFILE
+#define ShadowMapRef Texture2D
+#define SHADOW_MAP(map) map
+#else
+#define ShadowMapRef int
+#define SHADOW_MAP(cascade) Shadow[NonUniformResourceIndex(cascade)]
+#endif
 
-#define POISSON_SAMPLES 8
-
-float ShadowProjLinear(Texture2D shadowTex, SamplerComparisonState sampler_shadow, float4 sc, float offsetScaled)
+float ShadowProjLinear(ShadowMapRef shadowMap, SamplerComparisonState sampler_shadow, float4 sc, float offsetScaled)
 {
     float2 pixelPos = sc.xy * SHADOWMAP_SIZE + 0.5f;
     float2 f        = frac(pixelPos);
@@ -246,26 +249,15 @@ float ShadowProjLinear(Texture2D shadowTex, SamplerComparisonState sampler_shado
     float dx        = offsetScaled;
     float dy        = offsetScaled;
 
-    float tlTexel   = shadowTex.SampleCmpLevelZero(sampler_shadow, float2((pos + float2(-dx, +dy)) / sc.w), sc.z);
-    float trTexel   = shadowTex.SampleCmpLevelZero(sampler_shadow, float2((pos + float2(+dx, +dy)) / sc.w), sc.z);
-    float blTexel   = shadowTex.SampleCmpLevelZero(sampler_shadow, float2((pos + float2(-dx, -dy)) / sc.w), sc.z);
-    float brTexel   = shadowTex.SampleCmpLevelZero(sampler_shadow, float2((pos + float2(+dx, -dy)) / sc.w), sc.z);
+    float tlTexel   = SHADOW_MAP(shadowMap).SampleCmpLevelZero(sampler_shadow, float2((pos + float2(-dx, +dy)) / sc.w), sc.z);
+    float trTexel   = SHADOW_MAP(shadowMap).SampleCmpLevelZero(sampler_shadow, float2((pos + float2(+dx, +dy)) / sc.w), sc.z);
+    float blTexel   = SHADOW_MAP(shadowMap).SampleCmpLevelZero(sampler_shadow, float2((pos + float2(-dx, -dy)) / sc.w), sc.z);
+    float brTexel   = SHADOW_MAP(shadowMap).SampleCmpLevelZero(sampler_shadow, float2((pos + float2(+dx, -dy)) / sc.w), sc.z);
 
     float mixA      = lerp(tlTexel, trTexel, f.x);
     float mixB      = lerp(blTexel, brTexel, f.x);
 
     return lerp(mixA, mixB, 1 - f.y);
-}
-
-float FilterPoisson(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_shadow)
-{
-    float offsetScaled = max(pc.shadow_filter_radius, 0.0f) * SHADOWMAP_TEXEL_SIZE;
-    float shadowFactor = 0.0;
-
-    for (int i = 0; i < POISSON_SAMPLES; i++)
-        shadowFactor += ShadowProjLinear(shadowTex, sampler_shadow, float4(sc.xy + poissonDisk[i] * offsetScaled, sc.z, sc.w), offsetScaled);
-
-    return shadowFactor / POISSON_SAMPLES;
 }
 
 #ifndef PE_WEB_PROFILE
@@ -284,7 +276,7 @@ bool ShadowGatherFootprint(float4 sc, float offsetScaled, out float2 middle)
 }
 #endif
 
-float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_shadow)
+float FilterPCF(float4 sc, ShadowMapRef shadowMap, SamplerComparisonState sampler_shadow)
 {
     float offsetScaled  = max(pc.shadow_filter_radius, 0.0f) * SHADOWMAP_TEXEL_SIZE;
     // Wide filters use an orthographic blocker search. Shadow depth is always reversed.
@@ -297,7 +289,7 @@ float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_s
         {
             float2 uv = sc.xy + float2(i % 3 - 1, i / 3 - 1) * offsetScaled;
             int2 pixel = clamp(int2(uv * SHADOWMAP_SIZE), 0, int(SHADOWMAP_SIZE) - 1);
-            float depth = shadowTex.Load(int3(pixel, 0)).r;
+            float depth = SHADOW_MAP(shadowMap).Load(int3(pixel, 0)).r;
             if (depth > sc.z)
             {
                 blockerSum += depth;
@@ -318,7 +310,7 @@ float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_s
 
     // Radius 0: the nine taps would all land on one point, so take it once.
     if (offsetScaled <= 0.0f)
-        return ShadowProjLinear(shadowTex, sampler_shadow, sc, 0.0f);
+        return ShadowProjLinear(shadowMap, sampler_shadow, sc, 0.0f);
 
 #ifndef PE_WEB_PROFILE
     // Nine gathers cover all 6x6 texels. Only skip the weighted filter when every comparison agrees.
@@ -333,7 +325,7 @@ float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_s
             for (int k = -2; k <= 2; k += 2)
             {
                 const float2 uv = (middle + float2(k, j)) / SHADOWMAP_SIZE;
-                matches += shadowTex.GatherCmp(sampler_shadow, uv, sc.z);
+                matches += SHADOW_MAP(shadowMap).GatherCmp(sampler_shadow, uv, sc.z);
             }
         }
 
@@ -350,7 +342,7 @@ float FilterPCF(float4 sc, Texture2D shadowTex, SamplerComparisonState sampler_s
 
     for (int x = -range; x <= range; x++) {
         for (int y = -range; y <= range; y++) {
-            shadowFactor += ShadowProjLinear(shadowTex, sampler_shadow, float4(sc.xy + float2(dx * x, dy * y), sc.z, sc.w), offsetScaled);
+            shadowFactor += ShadowProjLinear(shadowMap, sampler_shadow, float4(sc.xy + float2(dx * x, dy * y), sc.z, sc.w), offsetScaled);
             count++;
         }
     }
@@ -465,39 +457,114 @@ float SampleShadowMap(int i, float zBias, float3 worldPos, float3 normal, float 
 #ifdef PE_WEB_PROFILE
     return ShadowPCF(i, coords);
 #else
-    // TOTO: fix this annoying looking code snippet
-    // Randomly figured how to fix a bug, possibly in the Vulkan or AMD driver (or there is something in my code that other GPU drivers are forgiving)
-    // that causes the cascades to be sampled incorrectly, square like artifacts in between cascades and in the middle of the view
-    if (i == 0)
-        return FilterPCF(coords, Shadow[i], sampler_Shadow);
-    else if (i == 1)
-        return FilterPCF(coords, Shadow[i], sampler_Shadow);
-    else if (i == 2)
-        return FilterPCF(coords, Shadow[i], sampler_Shadow);
-    else
-        return FilterPCF(coords, Shadow[i], sampler_Shadow);
+    return FilterPCF(coords, i, sampler_Shadow);
 #endif
 }
 
 #ifndef PE_WEB_PROFILE
-float VsmSampleTexelCmp(uint level, float2 vTexel, float cmpDepth)
+// One square virtual map of a light: where its page-table entries start and how large it is.
+struct VsmMap
 {
-    float2 clamped = clamp(vTexel,
-                           float2(0.0f, 0.0f),
-                           float2(float(VSM_VIRTUAL_SIZE) - 1e-3f, float(VSM_VIRTUAL_SIZE) - 1e-3f));
-    uint2 texelInt = uint2(floor(clamped));
-    uint2 page = texelInt / VSM_PAGE_SIZE;
-    uint entry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + page.y * VSM_PAGES_PER_AXIS + page.x];
+    uint firstPage;
+    uint pagesPerAxis;
+    float size;
+};
+
+VsmMap VsmSunMap(uint level)
+{
+    VsmMap map;
+    map.firstPage = level * VSM_PAGES_PER_LEVEL;
+    map.pagesPerAxis = VSM_PAGES_PER_AXIS;
+    map.size = float(VSM_VIRTUAL_SIZE);
+    return map;
+}
+
+VsmMap VsmSpotMap(uint slot)
+{
+    VsmMap map;
+    map.firstPage = VSM_SPOT_PAGE_TABLE_OFFSET + slot * VSM_SPOT_PAGES_PER_LEVEL;
+    map.pagesPerAxis = VSM_SPOT_PAGES_PER_AXIS;
+    map.size = float(VSM_SPOT_VIRTUAL_SIZE);
+    return map;
+}
+
+VsmMap VsmPointFaceMap(uint face)
+{
+    VsmMap map;
+    map.firstPage = VSM_POINT_PAGE_TABLE_OFFSET + face * VSM_POINT_PAGES_PER_LEVEL;
+    map.pagesPerAxis = VSM_POINT_PAGES_PER_AXIS;
+    map.size = float(VSM_POINT_VIRTUAL_SIZE);
+    return map;
+}
+
+float2 VsmClampTexel(VsmMap map, float2 texel)
+{
+    return clamp(texel, float2(0.0f, 0.0f), float2(map.size - 1e-3f, map.size - 1e-3f));
+}
+
+uint VsmPageEntry(VsmMap map, uint2 page)
+{
+    return VsmPageTable[map.firstPage + page.y * map.pagesPerAxis + page.x];
+}
+
+bool VsmHasPage(VsmMap map, float2 texel)
+{
+    const uint2 page = uint2(floor(VsmClampTexel(map, texel))) / VSM_PAGE_SIZE;
+    return VsmPageIsValid(VsmPageEntry(map, page));
+}
+
+// Lit fraction of one linear comparison, or -1 when the page is not resident.
+float VsmCompare(VsmMap map, float2 texel, float cmpDepth)
+{
+    const float2 clamped = VsmClampTexel(map, texel);
+    const uint2 page = uint2(floor(clamped)) / VSM_PAGE_SIZE;
+    const uint entry = VsmPageEntry(map, page);
     if (!VsmPageIsValid(entry))
         return -1.0f;
 
-    float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
-                         float2(0.5f, 0.5f),
-                         float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
-    uint physX = VsmPagePhysX(entry);
-    uint physY = VsmPagePhysY(entry);
-    float2 atlasUV = (float2(physX * VSM_PAGE_SIZE, physY * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
+    // Keep the linear footprint inside the page: its atlas neighbours belong to other pages.
+    const float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
+                               float2(0.5f, 0.5f),
+                               float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
+    const uint2 physicalPage = uint2(VsmPagePhysX(entry), VsmPagePhysY(entry));
+    const float2 atlasUV = (float2(physicalPage * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
     return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
+}
+
+// 3x3 comparisons filterRadius texels apart, averaged over the resident ones.
+float VsmFilter(VsmMap map, float2 centerTexel, float cmpDepth, float filterRadius)
+{
+    if (filterRadius <= 0.0f)
+    {
+        const float tap = VsmCompare(map, centerTexel, cmpDepth);
+        return tap >= 0.0f ? tap : 1.0f;
+    }
+
+    float sum = 0.0f;
+    float validCount = 0.0f;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const float2 texel = centerTexel + float2(float(dx), float(dy)) * filterRadius;
+            const float tap = VsmCompare(map, texel, cmpDepth);
+            if (tap >= 0.0f)
+            {
+                sum += tap;
+                validCount += 1.0f;
+            }
+        }
+    }
+
+    return sum / max(validCount, 1.0f);
+}
+
+bool OutsideShadowMap(float3 proj)
+{
+    return any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f;
 }
 
 float CalculateVirtualShadows(float3 worldPos, float depth, float NdL, float3 normal)
@@ -515,72 +582,19 @@ float CalculateVirtualShadows(float3 worldPos, float depth, float NdL, float3 no
         float3 biasedPos = worldPos + normal * pc.shadow_normal_bias * normalBiasScale * vsmLevelParams[level].x;
         float3 proj = VsmProjectToVirtualUV(biasedPos, vsmViewProj[level]);
 
-        if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
+        if (OutsideShadowMap(proj))
             continue;
 
-        float2 centerTexelF = proj.xy * float(VSM_VIRTUAL_SIZE);
-        uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
-                                        int2(0, 0),
-                                        int2(int(VSM_VIRTUAL_SIZE) - 1, int(VSM_VIRTUAL_SIZE) - 1)));
-        uint2 centerPage = centerTexel / VSM_PAGE_SIZE;
-        uint centerEntry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + centerPage.y * VSM_PAGES_PER_AXIS + centerPage.x];
-        if (!VsmPageIsValid(centerEntry))
+        const VsmMap map = VsmSunMap(level);
+        const float2 centerTexel = proj.xy * map.size;
+        if (!VsmHasPage(map, centerTexel))
             continue;
 
-        float zBias = clamp((1.0f / float(VSM_VIRTUAL_SIZE)) * tan(acos(safeNdL)),
-                            0.0f,
-                            2.0f / float(VSM_VIRTUAL_SIZE));
-        if (filterRadius <= 0.0f)
-        {
-            float tap = VsmSampleTexelCmp(level, centerTexelF, proj.z + zBias);
-            return tap >= 0.0f ? tap : 1.0f;
-        }
-
-        float sum = 0.0f;
-        float validCount = 0.0f;
-
-        [unroll] for (int dy = -1; dy <= 1; ++dy)
-        {
-            [unroll] for (int dx = -1; dx <= 1; ++dx)
-            {
-                float tap = VsmSampleTexelCmp(level,
-                                              centerTexelF + float2(float(dx), float(dy)) * filterRadius,
-                                              proj.z + zBias);
-                if (tap >= 0.0f)
-                {
-                    sum += tap;
-                    validCount += 1.0f;
-                }
-            }
-        }
-
-        return sum / max(validCount, 1.0f);
+        const float zBias = clamp((1.0f / map.size) * tan(acos(safeNdL)), 0.0f, 2.0f / map.size);
+        return VsmFilter(map, centerTexel, proj.z + zBias, filterRadius);
     }
 
     return 1.0f;
-}
-
-float VsmSampleSpotTexelCmp(uint spotSlot, float2 vTexel, float cmpDepth)
-{
-    float2 clamped = clamp(vTexel,
-                           float2(0.0f, 0.0f),
-                           float2(float(VSM_SPOT_VIRTUAL_SIZE) - 1e-3f, float(VSM_SPOT_VIRTUAL_SIZE) - 1e-3f));
-    uint2 texelInt = uint2(floor(clamped));
-    uint2 page = texelInt / VSM_PAGE_SIZE;
-    uint entry = VsmPageTable[VSM_SPOT_PAGE_TABLE_OFFSET +
-                              spotSlot * VSM_SPOT_PAGES_PER_LEVEL +
-                              page.y * VSM_SPOT_PAGES_PER_AXIS +
-                              page.x];
-    if (!VsmPageIsValid(entry))
-        return -1.0f;
-
-    float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
-                         float2(0.5f, 0.5f),
-                         float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
-    uint physX = VsmPagePhysX(entry);
-    uint physY = VsmPagePhysY(entry);
-    float2 atlasUV = (float2(physX * VSM_PAGE_SIZE, physY * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
-    return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
 }
 
 uint VsmSelectPointFace(float3 d)
@@ -591,6 +605,11 @@ uint VsmSelectPointFace(float3 d)
     if (ad.y >= ad.z)
         return d.y >= 0.0f ? 2u : 3u;
     return d.z >= 0.0f ? 4u : 5u;
+}
+
+float BiasLocalDepth(float depth)
+{
+    return saturate(depth + max(depth * 0.005f, 1e-6f));
 }
 
 bool ReprojectPointTap(uint faceBase,
@@ -625,8 +644,7 @@ bool ReprojectPointTap(uint faceBase,
     if (neighborProj.z < 0.0f || neighborProj.z > 1.0f)
         return false;
 
-    float neighborZBias = max(neighborProj.z * 0.005f, 1e-6f);
-    neighborCmpDepth = saturate(neighborProj.z + neighborZBias);
+    neighborCmpDepth = BiasLocalDepth(neighborProj.z);
     neighborUV = neighborProj.xy;
     return true;
 }
@@ -733,7 +751,7 @@ float3 FilterTintEdge(uint tile, float2 uv, float cmpDepth, float radius, float 
 
 float3 FilterLocalShadow(uint tile, float3 proj, float3 biasedDir)
 {
-    const float cmpDepth = saturate(proj.z + max(proj.z * 0.005f, 1e-6f));
+    const float cmpDepth = BiasLocalDepth(proj.z);
     const float radius = clamp(vsmPointFilterRadius, 0.0f, LOCAL_TILE_SIZE);
     if (radius == 0.0f)
         return SampleLocalTile(tile, proj.xy, cmpDepth);
@@ -811,75 +829,18 @@ float3 SampleVsmSpotShadow(uint spotIndex, float3 worldPos, float3 worldNormal)
 
     float3 ndc = clip.xyz / clip.w;
     float3 proj = float3(ndc.xy * 0.5f + 0.5f, ndc.z);
-    if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
+    if (OutsideShadowMap(proj))
         return 1.0f;
 
     if (vsmEnabled == 2u)
         return FilterLocalShadow(slot, proj, 0.0f);
 
-    float2 centerTexelF = proj.xy * float(VSM_SPOT_VIRTUAL_SIZE);
-    uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
-                                    int2(0, 0),
-                                    int2(int(VSM_SPOT_VIRTUAL_SIZE) - 1, int(VSM_SPOT_VIRTUAL_SIZE) - 1)));
-    uint2 centerPage = centerTexel / VSM_PAGE_SIZE;
-    uint centerEntry = VsmPageTable[VSM_SPOT_PAGE_TABLE_OFFSET +
-                                    slot * VSM_SPOT_PAGES_PER_LEVEL +
-                                    centerPage.y * VSM_SPOT_PAGES_PER_AXIS +
-                                    centerPage.x];
-    if (!VsmPageIsValid(centerEntry))
+    const VsmMap map = VsmSpotMap(slot);
+    const float2 centerTexel = proj.xy * map.size;
+    if (!VsmHasPage(map, centerTexel))
         return 1.0f;
 
-    float zBias = max(proj.z * 0.005f, 1e-6f);
-    float cmpDepth = saturate(proj.z + zBias);
-    float filterRadius = max(pc.shadow_filter_radius, 0.0f);
-    if (filterRadius <= 0.0f)
-    {
-        float tap = VsmSampleSpotTexelCmp(slot, centerTexelF, cmpDepth);
-        return tap >= 0.0f ? tap : 1.0f;
-    }
-
-    float sum = 0.0f;
-    float validCount = 0.0f;
-
-    [unroll] for (int dy = -1; dy <= 1; ++dy)
-    {
-        [unroll] for (int dx = -1; dx <= 1; ++dx)
-        {
-            float tap = VsmSampleSpotTexelCmp(slot,
-                                              centerTexelF + float2(float(dx), float(dy)) * filterRadius,
-                                              cmpDepth);
-            if (tap >= 0.0f)
-            {
-                sum += tap;
-                validCount += 1.0f;
-            }
-        }
-    }
-
-    return sum / max(validCount, 1.0f);
-}
-
-float VsmSamplePointTexelCmp(uint faceLevel, float2 vTexel, float cmpDepth)
-{
-    float2 clamped = clamp(vTexel,
-                           float2(0.0f, 0.0f),
-                           float2(float(VSM_POINT_VIRTUAL_SIZE) - 1e-3f, float(VSM_POINT_VIRTUAL_SIZE) - 1e-3f));
-    uint2 texelInt = uint2(floor(clamped));
-    uint2 page = texelInt / VSM_PAGE_SIZE;
-    uint entry = VsmPageTable[VSM_POINT_PAGE_TABLE_OFFSET +
-                              faceLevel * VSM_POINT_PAGES_PER_LEVEL +
-                              page.y * VSM_POINT_PAGES_PER_AXIS +
-                              page.x];
-    if (!VsmPageIsValid(entry))
-        return -1.0f;
-
-    float2 local = clamp(clamped - float2(page * VSM_PAGE_SIZE),
-                         float2(0.5f, 0.5f),
-                         float2(float(VSM_PAGE_SIZE) - 0.5f, float(VSM_PAGE_SIZE) - 0.5f));
-    uint physX = VsmPagePhysX(entry);
-    uint physY = VsmPagePhysY(entry);
-    float2 atlasUV = (float2(physX * VSM_PAGE_SIZE, physY * VSM_PAGE_SIZE) + local) / float(VSM_ATLAS_SIZE);
-    return VsmPhysicalAtlas.SampleCmpLevelZero(sampler_Shadow, atlasUV, cmpDepth);
+    return VsmFilter(map, centerTexel, BiasLocalDepth(proj.z), max(pc.shadow_filter_radius, 0.0f));
 }
 
 float VsmSamplePointTapCmp(uint faceBase,
@@ -892,7 +853,7 @@ float VsmSamplePointTapCmp(uint faceBase,
 {
     float2 tapUV = tapTexelF / float(VSM_POINT_VIRTUAL_SIZE);
     if (all(tapUV >= 0.0f) && all(tapUV <= 1.0f))
-        return VsmSamplePointTexelCmp(faceBase + centerFace, tapTexelF, centerCmpDepth);
+        return VsmCompare(VsmPointFaceMap(faceBase + centerFace), tapTexelF, centerCmpDepth);
 
     uint neighborFaceLevel;
     float2 neighborUV;
@@ -904,7 +865,7 @@ float VsmSamplePointTapCmp(uint faceBase,
     }
 
     float2 neighborTexelF = neighborUV * float(VSM_POINT_VIRTUAL_SIZE);
-    return VsmSamplePointTexelCmp(neighborFaceLevel, neighborTexelF, neighborCmpDepth);
+    return VsmCompare(VsmPointFaceMap(neighborFaceLevel), neighborTexelF, neighborCmpDepth);
 }
 
 float3 SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNormal)
@@ -958,20 +919,12 @@ float3 SampleVsmPointShadow(int pointLightIdx, float3 worldPos, float3 worldNorm
     if (vsmEnabled == 2u)
         return FilterLocalShadow(VSM_MAX_SPOT_LIGHTS + faceLevel, proj, biasedDir);
 
-    float2 centerTexelF = proj.xy * float(VSM_POINT_VIRTUAL_SIZE);
-    uint2 centerTexel = uint2(clamp(int2(floor(centerTexelF)),
-                                    int2(0, 0),
-                                    int2(int(VSM_POINT_VIRTUAL_SIZE) - 1, int(VSM_POINT_VIRTUAL_SIZE) - 1)));
-    uint2 centerPage = centerTexel / VSM_PAGE_SIZE;
-    uint centerEntry = VsmPageTable[VSM_POINT_PAGE_TABLE_OFFSET +
-                                    faceLevel * VSM_POINT_PAGES_PER_LEVEL +
-                                    centerPage.y * VSM_POINT_PAGES_PER_AXIS +
-                                    centerPage.x];
-    if (!VsmPageIsValid(centerEntry))
+    const VsmMap map = VsmPointFaceMap(faceLevel);
+    const float2 centerTexelF = proj.xy * map.size;
+    if (!VsmHasPage(map, centerTexelF))
         return 1.0f;
 
-    float zBias = max(proj.z * 0.005f, 1e-6f);
-    float cmpDepth = saturate(proj.z + zBias);
+    const float cmpDepth = BiasLocalDepth(proj.z);
     float filterRadius = max(pc.shadow_filter_radius, 0.0f);
     if (filterRadius <= 0.0f)
     {
@@ -1047,14 +1000,14 @@ float3 VsmDebugColor(float3 worldPos, uint debugMode)
     for (uint level = startLevel; level < VSM_CLIPMAP_COUNT; ++level)
     {
         float3 proj = VsmProjectToVirtualUV(worldPos, vsmViewProj[level]);
-        if (any(proj.xy < 0.0f) || any(proj.xy > 1.0f) || proj.z < 0.0f || proj.z > 1.0f)
+        if (OutsideShadowMap(proj))
             continue;
 
         int2 texel = clamp(int2(floor(proj.xy * float(VSM_VIRTUAL_SIZE))),
                            int2(0, 0),
                            int2(int(VSM_VIRTUAL_SIZE) - 1, int(VSM_VIRTUAL_SIZE) - 1));
         uint2 page = uint2(texel) / VSM_PAGE_SIZE;
-        uint entry = VsmPageTable[level * VSM_PAGES_PER_LEVEL + page.y * VSM_PAGES_PER_AXIS + page.x];
+        uint entry = VsmPageEntry(VsmSunMap(level), page);
         if (!VsmPageIsValid(entry))
             continue;
 
@@ -1137,378 +1090,179 @@ float CalculateShadows(float3 worldPos, float depth, float NdL, float3 normal, o
     return shadow;
 }
 
-float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float shadow, float3 energyCompensation)
+// Light a surface point reflects to V per unit of light arriving along L, cosine included. L is above the surface.
+float3 EvaluateBrdf(Material material, float3 N, float3 V, float3 L, float3 occlusion, float3 energyCompensation)
 {
-    float roughness = max(material.roughness, 0.04);
+    const float roughness = max(material.roughness, 0.04);
+    const float3 H = normalize(V + L);
+    const float NoV = clamp(dot(N, V), 0.001, 1.0);
+    const float NoL = clamp(dot(N, L), 0.001, 1.0);
+    const float HoV = clamp(dot(H, V), 0.001, 1.0);
+    const float3 fresnel = Fresnel(ComputeF0(material.albedo, material.metallic), HoV);
 
-    // Compute directional light.
-    float3 lightDir = RotateVectorByQuat(float3(0, 0, -1), light.rotation); // Ray direction (from light)
-    float3 L        = -lightDir;           // To-light vector for PBR
-    // V passed in from LightingPS (projection-aware for perspective and orthographic)
-    float3 H        = normalize(V + L);
-    float3 N        = materialNormal;
-
-    float NoV       = clamp(dot(N, V), 0.001, 1.0);
-    float NoL       = clamp(dot(N, L), 0.001, 1.0);
-    float HoV       = clamp(dot(H, V), 0.001, 1.0);
-    float LoV       = clamp(dot(L, V), 0.001, 1.0);
-
-    float3 F0               = ComputeF0(material.albedo, material.metallic);
-    float3 specularFresnel  = Fresnel(F0, HoV);
-    
-    // Specular
-    float3 specRef;
-    if (cb_use_Disney_PBR)
-        specRef = light.color.xyz * NoL * shadow * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
-    else
-        specRef = light.color.xyz * NoL * shadow * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
-    
-    specRef *= energyCompensation;
-    
-    // Diffuse
-    float3 diffRef;
+    float3 specular;
+    float3 diffuse;
     if (cb_use_Disney_PBR)
     {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(material.albedo, NoV, NoL, LoH, roughness);
-        diffRef = light.color.xyz * NoL * shadow * (1.0 - specularFresnel) * disneyDiffuse;
+        const float LoH = clamp(dot(L, H), 0.001, 1.0);
+        specular = CookTorranceSpecular_Disney(N, H, NoL, NoV, fresnel, roughness);
+        diffuse = DisneyDiffuse(material.albedo, NoV, NoL, LoH, roughness);
     }
     else
     {
-        diffRef = light.color.xyz * NoL * shadow * (1.0 - specularFresnel) * (material.albedo / PI);
+        specular = CookTorranceSpecular_GSchlick(N, H, NoL, NoV, fresnel, roughness);
+        diffuse = material.albedo / PI;
     }
 
-    float3 reflectedLight   = specRef;
-    float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
-    float3 lighting         = reflectedLight + diffuseLight;
-
-    return lighting * light.color.a;
+    const float3 diffuseWeight = (1.0 - fresnel) * (1.0 - material.metallic) * occlusion;
+    return NoL * (specular * energyCompensation + diffuse * diffuseWeight);
 }
 
-float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
+// Fades to zero at the light's range.
+float RangeWindow(float lightDist, float range)
 {
-    PointLight light = LoadPointLight(lightIndex);
-    float3 lightDirFull = worldPos - light.position.xyz; // position is .xyz
-    float  range        = light.position.w; // radius is .w
-    float  lightDist    = max(0.1, length(lightDirFull));
+    const float ratio = lightDist / range;
+    const float window = max(0.0, 1.0 - ratio * ratio);
+    return window * window;
+}
 
-    if (lightDist > range) // max range
+float PunctualAttenuation(float lightDist, float range)
+{
+    const float window = RangeWindow(lightDist, range);
+
+    // Physical mode: intensity is luminance * distance^2.
+    return cb_physicalPointFalloff > 0.5 ? window / max(lightDist * lightDist, 1e-4) : window;
+}
+
+float3 DirectLight(DirectionalLight light, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float shadow, float3 energyCompensation)
+{
+    const float3 L = -RotateVectorByQuat(float3(0, 0, -1), light.rotation);
+    if (dot(N, L) <= 0.0)
         return 0.0;
 
-    float lightDistRatio    = lightDist / range;
-    float attenuation       = (1.0 - lightDistRatio * lightDistRatio);
-    attenuation             = max(0.0, attenuation);  // Clamp to [0, 1]
-    attenuation             *= attenuation; // Quadratic fall-off
-    if (cb_physicalPointFalloff > 0.5)
-    {
-        // Physical mode: windowed inverse-square. The range window above only
-        // fades the hard cutoff; intensity is luminance * distance^2.
-        attenuation /= max(lightDist * lightDist, 1e-4);
-    }
-    float3 lightDir         = normalize(-lightDirFull);
-    float3 pointColor       = light.color.xyz * attenuation; // color is .xyz
-    pointColor              *= light.color.w; // intensity is .w
-
-    float roughness = max(material.roughness, 0.04);
-
-    float3 L = lightDir;
-    // V passed in from LightingPS (projection-aware for perspective and orthographic)
-    float3 H = normalize(V + L);
-    float3 N = materialNormal;
-
-    float NoV = clamp(dot(N, V), 0.001, 1.0);
-    float NoL = clamp(dot(N, L), 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-    float LoV = clamp(dot(L, V), 0.001, 1.0);
-
-    float3 F0               = ComputeF0(material.albedo, material.metallic);
-    float3 specularFresnel  = Fresnel(F0, HoV);
-    
-    // Specular
-    float3 specRef;
-    if (cb_use_Disney_PBR)
-    {
-        specRef = NoL * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
-    }
-    else
-        specRef = NoL * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
-    
-    specRef *= energyCompensation;
-    
-    // Diffuse
-    float3 diffRef;
-    if (cb_use_Disney_PBR)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(material.albedo, NoV, NoL, LoH, roughness);
-        diffRef = NoL * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = NoL * (1.0 - specularFresnel) * (material.albedo / PI);
-    }
-    
-    float3 reflectedLight   = specRef;
-    float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
-
-    float3 pointShadow = 1.0f;
-#ifndef PE_WEB_PROFILE
-    pointShadow = SampleVsmPointShadow(lightIndex, worldPos, materialNormal);
-#endif
-
-    return pointColor * (reflectedLight + diffuseLight) * pointShadow;
+    const float3 radiance = light.color.rgb * light.color.a * shadow;
+    return radiance * EvaluateBrdf(material, N, V, L, occlusion, energyCompensation);
 }
 
-float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
+float3 ComputePointLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float3 energyCompensation)
 {
-    SpotLight light = LoadSpotLight(lightIndex);
-    float3 lightPos = light.position.xyz; // .xyz
-    float3 lightDirFull = worldPos - lightPos;
-    float  range        = light.position.w; // range is .w
-    float  lightDist    = max(0.1, length(lightDirFull));
-
+    const PointLight light = LoadPointLight(lightIndex);
+    const float3 toLight = light.position.xyz - worldPos;
+    const float range = light.position.w;
+    const float lightDist = max(0.1, length(toLight));
     if (lightDist > range)
         return 0.0;
 
-    // Convert to Direction Vector using Quaternion
-    float3 L = normalize(-lightDirFull);
-    float3 spotDir = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
-    float theta = dot(-L, spotDir);
-
-    // Cone attenuation and Falloff
-    float cutoffCos = cos(radians(light.params.x)); // Angle is params.x
-    float outerCutoffCos = cos(radians(light.params.x + light.params.y)); // Falloff is params.y
-    
-    if (theta < outerCutoffCos) // Check against outer cutoff
+    const float3 L = normalize(toLight);
+    if (dot(N, L) <= 0.0)
         return 0.0;
-    
-    // Use smoothstep for smooth transition between outer (0.0) and inner (1.0).
-    float spotIntensity = smoothstep(outerCutoffCos, cutoffCos, theta);
 
-    // Distance attenuation
-    float lightDistRatio    = lightDist / range;
-    float attenuation       = (1.0 - lightDistRatio * lightDistRatio);
-    attenuation             = max(0.0, attenuation);
-    attenuation             *= attenuation;
-    if (cb_physicalPointFalloff > 0.5)
-        attenuation /= max(lightDist * lightDist, 1e-4);
-
-    float3 spotColor = light.color.xyz * attenuation * spotIntensity;
-    spotColor       *= light.color.w; // intensity is .w
-
-    float roughness = max(material.roughness, 0.04);
-    // V passed in from LightingPS (projection-aware for perspective and orthographic)
-    float3 H = normalize(V + L);
-    float3 N = materialNormal;
-    float NoV = clamp(dot(N, V), 0.001, 1.0);
-    float NoL = clamp(dot(N, L), 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-
-    float3 F0               = ComputeF0(material.albedo, material.metallic);
-    float3 specularFresnel  = Fresnel(F0, HoV);
-    
-    // Specular
-    float3 specRef;
-    if (cb_use_Disney_PBR)
-        specRef = NoL * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
-    else
-        specRef = NoL * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
-    specRef *= energyCompensation;
-    
-    // Diffuse
-    float3 diffRef;
-    if (cb_use_Disney_PBR)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(material.albedo, NoV, NoL, LoH, roughness);
-        diffRef = NoL * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = NoL * (1.0 - specularFresnel) * (material.albedo / PI);
-    }
-
-    float3 reflectedLight   = specRef;
-    float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
-
-    float3 spotShadow        = 1.0f;
+    float3 radiance = light.color.rgb * light.color.w * PunctualAttenuation(lightDist, range);
 #ifndef PE_WEB_PROFILE
-    spotShadow              = SampleVsmSpotShadow(uint(lightIndex), worldPos, materialNormal);
+    radiance *= SampleVsmPointShadow(lightIndex, worldPos, N);
 #endif
 
-    return spotColor * (reflectedLight + diffuseLight) * spotShadow;
+    return radiance * EvaluateBrdf(material, N, V, L, occlusion, energyCompensation);
 }
 
-float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 materialNormal, float3 occlusion, float3 energyCompensation)
+float3 ComputeSpotLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float3 energyCompensation)
 {
-    AreaLight light = LoadAreaLight(lightIndex);
-    float3 lightPos = light.position.xyz;
-    float  range    = light.position.w;
-    float width     = light.size.x;
-    float height    = light.size.y;
+    const SpotLight light = LoadSpotLight(lightIndex);
+    const float3 toLight = light.position.xyz - worldPos;
+    const float range = light.position.w;
+    const float lightDist = max(0.1, length(toLight));
+    if (lightDist > range)
+        return 0.0;
+
+    // params.x: inner half angle, params.y: width of the falloff outside it, both in degrees
+    const float3 L = normalize(toLight);
+    const float3 spotDir = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
+    const float cosAngle = dot(-L, spotDir);
+    const float cosInner = cos(radians(light.params.x));
+    const float cosOuter = cos(radians(light.params.x + light.params.y));
+    if (cosAngle < cosOuter || dot(N, L) <= 0.0)
+        return 0.0;
+
+    const float cone = smoothstep(cosOuter, cosInner, cosAngle);
+    float3 radiance = light.color.rgb * light.color.w * PunctualAttenuation(lightDist, range) * cone;
+#ifndef PE_WEB_PROFILE
+    radiance *= SampleVsmSpotShadow(uint(lightIndex), worldPos, N);
+#endif
+
+    return radiance * EvaluateBrdf(material, N, V, L, occlusion, energyCompensation);
+}
+
+struct AreaRect
+{
+    float3 center;
+    float3 forward;
+    float3 right;
+    float3 up;
+    float2 halfSize;
+};
+
+AreaRect AreaLightRect(AreaLight light)
+{
+    AreaRect rect;
+    rect.center = light.position.xyz;
+    rect.forward = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
+    rect.right = normalize(RotateVectorByQuat(float3(1, 0, 0), light.rotation));
+    rect.up = normalize(cross(rect.right, rect.forward));
+    rect.halfSize = light.size.xy * 0.5;
+    return rect;
+}
+
+// The point of the rectangle nearest to a point on its plane.
+float3 ClampToRect(AreaRect rect, float3 pointOnPlane)
+{
+    const float3 local = pointOnPlane - rect.center;
+    const float2 uv = clamp(float2(dot(local, rect.right), dot(local, rect.up)), -rect.halfSize, rect.halfSize);
+    return rect.center + rect.right * uv.x + rect.up * uv.y;
+}
+
+// Karis' representative point: where the mirror ray meets the rectangle, else the closest point.
+float3 AreaRepresentativePoint(AreaRect rect, float3 worldPos, float3 R, float3 closestPoint)
+{
+    const float denom = dot(R, rect.forward);
+    if (abs(denom) <= 0.001)
+        return closestPoint;
+
+    const float t = dot(rect.center - worldPos, rect.forward) / denom;
+    return t > 0 ? ClampToRect(rect, worldPos + t * R) : closestPoint;
+}
+
+float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float3 energyCompensation)
+{
+    const AreaLight light = LoadAreaLight(lightIndex);
+    const float range = light.position.w;
 
     // Conservative range test before constructing the rectangle basis and closest point.
-    float3 toLight = worldPos - lightPos;
-    float bound = range + 0.5f * length(light.size.xy);
-    if (dot(toLight, toLight) > bound * bound)
+    const float3 fromLight = worldPos - light.position.xyz;
+    const float bound = range + 0.5f * length(light.size.xy);
+    if (dot(fromLight, fromLight) > bound * bound)
         return 0.0f;
 
-    float3 lightForward = normalize(RotateVectorByQuat(float3(0, 0, -1), light.rotation));
-    float3 lightRight = normalize(RotateVectorByQuat(float3(1, 0, 0), light.rotation));
-    float3 lightUp    = normalize(cross(lightRight, lightForward));
-
-    // 2. Find closest point on area light to WorldPos for Attenuation/Range
-    float distPlane = dot(toLight, lightForward);
-    float3 pointOnPlane = worldPos - lightForward * distPlane;
-    float3 localPoint = pointOnPlane - lightPos;
-
-    float u = dot(localPoint, lightRight);
-    float v = dot(localPoint, lightUp);
-
-    u = clamp(u, -width * 0.5, width * 0.5);
-    v = clamp(v, -height * 0.5, height * 0.5);
-
-    float3 closestPoint = lightPos + lightRight * u + lightUp * v;
-    float3 L_closest_vec = closestPoint - worldPos;
-    float closestDist = length(L_closest_vec);
-
+    const AreaRect rect = AreaLightRect(light);
+    const float3 pointOnPlane = worldPos - rect.forward * dot(fromLight, rect.forward);
+    const float3 closestPoint = ClampToRect(rect, pointOnPlane);
+    const float closestDist = length(closestPoint - worldPos);
     if (closestDist > range)
         return 0.0;
 
-    // 3. Specular Representative Point (Karis)
-    // V passed in from LightingPS (projection-aware for perspective and orthographic)
-    float3 N = materialNormal;
-    float3 R = reflect(-V, N);
+    const float3 target = AreaRepresentativePoint(rect, worldPos, reflect(-V, N), closestPoint);
+    const float3 toTarget = target - worldPos;
+    const float3 L = normalize(toTarget);
+    const float emitterCos = dot(-L, rect.forward);
+    if (emitterCos <= 0.0 || dot(N, L) <= 0.0)
+        return 0.0;
 
-    // Intersect reflection ray with plane
-    float denom = dot(R, lightForward);
-    float3 targetPoint = closestPoint; // Default to closest point
-
-    if (abs(denom) > 0.001)
-    {
-        float t = dot(lightPos - worldPos, lightForward) / denom;
-        if (t > 0)
-        {
-            float3 intersectP = worldPos + t * R;
-            float3 localP = intersectP - lightPos;
-            float u_spec = dot(localP, lightRight);
-            float v_spec = dot(localP, lightUp);
-            
-            u_spec = clamp(u_spec, -width * 0.5, width * 0.5);
-            v_spec = clamp(v_spec, -height * 0.5, height * 0.5);
-            
-            targetPoint = lightPos + lightRight * u_spec + lightUp * v_spec;
-        }
-    }
-
-    // Use targetPoint for lighting vector L
-    float3 L_vec = targetPoint - worldPos;
-    float distToTarget = length(L_vec);
-    float3 L = normalize(L_vec);
-    
-    // Attenuation
-    // Use closestDist for range falloff to maintain shape
-    float lightDistRatio = closestDist / range;
-    float attenuation = (1.0 - lightDistRatio * lightDistRatio);
-    attenuation = max(0.0, attenuation);
-    attenuation *= attenuation;
-    
-    // Use distToTarget for inverse square to keep intensity correct at distance (softened unless physical)
-    const float distSq = distToTarget * distToTarget;
-    attenuation /= cb_physicalPointFalloff > 0.5 ? max(distSq, 1e-4) : distSq + 1.0;
-
-    float lightOutputCos = dot(-L, lightForward);
-    if (lightOutputCos <= 0.0) return 0.0;
-
-    float3 areaColor = light.color.xyz * light.color.w * attenuation * lightOutputCos;
-
-    // Standard PBR ...
-    float roughness = max(material.roughness, 0.04);
-    float3 H = normalize(V + L);
-    
-    float NoV = clamp(dot(N, V), 0.001, 1.0);
-    float NoL = clamp(dot(N, L), 0.001, 1.0);
-    float HoV = clamp(dot(H, V), 0.001, 1.0);
-
-    float3 F0               = ComputeF0(material.albedo, material.metallic);
-    float3 specularFresnel  = Fresnel(F0, HoV);
-    
-    float3 specRef;
-    if (cb_use_Disney_PBR)
-        specRef = NoL * CookTorranceSpecular_Disney(N, H, NoL, NoV, specularFresnel, roughness);
-    else
-        specRef = NoL * CookTorranceSpecular_GSchlick(N, H, NoL, NoV, specularFresnel, roughness);
-    specRef *= energyCompensation;
-    
-    float3 diffRef;
-    if (cb_use_Disney_PBR)
-    {
-        float LoH = clamp(dot(L, H), 0.001, 1.0);
-        float3 disneyDiffuse = DisneyDiffuse(material.albedo, NoV, NoL, LoH, roughness);
-        diffRef = NoL * (1.0 - specularFresnel) * disneyDiffuse;
-    }
-    else
-    {
-        diffRef = NoL * (1.0 - specularFresnel) * (material.albedo / PI);
-    }
-    
-    float3 reflectedLight   = specRef;
-    float3 diffuseLight     = diffRef * (1.0 - material.metallic) * occlusion;
-
-    return areaColor * (reflectedLight + diffuseLight);
+    // The window follows the rectangle's outline; the inverse square (softened unless physical) follows the target.
+    const float distSq = dot(toTarget, toTarget);
+    const float falloff = cb_physicalPointFalloff > 0.5 ? max(distSq, 1e-4) : distSq + 1.0;
+    const float attenuation = RangeWindow(closestDist, range) / falloff;
+    const float3 radiance = light.color.rgb * light.color.w * attenuation * emitterCos;
+    return radiance * EvaluateBrdf(material, N, V, L, occlusion, energyCompensation);
 }
-
-float3 SampleEnvironment(TextureCube cube, SamplerState sampler_cube, float3 dir, float mipLevel)
-{
-    float2 texelSize = TexelSize(uint(mipLevel), cube);
-
-    float dx = 1.0f * texelSize.x;
-    float dy = 1.0f * texelSize.y;
-    float dz = 0.5f * (texelSize.x + texelSize.y);
-
-    float3 d0 = cube.SampleLevel(sampler_cube, dir + float3(0.0, 0.0, 0.0), mipLevel).rgb;
-    float3 d1 = cube.SampleLevel(sampler_cube, dir + float3(-dx, -dy, -dz), mipLevel).rgb;
-    float3 d2 = cube.SampleLevel(sampler_cube, dir + float3(-dx, -dy, +dz), mipLevel).rgb;
-    float3 d3 = cube.SampleLevel(sampler_cube, dir + float3(-dx, +dy, +dz), mipLevel).rgb;
-    float3 d4 = cube.SampleLevel(sampler_cube, dir + float3(+dx, -dy, -dz), mipLevel).rgb;
-    float3 d5 = cube.SampleLevel(sampler_cube, dir + float3(+dx, -dy, +dz), mipLevel).rgb;
-    float3 d6 = cube.SampleLevel(sampler_cube, dir + float3(+dx, +dy, -dz), mipLevel).rgb;
-    float3 d7 = cube.SampleLevel(sampler_cube, dir + float3(+dx, +dy, +dz), mipLevel).rgb;
-
-    return (d0 + d1 + d2 + d3 + d4 + d5 + d6 + d7) * 0.125f;
-}
-
-float3 GetSpecularDominantDir(float3 normal, float3 reflection, float roughness)
-{
-    const float smoothness = 1.0f - roughness;
-    const float lerpFactor = smoothness * (sqrt(smoothness) + roughness);
-    
-    return lerp(normal, reflection, lerpFactor);
-}
-
-float3 FresnelSchlickRoughness(float cosTheta, float3 F0, float roughness)
-{
-    float smoothness = 1.0 - roughness;
-    return F0 + (max(float3(smoothness, smoothness, smoothness), F0) - F0) * pow(1.0 - cosTheta, 5.0);
-}
-
-// https://www.unrealengine.com/blog/physically-based-shading-on-mobile
-float3 EnvBRDFApprox(float3 specColor, float roughness, float NdV)
-{
-    const float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
-    const float4 c1 = float4(1.0f, 0.0425f, 1.0f, -0.04f);
-    float4 r        = roughness * c0 + c1;
-    float a004      = min(r.x * r.x, exp2(-9.28f * NdV)) * r.x + r.y;
-    float2 AB       = float2(-1.04f, 1.04f) * a004 + r.zw;
-
-    return specColor * AB.x + AB.y;
-}
-
-struct IBL
-{
-    float3 final_color;
-    float3 reflectivity;
-};
 
 float3 ImageBasedLighting(Material material,
                         float3 normal,
@@ -1525,47 +1279,6 @@ float3 ImageBasedLighting(Material material,
         diffuseNormal, normal, V, material.albedo, material.metallic, material.roughness, material.F0,
         diffuseOcclusion, specularOcclusion, cube, sampler_cube, envBRDF, diffuseWeight, specularWeight
     );
-}
-
-float3 DitherValve(float2 screenPos)
-{
-    float _dot      = dot(float2(171.0, 231.0), screenPos);
-    float3 dither   = float3(_dot, _dot, _dot);
-    dither          = frac(dither / float3(103.0, 71.0, 97.0));
-
-    return dither / 255.0;
-}
-
-// https://www.shadertoy.com/view/MslGR8
-float3 Dither(float2 uv)
-{
-    // bit-depth of display. Normally 8 but some LCD monitors are 7 or even 6-bit.
-    float ditherBit = 8.0;
-
-    // compute grid position
-    float gridPosition = frac(dot(uv - float2(0.5, 0.5), float2(1.0/16.0, 10.0/36.0) + 0.25));
-
-    // compute how big the shift should be
-    float ditherShift = 0.25 * (1.0 / (pow(2.0, ditherBit) - 1.0));
-
-    // shift the individual colors differently, thus making it even harder to see the dithering pattern
-    //float3 ditherShiftRGB = float3(ditherShift, -ditherShift, ditherShift); //subpixel dithering (chromatic)
-    float3 ditherShiftRGB = float3(ditherShift, ditherShift, ditherShift); //non-chromatic dithering
-
-    // modify shift acording to grid position.
-    ditherShiftRGB = lerp(2.0 * ditherShiftRGB, -2.0 * ditherShiftRGB, gridPosition); //shift acording to grid position.
-
-    // return dither shift
-    return 0.5 / 255.0 + ditherShiftRGB;
-}
-
-// Mie scattering approximated with Henyey-Greenstein phase function.
-float ComputeScattering(float dirDotL)
-{
-    float scat = 0.95f;
-    float e = abs(1.0f + scat * scat - (2.0f * scat) * dirDotL);
-
-    return (1.0f - scat * scat) / pow(e, 0.1f);
 }
 
 #endif

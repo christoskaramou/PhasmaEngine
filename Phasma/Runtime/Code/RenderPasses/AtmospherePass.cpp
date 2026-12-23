@@ -159,49 +159,69 @@ namespace pe
         return steps[static_cast<int>(quality)];
     }
 
-    void AtmospherePass::ExecutePass(CommandBuffer *cmd)
+    // xyz points at the sun; w is 0 without a sun, whose sky is unlit.
+    static vec4 SunDirection()
     {
-        auto *camera = GetActiveScene()->GetActiveCamera();
-        const auto &gs = Settings::Get<SceneSettings>();
-        AtmosphereData data{};
-        data.inverse = camera->GetInvViewProjection();
-        data.vp = camera->GetViewProjection();
-        data.eye = vec4(camera->GetPosition(), 0.f);
-        data.viewDirection = vec4(camera->GetFront(), camera->IsOrthographic() ? 1.f : 0.f);
-        if (!gs.reverse_depth)
-            data.viewDirection.w += 2.f;
-
         const auto &lights = GetActiveScene()->GetDirectionalLights();
-        if (!lights.empty() && lights.front().color.w > 0.f)
-        {
-            const auto &q = lights.front().rotation;
-            data.sun = vec4(glm::quat(q.w, q.x, q.y, q.z) * vec3(0, 0, 1), 1.f);
-        }
-        else
-            data.sun = vec4(0, 1, 0, 0);
+        if (lights.empty() || lights.front().color.w <= 0.f)
+            return vec4(0, 1, 0, 0);
 
+        const auto &rotation = lights.front().rotation;
+        return vec4(glm::quat(rotation.w, rotation.x, rotation.y, rotation.z) * vec3(0, 0, 1), 1.f);
+    }
+
+    static float SecondsSinceStart()
+    {
         static const auto epoch = std::chrono::steady_clock::now();
-        data.eye.w = std::chrono::duration<float>(std::chrono::steady_clock::now() - epoch).count();
-        auto *map = SunDepth(data.shadow);
-        const auto frame = RHII.GetFrameCounter();
-        const auto pose = camera->GetProjectionNoJitter() * camera->GetView();
+        return std::chrono::duration<float>(std::chrono::steady_clock::now() - epoch).count();
+    }
+
+    AtmosphereData AtmospherePass::ResolveFrame(bool hasSunDepth) const
+    {
+        const Camera &camera = *GetActiveScene()->GetActiveCamera();
+        const auto &gs = Settings::Get<SceneSettings>();
+        const float parallelBit = camera.IsOrthographic() ? 1.f : 0.f;
+        const float forwardDepthBit = gs.reverse_depth ? 0.f : 2.f;
+
+        AtmosphereData data{};
+        data.inverse = camera.GetInvViewProjection();
+        data.vp = camera.GetViewProjection();
+        data.eye = vec4(camera.GetPosition(), SecondsSinceStart());
+        data.sun = SunDirection();
         data.budgets = vec4(gs.atmosphere ? StepCount(gs.atmosphere_quality, gs.atmosphere_steps) : 0,
                             gs.clouds ? StepCount(gs.clouds_quality, gs.clouds_steps) : 0,
                             gs.shafts ? StepCount(gs.shafts_quality, gs.shafts_steps) : 0,
-                            map ? 1.f : 0.f);
-        const float coverage = std::clamp(gs.cloud_coverage, 0.f, 1.f);
-        const auto generation = GetActiveScene()->GetGeneration();
-        const bool continuous = m_valid && frame == m_frame + 1 && pose == m_previous;
-        const bool stable = m_sun == data.sun && m_budgets == data.budgets && m_coverage == coverage;
-        const bool pan = m_position == camera->GetPosition() && dot(m_front, camera->GetFront()) > 0.99f;
-        const bool reproject = m_valid && frame == m_frame + 1 && pan && !camera->IsOrthographic();
-        const bool reuse = stable && m_generation == generation;
+                            hasSunDepth ? 1.f : 0.f);
+        data.controls = vec4(gs.fog_density, gs.fog_start, std::clamp(gs.cloud_coverage, 0.f, 1.f), 0.f);
+        data.viewDirection = vec4(camera.GetFront(), parallelBit + forwardDepthBit);
         data.previousVP = m_previous;
-        const float history = continuous ? 1.f : (reproject ? 2.f : 0.f);
-        data.controls = vec4(gs.fog_density, gs.fog_start, coverage, reuse ? history : 0.f);
+        return data;
+    }
 
-        m_position = camera->GetPosition();
-        m_front = camera->GetFront();
+    // Compares this frame with the last one drawn, then remembers it for the next.
+    AtmospherePass::HistoryUse AtmospherePass::AdvanceHistory(const AtmosphereData &data)
+    {
+        const Camera &camera = *GetActiveScene()->GetActiveCamera();
+        const uint64_t frame = RHII.GetFrameCounter();
+        const mat4 pose = camera.GetProjectionNoJitter() * camera.GetView();
+        const vec3 position = camera.GetPosition();
+        const vec3 front = camera.GetFront();
+        const float coverage = data.controls.z;
+        const auto generation = GetActiveScene()->GetGeneration();
+
+        const bool sameSky = m_sun == data.sun &&
+                             m_budgets == data.budgets &&
+                             m_coverage == coverage &&
+                             m_generation == generation;
+        const bool sameView = m_valid && frame == m_frame + 1 && pose == m_previous;
+        const bool turned = m_valid &&
+                            frame == m_frame + 1 &&
+                            m_position == position &&
+                            dot(m_front, front) > 0.99f &&
+                            !camera.IsOrthographic();
+
+        m_position = position;
+        m_front = front;
         m_sun = data.sun;
         m_budgets = data.budgets;
         m_coverage = coverage;
@@ -209,13 +229,31 @@ namespace pe
         m_previous = pose;
         m_frame = frame;
 
+        if (!sameSky)
+            return HistoryUse::None;
+
+        if (sameView)
+            return HistoryUse::SameView;
+
+        return turned ? HistoryUse::Reproject : HistoryUse::None;
+    }
+
+    void AtmospherePass::ExecutePass(CommandBuffer *cmd)
+    {
+        mat4 sunMatrix{};
+        Image *sunDepth = SunDepth(sunMatrix);
+        AtmosphereData data = ResolveFrame(sunDepth != nullptr);
+        data.shadow = sunMatrix;
+        data.controls.w = static_cast<float>(AdvanceHistory(data));
+
         const auto slot = RHII.GetFrameIndex();
         BufferRange range{};
         range.data = &data;
         range.size = sizeof(data);
         m_uniforms[slot]->Copy(1, &range, false);
+
         auto *scatter = m_scatter->GetDescriptors(slot)[0];
-        scatter->SetImageView(3, (map ? map : m_depth)->GetSRV());
+        scatter->SetImageView(3, (sunDepth ? sunDepth : m_depth)->GetSRV());
         scatter->Update();
 
         DrawSky(cmd);

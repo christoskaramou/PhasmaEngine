@@ -11,6 +11,7 @@
 #include "API/Shader.h"
 #include "Camera/Camera.h"
 #include "Project/ProjectSelection.h"
+#include "RenderPasses/MeshDrawLists.h"
 #include "Scene/HingeField.h"
 #include "Scene/PassInfoAsset.h"
 #include "Scene/Scene.h"
@@ -35,172 +36,284 @@ namespace pe
             uint32_t farLod;
             float nearDistance;
         };
-        static_assert(offsetof(PushConstants_HingeField, farLod) == 44 && offsetof(PushConstants_HingeField, nearDistance) == 48);
+        static_assert(offsetof(PushConstants_HingeField, farLod) == 44);
+        static_assert(offsetof(PushConstants_HingeField, nearDistance) == 48);
 
-        void ApplyGBufferSurface(PassInfo &pi, const PassVariant &surface, bool writeVelocity, bool visibilityAttachment,
-                                 bool writeVisibility, bool openpbrActive = false)
+        enum PassType : uint32_t // PushConstants_GBuffer::passType in GBufferPS.hlsl
         {
-            pi.Apply(surface);
+            OpaquePassType = 0,
+            AlphaBlendPassType = 1,
+            TransmissionPassType = 2,
+            MixedTransparentPassType = 3, // each mesh picks by its render type
+        };
 
+        struct SurfaceOptions
+        {
+            bool writeVelocity = true;
+            bool hasVisibility = false;
+            bool clearsVisibility = false; // the surface wins depth over a prepass payload and must erase it
+            bool deformed = false;         // reads vertices a MaterialX module deformed
+        };
+
+        void ReplaceShader(Shader *&slot,
+                           const std::string &path,
+                           const char *entryPoint,
+                           PeShaderStageFlags stage,
+                           const std::vector<Define> &defines)
+        {
+            Shader *replaced = slot;
+            slot = Shader::Create({.sourcePath = path, .entryPoint = entryPoint, .stage = stage, .defines = defines});
+            Shader::Destroy(replaced);
+        }
+
+        // The browser can disable TAA or lose its module, so the web bake needs the pixel shader without velocity too.
+        void BakeWebVelocityVariant([[maybe_unused]] const PassVariant &surface)
+        {
 #if !defined(PE_WEB)
-            // Apply already loads the velocity variant. A TAA-enabled startup scene never
-            // selects the other layout, but the browser can disable TAA or lose its module.
             static const bool bakeWeb = SceneUsesWebProfile() && ReadRuntimeBakeWebShaders();
-            if (bakeWeb && writeVelocity && !surface.fragmentShader.empty() && pi.pFragShader)
-            {
-                Shader *shader = Shader::Create({.sourcePath = Path::ResolveAsset(surface.fragmentShader),
-                                                 .entryPoint = "mainPS",
-                                                 .stage = PE_SHADER_STAGE_FRAGMENT,
-                                                 .defines = {{"GBUFFER_NO_VELOCITY", "1"}}});
-                Shader::Destroy(shader);
-            }
+            if (!bakeWeb || surface.fragmentShader.empty())
+                return;
+
+            Shader *shader = Shader::Create({.sourcePath = Path::ResolveAsset(surface.fragmentShader),
+                                             .entryPoint = "mainPS",
+                                             .stage = PE_SHADER_STAGE_FRAGMENT,
+                                             .defines = {{"GBUFFER_NO_VELOCITY", "1"}}});
+            Shader::Destroy(shader);
 #endif
+        }
 
-            const bool visibilityVariant = visibilityAttachment && writeVisibility;
-            const bool deformationVariant = openpbrActive && visibilityAttachment && !writeVisibility;
-            if (deformationVariant && !surface.vertexShader.empty() && pi.pVertShader)
+        void ApplyShaderVariants(PassInfo &info, const PassVariant &surface, const SurfaceOptions &options)
+        {
+            const bool readsDeformed = options.deformed && options.hasVisibility;
+            if (readsDeformed && info.pVertShader)
             {
-                ShaderDesc desc{};
-                desc.sourcePath = Path::ResolveAsset(surface.vertexShader);
-                desc.entryPoint = "mainVS";
-                desc.stage = PE_SHADER_STAGE_VERTEX;
-                desc.defines.push_back({"PE_DEFORMED_VERTEX", "1"});
-
-                Shader *oldVert = pi.pVertShader;
-                pi.pVertShader = Shader::Create(desc);
-                Shader::Destroy(oldVert);
+                ReplaceShader(info.pVertShader,
+                              Path::ResolveAsset(surface.vertexShader),
+                              "mainVS",
+                              PE_SHADER_STAGE_VERTEX,
+                              {{"PE_DEFORMED_VERTEX", "1"}});
             }
 
-            if ((!writeVelocity || visibilityVariant || deformationVariant) &&
-                !surface.fragmentShader.empty() && pi.pFragShader)
+            std::vector<Define> pixelDefines;
+            if (!options.writeVelocity)
+                pixelDefines.push_back({"GBUFFER_NO_VELOCITY", "1"});
+            if (options.hasVisibility && options.clearsVisibility)
+                pixelDefines.push_back({"GBUFFER_VISIBILITY", "1"});
+            if (readsDeformed)
+                pixelDefines.push_back({"GBUFFER_GENERATED_MASK", "1"});
+
+            if (!pixelDefines.empty() && info.pFragShader)
             {
-                ShaderDesc desc{};
-                desc.sourcePath = Path::ResolveAsset(surface.fragmentShader);
-                desc.entryPoint = "mainPS";
-                desc.stage = PE_SHADER_STAGE_FRAGMENT;
-
-                if (!writeVelocity)
-                    desc.defines.push_back({"GBUFFER_NO_VELOCITY", "1"});
-                if (visibilityVariant)
-                    desc.defines.push_back({"GBUFFER_VISIBILITY", "1"});
-                if (deformationVariant)
-                    desc.defines.push_back({"GBUFFER_GENERATED_MASK", "1"});
-
-                Shader *oldFrag = pi.pFragShader;
-                pi.pFragShader = Shader::Create(desc);
-                Shader::Destroy(oldFrag);
+                ReplaceShader(info.pFragShader,
+                              Path::ResolveAsset(surface.fragmentShader),
+                              "mainPS",
+                              PE_SHADER_STAGE_FRAGMENT,
+                              pixelDefines);
             }
+        }
+
+        void ApplyBlendStates(PassInfo &info, const SurfaceOptions &options)
+        {
+            std::vector<BlendState> &states = info.colorBlendAttachments;
 
             // SRM alpha is transmission, not opacity. Blending with it leaves the background material
             // on alpha-blended surfaces, including zero AO and roughness over sky.
-            if (pi.blendEnable && pi.colorBlendAttachments.size() > 2)
-                pi.colorBlendAttachments[2].blendEnable = false;
+            if (info.blendEnable && states.size() > 2)
+                states[2].blendEnable = false;
 
-            // .pass lists 6 color blends: n,a,srm,velocity,emissive,transparency → drop velocity.
-            if (!writeVelocity && pi.colorBlendAttachments.size() >= 6)
-                pi.colorBlendAttachments.erase(pi.colorBlendAttachments.begin() + 3);
+            // Pass files list the velocity blend fourth, whether or not the target exists.
+            if (!options.writeVelocity && states.size() >= 6)
+                states.erase(states.begin() + 3);
 
-            // Standard meshes preserve the prepass payload; terrain and voxels clear it where they win depth.
-            if (visibilityAttachment)
-                pi.colorBlendAttachments.push_back(VisibilityBlendState(writeVisibility));
+            if (options.hasVisibility)
+                states.push_back(VisibilityBlendState(options.clearsVisibility));
         }
 
-        void BuildGBufferAttachments(std::vector<Attachment> &attachments,
-                                     Image *normal,
-                                     Image *albedo,
-                                     Image *srm,
-                                     Image *velocity,
-                                     Image *emissive,
-                                     Image *transparency,
-                                     Image *depth,
-                                     Image *visibility,
-                                     PeLoadOp colorLoadOp)
+        void ConfigureSurface(PassInfo &info,
+                              const char *name,
+                              const PassVariant &surface,
+                              const GBufferTargets &targets,
+                              SurfaceOptions options)
         {
-            attachments.clear();
-            auto pushColor = [&](Image *img)
+            options.writeVelocity = targets.velocity != nullptr;
+            options.hasVisibility = targets.visibility != nullptr;
+
+            info.name = name;
+            info.Apply(surface);
+            if (options.writeVelocity)
+                BakeWebVelocityVariant(surface);
+
+            ApplyShaderVariants(info, surface, options);
+            ApplyBlendStates(info, options);
+            info.colorFormats = targets.GetColorFormats();
+            info.depthFormat = RHII.GetDepthFormat();
+        }
+
+        const PassVariant &RequireVariant(ResourceHandle<PassInfoAsset> &asset, const char *path, const char *variantName)
+        {
+            if (!asset)
+                asset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + path);
+
+            const PassVariant *variant = asset ? asset->GetVariant(variantName) : nullptr;
+            PE_ERROR_IF(!variant, "%s is missing the '%s' variant", path, variantName);
+            return *variant;
+        }
+
+        // Voxels, terrain and hinges are optional: when their shaders fail to build the pass keeps the last working ones,
+        // or skips those draws, instead of losing every opaque surface.
+        void RebuildOptionalSurface(PassInfo &info,
+                                    const char *name,
+                                    ResourceHandle<PassInfoAsset> &asset,
+                                    const char *path,
+                                    const char *variantName,
+                                    const GBufferTargets &targets)
+        {
+            Shader *const workingVertex = info.pVertShader;
+            Shader *const workingPixel = info.pFragShader;
+            const auto restoreShader = [](Shader *&slot, Shader *working)
             {
-                Attachment a{};
-                a.image = img;
-                a.loadOp = colorLoadOp;
-                a.storeOp = PE_STORE_OP_STORE;
-                attachments.push_back(a);
+                if (slot != working)
+                    Shader::Destroy(slot);
+
+                slot = working;
             };
-            pushColor(normal);
-            pushColor(albedo);
-            pushColor(srm);
-            if (velocity)
-                pushColor(velocity);
-            pushColor(emissive);
-            pushColor(transparency);
 
-            if (visibility)
+            try
             {
-                Attachment a{};
-                a.image = visibility;
-                a.loadOp = PE_LOAD_OP_LOAD; // the depth prepass wrote the payload
-                a.storeOp = PE_STORE_OP_STORE;
-                attachments.push_back(a);
+                const PassVariant &surface = RequireVariant(asset, path, variantName);
+                ConfigureSurface(info, name, surface, targets, {.clearsVisibility = true});
+                info.Update();
             }
-
-            Attachment depthAtt{};
-            depthAtt.image = depth;
-            depthAtt.loadOp = PE_LOAD_OP_LOAD;
-            depthAtt.storeOp = PE_STORE_OP_STORE;
-            attachments.push_back(depthAtt);
+            catch (const std::exception &error)
+            {
+                restoreShader(info.pVertShader, workingVertex);
+                restoreShader(info.pFragShader, workingPixel);
+                PE_WARN("%s update failed: %s", name, error.what());
+            }
         }
 
-        std::vector<::PeFormat> BuildGBufferColorFormats(Image *normal,
-                                                         Image *albedo,
-                                                         Image *srm,
-                                                         Image *velocity,
-                                                         Image *emissive,
-                                                         Image *transparency,
-                                                         Image *visibility)
+        bool IsBuilt(const std::shared_ptr<PassInfo> &info)
         {
-            std::vector<::PeFormat> formats{normal->GetFormat(), albedo->GetFormat(), srm->GetFormat()};
-            if (velocity)
-                formats.push_back(velocity->GetFormat());
-            formats.push_back(emissive->GetFormat());
-            formats.push_back(transparency->GetFormat());
-            if (visibility)
-                formats.push_back(visibility->GetFormat());
-            return formats;
+            return info && info->pFragShader;
+        }
+
+        void UpdateFrameSet(PassInfo &info, Scene &scene)
+        {
+            Descriptor *set = GetFrameSet(info);
+            if (!set)
+                return;
+
+            const uint32_t frame = RHII.GetFrameIndex();
+            set->SetBuffer(0, scene.GetUniforms(frame));
+            set->SetBuffer(1, scene.GetMeshConstants());
+            SetBufferIfBound(*set, 2, scene.GetIndirectAll());
+            SetBufferIfBound(*set, 3, scene.GetOpenPBRSkinningBinding(frame));
+            set->Update();
+        }
+
+        void UpdateMaterialSets(PassInfo &info, Scene &scene)
+        {
+            for (uint32_t slot = 0; slot < RHII.GetFrameSlotCount(); ++slot)
+            {
+                Descriptor *set = info.GetDescriptors(slot)[1];
+                set->SetBuffer(0, scene.GetMeshConstants());
+                set->SetSampler(1, scene.GetDefaultSampler());
+                set->SetBuffer(2, scene.GetMaterialTable());
+                set->SetBuffer(3, scene.GetMaterialByteBuffer());
+                set->Update();
+            }
+        }
+
+        // Binds the block atlas when it changed; lastView is what the sets hold.
+        void UpdateVoxelAtlas(const std::shared_ptr<PassInfo> &info, Scene &scene, ImageView *&lastView)
+        {
+            ImageView *atlas = scene.GetVoxelAtlasView();
+            if (atlas == lastView || (atlas && !IsBuilt(info)))
+                return;
+
+            lastView = atlas;
+            if (!atlas)
+                return;
+
+            for (uint32_t slot = 0; slot < RHII.GetFrameSlotCount(); ++slot)
+            {
+                const auto &sets = info->GetDescriptors(slot);
+                if (sets.size() <= 1)
+                    continue;
+
+                sets[1]->SetSampler(0, scene.GetDefaultSampler());
+                sets[1]->SetImageView(1, atlas);
+                sets[1]->Update();
+            }
+        }
+
+        PushConstants_GBuffer MakeConstants(const Scene &scene, PassType passType)
+        {
+            const Camera &camera = *scene.GetActiveCamera();
+            PushConstants_GBuffer constants{};
+            constants.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
+            constants.projJitter = camera.GetProjJitter();
+            constants.prevProjJitter = camera.GetPrevProjJitter();
+            constants.passType = passType;
+            constants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
+            return constants;
+        }
+
+        void BindMeshGeometry(CommandBuffer *cmd,
+                              PassInfo &pipeline,
+                              Scene &scene,
+                              const PushConstants_GBuffer &constants)
+        {
+            cmd->BindPipeline(pipeline);
+            cmd->BindIndexBuffer(scene.GetBuffer(), 0);
+            cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetVerticesOffset());
+            scene.BindDrawIdBuffer(cmd);
+            cmd->SetConstants(constants);
+            cmd->PushConstants();
+        }
+
+        void BindVoxelGeometry(CommandBuffer *cmd,
+                               PassInfo &pipeline,
+                               Scene &scene,
+                               const PushConstants_GBuffer &constants)
+        {
+            cmd->BindPipeline(pipeline);
+            cmd->BindIndexBuffer(scene.GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
+            cmd->BindVertexBuffer(scene.GetVoxelVertexBuffer(), 0);
+            scene.BindDrawIdBuffer(cmd);
+            cmd->SetConstants(constants);
+            cmd->PushConstants();
+        }
+
+        bool HasDrawableVoxels(Scene &scene)
+        {
+            return scene.HasArenaVoxels() && scene.GetVoxelAtlasView() && scene.GetVoxelVertexBuffer() &&
+                   scene.GetVoxelIndexBuffer();
+        }
+
+        void MakeSampled(CommandBuffer *cmd, std::initializer_list<Image *> images)
+        {
+            for (Image *image : images)
+            {
+                cmd->ImageBarrier({.image = image,
+                                   .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   .stageFlags = PE_STAGE_FRAGMENT_SHADER,
+                                   .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+            }
         }
     } // namespace
 
     void GbufferOpaquePass::Init()
     {
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
+        m_targets.Acquire(SceneUsesVisibilityBuffer());
+        m_viewport = RequireActiveSceneRendererHost().GetRenderTarget("viewport");
+        m_attachments = m_targets.GetAttachments(PE_LOAD_OP_CLEAR);
 
-        m_srmRT = rs->GetRenderTarget("srm"); // Specular Roughness Metallic
-        m_normalRT = rs->GetRenderTarget("normal");
-        m_albedoRT = rs->GetRenderTarget("albedo");
-        m_velocityRT = rs->GetRenderTarget("velocity");
-        m_emissiveRT = rs->GetRenderTarget("emissive");
-        m_viewportRT = rs->GetRenderTarget("viewport");
-        m_transparencyRT = rs->GetRenderTarget("transparency");
-        m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
-        m_visibilityRT = SceneUsesVisibilityBuffer() ? rs->GetRenderTarget("visibility") : nullptr;
+        m_meshes.singleSided = m_passInfo;
+        m_meshes.EnsureCreated();
+        for (std::shared_ptr<PassInfo> *info : {&m_voxels, &m_terrain, &m_hinges})
+            EnsurePassInfo(*info);
 
-        BuildGBufferAttachments(m_attachments,
-                                m_normalRT,
-                                m_albedoRT,
-                                m_srmRT,
-                                m_velocityRT,
-                                m_emissiveRT,
-                                m_transparencyRT,
-                                m_depthStencilRT,
-                                m_visibilityRT,
-                                PE_LOAD_OP_CLEAR);
-
-        if (!m_passInfoDS)
-            m_passInfoDS = std::make_shared<PassInfo>();
-        if (!m_voxelPassInfo)
-            m_voxelPassInfo = std::make_shared<PassInfo>();
-        if (!m_terrainPassInfo)
-            m_terrainPassInfo = std::make_shared<PassInfo>();
-        if (!m_hingePassInfo)
-            m_hingePassInfo = std::make_shared<PassInfo>();
         m_lastVoxelAtlasView = nullptr;
         m_lastTerrainSplatView = nullptr;
         m_scene = nullptr;
@@ -208,246 +321,108 @@ namespace pe
 
     void GbufferOpaquePass::UpdatePassInfo()
     {
-        if (!m_passAsset)
-            m_passAsset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + "PassInfo/standard_pbr.pass");
-
-        const bool writeVelocity = m_velocityRT != nullptr;
         m_openpbrActive = SceneUsesOpenPBR();
-        std::vector<::PeFormat> colorformats = BuildGBufferColorFormats(
-            m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, m_visibilityRT);
 
-        ::PeFormat depthFormat = RHII.GetDepthFormat();
+        // Meshes keep the payload the depth prepass wrote for them.
+        const PassVariant &surface = RequireVariant(m_meshAsset, "PassInfo/standard_pbr.pass", "surface");
+        const SurfaceOptions options{.deformed = m_openpbrActive};
+        ConfigureSurface(*m_meshes.singleSided, "gbuffer_opaque_pipeline", surface, m_targets, options);
+        m_meshes.singleSided->Update();
 
-        const PassVariant *surface = m_passAsset->GetVariant("surface");
-        PE_ERROR_IF(!surface, "standard_pbr.pass missing 'surface' variant");
+        ConfigureSurface(*m_meshes.doubleSided, "gbuffer_opaque_ds_pipeline", surface, m_targets, options);
+        m_meshes.doubleSided->cullMode = PE_CULL_MODE_NONE;
+        m_meshes.doubleSided->Update();
 
-        m_passInfo->name = "gbuffer_opaque_pipeline";
-        ApplyGBufferSurface(*m_passInfo, *surface, writeVelocity, m_visibilityRT != nullptr, false, m_openpbrActive);
-        m_passInfo->colorFormats = colorformats;
-        m_passInfo->depthFormat = depthFormat;
-        m_passInfo->Update();
-
-        Shader *oldDSVert = m_passInfoDS->pVertShader;
-        Shader *oldDSFrag = m_passInfoDS->pFragShader;
-        m_passInfoDS->name = "gbuffer_opaque_ds_pipeline";
-        try
-        {
-            ApplyGBufferSurface(*m_passInfoDS, *surface, writeVelocity, m_visibilityRT != nullptr, false, m_openpbrActive);
-            m_passInfoDS->cullMode = PE_CULL_MODE_NONE;
-            m_passInfoDS->colorFormats = colorformats;
-            m_passInfoDS->depthFormat = depthFormat;
-            m_passInfoDS->Update();
-        }
-        catch (...)
-        {
-            if (m_passInfoDS->pVertShader != oldDSVert)
-                Shader::Destroy(m_passInfoDS->pVertShader);
-            if (m_passInfoDS->pFragShader != oldDSFrag)
-                Shader::Destroy(m_passInfoDS->pFragShader);
-            m_passInfoDS->pVertShader = oldDSVert;
-            m_passInfoDS->pFragShader = oldDSFrag;
-            throw;
-        }
-
-        // Subsystem GBuffer pipelines (voxel, terrain): each reuses the stock GBufferVS and swaps only
-        // the pixel shader. On any failure the old shaders are restored and it PE_WARNs — that
-        // subsystem's bucket is simply not drawn, rather than taking down the whole opaque pass.
-        auto buildSubsystemPipeline = [&](std::shared_ptr<PassInfo> &pi, ResourceHandle<PassInfoAsset> &asset,
-                                          const char *passinfoPath, const char *pipelineName)
-        {
-            Shader *oldVert = pi->pVertShader;
-            Shader *oldFrag = pi->pFragShader;
-            auto restore = [&]()
-            {
-                if (pi->pVertShader != oldVert)
-                    Shader::Destroy(pi->pVertShader);
-                if (pi->pFragShader != oldFrag)
-                    Shader::Destroy(pi->pFragShader);
-                pi->pVertShader = oldVert;
-                pi->pFragShader = oldFrag;
-            };
-            try
-            {
-                if (!asset)
-                    asset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + passinfoPath);
-                const PassVariant *surf = asset ? asset->GetVariant("surface") : nullptr;
-                if (!surf)
-                {
-                    PE_WARN("%s missing 'surface' variant", passinfoPath);
-                    return;
-                }
-                pi->name = pipelineName;
-                ApplyGBufferSurface(*pi, *surf, writeVelocity, m_visibilityRT != nullptr, true);
-                pi->colorFormats = colorformats;
-                pi->depthFormat = depthFormat;
-                pi->Update();
-            }
-            catch (const std::exception &e)
-            {
-                restore();
-                PE_WARN("GbufferOpaquePass %s update failed: %s", pipelineName, e.what());
-            }
-            catch (...)
-            {
-                restore();
-                PE_WARN("GbufferOpaquePass %s update failed", pipelineName);
-            }
-        };
-
-        buildSubsystemPipeline(m_voxelPassInfo, m_voxelPassAsset, "Shaders/Voxel/voxel_gbuffer.passinfo",
-                               "gbuffer_voxel_pipeline");
-        buildSubsystemPipeline(m_terrainPassInfo, m_terrainPassAsset, "Shaders/Terrain/terrain_gbuffer.passinfo",
-                               "gbuffer_terrain_pipeline");
-        buildSubsystemPipeline(m_hingePassInfo, m_hingePassAsset, "Shaders/Field/hinge_gbuffer.passinfo",
-                               "gbuffer_hinge_pipeline");
+        RebuildOptionalSurface(*m_voxels,
+                               "gbuffer_voxel_pipeline",
+                               m_voxelAsset,
+                               "Shaders/Voxel/voxel_gbuffer.passinfo",
+                               "surface",
+                               m_targets);
+        RebuildOptionalSurface(*m_terrain,
+                               "gbuffer_terrain_pipeline",
+                               m_terrainAsset,
+                               "Shaders/Terrain/terrain_gbuffer.passinfo",
+                               "surface",
+                               m_targets);
+        RebuildOptionalSurface(*m_hinges,
+                               "gbuffer_hinge_pipeline",
+                               m_hingeAsset,
+                               "Shaders/Field/hinge_gbuffer.passinfo",
+                               "surface",
+                               m_targets);
     }
 
     void GbufferOpaquePass::Update()
     {
         Scene &scene = *GetActiveScene();
-        uint32_t frame = RHII.GetFrameIndex();
-        const bool voxelPipelineReady = m_voxelPassInfo && m_voxelPassInfo->pFragShader;
+        const auto meshPipelines = {m_meshes.singleSided.get(), m_meshes.doubleSided.get()};
 
-        auto updateVoxelAtlasDescriptors = [&](ImageView *atlasView)
+        if (scene.GetGeometryVersion() != m_lastGeometryVersion)
         {
-            if (!atlasView)
-            {
-                m_lastVoxelAtlasView = nullptr;
-                return;
-            }
-            if (!voxelPipelineReady)
-                return;
+            m_lastGeometryVersion = scene.GetGeometryVersion();
+            m_lastVoxelAtlasView = nullptr;
+            m_lastTerrainSplatView = nullptr;
 
-            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
-            {
-                const auto &sets = m_voxelPassInfo->GetDescriptors(i);
-                if (sets.size() <= 1)
-                    continue;
-
-                Descriptor *setAtlas = sets[1];
-                setAtlas->SetSampler(0, scene.GetDefaultSampler());
-                setAtlas->SetImageView(1, atlasView);
-                setAtlas->Update();
-            }
-
-            m_lastVoxelAtlasView = atlasView;
-        };
-
-        const bool terrainPipelineReady = m_terrainPassInfo && m_terrainPassInfo->pFragShader;
-        auto updateTerrainDescriptors = [&]()
-        {
-            if (!terrainPipelineReady || !scene.HasTerrain())
-            {
-                m_lastTerrainSplatView = nullptr;
-                return;
-            }
-
-            if (!m_terrainSplatSampler)
-            {
-                SamplerDesc desc = scene.GetDefaultSampler()->GetDesc();
-                desc.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                desc.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                m_terrainSplatSampler = Sampler::Create(desc, "TerrainSplat");
-            }
-
-            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
-            {
-                const auto &sets = m_terrainPassInfo->GetDescriptors(i);
-                if (sets.size() <= 1)
-                    continue;
-
-                Descriptor *setTex = sets[1];
-                setTex->SetSampler(0, scene.GetDefaultSampler());
-                setTex->SetSampler(10, m_terrainSplatSampler);
-                setTex->SetImageView(1, scene.GetTerrainSplatView());
-                for (int l = 0; l < 4; ++l)
-                    setTex->SetImageView(2 + l, scene.GetTerrainLayerView(l));
-                for (int l = 0; l < 4; ++l)
-                    setTex->SetImageView(6 + l, scene.GetTerrainMaterialView(l));
-                setTex->Update();
-            }
-            m_lastTerrainSplatView = scene.GetTerrainSplatView();
-        };
-
-        uint64_t geoVersion = scene.GetGeometryVersion();
-        if (geoVersion != m_lastGeometryVersion)
-        {
-            m_lastGeometryVersion = geoVersion;
-
-            // Update ALL frames' texture descriptors since buffers changed
-            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
-            {
-                for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get()})
-                {
-                    if (!passInfo)
-                        continue;
-
-                    const auto &sets = passInfo->GetDescriptors(i);
-                    Descriptor *setTextures = sets[1];
-                    setTextures->SetBuffer(0, scene.GetMeshConstants());
-                    setTextures->SetSampler(1, scene.GetDefaultSampler());
-                    setTextures->SetBuffer(2, scene.GetMaterialTable());
-                    setTextures->SetBuffer(3, scene.GetMaterialByteBuffer());
-                    setTextures->Update();
-                }
-            }
-
-            updateVoxelAtlasDescriptors(scene.GetVoxelAtlasView());
-            updateTerrainDescriptors();
+            for (PassInfo *info : meshPipelines)
+                UpdateMaterialSets(*info, scene);
         }
 
-        if (scene.HasArenaVoxels() && scene.GetVoxelAtlasView() != m_lastVoxelAtlasView)
-            updateVoxelAtlasDescriptors(scene.GetVoxelAtlasView());
-        if (scene.HasTerrain() && scene.GetTerrainSplatView() != m_lastTerrainSplatView)
-            updateTerrainDescriptors();
+        UpdateVoxelAtlas(m_voxels, scene, m_lastVoxelAtlasView);
+        UpdateTerrainTextures(scene);
 
-        if (scene.GetMeshCount() > 0)
+        if (scene.GetMeshCount() == 0)
+            return;
+
+        for (PassInfo *info : meshPipelines)
+            UpdateFrameSet(*info, scene);
+
+        for (const std::shared_ptr<PassInfo> &info : {m_voxels, m_terrain})
         {
-            for (PassInfo *passInfo : {m_passInfo.get(), m_passInfoDS.get()})
-            {
-                if (!passInfo)
-                    continue;
-
-                const auto &sets = passInfo->GetDescriptors(frame);
-                Descriptor *setUniforms = sets[0];
-                setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                setUniforms->SetBuffer(1, scene.GetMeshConstants());
-                if (setUniforms->HasBinding(2))
-                    setUniforms->SetBuffer(2, scene.GetIndirectAll());
-                if (setUniforms->HasBinding(3))
-                    setUniforms->SetBuffer(3, scene.GetOpenPBRSkinningBinding(frame));
-
-                setUniforms->Update();
-            }
-
-            if (voxelPipelineReady)
-            {
-                const auto &sets = m_voxelPassInfo->GetDescriptors(frame);
-                if (!sets.empty())
-                {
-                    Descriptor *setUniforms = sets[0];
-                    setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                    setUniforms->SetBuffer(1, scene.GetMeshConstants());
-                    setUniforms->Update();
-                }
-            }
-
-            if (terrainPipelineReady)
-            {
-                const auto &sets = m_terrainPassInfo->GetDescriptors(frame);
-                if (!sets.empty())
-                {
-                    Descriptor *setUniforms = sets[0];
-                    setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                    setUniforms->SetBuffer(1, scene.GetMeshConstants());
-                    setUniforms->Update();
-                }
-            }
+            if (IsBuilt(info))
+                UpdateFrameSet(*info, scene);
         }
     }
 
-    void GbufferOpaquePass::PassBarriers(CommandBuffer *cmd)
+    void GbufferOpaquePass::UpdateTerrainTextures(Scene &scene)
     {
+        if (!IsBuilt(m_terrain) || !scene.HasTerrain())
+        {
+            m_lastTerrainSplatView = nullptr;
+            return;
+        }
+
+        if (scene.GetTerrainSplatView() == m_lastTerrainSplatView)
+            return;
+
+        if (!m_terrainSplatSampler)
+        {
+            SamplerDesc desc = scene.GetDefaultSampler()->GetDesc();
+            desc.addressModeU = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            desc.addressModeV = PE_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            m_terrainSplatSampler = Sampler::Create(desc, "TerrainSplat");
+        }
+
+        for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
+        {
+            const auto &sets = m_terrain->GetDescriptors(i);
+            if (sets.size() <= 1)
+                continue;
+
+            Descriptor *setTex = sets[1];
+            setTex->SetSampler(0, scene.GetDefaultSampler());
+            setTex->SetSampler(10, m_terrainSplatSampler);
+            setTex->SetImageView(1, scene.GetTerrainSplatView());
+            for (int l = 0; l < 4; ++l)
+            {
+                setTex->SetImageView(2 + l, scene.GetTerrainLayerView(l));
+                setTex->SetImageView(6 + l, scene.GetTerrainMaterialView(l));
+            }
+
+            setTex->Update();
+        }
+
+        m_lastTerrainSplatView = scene.GetTerrainSplatView();
     }
 
     void GbufferOpaquePass::DeclareInputs(RGBuilder &builder)
@@ -455,6 +430,7 @@ namespace pe
         Scene *scene = GetActiveScene();
         if (!scene)
             return;
+
         // Voxels and terrain always draw from the frustum lists; meshes from A + B under occlusion.
         const uint32_t frame = RHII.GetFrameIndex();
         builder.ReadBuffer(scene->GetCullingCountersBuffer(frame));
@@ -470,217 +446,147 @@ namespace pe
     {
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
 
-        Camera *camera = GetActiveScene()->GetActiveCamera();
-
-        if (m_scene->GetMeshCount() == 0)
+        const bool hasMeshes = m_scene->GetMeshCount() != 0;
+        HingeField *hinges = m_scene->GetHingeField();
+        const bool drawsHinges = hinges && hinges->Ready() && IsBuilt(m_hinges);
+        if (!hasMeshes && !drawsHinges)
         {
-            // Just clear the render targets
-            ClearRenderTargets(cmd);
-        }
-        else
-        {
-            PushConstants_GBuffer pushConstants{};
-            pushConstants.jointsCount = static_cast<uint32_t>(m_scene->GetMaxJointCount());
-            pushConstants.projJitter = camera->GetProjJitter();
-            pushConstants.prevProjJitter = camera->GetPrevProjJitter();
-            pushConstants.passType = 0u;
-            pushConstants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
-
-            uint32_t frame = RHII.GetFrameIndex();
-            const uint32_t opaqueMaxDraws = SceneUsesClusterVisBuffer() ? m_scene->GetMeshIndirectCapacity()
-                                                                        : m_scene->GetIndirectCapacity();
-            const uint32_t meshMaxDraws = m_scene->GetMeshIndirectCapacity();
-
-            // Two-phase Hi-Z: when occlusion culling is on, draw set A (CullPhase1@180) then set B
-            // (CullPhase2@260). Their depth was written by DepthPass@200 (A) and DepthLatePass@270
-            // (B), so the reverse-Z EQUAL test selects the nearest surface per pixel for both sets.
-            // Occluded objects are in neither set, so they are never drawn. Otherwise draw the
-            // frustum-culled set from CullingPass@50.
-            const bool occlusion = Settings::Get<SceneSettings>().occlusion_culling;
-            const bool hasArenaVoxels = m_scene->HasArenaVoxels();
-            const bool hasVoxelAtlas = m_scene->GetVoxelAtlasView() != nullptr;
-            const bool hasVoxelFrag = m_voxelPassInfo && m_voxelPassInfo->pFragShader;
-            Buffer *voxelIndirect = m_scene->GetIndirectVoxels(frame);
-            const bool hasVoxelIndirect = voxelIndirect != nullptr;
-            const bool hasVoxelGeometry = m_scene->GetVoxelVertexBuffer() && m_scene->GetVoxelIndexBuffer();
-            // WebGPU has no indirect count: the web profile draws voxels per section (Scene::DrawWebVoxels) and does
-            // not draw terrain yet.
-            const bool countedDraws = !SceneUsesWebProfile();
-            const bool voxelDrawReady = hasArenaVoxels && hasVoxelAtlas && hasVoxelFrag && hasVoxelIndirect &&
-                                        hasVoxelGeometry;
-
-            cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferOpaquePass");
-            cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-            cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-
-            cmd->BindPipeline(*m_passInfo);
-            cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
-            m_scene->BindDrawIdBuffer(cmd);
-            cmd->SetConstants(pushConstants);
-            cmd->PushConstants();
-            if (occlusion)
-            {
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSA(frame), 0, m_scene->GetOccCountersA(frame), 0 * sizeof(uint32_t), opaqueMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSA(frame), 0, m_scene->GetOccCountersA(frame), 1 * sizeof(uint32_t), meshMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueSSB(frame), 0, m_scene->GetOccCountersB(frame), 0 * sizeof(uint32_t), opaqueMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutSSB(frame), 0, m_scene->GetOccCountersB(frame), 1 * sizeof(uint32_t), meshMaxDraws);
-
-                cmd->BindPipeline(*m_passInfoDS);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSA(frame), 0, m_scene->GetOccCountersA(frame), 5 * sizeof(uint32_t), opaqueMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSA(frame), 0, m_scene->GetOccCountersA(frame), 6 * sizeof(uint32_t), meshMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccOpaqueDSB(frame), 0, m_scene->GetOccCountersB(frame), 5 * sizeof(uint32_t), opaqueMaxDraws);
-                cmd->DrawIndexedIndirectCount(m_scene->GetOccAlphaCutDSB(frame), 0, m_scene->GetOccCountersB(frame), 6 * sizeof(uint32_t), meshMaxDraws);
-            }
-            else
-            {
-                Buffer *counters = m_scene->GetCullingCountersBuffer(frame);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueSS(frame), counters, 0, opaqueMaxDraws);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutSS(frame), counters, 1, meshMaxDraws);
-
-                cmd->BindPipeline(*m_passInfoDS);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectOpaqueDS(frame), counters, 5, opaqueMaxDraws);
-                m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaCutDS(frame), counters, 6, meshMaxDraws);
-            }
-
-            if (voxelDrawReady)
-            {
-                cmd->BindPipeline(*m_voxelPassInfo);
-                cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
-                cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
-                cmd->SetConstants(pushConstants);
-                cmd->PushConstants();
-
-                if (countedDraws)
-                {
-                    cmd->DrawIndexedIndirectCount(voxelIndirect,
-                                                  0,
-                                                  m_scene->GetCullingCountersBuffer(frame),
-                                                  7 * sizeof(uint32_t),
-                                                  meshMaxDraws);
-                }
-                else
-                {
-                    m_scene->DrawWebVoxels(cmd, m_scene->GetIndirectOpaqueSS(frame));
-                }
-            }
-
-            // Terrain: standard geometry drawn with the dedicated triplanar-splat pipeline from its
-            // own cull bucket (index 8). Drawn last so it depth-tests against the opaque scene.
-            Buffer *terrainIndirect = m_scene->GetIndirectTerrain(frame);
-            const bool terrainDrawReady = countedDraws && m_scene->HasTerrain() && m_terrainPassInfo &&
-                                          m_terrainPassInfo->pFragShader && terrainIndirect != nullptr;
-            if (terrainDrawReady)
-            {
-                cmd->BindPipeline(*m_terrainPassInfo);
-                cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-                cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
-                pushConstants.terrainTexScale = m_scene->GetTerrainTexScale(); // metres per triplanar tile
-                cmd->SetConstants(pushConstants);
-                cmd->PushConstants();
-
-                cmd->DrawIndexedIndirectCount(terrainIndirect,
-                                              0,
-                                              m_scene->GetCullingCountersBuffer(frame),
-                                              8 * sizeof(uint32_t),
-                                              meshMaxDraws);
-            }
-
-            HingeField *hinges = m_scene->GetHingeField();
-            if (hinges && hinges->Ready() && m_hingePassInfo && m_hingePassInfo->pFragShader)
-            {
-                Descriptor *set = m_hingePassInfo->GetDescriptors(frame)[0];
-                set->SetBuffer(0, m_scene->GetUniforms(frame));
-                set->SetBuffer(1, hinges->GetBuffer());
-                set->Update();
-
-                PushConstants_HingeField hingeConstants{};
-                hingeConstants.projJitter = camera->GetProjJitter();
-                hingeConstants.prevProjJitter = camera->GetPrevProjJitter();
-                hingeConstants.time = hinges->GetClock();
-                hingeConstants.prevTime = hinges->GetPreviousClock();
-                hingeConstants.generation = hinges->GetGeneration();
-                const vec3 hingeEye = camera->GetPosition();
-                hingeConstants.eye[0] = hingeEye.x;
-                hingeConstants.eye[1] = hingeEye.y;
-                hingeConstants.eye[2] = hingeEye.z;
-                hingeConstants.nearDistance = hinges->GetNearDistance();
-
-                cmd->BindPipeline(*m_hingePassInfo);
-                const auto planes = HingeField::PlanesFromMatrix(camera->GetViewProjection());
-                hinges->ForEachVisible(planes, camera->GetPosition(), [&](uint32_t first, uint32_t count, uint32_t vertices)
-                                       {
-                    hingeConstants.base = first;
-                    hingeConstants.farLod = vertices == HingeField::kFarVertices ? 1u : 0u;
-                    cmd->SetConstants(hingeConstants);
-                    cmd->PushConstants();
-                    cmd->Draw(vertices, count, 0, 0); });
-            }
-
-            cmd->EndPass();
+            std::vector<Image *> targets = m_targets.GetSurfaceTargets();
+            targets.push_back(m_viewport);
+            cmd->ClearColors(targets);
+            m_scene = nullptr;
+            return;
         }
 
+        const PushConstants_GBuffer constants = MakeConstants(*m_scene, OpaquePassType);
+
+        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferOpaquePass");
+        m_targets.SetFullViewport(cmd);
+
+        if (hasMeshes)
+            DrawMeshes(cmd, constants);
+
+        if (IsBuilt(m_voxels) && HasDrawableVoxels(*m_scene))
+            DrawVoxels(cmd, constants);
+
+        // ponytail: the web profile has no indirect count and does not draw terrain yet.
+        if (hasMeshes && IsBuilt(m_terrain) && m_scene->HasTerrain() && !SceneUsesWebProfile())
+            DrawTerrain(cmd, constants);
+
+        if (drawsHinges)
+            DrawHinges(cmd, *hinges);
+
+        cmd->EndPass();
         m_scene = nullptr;
+    }
+
+    // The depth prepass drew the same lists, so the EQUAL test keeps one surface per pixel whatever the order. Clusters
+    // are absent: ClusterVisResolvePass writes their surface.
+    void GbufferOpaquePass::DrawMeshes(CommandBuffer *cmd, const PushConstants_GBuffer &constants)
+    {
+        const bool occlusionCulling = Settings::Get<SceneSettings>().occlusion_culling;
+        const MeshDrawSet firstSet = occlusionCulling ? MeshDrawSet::VisibleLastFrame : MeshDrawSet::Frustum;
+
+        for (const bool doubleSided : {false, true})
+        {
+            BindMeshGeometry(cmd, m_meshes.For(doubleSided), *m_scene, constants);
+
+            const MeshDrawLists lists = GetMeshDrawLists(*m_scene, firstSet);
+            DrawMeshLists(cmd, *m_scene, lists, lists.sides[doubleSided]);
+
+            if (occlusionCulling)
+            {
+                const MeshDrawLists revealed = GetMeshDrawLists(*m_scene, MeshDrawSet::NewlyVisible);
+                DrawMeshLists(cmd, *m_scene, revealed, revealed.sides[doubleSided]);
+            }
+        }
+    }
+
+    void GbufferOpaquePass::DrawVoxels(CommandBuffer *cmd, const PushConstants_GBuffer &constants)
+    {
+        const uint32_t frame = RHII.GetFrameIndex();
+        BindVoxelGeometry(cmd, *m_voxels, *m_scene, constants);
+
+        if (SceneUsesWebProfile()) // no indirect count: one draw per section
+        {
+            m_scene->DrawWebVoxels(cmd, m_scene->GetIndirectOpaqueSS(frame));
+            return;
+        }
+
+        cmd->DrawIndexedIndirectCount(m_scene->GetIndirectVoxels(frame),
+                                      0,
+                                      m_scene->GetCullingCountersBuffer(frame),
+                                      VoxelBucket * sizeof(uint32_t),
+                                      m_scene->GetMeshIndirectCapacity());
+    }
+
+    void GbufferOpaquePass::DrawTerrain(CommandBuffer *cmd, PushConstants_GBuffer constants)
+    {
+        const uint32_t frame = RHII.GetFrameIndex();
+        constants.terrainTexScale = m_scene->GetTerrainTexScale();
+        BindMeshGeometry(cmd, *m_terrain, *m_scene, constants);
+        cmd->DrawIndexedIndirectCount(m_scene->GetIndirectTerrain(frame),
+                                      0,
+                                      m_scene->GetCullingCountersBuffer(frame),
+                                      TerrainBucket * sizeof(uint32_t),
+                                      m_scene->GetMeshIndirectCapacity());
+    }
+
+    void GbufferOpaquePass::DrawHinges(CommandBuffer *cmd, HingeField &hinges)
+    {
+        Descriptor *set = GetFrameSet(*m_hinges);
+        set->SetBuffer(0, m_scene->GetUniforms(RHII.GetFrameIndex()));
+        set->SetBuffer(1, hinges.GetBuffer());
+        set->Update();
+
+        const Camera &camera = *m_scene->GetActiveCamera();
+        const vec3 eye = camera.GetPosition();
+        PushConstants_HingeField constants{};
+        constants.projJitter = camera.GetProjJitter();
+        constants.prevProjJitter = camera.GetPrevProjJitter();
+        constants.time = hinges.GetClock();
+        constants.prevTime = hinges.GetPreviousClock();
+        constants.generation = hinges.GetGeneration();
+        constants.eye[0] = eye.x;
+        constants.eye[1] = eye.y;
+        constants.eye[2] = eye.z;
+        constants.nearDistance = hinges.GetNearDistance();
+
+        const auto drawRange = [&](uint32_t first, uint32_t count, uint32_t vertices)
+        {
+            constants.base = first;
+            constants.farLod = vertices == HingeField::kFarVertices ? 1u : 0u;
+            cmd->SetConstants(constants);
+            cmd->PushConstants();
+            cmd->Draw(vertices, count, 0, 0);
+        };
+
+        cmd->BindPipeline(*m_hinges);
+        hinges.ForEachVisible(HingeField::PlanesFromMatrix(camera.GetViewProjection()), eye, drawRange);
     }
 
     void GbufferOpaquePass::Resize(uint32_t width, uint32_t height)
     {
         Init();
-        const std::vector<::PeFormat> colorFormats = BuildGBufferColorFormats(
-            m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, m_visibilityRT);
-        if (m_passInfo &&
-            m_passInfo->colorFormats == colorFormats &&
-            m_passInfo->depthFormat == RHII.GetDepthFormat() &&
-            m_openpbrActive == SceneUsesOpenPBR())
+
+        const bool upToDate = m_passInfo->colorFormats == m_targets.GetColorFormats() &&
+                              m_passInfo->depthFormat == RHII.GetDepthFormat() &&
+                              m_openpbrActive == SceneUsesOpenPBR();
+        if (upToDate)
             return;
 
-        for (PassInfo *pi : GetPassInfos())
-        {
-            if (pi)
-                pi->DestroyShaders();
-        }
+        for (PassInfo *info : GetPassInfos())
+            info->DestroyShaders();
+
         UpdatePassInfo();
         UpdateDescriptorSets();
     }
 
-    void GbufferOpaquePass::ClearRenderTargets(CommandBuffer *cmd)
-    {
-        std::vector<Image *> colorTargets{m_normalRT, m_albedoRT, m_srmRT};
-        if (m_velocityRT)
-            colorTargets.push_back(m_velocityRT);
-        colorTargets.push_back(m_emissiveRT);
-        colorTargets.push_back(m_viewportRT);
-        colorTargets.push_back(m_transparencyRT);
-        cmd->ClearColors(colorTargets);
-    }
-
-    void GbufferOpaquePass::ClearDepthStencil(CommandBuffer *cmd)
-    {
-        cmd->ClearDepthStencils({m_depthStencilRT});
-    }
-
     void GbufferOpaquePass::Destroy()
     {
-        m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
-        if (m_passInfoDS)
-        {
-            Shader::Destroy(m_passInfoDS->pVertShader);
-            Shader::Destroy(m_passInfoDS->pFragShader);
-            m_passInfoDS.reset();
-        }
-
-        if (m_voxelPassInfo)
-        {
-            Shader::Destroy(m_voxelPassInfo->pVertShader);
-            Shader::Destroy(m_voxelPassInfo->pFragShader);
-            m_voxelPassInfo.reset();
-        }
-        if (m_terrainPassInfo)
-        {
-            Shader::Destroy(m_terrainPassInfo->pVertShader);
-            Shader::Destroy(m_terrainPassInfo->pFragShader);
-            m_terrainPassInfo.reset();
-        }
+        m_meshes.Retire();
+        for (std::shared_ptr<PassInfo> *info : {&m_voxels, &m_terrain, &m_hinges})
+            RetirePassInfo(*info);
 
         if (m_terrainSplatSampler)
         {
@@ -689,294 +595,148 @@ namespace pe
             m_terrainSplatSampler = nullptr;
         }
 
-        if (m_hingePassInfo)
-        {
-            Shader::Destroy(m_hingePassInfo->pVertShader);
-            Shader::Destroy(m_hingePassInfo->pFragShader);
-            m_hingePassInfo.reset();
-        }
         m_lastVoxelAtlasView = nullptr;
         m_lastTerrainSplatView = nullptr;
+        UpdateDescriptorSets(); // a re-initialized pass starts with empty descriptors
+    }
+
+    std::vector<PassInfo *> GbufferOpaquePass::GetPassInfos() noexcept
+    {
+        std::vector<PassInfo *> passInfos;
+        m_meshes.AppendTo(passInfos);
+        for (PassInfo *info : {m_voxels.get(), m_terrain.get(), m_hinges.get()})
+        {
+            if (info)
+                passInfos.push_back(info);
+        }
+
+        return passInfos;
     }
 
     void GbufferTransparentPass::Init()
     {
-        SceneRendererHost *rs = &RequireActiveSceneRendererHost();
+        SceneRendererHost &host = RequireActiveSceneRendererHost();
+        m_weightedColor = host.GetRenderTarget("weightedColor");
+        m_weightedEmission = host.GetRenderTarget("weightedEmission");
 
-        m_weightedColor = rs->GetRenderTarget("weightedColor");
-        m_weightedEmission = rs->GetRenderTarget("weightedEmission");
-        m_srmRT = rs->GetRenderTarget("srm"); // Specular Roughness Metallic
-        m_normalRT = rs->GetRenderTarget("normal");
-        m_albedoRT = rs->GetRenderTarget("albedo");
-        m_velocityRT = rs->GetRenderTarget("velocity");
-        m_emissiveRT = rs->GetRenderTarget("emissive");
-        m_viewportRT = rs->GetRenderTarget("viewport");
-        m_transparencyRT = rs->GetRenderTarget("transparency");
-        m_depthStencilRT = rs->GetDepthStencilTarget("depthStencil");
+        m_targets.Acquire(false);
+        m_attachments = m_targets.GetAttachments(PE_LOAD_OP_LOAD);
 
-        BuildGBufferAttachments(m_attachments,
-                                m_normalRT,
-                                m_albedoRT,
-                                m_srmRT,
-                                m_velocityRT,
-                                m_emissiveRT,
-                                m_transparencyRT,
-                                m_depthStencilRT,
-                                nullptr,
-                                PE_LOAD_OP_LOAD);
-
-        if (!m_voxelPassInfo)
-            m_voxelPassInfo = std::make_shared<PassInfo>();
+        EnsurePassInfo(m_voxelWater);
         m_lastVoxelAtlasView = nullptr;
         m_scene = nullptr;
     }
 
     void GbufferTransparentPass::UpdatePassInfo()
     {
-        if (!m_passAsset)
-            m_passAsset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + "PassInfo/standard_pbr.pass");
-
-        const bool writeVelocity = m_velocityRT != nullptr;
-        std::vector<::PeFormat> colorformats = BuildGBufferColorFormats(
-            m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, nullptr);
-
-        ::PeFormat depthFormat = RHII.GetDepthFormat();
-
-        const PassVariant *transparent = m_passAsset->GetVariant("transparent");
-        PE_ERROR_IF(!transparent, "standard_pbr.pass missing 'transparent' variant");
-
-        m_passInfo->name = "gbuffer_transparent_pipeline";
-        ApplyGBufferSurface(*m_passInfo, *transparent, writeVelocity, false, false);
+        const PassVariant &surface = RequireVariant(m_meshAsset, "PassInfo/standard_pbr.pass", "transparent");
+        const std::string vertexShader = Path::ResolveAsset(surface.vertexShader);
+        ConfigureSurface(*m_passInfo, "gbuffer_transparent_pipeline", surface, m_targets, {});
 
         // Only this variant skips the forward pass's MaterialX meshes, so the opaque G-buffer shader stays unchanged.
-        Shader *sharedVert = m_passInfo->pVertShader;
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::ResolveAsset(transparent->vertexShader),
-                                                  .entryPoint = "mainVS",
-                                                  .stage = PE_SHADER_STAGE_VERTEX,
-                                                  .defines = {Define{"GBUFFER_TRANSPARENT", "1"}}});
-        Shader::Destroy(sharedVert);
-
-        m_passInfo->colorFormats = colorformats;
-        m_passInfo->depthFormat = depthFormat;
+        ReplaceShader(m_passInfo->pVertShader,
+                      vertexShader,
+                      "mainVS",
+                      PE_SHADER_STAGE_VERTEX,
+                      {{"GBUFFER_TRANSPARENT", "1"}});
         if (Settings::Get<SceneSettings>().reverse_depth)
             m_passInfo->depthCompareOp = PE_COMPARE_OP_GREATER_OR_EQUAL;
+
         m_passInfo->Update();
 
         if (m_weightedColor && m_weightedEmission)
-        {
-            if (!m_weighted)
-                m_weighted = std::make_shared<PassInfo>();
-
-            auto &info = *m_weighted;
-            info.name = "weighted_transparency";
-            info.pVertShader = Shader::Create({.sourcePath = Path::ResolveAsset(transparent->vertexShader),
-                                               .entryPoint = "mainVS",
-                                               .stage = PE_SHADER_STAGE_VERTEX,
-                                               .defines = {Define{"GBUFFER_TRANSPARENT", "1"}}});
-            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Gbuffer/WeightedBlend.hlsl",
-                                               .entryPoint = "mainPS",
-                                               .stage = PE_SHADER_STAGE_FRAGMENT});
-            info.dynamicStates = m_passInfo->dynamicStates;
-            info.depthFormat = depthFormat;
-            info.depthCompareOp = m_passInfo->depthCompareOp;
-            info.depthTestEnable = true;
-            info.depthWriteEnable = false;
-            info.cullMode = m_passInfo->cullMode;
-            info.colorFormats = {m_weightedColor->GetFormat(), m_weightedEmission->GetFormat()};
-            info.blendEnable = true;
-            const BlendState sum(true, PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ONE, PE_BLEND_OP_ADD,
-                                 PE_BLEND_FACTOR_ONE, PE_BLEND_FACTOR_ONE, PE_BLEND_OP_ADD, PE_COLOR_COMPONENT_RGBA);
-            info.colorBlendAttachments = {sum, sum};
-            info.Update();
-        }
+            RebuildWeighted(vertexShader);
         else
-        {
-            m_weighted.reset();
-        }
+            RetirePassInfo(m_weighted);
 
-        // Voxel water pipeline: the transparent variant of voxel_gbuffer (blend on, transparency MRT).
-        // depthCompareOp is left unset so it inherits the reverse-Z default (an explicit value here once
-        // made opaque voxels invisible under reverse-Z — see voxel core-engine notes). Failure to build
-        // (e.g. shader edit) is non-fatal: the standard transparent draw above still works.
-        Shader *oldVoxelVert = m_voxelPassInfo->pVertShader;
-        Shader *oldVoxelFrag = m_voxelPassInfo->pFragShader;
-        auto restoreVoxelShaders = [&]()
-        {
-            if (m_voxelPassInfo->pVertShader != oldVoxelVert)
-                Shader::Destroy(m_voxelPassInfo->pVertShader);
-            if (m_voxelPassInfo->pFragShader != oldVoxelFrag)
-                Shader::Destroy(m_voxelPassInfo->pFragShader);
-            m_voxelPassInfo->pVertShader = oldVoxelVert;
-            m_voxelPassInfo->pFragShader = oldVoxelFrag;
-        };
-        try
-        {
-            if (!m_voxelPassAsset)
-                m_voxelPassAsset = ResourceManager::Get().Load<PassInfoAsset>(Path::RuntimeAssets + "Shaders/Voxel/voxel_gbuffer.passinfo");
-            const PassVariant *voxelTransparent = m_voxelPassAsset ? m_voxelPassAsset->GetVariant("transparent") : nullptr;
-            if (!voxelTransparent)
-            {
-                PE_WARN("voxel_gbuffer.passinfo missing 'transparent' variant");
-            }
-            else
-            {
-                m_voxelPassInfo->name = "gbuffer_voxel_transparent_pipeline";
-                ApplyGBufferSurface(*m_voxelPassInfo, *voxelTransparent, writeVelocity, false, false);
-                m_voxelPassInfo->colorFormats = colorformats;
-                m_voxelPassInfo->depthFormat = depthFormat;
-                m_voxelPassInfo->Update();
-            }
-        }
-        catch (const std::exception &e)
-        {
-            restoreVoxelShaders();
-            PE_WARN("GbufferTransparentPass voxel pipeline update failed: %s", e.what());
-        }
-        catch (...)
-        {
-            restoreVoxelShaders();
-            PE_WARN("GbufferTransparentPass voxel pipeline update failed");
-        }
+        RebuildOptionalSurface(*m_voxelWater,
+                               "gbuffer_voxel_transparent_pipeline",
+                               m_voxelAsset,
+                               "Shaders/Voxel/voxel_gbuffer.passinfo",
+                               "transparent",
+                               m_targets);
+    }
+
+    void GbufferTransparentPass::RebuildWeighted(const std::string &vertexShader)
+    {
+        EnsurePassInfo(m_weighted);
+
+        PassInfo &info = *m_weighted;
+        info.name = "weighted_transparency";
+        info.pVertShader = Shader::Create({.sourcePath = vertexShader,
+                                           .entryPoint = "mainVS",
+                                           .stage = PE_SHADER_STAGE_VERTEX,
+                                           .defines = {{"GBUFFER_TRANSPARENT", "1"}}});
+        info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Gbuffer/WeightedBlend.hlsl",
+                                           .entryPoint = "mainPS",
+                                           .stage = PE_SHADER_STAGE_FRAGMENT});
+        info.dynamicStates = m_passInfo->dynamicStates;
+        info.cullMode = m_passInfo->cullMode;
+        info.depthFormat = m_passInfo->depthFormat;
+        info.depthCompareOp = m_passInfo->depthCompareOp;
+        info.depthTestEnable = true;
+        info.depthWriteEnable = false;
+        info.colorFormats = {m_weightedColor->GetFormat(), m_weightedEmission->GetFormat()};
+        info.blendEnable = true;
+        const BlendState sum(true,
+                             PE_BLEND_FACTOR_ONE,
+                             PE_BLEND_FACTOR_ONE,
+                             PE_BLEND_OP_ADD,
+                             PE_BLEND_FACTOR_ONE,
+                             PE_BLEND_FACTOR_ONE,
+                             PE_BLEND_OP_ADD,
+                             PE_COLOR_COMPONENT_RGBA);
+        info.colorBlendAttachments = {sum, sum};
+        info.Update();
     }
 
     void GbufferTransparentPass::Update()
     {
         Scene &scene = *GetActiveScene();
+
         // Lighting applies opacity. Only the unsplit multi-pane fallback needs preblended materials.
-        const bool preblend = scene.HasMultiplePanes() && !m_weighted && !OrderedLayers(scene);
-        auto &states = m_passInfo->colorBlendAttachments;
-        if (states[1].blendEnable != preblend)
+        SetPreblend(scene.HasMultiplePanes() && !m_weighted && !OrderedLayers(scene));
+
+        if (scene.GetGeometryVersion() != m_lastGeometryVersion)
         {
-            CommandBuffer::RetirePipelines(*m_passInfo);
-            states[1].blendEnable = preblend;
-            states[m_velocityRT ? 4 : 3].blendEnable = preblend;
-            static_cast<Hashable &>(*m_passInfo).UpdateHash();
+            m_lastGeometryVersion = scene.GetGeometryVersion();
+            m_lastVoxelAtlasView = nullptr;
+
+            UpdateMaterialSets(*m_passInfo, scene);
+            if (m_weighted)
+                UpdateMaterialSets(*m_weighted, scene);
         }
 
-        uint32_t frame = RHII.GetFrameIndex();
-        const bool voxelPipelineReady = m_voxelPassInfo && m_voxelPassInfo->pFragShader;
+        UpdateVoxelAtlas(m_voxelWater, scene, m_lastVoxelAtlasView);
 
-        // set1 of the voxel water pipeline = sampler s0 + Texture2DArray atlas t1 (same as opaque voxel).
-        auto updateVoxelAtlasDescriptors = [&](ImageView *atlasView)
-        {
-            if (!atlasView)
-            {
-                m_lastVoxelAtlasView = nullptr;
-                return;
-            }
-            if (!voxelPipelineReady)
-                return;
+        if (scene.GetMeshCount() == 0)
+            return;
 
-            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
-            {
-                const auto &sets = m_voxelPassInfo->GetDescriptors(i);
-                if (sets.size() <= 1)
-                    continue;
-                Descriptor *setAtlas = sets[1];
-                setAtlas->SetSampler(0, scene.GetDefaultSampler());
-                setAtlas->SetImageView(1, atlasView);
-                setAtlas->Update();
-            }
-            m_lastVoxelAtlasView = atlasView;
-        };
-
-        uint64_t geoVersion = scene.GetGeometryVersion();
-        if (geoVersion != m_lastGeometryVersion)
-        {
-            m_lastGeometryVersion = geoVersion;
-
-            // Update ALL frames' texture descriptors since buffers changed
-            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
-            {
-                for (PassInfo *info : {m_passInfo.get(), m_weighted.get()})
-                {
-                    if (!info)
-                        continue;
-
-                    Descriptor *setTextures = info->GetDescriptors(i)[1];
-                    setTextures->SetBuffer(0, scene.GetMeshConstants());
-                    setTextures->SetSampler(1, scene.GetDefaultSampler());
-                    setTextures->SetBuffer(2, scene.GetMaterialTable());
-                    setTextures->SetBuffer(3, scene.GetMaterialByteBuffer());
-                    setTextures->Update();
-                }
-            }
-
-            updateVoxelAtlasDescriptors(scene.GetVoxelAtlasView());
-        }
-
-        if (scene.HasArenaVoxels() && scene.GetVoxelAtlasView() != m_lastVoxelAtlasView)
-            updateVoxelAtlasDescriptors(scene.GetVoxelAtlasView());
-
-        if (scene.GetMeshCount() > 0)
-        {
-            for (PassInfo *info : {m_passInfo.get(), m_weighted.get()})
-            {
-                if (!info)
-                    continue;
-
-                Descriptor *setUniforms = info->GetDescriptors(frame)[0];
-                setUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                setUniforms->SetBuffer(1, scene.GetMeshConstants());
-                setUniforms->Update();
-            }
-
-            if (voxelPipelineReady)
-            {
-                const auto &vsets = m_voxelPassInfo->GetDescriptors(frame);
-                if (!vsets.empty())
-                {
-                    Descriptor *setVoxelUniforms = vsets[0];
-                    setVoxelUniforms->SetBuffer(0, scene.GetUniforms(frame));
-                    setVoxelUniforms->SetBuffer(1, scene.GetMeshConstants());
-                    setVoxelUniforms->Update();
-                }
-            }
-        }
+        UpdateFrameSet(*m_passInfo, scene);
+        if (m_weighted)
+            UpdateFrameSet(*m_weighted, scene);
+        if (IsBuilt(m_voxelWater))
+            UpdateFrameSet(*m_voxelWater, scene);
     }
 
-    void GbufferTransparentPass::PassBarriers(CommandBuffer *cmd)
+    void GbufferTransparentPass::SetPreblend(bool preblend)
     {
+        constexpr size_t kAlbedo = 1;
+        const size_t emissive = m_targets.velocity ? 4 : 3;
+        std::vector<BlendState> &states = m_passInfo->colorBlendAttachments;
+        if (states[kAlbedo].blendEnable == preblend)
+            return;
+
+        CommandBuffer::RetirePipelines(*m_passInfo);
+        states[kAlbedo].blendEnable = preblend;
+        states[emissive].blendEnable = preblend;
+        static_cast<Hashable &>(*m_passInfo).UpdateHash();
     }
 
     void GbufferTransparentPass::DeclareInputs(RGBuilder &builder)
     {
         if (Scene *scene = GetActiveScene())
             builder.ReadBuffer(scene->GetCullingCountersBuffer(RHII.GetFrameIndex()));
-    }
-
-    void GbufferTransparentPass::DrawWeighted(CommandBuffer *cmd, const PushConstants_GBuffer &constants)
-    {
-        Attachment attachments[3]{};
-        attachments[0].image = m_weightedColor;
-        attachments[1].image = m_weightedEmission;
-        attachments[0].loadOp = PE_LOAD_OP_CLEAR;
-        attachments[1].loadOp = PE_LOAD_OP_CLEAR;
-        attachments[0].storeOp = PE_STORE_OP_STORE;
-        attachments[1].storeOp = PE_STORE_OP_STORE;
-        attachments[2] = m_attachments.back();
-
-        cmd->BeginPass(3, attachments, "WeightedTransparency");
-        cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-        cmd->BindPipeline(*m_weighted);
-        cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-        cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
-        m_scene->BindDrawIdBuffer(cmd);
-        cmd->SetConstants(constants);
-        cmd->PushConstants();
-        const uint32_t frame = RHII.GetFrameIndex();
-        m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaBlend(frame),
-                            m_scene->GetCullingCountersBuffer(frame), 2, m_scene->GetMeshCount());
-        cmd->EndPass();
-
-        for (Image *image : {m_weightedColor, m_weightedEmission})
-        {
-            cmd->ImageBarrier({.image = image,
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
-                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
-        }
     }
 
     bool GbufferTransparentPass::OrderedLayers(const Scene &scene)
@@ -991,33 +751,23 @@ namespace pe
                                            uint32_t firstIndex, int32_t vertexOffset, bool transmission)
     {
         CaptureTransmission(cmd);
-        Camera *camera = scene.GetActiveCamera();
-        PushConstants_GBuffer constants{};
-        constants.jointsCount = static_cast<uint32_t>(scene.GetMaxJointCount());
-        constants.projJitter = camera->GetProjJitter();
-        constants.prevProjJitter = camera->GetPrevProjJitter();
-        constants.passType = transmission ? 2u : 1u;
-        constants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
 
         cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GBufferLayer");
-        cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-        cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-        cmd->BindPipeline(*m_passInfo);
-        cmd->BindIndexBuffer(scene.GetBuffer(), 0);
-        cmd->BindVertexBuffer(scene.GetBuffer(), scene.GetVerticesOffset());
-        scene.BindDrawIdBuffer(cmd);
-        cmd->SetConstants(constants);
-        cmd->PushConstants();
+        m_targets.SetFullViewport(cmd);
+        BindMeshGeometry(cmd,
+                         *m_passInfo,
+                         scene,
+                         MakeConstants(scene, transmission ? TransmissionPassType : AlphaBlendPassType));
         cmd->DrawIndexed(count, 1, firstIndex, vertexOffset, slot);
         cmd->EndPass();
 
-        for (Image *image : {m_depthStencilRT, m_normalRT, m_albedoRT, m_srmRT, m_emissiveRT, m_transparencyRT})
-        {
-            cmd->ImageBarrier({.image = image,
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
-                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
-        }
+        MakeSampled(cmd,
+                    {m_targets.depth,
+                     m_targets.normal,
+                     m_targets.albedo,
+                     m_targets.srm,
+                     m_targets.emissive,
+                     m_targets.transparency});
     }
 
     bool GbufferTransparentPass::CaptureTransmission(CommandBuffer *cmd)
@@ -1030,14 +780,7 @@ namespace pe
 
         cmd->CopyImage(host.GetRenderTarget("viewport"), color);
         cmd->CopyImage(host.GetDepthStencilTarget("depthStencil"), depth);
-        for (Image *image : {color, depth})
-        {
-            cmd->ImageBarrier({.image = image,
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = PE_STAGE_FRAGMENT_SHADER,
-                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
-        }
-
+        MakeSampled(cmd, {color, depth});
         return true;
     }
 
@@ -1045,150 +788,153 @@ namespace pe
     {
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
 
-        if (OrderedLayers(*m_scene))
+        m_waterDrawCount = 0;
+        if (m_scene->GetMeshCount() == 0 || OrderedLayers(*m_scene))
         {
-            m_waterDrawCount = 0;
             m_scene = nullptr;
             return;
         }
 
         const bool hasAlphaBlendMeshes = m_scene->HasAlphaBlendMeshes();
         const bool hasTransmissionMeshes = m_scene->HasTransmissionMeshes();
+        std::vector<Scene::VoxelTransparentDraw> waterDraws;
+        if (IsBuilt(m_voxelWater) && HasDrawableVoxels(*m_scene))
+            waterDraws = m_scene->GetVoxelTransparentDraws();
 
-        const bool voxelReady = m_voxelPassInfo && m_voxelPassInfo->pFragShader &&
-                                m_scene->HasArenaVoxels() && m_scene->GetVoxelAtlasView() &&
-                                m_scene->GetVoxelVertexBuffer() && m_scene->GetVoxelIndexBuffer();
-        std::vector<Scene::VoxelTransparentDraw> voxelDraws;
-        if (voxelReady)
-            voxelDraws = m_scene->GetVoxelTransparentDraws();
-        const bool hasVoxelWater = !voxelDraws.empty();
-        m_waterDrawCount = m_scene->GetMeshCount() ? static_cast<uint32_t>(voxelDraws.size()) : 0u;
+        m_waterDrawCount = static_cast<uint32_t>(waterDraws.size());
 
-        if (m_scene->GetMeshCount() == 0 || (!hasAlphaBlendMeshes && !hasTransmissionMeshes && !hasVoxelWater))
-        {
-            m_scene = nullptr;
-            return;
-        }
-
-        Camera *camera = GetActiveScene()->GetActiveCamera();
-
-        PushConstants_GBuffer pushConstants{};
-        pushConstants.jointsCount = static_cast<uint32_t>(m_scene->GetMaxJointCount());
-        pushConstants.projJitter = camera->GetProjJitter();
-        pushConstants.prevProjJitter = camera->GetPrevProjJitter();
-
-        pushConstants.passType = hasAlphaBlendMeshes && hasTransmissionMeshes ? 3u : 1u;
-        pushConstants.linearColor = SceneUsesLinearColor() ? 1u : 0u;
-        pushConstants.openpbrForward = SceneUsesOpenPBR() ? 1u : 0u;
-        uint32_t frame = RHII.GetFrameIndex();
-
-        if (m_weighted && hasAlphaBlendMeshes && !hasTransmissionMeshes)
-            DrawWeighted(cmd, pushConstants);
+        const uint32_t frame = RHII.GetFrameIndex();
+        PushConstants_GBuffer constants = MakeConstants(*m_scene, AlphaBlendPassType);
+        constants.openpbrForward = SceneUsesOpenPBR() ? 1u : 0u;
 
         if (hasAlphaBlendMeshes)
         {
-            cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferTransparentPass_AlphaBlend");
-            cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-            cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-            cmd->BindPipeline(*m_passInfo);
-            cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
-            m_scene->BindDrawIdBuffer(cmd);
-            cmd->SetConstants(pushConstants);
-            cmd->PushConstants();
-            m_scene->DrawBucket(cmd, m_scene->GetIndirectAlphaBlend(frame), m_scene->GetCullingCountersBuffer(frame), 2, m_scene->GetMeshCount());
-            cmd->EndPass();
+            if (m_weighted && !hasTransmissionMeshes)
+                DrawWeighted(cmd, constants);
+
+            // With both kinds in the scene the alpha-blend list holds them all, sorted together.
+            constants.passType = hasTransmissionMeshes ? MixedTransparentPassType : AlphaBlendPassType;
+            DrawMeshBucket(cmd,
+                           "GbufferTransparentPass_AlphaBlend",
+                           constants,
+                           m_scene->GetIndirectAlphaBlend(frame),
+                           AlphaBlendBucket);
         }
         else if (hasTransmissionMeshes)
         {
-            pushConstants.passType = 2u;
-            cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferTransparentPass_Transmission");
-            cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-            cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-            cmd->BindPipeline(*m_passInfo);
-            cmd->BindIndexBuffer(m_scene->GetBuffer(), 0);
-            cmd->BindVertexBuffer(m_scene->GetBuffer(), m_scene->GetVerticesOffset());
-            m_scene->BindDrawIdBuffer(cmd);
-            cmd->SetConstants(pushConstants);
-            cmd->PushConstants();
-            m_scene->DrawBucket(cmd, m_scene->GetIndirectTransmission(frame), m_scene->GetCullingCountersBuffer(frame), 3, m_scene->GetMeshCount());
-            cmd->EndPass();
+            constants.passType = TransmissionPassType;
+            DrawMeshBucket(cmd,
+                           "GbufferTransparentPass_Transmission",
+                           constants,
+                           m_scene->GetIndirectTransmission(frame),
+                           TransmissionBucket);
         }
 
-        if (hasVoxelWater)
+        if (!waterDraws.empty())
         {
-            // The CPU filters sections by owner visibility and frustum. Keep the original slot as
-            // firstInstance so the voxel VS reads the matching host transform and section origin.
-            pushConstants.passType = 1u;
-            cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), "GbufferTransparentPass_VoxelWater");
-            cmd->SetViewport(0.f, 0.f, m_depthStencilRT->GetWidth_f(), m_depthStencilRT->GetHeight_f());
-            cmd->SetScissor(0, 0, m_depthStencilRT->GetWidth(), m_depthStencilRT->GetHeight());
-            cmd->BindPipeline(*m_voxelPassInfo);
-            cmd->BindIndexBuffer(m_scene->GetVoxelIndexBuffer(), 0, PE_INDEX_TYPE_UINT16);
-            cmd->BindVertexBuffer(m_scene->GetVoxelVertexBuffer(), 0);
-            m_scene->BindDrawIdBuffer(cmd);
-            cmd->SetConstants(pushConstants);
-            cmd->PushConstants();
-            for (const auto &d : voxelDraws)
-                cmd->DrawIndexed(d.indexCount, 1, d.firstIndex, d.vertexOffset, d.slot);
-            cmd->EndPass();
+            constants.passType = AlphaBlendPassType;
+            DrawVoxelWater(cmd, constants, waterDraws);
         }
 
         m_scene = nullptr;
     }
 
+    void GbufferTransparentPass::DrawWeighted(CommandBuffer *cmd, const PushConstants_GBuffer &constants)
+    {
+        Attachment attachments[3]{};
+        attachments[0].image = m_weightedColor;
+        attachments[1].image = m_weightedEmission;
+        for (Attachment *color : {&attachments[0], &attachments[1]})
+        {
+            color->loadOp = PE_LOAD_OP_CLEAR;
+            color->storeOp = PE_STORE_OP_STORE;
+        }
+        attachments[2] = m_attachments.back(); // depth
+
+        cmd->BeginPass(3, attachments, "WeightedTransparency");
+        m_targets.SetFullViewport(cmd);
+        BindMeshGeometry(cmd, *m_weighted, *m_scene, constants);
+
+        const uint32_t frame = RHII.GetFrameIndex();
+        m_scene->DrawBucket(cmd,
+                            m_scene->GetIndirectAlphaBlend(frame),
+                            m_scene->GetCullingCountersBuffer(frame),
+                            AlphaBlendBucket,
+                            m_scene->GetMeshCount());
+        cmd->EndPass();
+
+        MakeSampled(cmd, {m_weightedColor, m_weightedEmission});
+    }
+
+    void GbufferTransparentPass::DrawMeshBucket(CommandBuffer *cmd,
+                                                const char *passName,
+                                                const PushConstants_GBuffer &constants,
+                                                Buffer *indirect,
+                                                uint32_t bucket)
+    {
+        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()), m_attachments.data(), passName);
+        m_targets.SetFullViewport(cmd);
+        BindMeshGeometry(cmd, *m_passInfo, *m_scene, constants);
+        m_scene->DrawBucket(cmd,
+                            indirect,
+                            m_scene->GetCullingCountersBuffer(RHII.GetFrameIndex()),
+                            bucket,
+                            m_scene->GetMeshCount());
+        cmd->EndPass();
+    }
+
+    // The CPU filters sections by owner visibility and frustum. The original slot stays firstInstance, so the voxel
+    // vertex shader reads the matching host transform and section origin.
+    void GbufferTransparentPass::DrawVoxelWater(CommandBuffer *cmd,
+                                                const PushConstants_GBuffer &constants,
+                                                const std::vector<Scene::VoxelTransparentDraw> &draws)
+    {
+        cmd->BeginPass(static_cast<uint32_t>(m_attachments.size()),
+                       m_attachments.data(),
+                       "GbufferTransparentPass_VoxelWater");
+        m_targets.SetFullViewport(cmd);
+        BindVoxelGeometry(cmd, *m_voxelWater, *m_scene, constants);
+        for (const Scene::VoxelTransparentDraw &draw : draws)
+            cmd->DrawIndexed(draw.indexCount, 1, draw.firstIndex, draw.vertexOffset, draw.slot);
+
+        cmd->EndPass();
+    }
+
     void GbufferTransparentPass::Resize(uint32_t width, uint32_t height)
     {
         Init();
-        const std::vector<::PeFormat> colorFormats = BuildGBufferColorFormats(
-            m_normalRT, m_albedoRT, m_srmRT, m_velocityRT, m_emissiveRT, m_transparencyRT, nullptr);
+
         const bool weighted = m_weightedColor && m_weightedEmission;
-        const bool variantsMatch = weighted == bool(m_weighted);
-        const bool formatsMatch = m_passInfo && m_passInfo->colorFormats == colorFormats &&
-                                  m_passInfo->depthFormat == RHII.GetDepthFormat();
-        if (variantsMatch && formatsMatch)
+        const bool upToDate = weighted == bool(m_weighted) &&
+                              m_passInfo->colorFormats == m_targets.GetColorFormats() &&
+                              m_passInfo->depthFormat == RHII.GetDepthFormat();
+        if (upToDate)
             return;
 
-        for (PassInfo *pi : GetPassInfos())
-        {
-            if (pi)
-                pi->DestroyShaders();
-        }
+        for (PassInfo *info : GetPassInfos())
+            info->DestroyShaders();
+
         UpdatePassInfo();
         UpdateDescriptorSets();
     }
 
-    void GbufferTransparentPass::ClearRenderTargets(CommandBuffer *cmd)
-    {
-        std::vector<Image *> colorTargets{m_normalRT, m_albedoRT, m_srmRT};
-        if (m_velocityRT)
-            colorTargets.push_back(m_velocityRT);
-        colorTargets.push_back(m_emissiveRT);
-        colorTargets.push_back(m_viewportRT);
-        colorTargets.push_back(m_transparencyRT);
-        cmd->ClearColors(colorTargets);
-    }
-
-    void GbufferTransparentPass::ClearDepthStencil(CommandBuffer *cmd)
-    {
-        cmd->ClearDepthStencils({m_depthStencilRT});
-    }
-
     void GbufferTransparentPass::Destroy()
     {
-        if (m_weighted)
+        RetirePassInfo(m_weighted);
+        RetirePassInfo(m_voxelWater);
+        m_lastVoxelAtlasView = nullptr;
+        UpdateDescriptorSets(); // a re-initialized pass starts with empty descriptors
+    }
+
+    std::vector<PassInfo *> GbufferTransparentPass::GetPassInfos() noexcept
+    {
+        std::vector<PassInfo *> passInfos{m_passInfo.get()};
+        for (PassInfo *info : {m_weighted.get(), m_voxelWater.get()})
         {
-            m_weighted->DestroyShaders();
-            m_weighted.reset();
+            if (info)
+                passInfos.push_back(info);
         }
 
-        m_lastGeometryVersion = ~0ull; // a re-initialized pass starts with empty descriptors
-        if (m_voxelPassInfo)
-        {
-            Shader::Destroy(m_voxelPassInfo->pVertShader);
-            Shader::Destroy(m_voxelPassInfo->pFragShader);
-            m_voxelPassInfo.reset();
-        }
-        m_lastVoxelAtlasView = nullptr;
+        return passInfos;
     }
 } // namespace pe

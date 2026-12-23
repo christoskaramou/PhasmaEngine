@@ -15,6 +15,41 @@
 
 namespace pe
 {
+    namespace
+    {
+        // An instance overrides its material; a mesh with neither uses the fallback.
+        vec4 BaseColorOf(const Mesh &mesh)
+        {
+            if (mesh.materialInstance)
+                return mesh.materialInstance->GetBaseColorFactor();
+
+            return mesh.material ? mesh.material->baseColorFactor : vec4(1.f);
+        }
+
+        vec3 EmissiveOf(const Mesh &mesh, const vec3 &fallback)
+        {
+            if (mesh.materialInstance)
+                return mesh.materialInstance->GetEmissiveFactor();
+
+            return mesh.material ? mesh.material->emissiveFactor : fallback;
+        }
+
+        uint32_t TextureMaskOf(const Mesh &mesh)
+        {
+            if (mesh.materialInstance)
+                return mesh.materialInstance->GetTextureMask();
+
+            return mesh.material ? mesh.material->textureMask : 0u;
+        }
+
+        void BindUniforms(PassInfo &info, uint32_t frame, Buffer *storage)
+        {
+            Descriptor *uniforms = info.GetDescriptors(frame)[0];
+            uniforms->SetBuffer(0, storage);
+            uniforms->Update();
+        }
+    } // namespace
+
     void LinesPass::Init()
     {
         if (!m_spriteOutlinePassInfo)
@@ -43,63 +78,49 @@ namespace pe
 
     void LinesPass::UpdatePassInfo()
     {
-        m_passInfo->name = "Lines_pipeline";
-        m_passInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/LinesVS.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_passInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/LinesPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_passInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_passInfo->topology = PE_TOPOLOGY_LINE_STRIP;
-        m_passInfo->cullMode = PE_CULL_MODE_NONE;
-        m_passInfo->colorBlendAttachments = {BlendState::Default};
-        m_passInfo->colorFormats = {m_viewportRT->GetFormat()};
-        m_passInfo->depthFormat = m_depthRT->GetFormat();
-        m_passInfo->depthTestEnable = true;
-        m_passInfo->depthWriteEnable = false;
-        m_passInfo->Update();
+        const bool reverseDepth = Settings::Get<SceneSettings>().reverse_depth;
+        const std::string shaders = Path::RuntimeAssets + "Shaders/Utilities/";
 
-        m_spriteOutlinePassInfo->name = "SpriteOutline_pipeline";
-        m_spriteOutlinePassInfo->pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/SpriteOutlineVS.hlsl", .entryPoint = "mainVS", .stage = PE_SHADER_STAGE_VERTEX, .defines = std::vector<Define>{}});
-        m_spriteOutlinePassInfo->pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/LinesPS.hlsl", .entryPoint = "mainPS", .stage = PE_SHADER_STAGE_FRAGMENT, .defines = std::vector<Define>{}});
-        m_spriteOutlinePassInfo->dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-        m_spriteOutlinePassInfo->topology = PE_TOPOLOGY_TRIANGLE_LIST;
-        m_spriteOutlinePassInfo->cullMode = PE_CULL_MODE_NONE;
-        m_spriteOutlinePassInfo->blendEnable = true;
-        m_spriteOutlinePassInfo->colorBlendAttachments = {BlendState::Default};
-        m_spriteOutlinePassInfo->colorFormats = {m_viewportRT->GetFormat()};
-        m_spriteOutlinePassInfo->depthFormat = m_depthRT->GetFormat();
-        m_spriteOutlinePassInfo->depthTestEnable = true;
-        m_spriteOutlinePassInfo->depthWriteEnable = false;
-        m_spriteOutlinePassInfo->depthBiasEnable = true;
-        m_spriteOutlinePassInfo->depthBiasConstantFactor =
-            Settings::Get<SceneSettings>().reverse_depth ? 1.0f : -1.0f;
-        m_spriteOutlinePassInfo->Update();
-
-        const auto initUnlitPass = [&](PassInfo &info, const char *name, const BlendState &blend)
+        // Every pipeline here tests the scene depth without writing it.
+        const auto configure = [&](PassInfo &info, const char *name, const char *vertex, const char *fragment, PeTopology topology)
         {
             info.name = name;
-            info.pVertShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditiveVS.hlsl",
+            info.pVertShader = Shader::Create({.sourcePath = shaders + vertex,
                                                .entryPoint = "mainVS",
-                                               .stage = PE_SHADER_STAGE_VERTEX,
-                                               .defines = std::vector<Define>{}});
-            info.pFragShader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Utilities/AdditivePS.hlsl",
+                                               .stage = PE_SHADER_STAGE_VERTEX});
+            info.pFragShader = Shader::Create({.sourcePath = shaders + fragment,
                                                .entryPoint = "mainPS",
-                                               .stage = PE_SHADER_STAGE_FRAGMENT,
-                                               .defines = std::vector<Define>{}});
+                                               .stage = PE_SHADER_STAGE_FRAGMENT});
             info.dynamicStates = {PE_DYNAMIC_STATE_VIEWPORT, PE_DYNAMIC_STATE_SCISSOR};
-            info.topology = PE_TOPOLOGY_TRIANGLE_LIST;
+            info.topology = topology;
             info.cullMode = PE_CULL_MODE_NONE;
-            info.blendEnable = true;
-            info.colorBlendAttachments = {blend};
+            info.colorBlendAttachments = {BlendState::Default};
             info.colorFormats = {m_viewportRT->GetFormat()};
             info.depthFormat = m_depthRT->GetFormat();
             info.depthTestEnable = true;
             info.depthWriteEnable = false;
-            info.depthCompareOp = Settings::Get<SceneSettings>().reverse_depth
-                                      ? PE_COMPARE_OP_GREATER_OR_EQUAL
-                                      : PE_COMPARE_OP_LESS_OR_EQUAL;
+        };
+
+        configure(*m_passInfo, "Lines_pipeline", "LinesVS.hlsl", "LinesPS.hlsl", PE_TOPOLOGY_LINE_STRIP);
+        m_passInfo->Update();
+
+        PassInfo &outline = *m_spriteOutlinePassInfo;
+        configure(outline, "SpriteOutline_pipeline", "SpriteOutlineVS.hlsl", "LinesPS.hlsl", PE_TOPOLOGY_TRIANGLE_LIST);
+        outline.blendEnable = true;
+        outline.depthBiasEnable = true;
+        outline.depthBiasConstantFactor = reverseDepth ? 1.0f : -1.0f;
+        outline.Update();
+
+        const auto configureUnlit = [&](PassInfo &info, const char *name, const BlendState &blend)
+        {
+            configure(info, name, "AdditiveVS.hlsl", "AdditivePS.hlsl", PE_TOPOLOGY_TRIANGLE_LIST);
+            info.blendEnable = true;
+            info.colorBlendAttachments = {blend};
+            info.depthCompareOp = reverseDepth ? PE_COMPARE_OP_GREATER_OR_EQUAL : PE_COMPARE_OP_LESS_OR_EQUAL;
             info.Update();
         };
-        initUnlitPass(*m_unlitAlphaPassInfo, "UnlitAlpha_pipeline", BlendState::Default);
-        initUnlitPass(*m_additivePassInfo, "Additive_pipeline", BlendState::AdditiveAlpha);
+        configureUnlit(*m_unlitAlphaPassInfo, "UnlitAlpha_pipeline", BlendState::Default);
+        configureUnlit(*m_additivePassInfo, "Additive_pipeline", BlendState::AdditiveAlpha);
         m_lastGeometryVersion = ~0ull;
     }
 
@@ -121,50 +142,31 @@ namespace pe
 
         if (scene.HasLinesMeshes())
         {
-            const auto &sets = m_passInfo->GetDescriptors(frame);
-            Descriptor *setUniforms = sets[0];
-            setUniforms->SetBuffer(0, storage);
-            setUniforms->Update();
-
-            const auto &outlineSets = m_spriteOutlinePassInfo->GetDescriptors(frame);
-            Descriptor *outlineUniforms = outlineSets[0];
-            outlineUniforms->SetBuffer(0, storage);
-            outlineUniforms->Update();
+            BindUniforms(*m_passInfo, frame, storage);
+            BindUniforms(*m_spriteOutlinePassInfo, frame, storage);
         }
 
-        if (scene.HasAdditiveMeshes() || scene.HasUnlitAlphaMeshes())
+        if (!scene.HasAdditiveMeshes() && !scene.HasUnlitAlphaMeshes())
+            return;
+
+        if (m_lastGeometryVersion != scene.GetGeometryVersion())
         {
-            const uint64_t geoVersion = scene.GetGeometryVersion();
-            if (geoVersion != m_lastGeometryVersion)
+            m_lastGeometryVersion = scene.GetGeometryVersion();
+            for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
             {
-                m_lastGeometryVersion = geoVersion;
-                for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
+                for (PassInfo *info : {m_unlitAlphaPassInfo.get(), m_additivePassInfo.get()})
                 {
-                    for (PassInfo *info : {m_unlitAlphaPassInfo.get(), m_additivePassInfo.get()})
-                    {
-                        const auto &sets = info->GetDescriptors(i);
-                        Descriptor *uniforms = sets[0];
-                        uniforms->SetSampler(1, scene.GetDefaultSampler());
-                        uniforms->Update();
-                    }
+                    Descriptor *uniforms = info->GetDescriptors(i)[0];
+                    uniforms->SetSampler(1, scene.GetDefaultSampler());
+                    uniforms->Update();
                 }
             }
-
-            if (scene.HasUnlitAlphaMeshes())
-            {
-                const auto &sets = m_unlitAlphaPassInfo->GetDescriptors(frame);
-                Descriptor *uniforms = sets[0];
-                uniforms->SetBuffer(0, storage);
-                uniforms->Update();
-            }
-            if (scene.HasAdditiveMeshes())
-            {
-                const auto &sets = m_additivePassInfo->GetDescriptors(frame);
-                Descriptor *uniforms = sets[0];
-                uniforms->SetBuffer(0, storage);
-                uniforms->Update();
-            }
         }
+
+        if (scene.HasUnlitAlphaMeshes())
+            BindUniforms(*m_unlitAlphaPassInfo, frame, storage);
+        if (scene.HasAdditiveMeshes())
+            BindUniforms(*m_additivePassInfo, frame, storage);
     }
 
     void LinesPass::ExecutePass(CommandBuffer *cmd)
@@ -241,10 +243,8 @@ namespace pe
 
             const auto drawLine = [&](const Mesh &mesh, int, uint32_t offset)
             {
-                vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                      : (mesh.material ? mesh.material->emissiveFactor : vec3(1.f));
-                vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                       : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
+                const vec3 emissive = EmissiveOf(mesh, vec3(1.f));
+                const vec4 baseColor = BaseColorOf(mesh);
                 // Emissive is the line color when set (lit shading is meaningless for
                 // guide lines); base_color is the fallback.
                 constants.color = dot(emissive, emissive) > 0.f ? vec4(SceneColor(emissive), baseColor.a)
@@ -263,10 +263,8 @@ namespace pe
 
             const auto drawOutline = [&](const Mesh &mesh, int, uint32_t offset)
             {
-                const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                            : mesh.material->emissiveFactor;
-                const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                             : mesh.material->baseColorFactor;
+                const vec3 emissive = EmissiveOf(mesh, vec3(1.f));
+                const vec4 baseColor = BaseColorOf(mesh);
                 constants.color = vec4(SceneColor(emissive), baseColor.a);
                 constants.meshDataOffset = offset;
 
@@ -287,12 +285,9 @@ namespace pe
 
             const auto drawUnlit = [&](const Mesh &mesh, int meshIdx, uint32_t offset)
             {
-                const vec4 baseColor = mesh.materialInstance ? mesh.materialInstance->GetBaseColorFactor()
-                                                             : (mesh.material ? mesh.material->baseColorFactor : vec4(1.f));
-                const vec3 emissive = mesh.materialInstance ? mesh.materialInstance->GetEmissiveFactor()
-                                                            : (mesh.material ? mesh.material->emissiveFactor : vec3(0.f));
-                const uint32_t texMask = mesh.materialInstance ? mesh.materialInstance->GetTextureMask()
-                                                               : (mesh.material ? mesh.material->textureMask : 0u);
+                const vec4 baseColor = BaseColorOf(mesh);
+                const vec3 emissive = EmissiveOf(mesh, vec3(0.f));
+                const uint32_t texMask = TextureMaskOf(mesh);
                 const uint32_t baseIdx = scene->GetMeshRuntime(meshIdx).imageViewIndices[0];
                 const bool hasBaseColorTex = (texMask & TextureBit(TextureType::BaseColor)) != 0u &&
                                              baseIdx < imageViewCount;

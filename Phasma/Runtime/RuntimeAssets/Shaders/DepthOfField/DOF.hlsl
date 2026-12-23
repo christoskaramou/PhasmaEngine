@@ -17,6 +17,7 @@ struct DOFParams
     float imageHeight;   // pixels
     uint flags;          // DOF_PERSPECTIVE, DOF_TRANSPARENT_DEPTH
     uint outerSamples;   // outer gather taps (DOFPass.cpp EffectiveDofSamples)
+    float2 jitter;       // uv offset of the depth targets; the TAA resolve removed it from the colour
 };
 
 static const uint DOF_PERSPECTIVE = 1u;

@@ -6,6 +6,7 @@ struct PtSurface
     float3 V;
     float3 albedo;
     float3 F0;
+    float3 energyCompensation;
     float metallic;
     float roughness;
     float transmission;
@@ -57,6 +58,25 @@ float3 PtDirection(float3 N, float cosine, float azimuth)
     float3 T = normalize(cross(axis, N));
     float angle = 2.0 * PI * azimuth;
     return N * cosine + sqrt(saturate(1.0 - cosine * cosine)) * (T * cos(angle) + cross(N, T) * sin(angle));
+}
+
+// The share of light a white single-scatter GGX lobe loses between microfacets. Fitted to the exact integral: the
+// compensated lobe returns 0.988 to 1.009 for roughness 0.03 to 1 and cosTheta 0.02 to 1 (pt_bsdf_furnace.py).
+float PtGgxLoss(float cosTheta, float a)
+{
+    float s = cosTheta / a;
+    float numerator = s * (0.302 + a * (0.0209 + a * 3.4097));
+    float linearTerm = 1.5302 + a * (2.5624 + a * 1.4822);
+    float squareTerm = 0.1982 - a * 1.9484;
+    float cubicTerm = 0.2822 + a * 0.2581;
+    return numerator / (1.0 + s * (linearTerm + s * (squareTerm + s * cubicTerm)));
+}
+
+// RT_EnergyCompensation without its table: one texture read at every bounce cost 0.4 ms on Sponza.
+float3 PtEnergyCompensation(float NoV, float roughness, float3 F0)
+{
+    float loss = PtGgxLoss(NoV, roughness * roughness);
+    return 1.0 + F0 * (loss / (1.0 - loss));
 }
 
 // GGX visible normals by sampling the spherical cap in stretched space.
@@ -148,7 +168,7 @@ float3 PtScatter(PtSurface s, uint pairIndex, out float3 L)
         // VNDF reflection pdf = D / (2 * (view + len)); retain the chosen BRDF visibility.
         float visibility = cb_use_Disney_PBR != 0 ? V_SmithGGXCorrelated(NoV, NoL, s.roughness)
                                                  : GSchlick(s.roughness, NoV, NoL);
-        return Fresnel(s.F0, VoH) * (visibility * NoL * 2.0 * (view + len) / p);
+        return Fresnel(s.F0, VoH) * s.energyCompensation * (visibility * NoL * 2.0 * (view + len) / p);
     }
 
     // Cosine hemisphere pdf = NoL / PI.
@@ -199,17 +219,21 @@ float3 PtGlass(PtSurface s, HitPayload parent, uint pairIndex)
 {
     float3 L = s.thin ? -s.V : refract(-s.V, s.N, s.exiting ? s.ior : rcp(s.ior));
     float f = (s.ior - 1.0) / (s.ior + 1.0);
-    float reflectance = Fresnel((f * f).xxx, saturate(dot(s.N, s.V))).x;
-    float dist;
-    if (dot(L, L) <= 0.0 || PtCameraPair(pairIndex + 1u).y < reflectance)
-        return PtTrace(parent, s.P, reflect(-s.V, s.N), dist);
 
-    float3 incoming = PtTrace(parent, s.P, normalize(L), dist);
-    if (s.exiting)
+    // Schlick takes the angle outside the glass on both faces, so the exit grows into total internal reflection.
+    float cosOutside = s.exiting ? dot(-s.N, L) : dot(s.N, s.V);
+    float reflectance = Fresnel((f * f).xxx, saturate(cosOutside)).x;
+    bool reflected = dot(L, L) <= 0.0 || PtCameraPair(pairIndex + 1u).y < reflectance;
+    float dist;
+    float3 incoming = PtTrace(parent, s.P, reflected ? reflect(-s.V, s.N) : normalize(L), dist);
+
+    // The next ray crosses the glass after entering it or after reflecting off its far face.
+    if (reflected != s.exiting)
         return incoming;
 
     float lengthInside = s.thickness > 0.0 ? s.thickness : max(dist, 0.0);
-    return incoming * s.tint * exp(-s.absorption * lengthInside);
+    float3 tint = s.exiting ? 1.0.xxx : s.tint;
+    return incoming * tint * exp(-s.absorption * lengthInside);
 }
 
 #ifdef LIVE_PATH_TRACING
@@ -218,6 +242,8 @@ float3 PtGlass(PtSurface s, HitPayload parent, uint pairIndex)
 
 #include "ReSTIR.hlsl"
 
+// Describes the camera hit to LivePathResolve. Its own emission carries no noise, so it travels here and the resolve
+// adds it back unfiltered: the caller must leave it out of the traced radiance.
 void PtSurfaceGuides(PtSurface s, uint renderType)
 {
     uint2 pixel = DispatchRaysIndex().xy;
@@ -225,21 +251,21 @@ void PtSurfaceGuides(PtSurface s, uint renderType)
     float3 normal = isfinite(n2) && n2 > 1e-8 ? s.N * rsqrt(n2) : s.V;
     float roughness = isfinite(s.roughness) ? saturate(s.roughness) : 1.0;
     float3 albedo = all(isfinite(s.albedo)) ? saturate(s.albedo) : 0.0.xxx;
-    bool transmissive = s.transmission > 0.0 && !any(s.emission > 0.0);
-    bool reactive = renderType >= 3u || s.transmission > 0.0 || any(s.emission > 0.0);
+    bool opaque = renderType < 3u && s.transmission == 0.0 && !any(s.emission > 0.0);
 
-    // A nearly clear sheet mostly shows the unfiltered path behind it. Allow a
-    // spatial estimate on the same sheet without borrowing any temporal history.
-    // Transmissive surfaces use -1 so LivePathResolve can run firefly suppression
-    // and stationary temporal reuse without mixing with opaque history or ReSTIR.
-    float response = reactive ? 1.0 : 0.0;
-    if (transmissive)
-        response = -1.0;
-    else if (renderType == 3u && s.transmission == 0.0)
-        response = lerp(0.25, 1.0, smoothstep(0.0, 0.25, s.coverage));
+    bool emits = s.unlit || !s.exiting;
+    float3 emission = emits ? s.emission * s.coverage : 0.0.xxx;
+    emission = all(isfinite(emission)) ? clamp(emission, 0.0, 65504.0) : 0.0.xxx;
+
+    // LivePathResolve filters opaque surfaces (0) over space and time. Glass, blended sheets and emitters (-1) reuse only
+    // still history, apart from opaque history and ReSTIR: what shows through them does not move with the surface.
+    // A covered unlit surface (1) has nothing to filter.
+    float response = opaque ? 0.0 : -1.0;
+    if (s.unlit && s.coverage >= 1.0)
+        response = 1.0;
 
     ptNormalRough[pixel] = float4(normal, roughness);
-    ptAlbedoReactive[pixel] = float4(albedo, response);
+    ptAlbedoReactive[pixel] = float4(response == 0.0 ? albedo : emission, response);
 }
 #endif
 
@@ -259,6 +285,8 @@ float3 PtShade(PtSurface s, HitPayload parent, uint renderType)
         PtSurfaceGuides(s, renderType);
         if (!useReservoir)
             PtStoreReservoir(DispatchRaysIndex().xy, 0u.xxxx);
+
+        s.emission = 0.0.xxx;
     }
 #else
     const bool useReservoir = false;
@@ -291,13 +319,14 @@ float3 PtShade(PtSurface s, HitPayload parent, uint renderType)
     }
 
     s.roughness = clamp(s.roughness, 0.04, 1.0);
+    s.energyCompensation = PtEnergyCompensation(max(dot(s.N, s.V), 0.001), s.roughness, s.F0);
 #ifdef LIVE_PATH_TRACING
     if (useReservoir)
         result += PtResamplePanels(s, parent.previousXYW);
 #endif
 
     result += RT_LightOpaque(s.P, s.origin, s.N, s.V, s.albedo, s.metallic, s.roughness,
-                             s.F0, 1.0, 0.0.xx, 1.0.xxx, useReservoir);
+                             s.F0, 1.0, 0.0.xx, s.energyCompensation, useReservoir);
 
     if (parent.depth >= 3u)
         return result;

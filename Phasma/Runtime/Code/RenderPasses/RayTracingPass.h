@@ -10,6 +10,9 @@ namespace pe
     class ImageView;
     class Buffer; // Forward declaration
     class AccelerationStructure;
+    class Descriptor;
+    class GlobalIlluminationPass;
+    class Sampler;
 
     struct RayTracingPassUBO
     {
@@ -137,6 +140,27 @@ namespace pe
         Image *m_boundEnvRadiance = nullptr;
 
     private:
+        // The sun's cascaded maps for reflection hits: `live` is empty while they are not drawn.
+        struct HitShadowMaps
+        {
+            std::vector<ImageView *> live;
+            std::vector<ImageView *> bound;
+            Sampler *sampler = nullptr;
+        };
+
+        static FrameBindings CurrentFrameBindings(Scene &scene, uint32_t frame);
+        bool SceneSetReady(Scene &scene, Descriptor *set0, uint32_t frame) const;
+        bool LightingSetReady(Scene &scene, Descriptor *set1, uint32_t frame, HitShadowMaps &shadowMaps) const;
+        bool FindHitShadowMaps(Descriptor *set1, HitShadowMaps &maps) const;
+        void WriteSceneSet(Scene &scene, Descriptor *set0, uint32_t frame);
+        void WriteLightingSet(Scene &scene, Descriptor *set1, uint32_t frame, const HitShadowMaps &shadowMaps);
+        void WriteProbeSet(Descriptor *set2, Buffer *uniform, const GlobalIlluminationPass *gi);
+        void BindProbeVolume(uint32_t frame);
+        void SetShadowMapUniforms(RayTracingPassUBO &ubo, const std::vector<ImageView *> &shadowViews) const;
+        void SetLensUniform(RayTracingPassUBO &ubo) const;
+        void BarrierSceneBuffers(CommandBuffer *cmd, uint32_t frame);
+        void BarrierLiveHistory(CommandBuffer *cmd);
+
         void CreatePathHistory();
         void ReleasePathHistory();
         void BuildLiveResolve();
@@ -184,6 +208,6 @@ namespace pe
         Image *m_pathHistory = nullptr;
         PathInputs m_pathInputs{};
         uint32_t m_pathSamples = 0;
-        uint32_t m_pathFrame = 0;
+        uint64_t m_pathFrame = 0; // GetRenderedFrames() after the last traced sample
     };
 } // namespace pe

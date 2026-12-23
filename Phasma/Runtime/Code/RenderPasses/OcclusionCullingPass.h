@@ -1,6 +1,7 @@
 #pragma once
 
 #include "API/Pipeline.h"
+#include "RenderPasses/CullingPipelines.h"
 
 namespace pe
 {
@@ -36,14 +37,7 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
             std::vector<PassInfo *> passInfos{m_passInfo.get()};
-            if (m_clusterTraversePassInfo)
-                passInfos.push_back(m_clusterTraversePassInfo.get());
-            if (m_clusterEmitPassInfo)
-                passInfos.push_back(m_clusterEmitPassInfo.get());
-
-            if (m_instanceBvhPassInfo)
-                passInfos.push_back(m_instanceBvhPassInfo.get());
-
+            m_clusterPasses.AppendTo(passInfos);
             return passInfos;
         }
 
@@ -57,8 +51,6 @@ namespace pe
         Image *m_prevHiZ = nullptr;
         std::vector<Buffer *> m_occlusionUniforms; // per-frame OcclusionUBO
         std::vector<Buffer *> m_prevOcclusionUniforms;
-        std::unique_ptr<PassInfo> m_clusterTraversePassInfo;
-        std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
-        std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
+        ClusterCullPasses m_clusterPasses;
     };
 } // namespace pe

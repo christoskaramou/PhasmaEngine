@@ -1,5 +1,5 @@
 #define PE_OPENPBR_SHADE 1
-#include "Lighting.hlsl"
+#include "SurfaceLighting.hlsl"
 
 #if !defined(CLUSTER_TILE_BUCKET) || CLUSTER_TILE_BUCKET != 0
 #define PE_VIS_SHADE_GEOM 1
@@ -395,46 +395,32 @@ float4 SampleSpriteGrad(VisVertex v0,
 #endif
 #endif
 
-PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
+// This pass also draws the sky when no other opaque lighting runs.
+PS_OUTPUT_Color SkyOrDiscard(float2 uv)
 {
-#if !PE_VIS_SHADE_GEOM
-    PS_OUTPUT_Color skyOut = (PS_OUTPUT_Color)0;
+    PS_OUTPUT_Color output = (PS_OUTPUT_Color)0;
     if ((pc.shadow_debug_mode & 0x800u) != 0u)
     {
-        float skyDepth = DepthAt(Depth, sampler_Depth, input.uv);
-        if (skyDepth == cb_camForward.w)
+        const float depth = DepthAt(Depth, sampler_Depth, uv);
+        if (depth == cb_camForward.w)
         {
-            float3 samplePos = cb_orthographicCamera != 0u
-                                   ? OrthoSkyDirection(input.uv)
-                                   : normalize(GetPosFromUV(input.uv, skyDepth, cb_invViewProj) - cb_camPos.xyz);
-            skyOut.color = float4(Cube.Sample(sampler_Cube, samplePos).xyz, 1.0f);
-            return skyOut;
+            output.color = float4(SkyColor(uv, depth), 1.0f);
+            return output;
         }
     }
 
     discard;
-    return skyOut;
+    return output;
+}
+
+PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
+{
+#if !PE_VIS_SHADE_GEOM
+    return SkyOrDiscard(input.uv);
 #else
     uint4 vis = pe_visibility.Load(int3(input.position.xy, 0));
     if (vis.x == 0u)
-    {
-        if ((pc.shadow_debug_mode & 0x800u) != 0u)
-        {
-            float skyDepth = DepthAt(Depth, sampler_Depth, input.uv);
-            if (skyDepth == cb_camForward.w)
-            {
-                float3 samplePos = cb_orthographicCamera != 0u
-                                       ? OrthoSkyDirection(input.uv)
-                                       : normalize(GetPosFromUV(input.uv, skyDepth, cb_invViewProj) - cb_camPos.xyz);
-                PS_OUTPUT_Color skyOut;
-                skyOut.color = float4(Cube.Sample(sampler_Cube, samplePos).xyz, 1.0f);
-                return skyOut;
-            }
-        }
-
-        discard;
-        return (PS_OUTPUT_Color)0;
-    }
+        return SkyOrDiscard(input.uv);
 
     uint id = vis.x - 1u;
     bool uniformMesh = WaveActiveAllEqual(id);
@@ -442,10 +428,7 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     bool linearColor = cb_linearColor != 0u;
     bool openpbrActive = (pc.shadow_debug_mode & 0x400u) != 0u;
 
-    if ((openpbrActive && (mc.editorFlags & 32u) != 0u) ||
-        mc.clusterBvhRootCount == 0u ||
-        (mc.renderType != 1u && mc.renderType != 2u) ||
-        (mc.editorFlags & 20u) != 0u)
+    if (!PeIsClusterDirectShaded(mc, openpbrActive))
     {
         discard;
         return (PS_OUTPUT_Color)0;
@@ -631,263 +614,31 @@ PS_OUTPUT_Color mainPS(PS_INPUT_ClusterVisShade input)
     material.F0 = lerp(0.04f, material.albedo, material.metallic);
     material.transmission = 0.0f;
 
-    float screenAO = 1.0f;
-    float3 bentNormal = normal;
-    bool hasBentNormal = false;
-
-    if (cb_ssao != 0u)
-    {
-        if ((cb_ssao & 2u) != 0u)
-        {
-            float4 aoSample = SampleAO(Ssao, sampler_Ssao, input.uv);
-            screenAO = aoSample.a;
-            if ((cb_ssao & 8u) != 0u)
-            {
-                float3 rawBent = aoSample.rgb * 2.0f - 1.0f;
-                if (dot(rawBent, rawBent) > 1e-6f)
-                {
-                    bentNormal = normalize(rawBent);
-                    hasBentNormal = true;
-                }
-            }
-        }
-        else
-        {
-            screenAO = SampleAO(Ssao, sampler_Ssao, input.uv).r;
-        }
-    }
-
-    float occlusion = screenAO * materialAO;
-    float3 multiBounceAlbedo = linearColor ? material.albedo : SrgbToLinear(material.albedo);
-    float3 diffuseOcclusion = ((cb_ssao & 4u) != 0u)
-                                  ? (GTAOMultiBounce(screenAO, multiBounceAlbedo) * materialAO)
-                                  : occlusion.xxx;
-    const float3 directOcclusion = materialAO.xxx;
-
-    float3 V = cb_orthographicCamera != 0u
-                   ? normalize(-cb_camForward.xyz)
-                   : normalize(cb_camPos.xyz - worldPos);
-    float specOcclusion = (hasBentNormal
-                               ? ComputeBentSpecularOcclusion(reflect(-V, normal), bentNormal, screenAO, material.roughness)
-                               : screenAO) *
-                          materialAO;
-    float3 fragColor = 0.0f;
-
-    float NdV = clamp(dot(normal, V), 0.001f, 1.0f);
-    float2 envBRDF = LutIBL.SampleLevel(sampler_LutIBL, float2(NdV, material.roughness), 0.0f).xy;
-    float E_spec = envBRDF.x + envBRDF.y;
-    float3 energyCompensation = 1.0f + material.F0 * (1.0f / max(E_spec, 0.001f) - 1.0f);
+    Surface surface;
+    surface.material = material;
+    surface.materialAO = materialAO;
+    surface.worldPos = worldPos;
+    surface.normal = normal;
+    surface.V = ViewDirection(worldPos);
+    surface.envBRDF = LutIBL.SampleLevel(sampler_LutIBL, EnvBrdfUV(normal, surface.V, roughness), 0.0f).xy;
+    surface.opaque = true;
 
     PS_OUTPUT_Color output;
-
-    if (cb_shadows != 0u)
+    const IndirectOcclusion occlusion = ReadIndirectOcclusion(surface, input.uv);
+    const SunShadow sunShadow = ReadSunShadow(surface);
+    if (sunShadow.showsDebugView)
     {
-        DirectionalLight sun = LoadDirectionalLight(0);
-        float3 sunDir = RotateVectorByQuat(float3(0.0f, 0.0f, -1.0f), sun.rotation);
-        float viewDepth = max(0.0f, dot(worldPos - cb_camPos.xyz, cb_camForward.xyz));
-        float3 shadowTint;
-        float shadow = CalculateShadows(worldPos, viewDepth, dot(normal, -sunDir), normal, shadowTint);
-
-        uint shadowDebugMode = pc.shadow_debug_mode & 0xFFu;
-        if (shadowDebugMode == 1u)
-        {
-#ifndef PE_WEB_PROFILE
-            if (vsmEnabled == 1u)
-            {
-                output.color = float4(VsmDebugColor(worldPos, 1u), 1.0f);
-                return output;
-            }
-#endif
-            int cascade = SelectShadowCascade(viewDepth);
-            output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
-            return output;
-        }
-
-        if (shadowDebugMode == 2u)
-        {
-            output.color = float4(shadow * shadowTint, 1.0f);
-            return output;
-        }
-
-        if (shadowDebugMode == 3u)
-        {
-#ifndef PE_WEB_PROFILE
-            if (vsmEnabled == 1u)
-            {
-                output.color = float4(VsmDebugColor(worldPos, 3u), 1.0f);
-                return output;
-            }
-#endif
-            int cascade = SelectShadowCascade(viewDepth);
-            output.color = float4(cascade < 0 ? float3(0.08f, 0.08f, 0.08f) : ShadowCascadeDebugColor(cascade), 1.0f);
-            return output;
-        }
-
-        for (uint i = 0u; i < cb_numDirectionalLights; ++i)
-        {
-            DirectionalLight light = LoadDirectionalLight(i);
-            float s = (i == 0u) ? shadow : 1.0f;
-            if (i == 0u)
-                light.color.rgb *= shadowTint;
-
-            fragColor += DirectLight(light, material, worldPos, V, normal, directOcclusion, s, energyCompensation);
-        }
-    }
-    else
-    {
-        for (uint i = 0u; i < cb_numDirectionalLights; ++i)
-            fragColor += DirectLight(LoadDirectionalLight(i), material, worldPos, V, normal, directOcclusion, 1.0f, energyCompensation);
+        output.color = float4(sunShadow.debugColor, 1.0f);
+        return output;
     }
 
-    uint areaCount = cb_numAreaLights;
-    uint areaBase = 0u;
-    bool useAreaList = false;
-    uint slice = 0u;
-    if (cb_forwardPlus == 0u)
-    {
-        for (uint i = 0u; i < cb_numPointLights; ++i)
-            fragColor += ComputePointLight(i, material, worldPos, V, normal, directOcclusion, energyCompensation);
-
-        for (uint j = 0u; j < cb_numSpotLights; ++j)
-            fragColor += ComputeSpotLight(j, material, worldPos, V, normal, directOcclusion, energyCompensation);
-    }
-    else if (cb_numPointLights != 0u || cb_numSpotLights != 0u || cb_numAreaLights != 0u)
-    {
-        uint forwardPlusTileIndex = ForwardPlusTileIndex(input.uv);
-        uint forwardPlusListBase = ForwardPlusListBase(forwardPlusTileIndex);
-        uint4 forwardPlusTileData = ForwardPlusTileLightData[forwardPlusTileIndex];
-
-        slice = asuint(distance(cb_camPos.xyz, worldPos)) >> 23;
-        useAreaList = (forwardPlusTileData.z & 4u) == 0u;
-        if (useAreaList)
-        {
-            uint2 counts = ForwardPlusTileCounts();
-            areaBase = ForwardPlusListBase(counts.x * counts.y) + forwardPlusTileIndex * 32u;
-            areaCount = forwardPlusTileData.z >> 8;
-        }
-
-        if ((forwardPlusTileData.z & 1u) != 0u)
-        {
-            for (uint i = 0u; i < cb_numPointLights; ++i)
-                fragColor += ComputePointLight(i, material, worldPos, V, normal, directOcclusion, energyCompensation);
-        }
-        else
-        {
-            for (uint i = 0u; i < forwardPlusTileData.x; ++i)
-            {
-                uint entry = ForwardPlusPointLightIndices[forwardPlusListBase + i];
-                if (!ClusterContains(entry, slice))
-                    continue;
-
-                fragColor += ComputePointLight(entry & 65535u,
-                                               material,
-                                               worldPos,
-                                               V,
-                                               normal,
-                                               directOcclusion,
-                                               energyCompensation);
-            }
-        }
-
-        if ((forwardPlusTileData.z & 2u) != 0u)
-        {
-            for (uint j = 0u; j < cb_numSpotLights; ++j)
-                fragColor += ComputeSpotLight(j, material, worldPos, V, normal, directOcclusion, energyCompensation);
-        }
-        else
-        {
-            for (uint j = 0u; j < forwardPlusTileData.y; ++j)
-            {
-                uint entry = ForwardPlusSpotLightIndices[forwardPlusListBase + j];
-                if (!ClusterContains(entry, slice))
-                    continue;
-
-                fragColor += ComputeSpotLight(entry & 65535u,
-                                               material,
-                                               worldPos,
-                                               V,
-                                               normal,
-                                               directOcclusion,
-                                               energyCompensation);
-            }
-        }
-    }
-
-    for (uint k = 0u; k < areaCount; ++k)
-    {
-        uint index = k;
-        if (useAreaList)
-        {
-            uint entry = ForwardPlusSpotLightIndices[areaBase + k];
-            if (!ClusterContains(entry, slice))
-                continue;
-
-            index = entry & 65535u;
-        }
-
-        fragColor += ComputeAreaLight(index, material, worldPos, V, normal, directOcclusion, energyCompensation);
-    }
-
-    float4 indirect = ProbeLighting(worldPos, normal);
-    if (cb_screenProbes != 0u)
-    {
-        float4 screen = ScreenProbeIrradianceAt(input.uv);
-        float weight = lerp(indirect.a, 1.0f, screen.a);
-        indirect.rgb = weight > 0.0f ? lerp(indirect.rgb * indirect.a, screen.rgb, screen.a) / weight : 0.0f.xxx;
-        indirect.a = weight;
-    }
-
-    float indirectWeight = gi_intensity > 0.0f ? indirect.a : 0.0f;
-    if (indirectWeight > 0.0f)
-    {
-        float3 diffuseWeight = max(0.0f, 1.0f - (material.F0 * envBRDF.x + envBRDF.y) * energyCompensation) *
-                               (1.0f - material.metallic);
-        const float3 indirectOcclusion = cb_screenProbes != 0u ? materialAO.xxx : diffuseOcclusion;
-        fragColor += indirect.rgb * material.albedo * diffuseWeight * indirectOcclusion * (gi_intensity * indirectWeight / PI);
-    }
-
-    float cubeSpecular = 1.0f;
-    if (cb_reflections != 0u)
-    {
-        float4 reflection = ScreenReflectionsAt(input.uv);
-        if (reflection.a != 0.0)
-        {
-            cubeSpecular = ReflectionEnvironmentWeight(reflection.a, material.roughness);
-            const float3 reflected = reflection.rgb * (material.F0 * envBRDF.x + envBRDF.y);
-            fragColor += reflected * energyCompensation * specOcclusion * (1.0 - cubeSpecular);
-        }
-    }
-
-    if (cb_IBL != 0u)
-    {
-        float3 ibl = ImageBasedLighting(material,
-                                        normal,
-                                        V,
-                                        Cube,
-                                        sampler_Cube,
-                                        envBRDF,
-                                        diffuseOcclusion,
-                                        specOcclusion,
-                                        bentNormal,
-                                        1.0f - indirectWeight,
-                                        cubeSpecular);
-        fragColor += ibl * cb_IBL_intensity;
-    }
-
+    const float3 fragColor = DirectLighting(surface, sunShadow, input.uv) +
+                             IndirectLighting(surface, occlusion, input.uv);
     if (mat.attenuationColor.w > 0.5f)
-        emissive *= 1.0f - saturate(dot(fragColor, float3(0.2126f, 0.7152f, 0.0722f)) * 4.0f);
+        emissive *= NightEmissionFade(fragColor);
 
-    output.color.rgb = fragColor + emissive;
+    output.color.rgb = ApplyFog(fragColor + emissive, input.uv, worldPos, surface.V);
     output.color.a = 1.0f;
-
-    if (cb_fogDensity > 0.0f)
-    {
-        float dist = length(worldPos - cb_camPos.xyz);
-        float fogAmount = 1.0f - exp(-max(dist - cb_fogStart, 0.0f) * cb_fogDensity);
-        float3 fogDir = cb_orthographicCamera != 0u ? OrthoSkyDirection(input.uv) : -V;
-        float3 fogColor = Cube.SampleLevel(sampler_Cube, fogDir, 2.0f).xyz;
-        output.color.rgb = lerp(output.color.rgb, fogColor, fogAmount);
-    }
 
     return output;
 #endif

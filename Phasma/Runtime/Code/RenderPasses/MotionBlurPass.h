@@ -1,11 +1,12 @@
 #pragma once
 
+#include "RenderPasses/CameraContinuity.h"
+
 namespace pe
 {
     struct PostProcessProfile;
     std::string MotionBlurQualityDetail(const PostProcessProfile &pp);
 
-    class Camera;
     class Image;
 
     class MotionBlurPass : public IRenderPassComponent
@@ -26,16 +27,13 @@ namespace pe
     private:
         void BuildMotionTiles(CommandBuffer *cmd);
 
-        const Camera *m_previousCamera = nullptr;
-        vec3 m_previousFront{};
-        uint32_t m_previousFrame = 0;
-        bool m_previousOrtho = false;
+        CameraContinuity m_cameraContinuity;
 
         std::shared_ptr<PassInfo> m_tileInfo;
         Image *m_tiles = nullptr;
-        Image *m_frameImage;
-        Image *m_displayRT;
-        Image *m_velocityRT;
-        Image *m_depth;
+        Image *m_frameImage = nullptr;
+        Image *m_displayRT = nullptr;
+        Image *m_velocityRT = nullptr;
+        Image *m_depth = nullptr;
     };
 } // namespace pe

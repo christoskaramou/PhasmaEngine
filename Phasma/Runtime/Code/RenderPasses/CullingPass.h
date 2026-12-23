@@ -1,6 +1,7 @@
 #pragma once
 
 #include "API/Pipeline.h"
+#include "RenderPasses/CullingPipelines.h"
 
 namespace pe
 {
@@ -25,14 +26,7 @@ namespace pe
         std::vector<PassInfo *> GetPassInfos() noexcept override
         {
             std::vector<PassInfo *> passInfos{m_passInfo.get(), m_sortPassInfo.get()};
-            if (m_clusterTraversePassInfo)
-                passInfos.push_back(m_clusterTraversePassInfo.get());
-            if (m_clusterEmitPassInfo)
-                passInfos.push_back(m_clusterEmitPassInfo.get());
-
-            if (m_instanceBvhPassInfo)
-                passInfos.push_back(m_instanceBvhPassInfo.get());
-
+            m_clusterPasses.AppendTo(passInfos);
             return passInfos;
         }
 
@@ -47,9 +41,7 @@ namespace pe
 
         Scene *m_scene = nullptr;
         std::unique_ptr<PassInfo> m_sortPassInfo = std::make_unique<PassInfo>();
-        std::unique_ptr<PassInfo> m_clusterTraversePassInfo;
-        std::unique_ptr<PassInfo> m_clusterEmitPassInfo;
-        std::unique_ptr<PassInfo> m_instanceBvhPassInfo;
+        ClusterCullPasses m_clusterPasses;
 
         // Temporal voxel occlusion: last frame's voxel-inclusive Hi-Z + UBO carrying the producing
         // view-proj tracked by VoxelHiZPyramidPass, so AABB->screen projection matches the pyramid.

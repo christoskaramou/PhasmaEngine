@@ -287,7 +287,7 @@ namespace pe
         if (!m_pathHistory || !IsPathTracing(Settings::Get<SceneSettings>().render_mode))
             return 0;
 
-        return RHII.GetFrameCounter() - m_pathFrame <= 1u ? m_pathSamples : 0u;
+        return RequireActiveSceneRendererHost().GetRenderedFrames() <= m_pathFrame ? m_pathSamples : 0u;
     }
 
     void RayTracingPass::UpdatePathHistory(Scene &scene, RayTracingPassUBO &ubo)
@@ -349,7 +349,9 @@ namespace pe
             m_liveMeshCount = scene.GetMeshCount();
         }
 
-        if (reset || RHII.GetFrameCounter() != m_pathFrame + 1u)
+        // Rendered frames: the RHI counter also counts a frame the swapchain skipped, which drew nothing to lose.
+        const bool missedFrame = RequireActiveSceneRendererHost().GetRenderedFrames() > m_pathFrame;
+        if (reset || missedFrame)
             m_pathSamples = 0;
 
         m_pathInputs = inputs;
@@ -577,6 +579,169 @@ namespace pe
         return views;
     }
 
+    RayTracingPass::FrameBindings RayTracingPass::CurrentFrameBindings(Scene &scene, uint32_t frame)
+    {
+        const Buffer *skinning = scene.GetOpenPBRSkinningBinding(frame);
+        const Buffer *meshInfo = scene.GetMeshInfoBuffer();
+
+        FrameBindings bindings;
+        bindings.lightStorage = scene.GetLightStorage(frame);
+        bindings.skinningId = skinning ? skinning->GetUniqueId() : 0;
+        bindings.meshInfoId = meshInfo ? meshInfo->GetUniqueId() : 0;
+        return bindings;
+    }
+
+    bool RayTracingPass::SceneSetReady(Scene &scene, Descriptor *set0, uint32_t frame) const
+    {
+        const bool buffersMissing = (set0->HasBinding(2) && !scene.GetUniforms(frame)) ||
+                                    (set0->HasBinding(3) && !scene.GetMeshConstants()) ||
+                                    (set0->HasBinding(5) && !scene.GetOpenPBRSkinningBinding(frame)) ||
+                                    (set0->HasBinding(6) && !scene.GetBuffer()) ||
+                                    (set0->HasBinding(7) && !scene.GetMeshInfoBuffer()) ||
+                                    (set0->HasBinding(11) && !scene.GetMaterialTable());
+        if (buffersMissing)
+            return false;
+
+        if (m_probeTracing || !set0->HasBinding(10))
+            return true;
+
+        Image *depth = RequireActiveSceneRendererHost().GetDepthStencilRT();
+        return depth && depth->GetSRV();
+    }
+
+    // All raytracing shaders share this layout, except probe raygen omits binding 10.
+    void RayTracingPass::WriteSceneSet(Scene &scene, Descriptor *set0, uint32_t frame)
+    {
+        SceneRendererHost &host = RequireActiveSceneRendererHost();
+        set0->SetAccelerationStructure(0, scene.GetTLAS());
+        if (set0->HasBinding(1))
+            set0->SetImageView(1, m_display->GetUAV(0));
+        if (set0->HasBinding(2))
+            set0->SetBuffer(2, scene.GetUniforms(frame));
+        if (set0->HasBinding(3))
+            set0->SetBuffer(3, scene.GetMeshConstants());
+        set0->SetSampler(4, m_display->GetSampler());
+        if (set0->HasBinding(5))
+            set0->SetBuffer(5, scene.GetOpenPBRSkinningBinding(frame));
+        if (set0->HasBinding(6))
+            set0->SetBuffer(6, scene.GetBuffer());
+        if (set0->HasBinding(7))
+            set0->SetBuffer(7, scene.GetMeshInfoBuffer());
+        set0->SetImageView(8, host.GetSkyBox().GetCubeMap()->GetSRV());
+        if (set0->HasBinding(9))
+            set0->SetImageView(9, host.GetIBL_LUT()->GetSRV());
+        if (!m_probeTracing && set0->HasBinding(10))
+            set0->SetImageView(10, host.GetDepthStencilRT()->GetSRV());
+        if (set0->HasBinding(11))
+            set0->SetBuffer(11, scene.GetMaterialTable());
+        set0->SetImageViews(12, scene.GetImageViews());
+        set0->Update();
+    }
+
+    // Placeholders fill the bindings while the maps are not live (cb_shadowMaps 0 keeps the hits from sampling them).
+    bool RayTracingPass::FindHitShadowMaps(Descriptor *set1, HitShadowMaps &maps) const
+    {
+        Image *placeholder = RequireActiveSceneRendererHost().GetIBL_LUT();
+        maps.live = MappedShadowViews();
+        maps.bound.assign(4, placeholder->GetSRV());
+        for (size_t c = 0; c < maps.bound.size() && !maps.live.empty(); ++c)
+            maps.bound[c] = maps.live[std::min(c, maps.live.size() - 1)];
+
+        ShadowPass *shadows = GetGlobalComponent<ShadowPass>();
+        maps.sampler = maps.live.empty() ? placeholder->GetSampler() : shadows->GetSampler();
+
+        const bool missingView = std::ranges::find(maps.bound, nullptr) != maps.bound.end();
+        return !(set1->HasBinding(10) && missingView) && !(set1->HasBinding(11) && !maps.sampler);
+    }
+
+    // The MaterialX hit groups' bindings (MaterialHitHead.slang) are in the layout only if a module hit reads them.
+    bool RayTracingPass::LightingSetReady(Scene &scene, Descriptor *set1, uint32_t frame, HitShadowMaps &shadowMaps) const
+    {
+        const bool lightsMissing = (set1->HasBinding(0) && !scene.GetLightUniform(frame)) ||
+                                   (set1->HasBinding(2) && !scene.GetLightStorage(frame));
+        const bool depthMissing = set1->HasBinding(3) && (!m_rtDepth || !m_rtDepth->GetUAV(0));
+        const bool modulesMissing = (set1->HasBinding(4) && !scene.GetMaterialByteBuffer()) ||
+                                    (set1->HasBinding(15) && scene.GetOpenPBRSamplers().empty()) ||
+                                    (set1->HasBinding(9) && !m_shapeSlots);
+        if (lightsMissing || depthMissing || modulesMissing)
+            return false;
+
+        const bool readsShadowMaps = set1->HasBinding(10) || set1->HasBinding(11);
+        if (readsShadowMaps && !FindHitShadowMaps(set1, shadowMaps))
+            return false;
+
+        const SkyBox &sky = RequireActiveSceneRendererHost().GetSkyBox();
+        Image *radiance = sky.GetOpenPBRRadiance();
+        Image *irradiance = sky.GetOpenPBRIrradiance();
+        const bool skyMissing = (set1->HasBinding(5) && (!radiance || !radiance->GetSampler())) ||
+                                (set1->HasBinding(7) && (!radiance || !radiance->GetSRV())) ||
+                                (set1->HasBinding(8) && (!irradiance || !irradiance->GetSRV()));
+        return !skyMissing;
+    }
+
+    void RayTracingPass::WriteLightingSet(Scene &scene, Descriptor *set1, uint32_t frame, const HitShadowMaps &shadowMaps)
+    {
+        if (set1->HasBinding(0))
+            set1->SetBuffer(0, scene.GetLightUniform(frame));
+        set1->SetBuffer(1, m_uniforms[frame]);
+        if (set1->HasBinding(2))
+            set1->SetBuffer(2, scene.GetLightStorage(frame));
+
+        if (set1->HasBinding(3))
+            set1->SetImageView(3, m_rtDepth->GetUAV(0));
+
+        if (m_pathHistory)
+            set1->SetImageView(16, m_pathHistory->GetUAV(0));
+
+        if (m_liveResolve)
+        {
+            for (uint32_t guide = 0; guide < 3; ++guide)
+                set1->SetImageView(17 + guide, m_guides[guide]->GetUAV(0));
+        }
+
+        if (set1->HasBinding(14))
+            set1->SetImageView(14, m_primaryVelocity->GetUAV(0));
+
+        const SkyBox &sky = RequireActiveSceneRendererHost().GetSkyBox();
+        m_boundMaterialBytes = scene.GetMaterialByteBuffer();
+        m_boundEnvRadiance = sky.GetOpenPBRRadiance();
+        if (set1->HasBinding(4))
+            set1->SetBuffer(4, m_boundMaterialBytes);
+
+        if (set1->HasBinding(15))
+            set1->SetSamplers(15, scene.GetOpenPBRSamplers());
+
+        if (set1->HasBinding(9))
+            set1->SetBuffer(9, m_shapeSlots);
+
+        if (set1->HasBinding(10) || set1->HasBinding(11))
+            m_boundShadowViews = shadowMaps.live;
+        if (set1->HasBinding(10))
+            set1->SetImageViews(10, shadowMaps.bound, {});
+        if (set1->HasBinding(11))
+            set1->SetSampler(11, shadowMaps.sampler);
+
+        if (set1->HasBinding(5))
+            set1->SetSampler(5, m_boundEnvRadiance->GetSampler());
+        if (set1->HasBinding(7))
+            set1->SetImageView(7, m_boundEnvRadiance->GetSRV());
+        if (set1->HasBinding(8))
+            set1->SetImageView(8, sky.GetOpenPBRIrradiance()->GetSRV());
+
+        set1->Update();
+    }
+
+    // Without a GI pass the probe bindings hold placeholders and `uniform` says there are no probes.
+    void RayTracingPass::WriteProbeSet(Descriptor *set2, Buffer *uniform, const GlobalIlluminationPass *gi)
+    {
+        Image *placeholder = RequireActiveSceneRendererHost().GetIBL_LUT();
+        set2->SetBuffer(0, uniform);
+        set2->SetImageView(1, gi ? gi->GetIrradianceHistory()->GetSRV() : placeholder->GetSRV());
+        set2->SetImageView(2, gi ? gi->GetDistanceHistory()->GetSRV() : placeholder->GetSRV());
+        set2->SetSampler(3, placeholder->GetSampler());
+        set2->Update();
+    }
+
     void RayTracingPass::UpdateDescriptorSets()
     {
         if (m_descriptorFrame == UINT32_MAX)
@@ -607,8 +772,6 @@ namespace pe
         if (!PrepareDerivedDescriptorUpdate())
             return;
 
-        const SkyBox &sky = rs->GetSkyBox();
-
         for (uint32_t i = 0; i < RHII.GetFrameSlotCount(); i++)
         {
             if (!UpdatesFrame(i) || i >= m_uniforms.size() || !m_uniforms[i])
@@ -629,199 +792,22 @@ namespace pe
             Descriptor *set2 = (!m_probeTracing && descriptors.size() > 2) ? descriptors[2] : nullptr;
 
             // Validate every required reflected binding before writing descriptors or clearing the stale bit.
-            Buffer *sceneUniform = scene.GetUniforms(i);
-            Buffer *meshConstants = scene.GetMeshConstants();
-            Buffer *skinning = scene.GetOpenPBRSkinningBinding(i);
-            Buffer *geometryBuffer = scene.GetBuffer();
-            Buffer *meshInfoBuffer = scene.GetMeshInfoBuffer();
-            Buffer *materialTable = scene.GetMaterialTable();
-            const bool set0BuffersMissing = (set0->HasBinding(2) && !sceneUniform) ||
-                                            (set0->HasBinding(3) && !meshConstants) ||
-                                            (set0->HasBinding(5) && !skinning) ||
-                                            (set0->HasBinding(6) && !geometryBuffer) ||
-                                            (set0->HasBinding(7) && !meshInfoBuffer) ||
-                                            (set0->HasBinding(11) && !materialTable);
-            if (set0BuffersMissing)
+            HitShadowMaps shadowMaps;
+            if (!SceneSetReady(scene, set0, i) || (set1 && !LightingSetReady(scene, set1, i, shadowMaps)))
                 continue;
 
-            Image *depthRT = rs->GetDepthStencilRT();
-            const bool needsDepthRT = !m_probeTracing && set0->HasBinding(10);
-            if (needsDepthRT && (!depthRT || !depthRT->GetSRV()))
-                continue;
-
-            Buffer *lightUniform = nullptr;
-            Buffer *lightStorage = nullptr;
-            Buffer *materialBytes = nullptr;
-            Image *envRadiance = nullptr;
-            Image *envIrradiance = nullptr;
-            std::vector<ImageView *> shadowViews;
-            std::vector<ImageView *> boundShadowViews;
-            Sampler *shadowSampler = nullptr;
-            const auto &openpbrSamplers = scene.GetOpenPBRSamplers();
-            bool needsRtDepth = false;
-            bool needsShadowMaps = false;
-            bool needsShadowSampler = false;
-            bool needsEnvSampler = false;
-            bool needsEnvRadiance = false;
-            bool needsEnvIrradiance = false;
-
+            WriteSceneSet(scene, set0, i);
             if (set1)
-            {
-                lightUniform = scene.GetLightUniform(i);
-                lightStorage = scene.GetLightStorage(i);
-                if ((set1->HasBinding(0) && !lightUniform) || (set1->HasBinding(2) && !lightStorage))
-                    continue;
-
-                needsRtDepth = set1->HasBinding(3);
-                if (needsRtDepth && (!m_rtDepth || !m_rtDepth->GetUAV(0)))
-                    continue;
-
-                materialBytes = scene.GetMaterialByteBuffer();
-                if (set1->HasBinding(4) && !materialBytes)
-                    continue;
-
-                if (set1->HasBinding(15) && openpbrSamplers.empty())
-                    continue;
-
-                if (set1->HasBinding(9) && !m_shapeSlots)
-                    continue;
-
-                needsShadowMaps = set1->HasBinding(10);
-                needsShadowSampler = set1->HasBinding(11);
-                if (needsShadowMaps || needsShadowSampler)
-                {
-                    shadowViews = MappedShadowViews();
-                    if (needsShadowMaps)
-                    {
-                        boundShadowViews.assign(4, ibl_brdf_lut->GetSRV());
-                        for (size_t c = 0; c < boundShadowViews.size() && !shadowViews.empty(); ++c)
-                            boundShadowViews[c] = shadowViews[std::min(c, shadowViews.size() - 1)];
-
-                        const bool validViews = std::all_of(boundShadowViews.begin(),
-                                                            boundShadowViews.end(),
-                                                            [](ImageView *view)
-                                                            { return view != nullptr; });
-                        if (!validViews)
-                            continue;
-                    }
-
-                    if (needsShadowSampler)
-                    {
-                        ShadowPass *shadows = GetGlobalComponent<ShadowPass>();
-                        shadowSampler = shadowViews.empty()
-                                            ? ibl_brdf_lut->GetSampler()
-                                            : (shadows ? shadows->GetSampler() : nullptr);
-                        if (!shadowSampler)
-                            continue;
-                    }
-                }
-
-                envRadiance = sky.GetOpenPBRRadiance();
-                envIrradiance = sky.GetOpenPBRIrradiance();
-                needsEnvSampler = set1->HasBinding(5);
-                needsEnvRadiance = set1->HasBinding(7);
-                needsEnvIrradiance = set1->HasBinding(8);
-                const bool missingOpenPBRSky = (needsEnvSampler && (!envRadiance || !envRadiance->GetSampler())) ||
-                                               (needsEnvRadiance && (!envRadiance || !envRadiance->GetSRV())) ||
-                                               (needsEnvIrradiance && (!envIrradiance || !envIrradiance->GetSRV()));
-                if (missingOpenPBRSky)
-                    continue;
-            }
-
-            // Set 0 (all raytracing shaders share the same descriptor set layout, except probe raygen omits binding 10)
-            set0->SetAccelerationStructure(0, scene.GetTLAS());
-            if (set0->HasBinding(1))
-                set0->SetImageView(1, m_display->GetUAV(0));
-            if (set0->HasBinding(2))
-                set0->SetBuffer(2, sceneUniform);
-            if (set0->HasBinding(3))
-                set0->SetBuffer(3, meshConstants);
-            set0->SetSampler(4, m_display->GetSampler());
-            if (set0->HasBinding(5))
-                set0->SetBuffer(5, skinning);
-            if (set0->HasBinding(6))
-                set0->SetBuffer(6, geometryBuffer);
-            if (set0->HasBinding(7))
-                set0->SetBuffer(7, meshInfoBuffer);
-            set0->SetImageView(8, skybox->GetSRV());
-            if (set0->HasBinding(9))
-                set0->SetImageView(9, ibl_brdf_lut->GetSRV());
-            if (needsDepthRT)
-                set0->SetImageView(10, depthRT->GetSRV());
-            if (set0->HasBinding(11))
-                set0->SetBuffer(11, materialTable);
-            set0->SetImageViews(12, scene.GetImageViews());
-            set0->Update();
-
-            // Set 1
-            if (set1)
-            {
-                if (set1->HasBinding(0))
-                    set1->SetBuffer(0, lightUniform);
-                set1->SetBuffer(1, m_uniforms[i]);
-                if (set1->HasBinding(2))
-                    set1->SetBuffer(2, lightStorage);
-
-                if (needsRtDepth)
-                    set1->SetImageView(3, m_rtDepth->GetUAV(0));
-
-                if (m_pathHistory)
-                    set1->SetImageView(16, m_pathHistory->GetUAV(0));
-
-                if (m_liveResolve)
-                {
-                    for (uint32_t guide = 0; guide < 3; ++guide)
-                        set1->SetImageView(17 + guide, m_guides[guide]->GetUAV(0));
-                }
-
-                if (set1->HasBinding(14))
-                    set1->SetImageView(14, m_primaryVelocity->GetUAV(0));
-
-                // MaterialX hit groups (MaterialHitHead.slang): each binding is in the layout only if a module hit reads it.
-                m_boundMaterialBytes = materialBytes;
-                m_boundEnvRadiance = envRadiance;
-                if (set1->HasBinding(4))
-                    set1->SetBuffer(4, m_boundMaterialBytes);
-
-                if (set1->HasBinding(15))
-                    set1->SetSamplers(15, openpbrSamplers);
-
-                if (set1->HasBinding(9))
-                    set1->SetBuffer(9, m_shapeSlots);
-
-                // Unused placeholders while the maps are not live (cb_shadowMaps 0 keeps the hits from sampling them).
-                if (needsShadowMaps || needsShadowSampler)
-                    m_boundShadowViews = shadowViews;
-                if (needsShadowMaps)
-                    set1->SetImageViews(10, boundShadowViews, {});
-                if (needsShadowSampler)
-                    set1->SetSampler(11, shadowSampler);
-
-                if (needsEnvSampler)
-                    set1->SetSampler(5, envRadiance->GetSampler());
-                if (needsEnvRadiance)
-                    set1->SetImageView(7, envRadiance->GetSRV());
-                if (needsEnvIrradiance)
-                    set1->SetImageView(8, envIrradiance->GetSRV());
-
-                set1->Update();
-            }
+                WriteLightingSet(scene, set1, i, shadowMaps);
 
             if (set2)
-            {
-                set2->SetBuffer(0, m_giFallbackUniform);
-                set2->SetImageView(1, ibl_brdf_lut->GetSRV());
-                set2->SetImageView(2, ibl_brdf_lut->GetSRV());
-                set2->SetSampler(3, ibl_brdf_lut->GetSampler());
-                set2->Update();
-            }
+                WriteProbeSet(set2, m_giFallbackUniform, nullptr);
 
             if (!UpdateDerivedDescriptorSets(i))
                 continue;
 
             m_frameBindings.resize(RHII.GetFrameSlotCount());
-            m_frameBindings[i] = {lightStorage, skinning ? skinning->GetUniqueId() : 0,
-                                  meshInfoBuffer ? meshInfoBuffer->GetUniqueId() : 0};
+            m_frameBindings[i] = CurrentFrameBindings(scene, i);
             m_staleDescriptorFrames &= ~(1u << i);
         }
     }
@@ -849,6 +835,68 @@ namespace pe
 
         m_descriptorFrame = frame;
         UpdateDescriptorSets();
+    }
+
+    // Bound views that no longer match (shadows toggled, maps rebuilt) trace until the sets are rewritten.
+    void RayTracingPass::SetShadowMapUniforms(RayTracingPassUBO &ubo, const std::vector<ImageView *> &shadowViews) const
+    {
+        ubo.shadowMaps = !shadowViews.empty() && shadowViews == m_boundShadowViews ? 1u : 0u;
+        if (!ubo.shadowMaps)
+            return;
+
+        const auto &gSettings = Settings::Get<SceneSettings>();
+        const Camera *camera = GetActiveScene()->GetActiveCamera();
+        ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
+        ubo.camForward = vec4(camera->GetFront(), 0.0f);
+        ubo.shadowParams = vec4(gSettings.shadow_normal_bias,
+                                gSettings.shadow_filter_radius,
+                                1.0f / static_cast<float>(gSettings.shadow_map_size),
+                                static_cast<float>(shadowViews.size()));
+        for (uint32_t c = 0; c < shadowViews.size(); ++c)
+        {
+            ubo.cascadeViewZ[c] = shadows.GetCascadeViewZ(c);
+            ubo.cascadeTexel[c] = shadows.GetCascadeTexelSizeWorld(c);
+            ubo.shadowCascades[c] = shadows.GetCascadeMatrix(c);
+        }
+    }
+
+    void RayTracingPass::SetLensUniform(RayTracingPassUBO &ubo) const
+    {
+        const Camera *camera = GetActiveScene()->GetActiveCamera();
+        if (!ActivePostProcessProfile().dof || camera->IsOrthographic())
+            return;
+
+        const float sensorHeight = camera->GetSensorHeight() * 0.001f;
+        const float focalLength = 0.5f * sensorHeight / std::tan(0.5f * camera->Fovy());
+        const float blend = std::clamp(ActivePostProcessBlend().dof, 0.0f, 1.0f);
+        const float radius = blend * focalLength / (2.0f * camera->GetFStop());
+        if (radius > 0.0f && std::isfinite(radius))
+            ubo.lens = vec4(radius, camera->GetFocusDistance(), 0.0f, 0.0f);
+    }
+
+    // Set 2 follows the GI pass's buffers, which that pass creates and releases on its own.
+    void RayTracingPass::BindProbeVolume(uint32_t frame)
+    {
+        const auto &sets = m_passInfo->GetDescriptors(frame);
+        if (sets.size() <= 2 || !sets[2] || !RequireActiveSceneRendererHost().GetIBL_LUT())
+            return;
+
+        auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
+        const bool activeGI = !m_pathHistory &&
+                              Settings::Get<SceneSettings>().global_illumination &&
+                              gi &&
+                              gi->GetProbeUniform(frame) &&
+                              gi->GetIrradianceHistory() &&
+                              gi->GetDistanceHistory();
+        Buffer *uniform = activeGI ? gi->GetProbeUniform(frame) : m_giFallbackUniform;
+        if (!uniform)
+            return;
+
+        const auto &bound = sets[2]->GetBoundResources();
+        const bool alreadyBound = std::ranges::any_of(bound, [uniform](const auto &info)
+                                                      { return info.binding == 0 && !info.buffers.empty() && info.buffers[0] == uniform; });
+        if (!alreadyBound)
+            WriteProbeSet(sets[2], uniform, activeGI ? gi : nullptr);
     }
 
     void RayTracingPass::Update()
@@ -887,39 +935,16 @@ namespace pe
         ubo.sunTanHalfAngle = std::tan(glm::radians(sunDiameter) * 0.5f);
         ubo.physicalFalloff = gSettings.physical_point_falloff ? 1u : 0u;
 
-        // Bound views that no longer match (shadows toggled, maps rebuilt) trace until the sets are rewritten below.
         const std::vector<ImageView *> shadowViews = m_reflections ? MappedShadowViews() : std::vector<ImageView *>{};
-        ubo.shadowMaps = !shadowViews.empty() && shadowViews == m_boundShadowViews ? 1u : 0u;
-        if (ubo.shadowMaps)
-        {
-            ShadowPass &shadows = *GetGlobalComponent<ShadowPass>();
-            ubo.camForward = vec4(camera->GetFront(), 0.0f);
-            ubo.shadowParams = vec4(gSettings.shadow_normal_bias,
-                                    gSettings.shadow_filter_radius,
-                                    1.0f / static_cast<float>(gSettings.shadow_map_size),
-                                    static_cast<float>(shadowViews.size()));
-            for (uint32_t c = 0; c < shadowViews.size(); ++c)
-            {
-                ubo.cascadeViewZ[c] = shadows.GetCascadeViewZ(c);
-                ubo.cascadeTexel[c] = shadows.GetCascadeTexelSizeWorld(c);
-                ubo.shadowCascades[c] = shadows.GetCascadeMatrix(c);
-            }
-        }
-
-        if (m_pathHistory && pp.dof && !camera->IsOrthographic())
-        {
-            const float sensorHeight = camera->GetSensorHeight() * 0.001f;
-            const float focalLength = 0.5f * sensorHeight / std::tan(0.5f * camera->Fovy());
-            const float blend = std::clamp(ActivePostProcessBlend().dof, 0.0f, 1.0f);
-            const float radius = blend * focalLength / (2.0f * camera->GetFStop());
-            if (radius > 0.0f && std::isfinite(radius))
-                ubo.lens = vec4(radius, camera->GetFocusDistance(), 0.0f, 0.0f);
-        }
-
+        SetShadowMapUniforms(ubo, shadowViews);
         if (m_pathHistory)
+        {
+            SetLensUniform(ubo);
             UpdatePathHistory(*GetActiveScene(), ubo);
+        }
 
         ubo.frame = RHII.GetFrameCounter();
+
         BufferRange range{};
         range.data = &ubo;
         range.size = sizeof(ubo);
@@ -934,17 +959,16 @@ namespace pe
         bool tlasChanged = tlas && m_tlas != tlas;
         bool geoChanged = geoVersion != m_lastGeometryVersion;
         const uint32_t frame = RHII.GetFrameIndex();
-        Buffer *skinning = scene.GetOpenPBRSkinningBinding(frame);
-        Buffer *meshInfo = scene.GetMeshInfoBuffer();
-        if (frame >= m_frameBindings.size() ||
-            m_frameBindings[frame].skinningId != (skinning ? skinning->GetUniqueId() : 0) ||
-            m_frameBindings[frame].meshInfoId != (meshInfo ? meshInfo->GetUniqueId() : 0))
+        const FrameBindings current = CurrentFrameBindings(scene, frame);
+        const bool frameBound = frame < m_frameBindings.size();
+        if (!frameBound ||
+            m_frameBindings[frame].skinningId != current.skinningId ||
+            m_frameBindings[frame].meshInfoId != current.meshInfoId)
         {
             m_staleDescriptorFrames |= 1u << frame;
         }
 
-        if (!tlasChanged && frame < m_frameBindings.size() &&
-            m_frameBindings[frame].lightStorage != scene.GetLightStorage(frame))
+        if (!tlasChanged && frameBound && m_frameBindings[frame].lightStorage != current.lightStorage)
         {
             RebindDescriptorSets(); // the enabled lights outgrew this frame's buffer
         }
@@ -970,33 +994,7 @@ namespace pe
             UpdateLiveResolve();
 
         if (!m_probeTracing && (m_staleDescriptorFrames & (1u << frame)) == 0u)
-        {
-            const auto &sets = m_passInfo->GetDescriptors(frame);
-            auto *gi = GetGlobalComponent<GlobalIlluminationPass>();
-            const bool activeGI = !m_pathHistory && gSettings.global_illumination &&
-                                  gi &&
-                                  gi->GetProbeUniform(frame) &&
-                                  gi->GetIrradianceHistory() &&
-                                  gi->GetDistanceHistory();
-            auto *fallback = RequireActiveSceneRendererHost().GetIBL_LUT();
-            if (sets.size() > 2 && sets[2] && fallback)
-            {
-                auto *uniform = activeGI ? gi->GetProbeUniform(frame) : m_giFallbackUniform;
-                if (!uniform)
-                    return;
-
-                const auto &bound = sets[2]->GetBoundResources();
-                if (std::any_of(bound.begin(), bound.end(), [uniform](const auto &info)
-                                { return info.binding == 0 && !info.buffers.empty() && info.buffers[0] == uniform; }))
-                    return;
-
-                sets[2]->SetBuffer(0, uniform);
-                sets[2]->SetImageView(1, activeGI ? gi->GetIrradianceHistory()->GetSRV() : fallback->GetSRV());
-                sets[2]->SetImageView(2, activeGI ? gi->GetDistanceHistory()->GetSRV() : fallback->GetSRV());
-                sets[2]->SetSampler(3, fallback->GetSampler());
-                sets[2]->Update();
-            }
-        }
+            BindProbeVolume(frame);
     }
 
     void RayTracingPass::DeclareSkinningInput(RGBuilder &builder)
@@ -1149,6 +1147,54 @@ namespace pe
         m_nextHistory = prev;
     }
 
+    void RayTracingPass::BarrierSceneBuffers(CommandBuffer *cmd, uint32_t frame)
+    {
+        Scene &scene = *GetActiveScene();
+        std::vector<BufferBarrierInfo> readBarriers;
+        Buffer *skinning = scene.GetOpenPBRSkinningBuffer(frame);
+        readBarriers.reserve(skinning ? 9 : 8);
+        auto addReadBarrier = [&](Buffer *buffer, PeAccessFlags accessMask)
+        {
+            if (!buffer)
+                return;
+
+            BufferBarrierInfo barrier{};
+            barrier.buffer = buffer;
+            barrier.stageMask = PE_STAGE_RAY_TRACING_SHADER_KHR;
+            barrier.accessMask = accessMask;
+            readBarriers.push_back(barrier);
+        };
+
+        addReadBarrier(scene.GetUniforms(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(scene.GetMeshConstants(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(skinning, PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(scene.GetBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(scene.GetMeshInfoBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(scene.GetMaterialTable(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        addReadBarrier(scene.GetLightUniform(frame), PE_ACCESS_UNIFORM_READ);
+        addReadBarrier(m_uniforms[frame], PE_ACCESS_UNIFORM_READ);
+        addReadBarrier(scene.GetLightStorage(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
+        cmd->BufferBarriers(readBarriers);
+    }
+
+    // The previous dispatch wrote these private histories, not a pass in this graph.
+    void RayTracingPass::BarrierLiveHistory(CommandBuffer *cmd)
+    {
+        const uint32_t prev = m_nextHistory ^ 1u;
+        cmd->ImageBarrier({.image = m_geometry[prev],
+                           .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR | PE_STAGE_COMPUTE_SHADER,
+                           .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        cmd->ImageBarrier({.image = m_reservoirs[prev],
+                           .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
+                           .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
+        cmd->ImageBarrier({.image = m_reservoirs[m_nextHistory],
+                           .layout = PE_IMAGE_LAYOUT_GENERAL,
+                           .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
+                           .accessMask = PE_ACCESS_SHADER_STORAGE_WRITE});
+    }
+
     void RayTracingPass::ExecutePass(CommandBuffer *cmd)
     {
         if (!m_scene)
@@ -1161,9 +1207,11 @@ namespace pe
             return;
         }
 
-        AccelerationStructure *tlas = m_scene->GetTLAS();
-        if (!tlas)
+        if (!m_scene->GetTLAS())
+        {
+            m_scene = nullptr;
             return;
+        }
 
         // Update TLAS if any transform changed
         m_scene->UpdateTLASTransformations(cmd);
@@ -1190,52 +1238,10 @@ namespace pe
 
         cmd->BeginDebugRegion("RayTracingPass");
         cmd->BindPipeline(*m_passInfo);
-        Scene &scene = *GetActiveScene();
-
-        std::vector<BufferBarrierInfo> readBarriers;
-        Buffer *skinning = scene.GetOpenPBRSkinningBuffer(frame);
-        readBarriers.reserve(skinning ? 9 : 8);
-        auto addReadBarrier = [&](Buffer *buffer, PeAccessFlags accessMask)
-        {
-            if (!buffer)
-                return;
-
-            BufferBarrierInfo barrier{};
-            barrier.buffer = buffer;
-            barrier.stageMask = PE_STAGE_RAY_TRACING_SHADER_KHR;
-            barrier.accessMask = accessMask;
-            readBarriers.push_back(barrier);
-        };
-
-        addReadBarrier(scene.GetUniforms(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(scene.GetMeshConstants(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(skinning, PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(scene.GetBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(scene.GetMeshInfoBuffer(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(scene.GetMaterialTable(), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        addReadBarrier(scene.GetLightUniform(frame), PE_ACCESS_UNIFORM_READ);
-        addReadBarrier(m_uniforms[frame], PE_ACCESS_UNIFORM_READ);
-        addReadBarrier(scene.GetLightStorage(frame), PE_ACCESS_SHADER_READ | PE_ACCESS_SHADER_STORAGE_READ);
-        if (!readBarriers.empty())
-            cmd->BufferBarriers(readBarriers);
+        BarrierSceneBuffers(cmd, frame);
 
         if (m_liveResolve)
-        {
-            // These private histories were produced by the previous dispatch, not a pass in this graph.
-            const uint32_t prev = m_nextHistory ^ 1u;
-            cmd->ImageBarrier({.image = m_geometry[prev],
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR | PE_STAGE_COMPUTE_SHADER,
-                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
-            cmd->ImageBarrier({.image = m_reservoirs[prev],
-                               .layout = PE_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
-                               .accessMask = PE_ACCESS_SHADER_SAMPLED_READ});
-            cmd->ImageBarrier({.image = m_reservoirs[m_nextHistory],
-                               .layout = PE_IMAGE_LAYOUT_GENERAL,
-                               .stageFlags = PE_STAGE_RAY_TRACING_SHADER_KHR,
-                               .accessMask = PE_ACCESS_SHADER_STORAGE_WRITE});
-        }
+            BarrierLiveHistory(cmd);
 
         const uint32_t width = m_traceWidth ? m_traceWidth : m_display->GetWidth();
         const uint32_t height = m_traceHeight ? m_traceHeight : m_display->GetHeight();
@@ -1245,7 +1251,7 @@ namespace pe
 
         if (m_pathHistory)
         {
-            m_pathFrame = RHII.GetFrameCounter();
+            m_pathFrame = RequireActiveSceneRendererHost().GetRenderedFrames() + 1; // this frame's number
             ++m_pathSamples;
         }
 
