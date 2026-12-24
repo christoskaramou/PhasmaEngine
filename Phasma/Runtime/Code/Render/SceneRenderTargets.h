@@ -40,6 +40,9 @@ namespace pe
     // The device has no bindless textures (WebGPU, or Vulkan under PHASMA_CAPS_PROFILE=webgpu): the web profile's
     // shader variants and per-mesh draws (WebGPU RHI spec decision 6).
     bool SceneUsesWebProfile();
+    // Android, or the desktop host baking its shaders ("bake_android_shaders"). Render code asks this instead of
+    // PE_ANDROID, so that bake compiles the variants the phone asks for.
+    bool SceneUsesMobileProfile();
     // Under the web profile, turns off the settings the web cannot run, caps num_cascades and snaps the shadow settings
     // to the lists below; called where they change.
     void ApplyWebProfileSettings();

@@ -1056,29 +1056,22 @@ namespace pe
 
     Image *ActiveAmbientOcclusionTarget(SceneRendererHost &renderer, const PostProcessProfile &pp)
     {
-#if defined(PE_ANDROID)
-        if (pp.ssao || pp.gtao)
-            return renderer.GetRenderTarget("ssao");
-#else
-        if (pp.gtao)
+        // Android runs SSAO in GTAO's place.
+        if (pp.gtao && !SceneUsesMobileProfile())
             return renderer.GetRenderTarget("gtao");
 
-        if (pp.ssao)
+        if (pp.ssao || pp.gtao)
             return renderer.GetRenderTarget("ssao");
-#endif
 
         return nullptr;
     }
 
     uint32_t EncodeAmbientOcclusionFlags(const PostProcessProfile &pp, const Image *aoRT)
     {
-#if defined(PE_ANDROID)
-        return aoRT && (pp.ssao || pp.gtao) ? 1u : 0u;
-#else
         if (!aoRT)
             return 0u;
 
-        if (pp.gtao)
+        if (pp.gtao && !SceneUsesMobileProfile())
         {
             uint32_t flags = 1u | 2u;
             if (pp.gtao_multi_bounce)
@@ -1088,8 +1081,7 @@ namespace pe
             return flags;
         }
 
-        return pp.ssao ? 1u : 0u;
-#endif
+        return pp.ssao || pp.gtao ? 1u : 0u;
     }
 
     void LightingFallbacks::EnsureShadows(std::vector<ImageView *> &views, uint32_t cascades)

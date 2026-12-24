@@ -89,7 +89,7 @@ namespace pe
 #if !defined(PE_WEB)
         const auto bakeVariants = [&]()
         {
-            if (!ReadRuntimeBakeWebShaders())
+            if (!ReadRuntimeBakePlayerShaders())
                 return;
 
             for (int steps = 0; steps <= kMaxFxaaSteps; ++steps)

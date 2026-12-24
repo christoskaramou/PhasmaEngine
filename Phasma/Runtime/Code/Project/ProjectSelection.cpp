@@ -195,6 +195,16 @@ namespace pe
         return ReadRuntimeFlag(kBakeWebEditorShadersSettingsKey, {});
     }
 
+    bool ReadRuntimeBakeAndroidShaders()
+    {
+        return ReadRuntimeFlag(kBakeAndroidShadersSettingsKey, {});
+    }
+
+    bool ReadRuntimeBakePlayerShaders()
+    {
+        return ReadRuntimeBakeWebShaders() || ReadRuntimeBakeAndroidShaders();
+    }
+
     bool WriteProjectSelection(const std::filesystem::path &settingsPath, const ProjectConfig &project, std::string *error)
     {
         const std::filesystem::path normalizedSettingsPath =

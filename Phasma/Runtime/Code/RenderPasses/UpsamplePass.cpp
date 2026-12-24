@@ -106,7 +106,7 @@ namespace pe
         // Every filter, so the browser can switch tiers (and Custom) without a runtime compiler.
         const auto bakeAlternates = [&]()
         {
-            if (!ReadRuntimeBakeWebShaders())
+            if (!ReadRuntimeBakePlayerShaders())
                 return;
 
             for (int filter = kBilinear; filter <= kEdgeAdaptive; ++filter)

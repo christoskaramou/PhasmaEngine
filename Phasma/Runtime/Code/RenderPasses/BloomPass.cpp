@@ -63,7 +63,7 @@ namespace pe
         // Every level count, so the browser can switch tiers (and Custom) without a runtime compiler.
         void BakeResolveLevels(ShaderDesc desc)
         {
-            if (!ReadRuntimeBakeWebShaders())
+            if (!ReadRuntimeBakePlayerShaders())
                 return;
 
             for (int levels = 2; levels <= kMaxBloomLevels; ++levels)

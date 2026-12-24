@@ -66,18 +66,34 @@ namespace pe
             Shader::Destroy(replaced);
         }
 
-        // The browser can disable TAA or lose its module, so the web bake needs the pixel shader without velocity too.
-        void BakeWebVelocityVariant([[maybe_unused]] const PassVariant &surface)
+        // The browser or phone can disable TAA or lose its module, so their bakes need the pixel shader without velocity too.
+        void BakeNoVelocityVariant([[maybe_unused]] const PassVariant &surface)
         {
 #if !defined(PE_WEB)
             static const bool bakeWeb = SceneUsesWebProfile() && ReadRuntimeBakeWebShaders();
-            if (!bakeWeb || surface.fragmentShader.empty())
+            static const bool bake = bakeWeb || ReadRuntimeBakeAndroidShaders();
+            if (!bake || surface.fragmentShader.empty())
                 return;
 
             Shader *shader = Shader::Create({.sourcePath = Path::ResolveAsset(surface.fragmentShader),
                                              .entryPoint = "mainPS",
                                              .stage = PE_SHADER_STAGE_FRAGMENT,
                                              .defines = {{"GBUFFER_NO_VELOCITY", "1"}}});
+            Shader::Destroy(shader);
+#endif
+        }
+
+        // The phone needs this one as soon as a scene shows a second alpha-blend mesh.
+        void BakeWeightedBlend()
+        {
+#if !defined(PE_WEB)
+            static const bool bake = ReadRuntimeBakeAndroidShaders();
+            if (!bake)
+                return;
+
+            Shader *shader = Shader::Create({.sourcePath = Path::RuntimeAssets + "Shaders/Gbuffer/WeightedBlend.hlsl",
+                                             .entryPoint = "mainPS",
+                                             .stage = PE_SHADER_STAGE_FRAGMENT});
             Shader::Destroy(shader);
 #endif
         }
@@ -141,7 +157,7 @@ namespace pe
             info.name = name;
             info.Apply(surface);
             if (options.writeVelocity)
-                BakeWebVelocityVariant(surface);
+                BakeNoVelocityVariant(surface);
 
             ApplyShaderVariants(info, surface, options);
             ApplyBlendStates(info, options);
@@ -645,9 +661,14 @@ namespace pe
         m_passInfo->Update();
 
         if (m_weightedColor && m_weightedEmission)
+        {
             RebuildWeighted(vertexShader);
+        }
         else
+        {
             RetirePassInfo(m_weighted);
+            BakeWeightedBlend();
+        }
 
         RebuildOptionalSurface(*m_voxelWater,
                                "gbuffer_voxel_transparent_pipeline",

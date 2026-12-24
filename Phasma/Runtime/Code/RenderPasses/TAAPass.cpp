@@ -174,7 +174,7 @@ namespace pe
         // The browser cannot compile Custom combinations or a different output format at run time.
         const auto bakeAlternate = [&]()
         {
-            if (!ReadRuntimeBakeWebShaders())
+            if (!ReadRuntimeBakePlayerShaders())
                 return;
 
             constexpr uint32_t allFlags = kFullNeighborhood | kBicubicHistory | kVarianceClip | kFilteredCurrent;

@@ -4,6 +4,7 @@
 #include "API/RHI.h"
 #include "API/Sampler.h"
 #include "API/Swapchain.h"
+#include "Project/ProjectSelection.h"
 #include "Render/SceneRendererHost.h"
 #include "Scene/HingeField.h"
 #include "Scene/Scene.h"
@@ -76,14 +77,16 @@ namespace pe
         if (!Settings::Get<SceneSettings>().openpbr)
             return false;
 
-#if defined(PE_ANDROID)
-        static bool warnedAndroid = false;
-        if (!warnedAndroid)
-            PE_WARN("openpbr: the visibility-buffer path is desktop-only; Android renders the legacy material path");
-        warnedAndroid = true;
+        if (SceneUsesMobileProfile())
+        {
+            static bool warnedAndroid = false;
+            if (!warnedAndroid)
+                PE_WARN("openpbr: the visibility-buffer path is desktop-only; Android renders the legacy material path");
+            warnedAndroid = true;
 
-        return false;
-#else
+            return false;
+        }
+
         const auto &f = RHII.GetGpuFeatureSupport();
         const bool ok = f.fragmentBarycentric && f.computeDerivativeQuads && RHII.GetGpuLimits().maxColorAttachments >= 7;
 
@@ -93,7 +96,6 @@ namespace pe
         warned = warned || !ok;
 
         return ok;
-#endif
     }
 
     bool SceneUsesOpenPBRDebug()
@@ -103,15 +105,11 @@ namespace pe
 
     bool SceneUsesClusterVisBuffer()
     {
-#if defined(PE_ANDROID)
-        return false;
-#else
-        if (SceneUsesWebProfile() || !Settings::Get<SceneSettings>().cluster_geometry)
+        if (SceneUsesMobileProfile() || SceneUsesWebProfile() || !Settings::Get<SceneSettings>().cluster_geometry)
             return false;
 
         const auto &f = RHII.GetGpuFeatureSupport();
         return f.fragmentBarycentric && RHII.GetGpuLimits().maxColorAttachments >= 7;
-#endif
     }
 
     bool SceneUsesClusterDirectShading()
@@ -221,6 +219,23 @@ namespace pe
     bool SceneUsesWebProfile()
     {
         return RHII.GetCaps().maxBindlessTextures == 0;
+    }
+
+    bool SceneUsesMobileProfile()
+    {
+#if defined(PE_ANDROID)
+        return true;
+#else
+        static const bool bake = []()
+        {
+            const bool on = ReadRuntimeBakeAndroidShaders();
+            if (on)
+                PE_INFO("[Runtime] bake_android_shaders: rendering with the Android profile");
+
+            return on;
+        }();
+        return bake;
+#endif
     }
 
     // Core WebGPU's storage texture formats (spec section 26.1.1); the rest need "texture-formats-tier1".

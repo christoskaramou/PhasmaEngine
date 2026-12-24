@@ -117,7 +117,7 @@ namespace pe
 #if !defined(PE_WEB)
         const auto bakeMeter = []()
         {
-            if (!ReadRuntimeBakeWebShaders())
+            if (!ReadRuntimeBakePlayerShaders())
                 return;
 
             try

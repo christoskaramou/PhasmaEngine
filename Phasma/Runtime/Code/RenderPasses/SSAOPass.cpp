@@ -30,18 +30,12 @@ namespace pe
 
         constexpr uint32_t kGroupSize = 8;
 
-#if defined(PE_ANDROID)
-        constexpr bool kMobileAO = true;
-#else
-        constexpr bool kMobileAO = false;
-#endif
-
         // Hemisphere samples per pixel; High is the ssao_samples default.
         constexpr int kSsaoPresetSamples[] = {8, 12, 16, 32};
 
         int EffectiveSsaoSamples(const PostProcessProfile &pp)
         {
-            if (kMobileAO)
+            if (SceneUsesMobileProfile())
                 return 8;
 
             const QualityTier tier = ResolveQualityTier(pp.ssao_quality);
@@ -78,7 +72,7 @@ namespace pe
         SceneRendererHost *rs = &RequireActiveSceneRendererHost();
         m_ssaoRT = rs->GetRenderTarget("ssao");
         if (!m_ssaoRT)
-            m_ssaoRT = rs->CreateRenderTarget("ssao", (kMobileAO || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R8_UNORM);
+            m_ssaoRT = rs->CreateRenderTarget("ssao", (SceneUsesMobileProfile() || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R8_UNORM);
 
         m_normalRT = rs->GetRenderTarget("normal");
         m_depth = rs->GetDepthStencilTarget("depthStencil");
@@ -110,7 +104,7 @@ namespace pe
         {
             ImageDesc desc{};
             // Core WebGPU has no r8 or r16f storage textures (texture-formats-tier1); SSAOCS.hlsl declares r32f there.
-            desc.format = (kMobileAO || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R16_SFLOAT;
+            desc.format = (SceneUsesMobileProfile() || SceneUsesWebProfile()) ? PE_FORMAT_R32_SFLOAT : PE_FORMAT_R16_SFLOAT;
             desc.width = halfW;
             desc.height = halfH;
             desc.usage = PE_IMAGE_USAGE_SAMPLED | PE_IMAGE_USAGE_STORAGE | PE_IMAGE_USAGE_TRANSFER_DST;
@@ -129,7 +123,7 @@ namespace pe
     {
         // R32 storage avoids optional extended storage image formats on mobile Vulkan.
         std::vector<Define> defines;
-        if (kMobileAO)
+        if (SceneUsesMobileProfile())
             defines.push_back(Define{"SSAO_R32", "1"});
 
         m_passInfo->name = "SSAO_pipeline";
@@ -239,7 +233,7 @@ namespace pe
     void SSAOPass::Update()
     {
         auto &gSettings = ActivePostProcessProfile();
-        const bool fallback = kMobileAO && gSettings.gtao;
+        const bool fallback = SceneUsesMobileProfile() && gSettings.gtao;
         const bool enabled = gSettings.ssao || fallback;
         if (!enabled || m_uniforms.empty() || !m_ssaoRT || !m_ssaoRawRT)
             return;

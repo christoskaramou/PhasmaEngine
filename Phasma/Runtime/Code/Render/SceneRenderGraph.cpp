@@ -369,10 +369,10 @@ namespace pe
                       passLastEnabledFrame.size() >= kSceneRenderGraphPassCount,
                   "Scene render graph pass init state span is too small");
 
-        // The web shader bake initialises the settings-driven passes once: the browser player cannot compile a
+        // The web and Android shader bakes initialise the settings-driven passes once: their players cannot compile a
         // shader, so a pass the game only switches on later (a settings menu, a level) must be in the bake
         // already. A pass that stays disabled is released again by ReleaseDisabledSceneRenderGraphPassComponents.
-        static const bool bakeDisabledPasses = ReadRuntimeBakeWebShaders();
+        static const bool bakeDisabledPasses = ReadRuntimeBakePlayerShaders();
         static const bool bakeEditorPasses = ReadRuntimeBakeWebEditorShaders();
         static std::array<bool, kSceneRenderGraphPassCount> baked{};
 
@@ -801,20 +801,23 @@ namespace pe
                 if (rasterGate && Scheduled(Pass::MotionBlur))
                     rows.back().detail += "; traced primary-hit velocity and depth";
 
-#if defined(PE_ANDROID)
-                const char *aoGate = rasterGate ? rasterGate : "GTAO uses SSAO on Android";
-                Post("ssao", Pass::SSAO, gs.ssao || gs.gtao, pp.ssao || pp.gtao, rasterGate, SSAOQualityDetail(pp),
-                     gs.ssao_quality, pp.ssao_quality);
-#else
-                const char *aoGate = rasterGate;
-                const char *ssaoGate = aoGate;
-                if (!aoGate && pp.gtao)
+                const bool mobile = SceneUsesMobileProfile();
+                const char *gtaoGate = rasterGate;
+                const char *ssaoGate = rasterGate;
+                if (!rasterGate && mobile)
+                    gtaoGate = "GTAO uses SSAO on Android";
+                else if (!rasterGate && pp.gtao)
                     ssaoGate = Scheduled(Pass::GTAO) ? "GTAO takes priority" : "GTAO selected but unavailable";
 
-                Post("ssao", Pass::SSAO, gs.ssao, pp.ssao, ssaoGate, SSAOQualityDetail(pp),
-                     gs.ssao_quality, pp.ssao_quality);
-#endif
-                Post("gtao", Pass::GTAO, gs.gtao, pp.gtao, aoGate, GTAOQualityDetail(pp),
+                Post("ssao",
+                     Pass::SSAO,
+                     gs.ssao || (mobile && gs.gtao),
+                     pp.ssao || (mobile && pp.gtao),
+                     ssaoGate,
+                     SSAOQualityDetail(pp),
+                     gs.ssao_quality,
+                     pp.ssao_quality);
+                Post("gtao", Pass::GTAO, gs.gtao, pp.gtao, gtaoGate, GTAOQualityDetail(pp),
                      gs.gtao_quality, pp.gtao_quality);
             }
 
@@ -1155,13 +1158,8 @@ namespace pe
         // As in Unreal, Lumen reflections (ReflectionPass, on with GI unless rt_reflections is off) replace
         // screen-space reflections. Off, lighting keeps its cubemap specular (LightPass ActiveReflections).
         const bool lumenReflections = probeTracing && gs.rt_reflections;
-#if defined(PE_ANDROID)
-        const bool gtaoEnabled = false;
-        const bool ssaoEnabled = pp.ssao || pp.gtao;
-#else
-        const bool gtaoEnabled = pp.gtao;
-        const bool ssaoEnabled = pp.ssao && !gtaoEnabled;
-#endif
+        const bool gtaoEnabled = pp.gtao && !SceneUsesMobileProfile();
+        const bool ssaoEnabled = (pp.ssao || pp.gtao) && !gtaoEnabled;
         const bool probeGizmoToggled = gs.draw_gi_probes || gs.draw_screen_probes;
         const bool probeGizmos = gs.global_illumination && probeTracing && probeGizmoToggled;
         const bool editorOverlays = gs.draw_aabbs || gs.draw_grid || probeGizmos;

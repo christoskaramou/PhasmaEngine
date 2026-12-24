@@ -49,9 +49,9 @@ namespace pe
             PE_WARN("Particle compaction unavailable: %s", error.what());
         }
 
-        // Browser players cannot compile a variant when a sparse emitter first appears.
+        // Browser and Android players cannot compile a variant when a sparse emitter first appears.
 #if !defined(PE_WEB)
-        static const bool bake = SceneUsesWebProfile() && ReadRuntimeBakeWebShaders();
+        static const bool bake = (SceneUsesWebProfile() && ReadRuntimeBakeWebShaders()) || ReadRuntimeBakeAndroidShaders();
         if (bake && !m_schedule)
         {
             m_schedule.emplace();

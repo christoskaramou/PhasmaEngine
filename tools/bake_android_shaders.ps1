@@ -8,6 +8,8 @@
 
       1. Runs a desktop Vulkan PhasmaPlayer with PHASMA_SPIRV_TARGET=1.2 so it compiles shaders
          with the *same* SPIR-V target (and therefore the same portable cache key) the device uses.
+         Its "bake_android_shaders" setting makes the host render as the phone does and initialise
+         every pass a setting can switch on, so those variants are baked whatever the scenes use.
          By default this includes temporary scene variants that cover the Android HUD's runtime
          pass toggles, plus the TAA-off/Upsample path.
       2. Harvests the resulting ShaderCache/_spv/* blobs into the APK staging dir
@@ -152,6 +154,15 @@ if ($ProjectPath) { Write-Host "[bake] project scenes  : $($ProjectScene -join '
 Write-Host "[bake] spirv-dis       : $spirvDis"
 Write-Host "[bake] staging target  : $prebaked"
 
+# A PE_ANDROID branch in the render code is one the desktop host never takes, so its shaders would be missing here and
+# abort the phone. SceneUsesMobileProfile() is the one place that may ask.
+$renderCode = "Render", "RenderPasses" | ForEach-Object { Get-ChildItem -File -Recurse (Join-Path $repoRoot "Phasma/Runtime/Code/$_") }
+$platformBranches = @($renderCode | Select-String -Pattern '^\s*#\s*(el)?if.*(PE_ANDROID|__ANDROID__)')
+if ($platformBranches.Count -ne 1 -or $platformBranches[0].Filename -ne "SceneRenderTargets.cpp") {
+    $platformBranches | ForEach-Object { Write-Host "[bake]   $($_.Path):$($_.LineNumber)" }
+    Fail "Render code must ask SceneUsesMobileProfile() instead of PE_ANDROID, or this bake misses the phone's shaders."
+}
+
 Write-Host "[bake] building desktop PhasmaPlayer bake host..."
 & cmake --build (Join-Path $repoRoot $BuildDir) --config $Config --target PhasmaPlayer
 if ($LASTEXITCODE -ne 0) {
@@ -183,7 +194,7 @@ $editorConfig = Join-Path $assetsDir "editor_config.json"
 $settingsPath = Join-Path $binDir "phasma_settings.json"
 $settingsBackup = if (Test-Path $settingsPath) { Get-Content $settingsPath -Raw } else { $null }
 function Write-BakeSettings([hashtable]$extra) {
-    Set-Content -Path $settingsPath -Value ((@{ graphics_api = "vulkan"; audio_muted = $true } + $extra) | ConvertTo-Json -Compress) -Encoding utf8
+    Set-Content -Path $settingsPath -Value ((@{ graphics_api = "vulkan"; audio_muted = $true; bake_android_shaders = $true } + $extra) | ConvertTo-Json -Compress) -Encoding utf8
 }
 function Invoke-BakeHost([string]$label, [int]$seconds) {
     Write-Host "[bake] launching PhasmaPlayer $label (PHASMA_SPIRV_TARGET=1.2, --api vulkan); waiting ${seconds}s for shader compile..."
@@ -194,6 +205,12 @@ function Invoke-BakeHost([string]$label, [int]$seconds) {
     if (-not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force
         $proc.WaitForExit() # its open files (the overlay's audio) are released only once it is gone
+        $log = if (Test-Path $logFile) { @(Get-Content $logFile) } else { @() }
+        if (-not ($log -match 'bake_android_shaders: rendering with the Android profile')) {
+            throw "The bake host ran without the Android profile, so the phone's shaders are not baked. Check $logFile."
+        }
+        $shaderError = $log | Where-Object { $_ -match '\[ERROR\].*(\[Shader\]|\[Render\]|\[Tonemap\]|[Ss]hader)' } | Select-Object -First 1
+        if ($shaderError) { throw "A shader failed in the bake host ($shaderError); it is not baked." }
         Write-Host "[bake] bake host still running after ${seconds}s (expected) -> stopped."
         return $true
     }
