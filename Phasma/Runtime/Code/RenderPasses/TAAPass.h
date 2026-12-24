@@ -57,6 +57,7 @@ namespace pe
         int m_jitterIndex = 0;
         uint32_t m_jitterFrame = UINT32_MAX; // Frame the Halton index last advanced on
         bool m_resetHistory = false;
+        uint32_t m_historyFrames = 0; // frames accumulated since the last reset or cut
         CameraContinuity m_cameraContinuity;
     };
 } // namespace pe

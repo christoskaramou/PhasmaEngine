@@ -1,5 +1,7 @@
 #pragma once
 
+#include "RenderPasses/CameraContinuity.h"
+
 namespace pe
 {
     class Scene;
@@ -31,11 +33,22 @@ namespace pe
 
     private:
         bool UsesEmissionTarget() const;
-        void SyncOutputState(::PeFormat format);
-        void ResolveEmission(CommandBuffer *cmd, Image *depth, const Camera *camera);
+        void SyncOutputState(PassInfo &info, ::PeFormat format) const;
+        void PrepareLayer(const Image &size, ::PeFormat format);
+        void PrepareCoverage(const Image &display);
+        void DestroyTargets();
+        void ResolveLayer(CommandBuffer *cmd, Image *depth, const Camera *camera);
+        void ResolveCoverage(CommandBuffer *cmd, Image *depth, Image *velocity, const Camera &camera);
 
-        Image *m_reduced = nullptr;
+        Image *m_layer = nullptr; // the particles alone, before a resolve composites them
         std::shared_ptr<PassInfo> m_resolveInfo;
+
+        // With TAA: how much of each edge pixel the nearer surface covers, averaged over the jitter cycle.
+        std::array<Image *, 2> m_coverage{};
+        uint32_t m_coverageIndex = 0;
+        bool m_resetCoverage = false;
+        CameraContinuity m_cameraContinuity;
+        std::shared_ptr<PassInfo> m_coverageInfo;
 
         const RenderGraph *m_orderGraph = nullptr;
         bool m_emission = false;

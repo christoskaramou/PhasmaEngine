@@ -24,6 +24,8 @@ namespace pe
         constexpr uint32_t kVarianceClip = 4u;
         constexpr uint32_t kFilteredCurrent = 8u;
 
+        constexpr uint32_t kJitterPhases = 16;
+
         uint32_t EffectiveTaaFlags(const PostProcessProfile &pp)
         {
             switch (ResolveQualityTier(pp.taa_quality))
@@ -147,7 +149,7 @@ namespace pe
         }
 
         m_jitterIndex = 0;
-        m_jitterPhaseCount = 16;
+        m_jitterPhaseCount = kJitterPhases;
     }
 
     void TAAPass::UpdatePassInfo()
@@ -158,7 +160,6 @@ namespace pe
             desc.sourcePath = Path::RuntimeAssets + "Shaders/TAA/TAA.hlsl";
             desc.entryPoint = "main";
             desc.stage = PE_SHADER_STAGE_COMPUTE;
-            desc.defines.push_back({"TAA_DEPTH_JITTER", "1"});
             desc.defines.push_back({"TAA_FLAGS", std::to_string(flags) + "u"});
             if (hdr)
                 desc.defines.push_back({"HDR_SCENE", "1"});
@@ -287,6 +288,7 @@ namespace pe
             float orthoNearOrigin;
             mat4 skyReprojection;
             vec2 previousDepthOffset;
+            float reactiveClipRadius;
         };
 
         // The quality tier is compiled into the shader, so a tier change swaps the pipeline here.
@@ -311,7 +313,11 @@ namespace pe
         // A reset covers a resize, a scene load and a model removal.
         const bool continuous = m_cameraContinuity.Advance(*camera);
         const bool resetRequested = std::exchange(m_resetHistory, false);
-        pc.historyValid = continuous && !resetRequested ? 1.0f : 0.0f;
+        m_historyFrames = continuous && !resetRequested ? std::min(m_historyFrames + 1, kJitterPhases) : 0;
+        pc.historyValid = m_historyFrames > 0 ? 1.0f : 0.0f;
+
+        // Just after a cut the history of a glowing line is still rough: hold it closer to the current frame.
+        pc.reactiveClipRadius = m_historyFrames == kJitterPhases ? 1.5f : 1.0f;
         pc.skyReprojection = camera->GetSkyReprojection();
         pc.previousDepthOffset = camera->GetPrevProjJitter() * 0.5f;
 

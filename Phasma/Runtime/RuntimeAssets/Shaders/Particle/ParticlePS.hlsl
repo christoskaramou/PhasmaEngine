@@ -88,32 +88,42 @@ float Visibility(float z, float surface, float4 parameters)
     return saturate(gap / 0.10);
 }
 
+float LoadSceneDepth(int2 texel, int2 last)
+{
+    return sceneDepth.Load(int3(clamp(texel, int2(0, 0), last), 0));
+}
+
+// The smaller of the two one-sided slopes stays on this surface at an edge. Opposite signs are a ridge or a thin object.
+float SurfaceSlope(float before, float centre, float after)
+{
+    const float backward = centre - before;
+    const float forward = after - centre;
+    if (backward * forward <= 0.0)
+        return 0.0;
+
+    return abs(backward) < abs(forward) ? backward : forward;
+}
+
 float CurrentCoverage(ParticleDepthInput input)
 {
     uint width, height;
     sceneDepth.GetDimensions(width, height);
-    float2 uv = input.pos.xy / abs(input.depthParameters.xy) + input.depthJitter;
-    float2 position = uv * float2(width, height);
-    int2 last = int2(width, height) - 1;
-    int2 centre = clamp(int2(position), int2(0, 0), last);
-    float z = sceneDepth.Load(int3(centre, 0));
-    float visibility = Visibility(input.pos.z, z, input.depthParameters);
-    if (all(input.depthJitter == 0.0) || visibility == 0.0)
-        return visibility;
+    const int2 last = int2(width, height) - 1;
+    const float2 uv = input.pos.xy / abs(input.depthParameters.xy) + input.depthJitter;
+    const float2 position = uv * float2(width, height);
+    const int2 centre = clamp(int2(position), int2(0, 0), last);
+    float surface = LoadSceneDepth(centre, last);
 
-    // Filter visibility, never raw depth. Keep opaque centre samples closed on reveals.
-    float2 fraction = frac(position - 0.5);
-    float coverage = 0.0;
-    for (int i = 0; i < 4; ++i)
+    // Follow the surface from its jittered texel to this position, or the line where it cuts a particle moves every frame.
+    if (any(input.depthJitter != 0.0))
     {
-        int2 delta = int2(i & 1, i >> 1);
-        int2 at = clamp(int2(floor(position - 0.5)) + delta, int2(0, 0), last);
-        float2 w = lerp(1.0 - fraction, fraction, float2(delta));
-        float surface = sceneDepth.Load(int3(at, 0));
-        coverage += w.x * w.y * Visibility(input.pos.z, surface, input.depthParameters);
+        const float2 slope = float2(
+            SurfaceSlope(LoadSceneDepth(centre - int2(1, 0), last), surface, LoadSceneDepth(centre + int2(1, 0), last)),
+            SurfaceSlope(LoadSceneDepth(centre - int2(0, 1), last), surface, LoadSceneDepth(centre + int2(0, 1), last)));
+        surface += dot(slope, position - (float2(centre) + 0.5));
     }
 
-    return min(coverage, visibility);
+    return Visibility(input.pos.z, surface, input.depthParameters);
 }
 
 PS_OUTPUT_Particle mainPS(ParticleDepthInput input)

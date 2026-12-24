@@ -403,6 +403,168 @@ namespace pe
 
             return true;
         }
+
+        // Largest sun texel, in screen pixels, a page may have while the sun turns. Zero keeps the requested level.
+        constexpr std::array<float, 11> kSunTexelPixels = {
+            0.0f, 0.71f, 1.0f, 1.41f, 2.0f, 2.83f, 4.0f, 5.66f, 8.0f, 11.3f, 16.0f};
+        constexpr float kStillTexelPixels = 0.5f;
+        constexpr float kClipmapReach = 0.45f; // share of its width a level serves around the camera
+
+        // The center 4x4 pages of a clipmap, kept ready in the coarsest ones for camera turns.
+        constexpr uint32_t kFirstPinnedPage = kVsmPagesPerAxis / 2u - 2u;
+        constexpr uint32_t kLastPinnedPage = kVsmPagesPerAxis / 2u + 1u;
+
+        VsmPixelSize MeasurePixel(const Camera &camera, uint32_t screenHeight)
+        {
+            const float height = static_cast<float>(std::max(screenHeight, 1u));
+            const float projectionScale = std::max(std::abs(camera.GetProjection()[1][1]), 1e-6f);
+            const float pixel = 2.0f / (projectionScale * height);
+            if (camera.IsOrthographic())
+                return {.atCamera = pixel, .perMeter = 0.0f, .radians = 1.0f / height};
+
+            return {.atCamera = 0.0f, .perMeter = pixel, .radians = pixel};
+        }
+
+        // The page's square around the camera, in the light space of the view it was requested in.
+        struct SunPageArea
+        {
+            vec2 center;
+            float halfSize;
+            float nearestReceiver;
+            float depthReach;
+        };
+
+        SunPageArea MeasureSunPage(const VsmSunPage &page, const VsmSunView &view)
+        {
+            const float levelWidth = view.level0Width * static_cast<float>(1u << page.level);
+            const float pageSize = levelWidth / static_cast<float>(kVsmPagesPerAxis);
+            const vec2 center((static_cast<float>(page.worldX) + 0.5f) * pageSize,
+                              (static_cast<float>(page.worldY) + 0.5f) * pageSize);
+            const vec2 fromCamera = glm::abs(center - vec2(view.cameraLightSpace));
+            const vec2 toEdge = glm::max(fromCamera - vec2(pageSize * 0.5f), vec2(0.0f));
+            const float edgeDistance = glm::length(toEdge);
+            const float finerReach = page.level > 0u ? levelWidth * 0.5f * kClipmapReach : 0.0f;
+            const float reach = levelWidth * (page.level + 1u < kVsmClipmapCount ? kClipmapReach : 0.5f);
+
+            return {
+                .center = center,
+                .halfSize = pageSize * 0.5f,
+                .nearestReceiver = std::max(edgeDistance, finerReach),
+                .depthReach = std::sqrt(std::max(reach * reach - edgeDistance * edgeDistance, 0.0f)),
+            };
+        }
+
+        uint32_t CoarsenSunLevel(uint32_t level, float level0Width, float largestTexel)
+        {
+            const float level0Texel = level0Width / static_cast<float>(kVsmVirtualSize);
+            while (level + 1u < kVsmClipmapCount && level0Texel * static_cast<float>(2u << level) <= largestTexel)
+                ++level;
+
+            return level;
+        }
+
+        struct SunPageRange
+        {
+            uint32_t level;
+            ivec2 first;
+            ivec2 last;
+        };
+
+        // The pages of one view that cover the receivers of a page requested in another. The receivers' depth is unknown,
+        // so the range covers every depth the requested level serves, up to one page of shift.
+        SunPageRange CoverSunPage(const VsmSunPage &request,
+                                  const VsmSunView &recorded,
+                                  const VsmSunView &target,
+                                  const mat3 &turn,
+                                  const VsmPixelSize &pixel,
+                                  float texelPixels)
+        {
+            // VsmMarkPagesCS also requests the neighbour of a receiver this close to the edge of its page.
+            constexpr float kMarkedEdge = 2.0f * 2.0f / static_cast<float>(kVsmPageSize);
+
+            const SunPageArea area = MeasureSunPage(request, recorded);
+            const float largestTexel = texelPixels * (pixel.atCamera + pixel.perMeter * area.nearestReceiver);
+            const uint32_t level = CoarsenSunLevel(request.level, target.level0Width, largestTexel);
+            const float pageSize =
+                target.level0Width * static_cast<float>(1u << level) / static_cast<float>(kVsmPagesPerAxis);
+
+            const vec2 center = vec2(turn * vec3(area.center, recorded.cameraLightSpace.z));
+            const vec2 turnedSquare = glm::abs(vec2(turn[0])) + glm::abs(vec2(turn[1]));
+            const vec2 depthShift = glm::min(glm::abs(vec2(turn[2])) * area.depthReach, vec2(pageSize));
+            const vec2 half = turnedSquare * area.halfSize * (1.0f - kMarkedEdge) + depthShift;
+            return {
+                .level = level,
+                .first = ivec2(glm::floor((center - half) / pageSize)),
+                .last = ivec2(glm::floor((center + half) / pageSize)),
+            };
+        }
+
+        // A camera that turns before its requests arrive finds these pages, 16 m or more to every side.
+        void PlanPinnedPages(const VsmSunView &target, std::vector<VsmSunPage> &plan)
+        {
+            constexpr uint32_t kCoarsest = kVsmClipmapCount - 1u;
+
+            for (uint32_t y = kFirstPinnedPage; y <= kLastPinnedPage; ++y)
+            {
+                for (uint32_t x = kFirstPinnedPage; x <= kLastPinnedPage; ++x)
+                {
+                    plan.push_back({
+                        .level = kCoarsest,
+                        .worldX = target.originX[kCoarsest] + static_cast<int32_t>(x),
+                        .worldY = target.originY[kCoarsest] + static_cast<int32_t>(y),
+                        .fallbackOnly = true,
+                    });
+                }
+            }
+        }
+
+        // Adds the pages of the target view that cover the requested ones and are not in the plan yet.
+        void PlanSunPages(const std::vector<VsmSunPage> &requests,
+                          const VsmSunView &recorded,
+                          const VsmSunView &target,
+                          const VsmPixelSize &pixel,
+                          float texelPixels,
+                          std::vector<VsmSunPage> &plan)
+        {
+            const mat3 turn = mat3(target.lightRotation) * glm::transpose(mat3(recorded.lightRotation));
+            std::vector<int32_t> planned(kVsmTotalVirtualPages, -1);
+            const auto plannedIndex = [&](uint32_t level, uint32_t localX, uint32_t localY) -> int32_t &
+            {
+                return planned[level * kVsmPagesPerLevel + localY * kVsmPagesPerAxis + localX];
+            };
+
+            for (size_t i = 0u; i < plan.size(); ++i)
+            {
+                const VsmSunPage &page = plan[i];
+                plannedIndex(page.level,
+                             static_cast<uint32_t>(page.worldX - target.originX[page.level]),
+                             static_cast<uint32_t>(page.worldY - target.originY[page.level])) = static_cast<int32_t>(i);
+            }
+
+            for (const VsmSunPage &request : requests)
+            {
+                const SunPageRange range = CoverSunPage(request, recorded, target, turn, pixel, texelPixels);
+                for (int32_t worldY = range.first.y; worldY <= range.last.y; ++worldY)
+                {
+                    for (int32_t worldX = range.first.x; worldX <= range.last.x; ++worldX)
+                    {
+                        const uint32_t localX = static_cast<uint32_t>(worldX - target.originX[range.level]);
+                        const uint32_t localY = static_cast<uint32_t>(worldY - target.originY[range.level]);
+                        if (localX >= kVsmPagesPerAxis || localY >= kVsmPagesPerAxis)
+                            continue;
+
+                        int32_t &index = plannedIndex(range.level, localX, localY);
+                        if (index < 0)
+                        {
+                            index = static_cast<int32_t>(plan.size());
+                            plan.push_back({range.level, worldX, worldY, request.fallbackOnly});
+                        }
+
+                        plan[index].fallbackOnly = plan[index].fallbackOnly && request.fallbackOnly;
+                    }
+                }
+            }
+        }
     } // namespace
 
     void SetShadowDepthBias(CommandBuffer *cmd)
@@ -737,6 +899,15 @@ namespace pe
         return static_cast<size_t>(kVsmMaxDirtyPagesPerLevel) * maxDrawsPerPage * PE_DRAW_INDEXED_INDIRECT_COMMAND_SIZE;
     }
 
+    // Static and moving casters of both sun views upload to separate ranges: each bin dispatch reads its own.
+    static constexpr uint32_t kBinPageSets = 4u;
+
+    static constexpr uint32_t BinPageOffset(uint32_t level, bool movingCasters)
+    {
+        const uint32_t set = (IsNextSunLevel(level) ? 2u : 0u) + (movingCasters ? 1u : 0u);
+        return (set * kVsmClipmapCount + SunClipmap(level)) * kVsmMaxDirtyPagesPerLevel;
+    }
+
     void VirtualShadowMapPass::EnsureBinBuffers()
     {
         const uint32_t swapCount = RHII.GetFrameSlotCount();
@@ -749,10 +920,8 @@ namespace pe
 
         DestroyBinBuffers();
 
-        // Reserve two halves: [0..kVsmClipmapCount) for static pages and [kVsmClipmapCount..2*kVsmClipmapCount)
-        // for dynamic composite pages so CPU uploads never clobber an in-flight static bin dispatch.
         const size_t dirtyPagesBytes =
-            2u * static_cast<size_t>(kVsmClipmapCount) * kVsmMaxDirtyPagesPerLevel * sizeof(DirtyPage);
+            static_cast<size_t>(kBinPageSets) * kVsmClipmapCount * kVsmMaxDirtyPagesPerLevel * sizeof(DirtyPage);
 
         m_binDirtyPages.resize(swapCount, nullptr);
         m_binCounters.resize(swapCount, nullptr);
@@ -1186,16 +1355,13 @@ namespace pe
 
     void VirtualShadowMapPass::CalculateClipmaps(Camera *camera)
     {
+        constexpr float kSameSunDirection = 0.9999999f;
+
         Scene *scene = GetActiveScene();
         const auto &gs = Settings::Get<SceneSettings>();
 
-        const vec3 resolvedLightDir = ResolvePrimaryLightDir(scene);
-        const bool lightChanged = !m_cacheInitialized ||
-                                  glm::dot(resolvedLightDir, m_lastLightDir) < 0.9999999f;
-        m_lightDir = lightChanged ? resolvedLightDir : m_lastLightDir;
-
-        const mat4 lightRot = lookAt(vec3(0.0f), m_lightDir, UpForDirection(m_lightDir));
-        const vec4 camLight = lightRot * vec4(camera->GetPosition(), 1.0f);
+        const vec3 sunDirection = ResolvePrimaryLightDir(scene);
+        TrackSunSpeed(sunDirection);
 
         // Keep outer clipmap (level 5) wide enough to cover +/-shadow_distance around the camera,
         // with a 32 m L0 floor (3.9 mm texels, 0.5 m pages) so dense courtyards never saturate the
@@ -1205,28 +1371,83 @@ namespace pe
                                                static_cast<float>(1u << (kVsmClipmapCount - 1u)));
         const float minCasterDepth = std::max(gs.shadow_distance, level0Width);
 
-        const uint64_t fullInvVersion = scene ? scene->GetShadowFullInvalidationVersion() : 0ull;
-        const bool depthShifted = std::abs(camLight.z - m_depthCenterZ) > minCasterDepth * 0.25f;
+        const bool sunMoved = glm::dot(sunDirection, m_sunView.lightDirection) < kSameSunDirection;
+        UpdatePendingInvalidation(scene, sunMoved);
+
+        const vec3 newDirection = !m_cacheInitialized || sunMoved ? sunDirection : m_sunView.lightDirection;
+        const float cameraDepth = (m_sunView.lightRotation * vec4(camera->GetPosition(), 1.0f)).z;
+        const bool depthShifted = std::abs(cameraDepth - m_sunView.depthCenterZ) > minCasterDepth * 0.25f;
+        if (m_pendingGridChanged || m_pendingFullInvalidate)
+        {
+            // Pages of a dropped cache have to be drawn anyway, so they start on the current sun.
+            AimSunView(m_sunView, newDirection, *camera);
+            m_drawsNextSunView = false;
+        }
+        else if (!m_drawsNextSunView && (sunMoved || depthShifted))
+        {
+            AimSunView(m_nextSunView, newDirection, *camera);
+            m_drawsNextSunView = true;
+            m_nextSunViewPlanned = false;
+        }
+
+        const Image *display = RequireActiveSceneRendererHost().GetDisplayRT();
+        m_pixelSize = MeasurePixel(*camera, display ? display->GetHeight() : 1080u);
+
+        UpdateMarkingUniforms(*camera);
+        PlaceSunView(m_sunView, *camera, level0Width);
+        if (m_drawsNextSunView)
+            PlaceSunView(m_nextSunView, *camera, level0Width);
+    }
+
+    void VirtualShadowMapPass::UpdatePendingInvalidation(const Scene *scene, bool sunMoved)
+    {
+        const auto &gs = Settings::Get<SceneSettings>();
+        const uint32_t nextRhiFrame = static_cast<uint32_t>(m_lastExecuteFrameCounter) + 1u;
+        const bool skippedFrames = m_lastExecuteFrameCounter != ~0ull && RHII.GetFrameCounter() != nextRhiFrame;
         const bool shadowDistanceChanged = std::abs(gs.shadow_distance - m_lastShadowDistance) > 1e-4f;
+        const uint64_t fullInvVersion = scene ? scene->GetShadowFullInvalidationVersion() : 0ull;
         const bool sceneInvalidated = fullInvVersion != m_lastFullInvalidationVersion;
 
-        // Decide full-cache invalidation and depth projection before uploading uniforms so
-        // frame N renders and caches pages with the exact same zCenter that frame N+1 samples.
+        m_pendingShadowDistance = gs.shadow_distance;
         m_pendingRasterSettings = ReadRasterSettings(gs);
-        m_pendingGridChanged = !m_cacheInitialized || lightChanged || shadowDistanceChanged;
-        m_pendingClipmapInvalidate = m_pendingGridChanged || depthShifted;
+        m_pendingGridChanged = m_pendingGridChanged ||
+                               !m_cacheInitialized ||
+                               shadowDistanceChanged ||
+                               (skippedFrames && sunMoved);
         m_pendingSceneInvalidated = m_pendingSceneInvalidated || !m_cacheInitialized || sceneInvalidated;
         m_pendingFullInvalidate = !m_cacheInitialized ||
                                   sceneInvalidated ||
                                   m_pendingRasterSettings != m_cachedRasterSettings;
+    }
 
-        const bool recenterDepth = m_pendingClipmapInvalidate || m_pendingFullInvalidate;
-        m_pendingDepthCenterZ = recenterDepth ? camLight.z : m_depthCenterZ;
-        m_pendingShadowDistance = gs.shadow_distance;
+    void VirtualShadowMapPass::TrackSunSpeed(const vec3 &sunDirection)
+    {
+        constexpr uint32_t kStoppedFrames = 8u; // scripts may move the sun only every few frames
 
-        UpdateMarkingUniforms(*camera);
-        for (uint32_t level = 0; level < kVsmClipmapCount; ++level)
-            PlaceClipmapLevel(level, level0Width * static_cast<float>(1u << level), lightRot, camLight);
+        if (!m_cacheInitialized)
+        {
+            m_sunRadiansPerFrame = 0.0f;
+            m_sunStillFrames = 0u;
+        }
+        else if (sunDirection != m_lastSunDirection)
+        {
+            const float turned = glm::length(sunDirection - m_lastSunDirection);
+            m_sunRadiansPerFrame = turned / static_cast<float>(std::min(m_sunStillFrames + 1u, kStoppedFrames));
+            m_sunStillFrames = 0u;
+        }
+        else if (++m_sunStillFrames >= kStoppedFrames)
+        {
+            m_sunRadiansPerFrame = 0.0f;
+        }
+
+        m_lastSunDirection = sunDirection;
+    }
+
+    void VirtualShadowMapPass::AimSunView(VsmSunView &view, const vec3 &lightDirection, const Camera &camera) const
+    {
+        view.lightDirection = lightDirection;
+        view.lightRotation = lookAt(vec3(0.0f), lightDirection, UpForDirection(lightDirection));
+        view.depthCenterZ = (view.lightRotation * vec4(camera.GetPosition(), 1.0f)).z;
     }
 
     void VirtualShadowMapPass::UpdateMarkingUniforms(Camera &camera)
@@ -1248,45 +1469,54 @@ namespace pe
         m_ubo.vsmCamForward = vec4(forwardLen > 1e-6f ? (forwardDir / forwardLen) : vec3(0.0f, 0.0f, 1.0f), 0.0f);
     }
 
-    void VirtualShadowMapPass::PlaceClipmapLevel(uint32_t level,
-                                                 float levelWidth,
-                                                 const mat4 &lightRotation,
-                                                 const vec4 &cameraLightSpace)
+    void VirtualShadowMapPass::PlaceSunView(VsmSunView &view, const Camera &camera, float level0Width)
     {
-        const float halfWidth = levelWidth * 0.5f;
-        const float pageWorldSize = levelWidth / static_cast<float>(kVsmPagesPerAxis);
-        const float texelSizeWorld = levelWidth / static_cast<float>(kVsmVirtualSize);
-        const float splitMaxDist = (level == kVsmClipmapCount - 1u) ? 1e30f : (levelWidth * 0.45f);
+        view.level0Width = level0Width;
+        view.cameraLightSpace = vec3(view.lightRotation * vec4(camera.GetPosition(), 1.0f));
 
-        const int32_t cameraPageX = static_cast<int32_t>(std::floor(cameraLightSpace.x / pageWorldSize));
-        const int32_t cameraPageY = static_cast<int32_t>(std::floor(cameraLightSpace.y / pageWorldSize));
-        const int32_t originPageX = cameraPageX - kClipmapHalfPages;
-        const int32_t originPageY = cameraPageY - kClipmapHalfPages;
-        if (originPageX != m_originPageX[level] || originPageY != m_originPageY[level])
+        for (uint32_t level = 0u; level < kVsmClipmapCount; ++level)
         {
-            m_originPageX[level] = originPageX;
-            m_originPageY[level] = originPageY;
-            m_cpuPageTableDirty = true;
+            const float levelWidth = level0Width * static_cast<float>(1u << level);
+            const float halfWidth = levelWidth * 0.5f;
+            const float pageWorldSize = levelWidth / static_cast<float>(kVsmPagesPerAxis);
+            const float texelSizeWorld = levelWidth / static_cast<float>(kVsmVirtualSize);
+            const float splitMaxDist = (level == kVsmClipmapCount - 1u) ? 1e30f : (levelWidth * kClipmapReach);
+
+            const int32_t cameraPageX = static_cast<int32_t>(std::floor(view.cameraLightSpace.x / pageWorldSize));
+            const int32_t cameraPageY = static_cast<int32_t>(std::floor(view.cameraLightSpace.y / pageWorldSize));
+            const int32_t originPageX = cameraPageX - kClipmapHalfPages;
+            const int32_t originPageY = cameraPageY - kClipmapHalfPages;
+            if (originPageX != view.originX[level] || originPageY != view.originY[level])
+            {
+                view.originX[level] = originPageX;
+                view.originY[level] = originPageY;
+                m_cpuPageTableDirty = true;
+            }
+
+            const float centerX = static_cast<float>(cameraPageX) * pageWorldSize;
+            const float centerY = static_cast<float>(cameraPageY) * pageWorldSize;
+
+            // Rebuilding the basis from two distant world positions can rotate cached page keys.
+            mat4 lightView = view.lightRotation;
+            lightView[3] = vec4(-centerX, -centerY, -view.depthCenterZ, 1.0f);
+
+            const float casterDepth = std::max(m_pendingShadowDistance, levelWidth);
+            const mat4 lightOrtho = ortho(-halfWidth, halfWidth, -halfWidth, halfWidth, casterDepth, -casterDepth);
+
+            view.viewProj[level] = lightOrtho * lightView;
+            m_ubo.vsmLevelParams[level] = vec4(texelSizeWorld, levelWidth, pageWorldSize, splitMaxDist);
         }
+    }
 
-        const float centerX = static_cast<float>(cameraPageX) * pageWorldSize;
-        const float centerY = static_cast<float>(cameraPageY) * pageWorldSize;
-
-        // Rebuilding the basis from two distant world positions can rotate cached page keys.
-        mat4 lightView = lightRotation;
-        lightView[3] = vec4(-centerX, -centerY, -m_pendingDepthCenterZ, 1.0f);
-
-        const float casterDepth = std::max(m_pendingShadowDistance, levelWidth);
-        const mat4 lightOrtho = ortho(-halfWidth, halfWidth, -halfWidth, halfWidth, casterDepth, -casterDepth);
-
-        m_ubo.vsmLevelParams[level] = vec4(texelSizeWorld, levelWidth, pageWorldSize, splitMaxDist);
-        m_ubo.vsmViewProj[level] = lightOrtho * lightView;
+    const VsmSunView &VirtualShadowMapPass::SunViewOf(uint32_t level) const
+    {
+        return IsNextSunLevel(level) ? m_nextSunView : m_sunView;
     }
 
     const mat4 &VirtualShadowMapPass::LevelViewProj(uint32_t level) const
     {
-        if (level < kVsmClipmapCount)
-            return m_ubo.vsmViewProj[level];
+        if (IsSunLevel(level))
+            return SunViewOf(level).viewProj[SunClipmap(level)];
 
         if (level < kVsmPointLevelBase)
             return m_ubo.vsmSpotViewProj[level - kVsmSpotLevelBase];
@@ -1296,7 +1526,7 @@ namespace pe
 
     uint32_t VirtualShadowMapPass::LevelPagesPerAxis(uint32_t level) const
     {
-        if (level < kVsmClipmapCount)
+        if (IsSunLevel(level))
             return kVsmPagesPerAxis;
 
         if (level < kVsmPointLevelBase)
@@ -1307,7 +1537,7 @@ namespace pe
 
     uint32_t VirtualShadowMapPass::LevelVirtualSize(uint32_t level) const
     {
-        if (level < kVsmClipmapCount)
+        if (IsSunLevel(level))
             return kVsmVirtualSize;
 
         if (level < kVsmPointLevelBase)
@@ -1329,18 +1559,18 @@ namespace pe
 
     int32_t VirtualShadowMapPass::LevelOriginX(uint32_t level) const
     {
-        return level < kVsmClipmapCount ? m_originPageX[level] : 0;
+        return IsSunLevel(level) ? SunViewOf(level).originX[SunClipmap(level)] : 0;
     }
 
     int32_t VirtualShadowMapPass::LevelOriginY(uint32_t level) const
     {
-        return level < kVsmClipmapCount ? m_originPageY[level] : 0;
+        return IsSunLevel(level) ? SunViewOf(level).originY[SunClipmap(level)] : 0;
     }
 
     float VirtualShadowMapPass::LevelTexelSizeWorld(uint32_t level) const
     {
-        if (level < kVsmClipmapCount)
-            return m_ubo.vsmLevelParams[level].x;
+        if (IsSunLevel(level))
+            return m_ubo.vsmLevelParams[SunClipmap(level)].x;
 
         if (level < kVsmPointLevelBase)
             return m_spotCache[level - kVsmSpotLevelBase].texelSizeWorld;
@@ -1816,14 +2046,19 @@ namespace pe
         CalculateSpotLights(scene);
         CalculatePointLights(scene, camera);
 
-        const uint32_t frame = RHII.GetFrameIndex();
+        UploadUniforms();
+        UpdateFrameDescriptors(RHII.GetFrameIndex(), scene);
+    }
+
+    void VirtualShadowMapPass::UploadUniforms()
+    {
+        std::copy(m_sunView.viewProj.begin(), m_sunView.viewProj.end(), m_ubo.vsmViewProj);
+
         BufferRange range{};
         range.data = &m_ubo;
         range.size = sizeof(VsmUniforms);
         range.offset = 0;
-        m_uniforms[frame]->Copy(1, &range, false);
-
-        UpdateFrameDescriptors(frame, scene);
+        m_uniforms[RHII.GetFrameIndex()]->Copy(1, &range, false);
     }
 
     void VirtualShadowMapPass::DeclareInputs(RGBuilder &builder)
@@ -1844,20 +2079,13 @@ namespace pe
             builder.WriteBuffer(m_pageTableBuffer);
     }
 
-    void VirtualShadowMapPass::AdoptPendingClipmapView()
-    {
-        m_lastLightDir = m_lightDir;
-        m_depthCenterZ = m_pendingDepthCenterZ;
-        m_lastShadowDistance = m_pendingShadowDistance;
-    }
-
     void VirtualShadowMapPass::InvalidateCache(uint64_t fullInvVersion, uint64_t transformVersion)
     {
         for (PhysicalPageSlot &slot : m_physicalSlots)
             slot = {};
 
         m_worldKeyToSlot.clear();
-        AdoptPendingClipmapView();
+        m_lastShadowDistance = m_pendingShadowDistance;
         m_cachedRasterSettings = m_pendingRasterSettings;
         m_lastFullInvalidationVersion = fullInvVersion;
         m_lastTransformVersion = transformVersion;
@@ -2082,7 +2310,7 @@ namespace pe
                                                                LevelViewProj(level),
                                                                LevelPagesPerAxis(level),
                                                                LevelVirtualSize(level),
-                                                               level >= kVsmClipmapCount,
+                                                               !IsSunLevel(level),
                                                                range,
                                                                true))
         {
@@ -2125,8 +2353,9 @@ namespace pe
         {
             // Keep near clipmaps (L0/L1) animating every frame; stagger coarser clipmaps where world texels
             // are large so animated foliage/curtains stay smooth without redundant full-atlas re-composites.
-            const bool local = level >= kVsmClipmapCount;
-            const uint32_t frameStride = local || level < 2u ? 1u : 1u << (level - 1u);
+            const bool local = !IsSunLevel(level);
+            const uint32_t clipmap = SunClipmap(level);
+            const uint32_t frameStride = local || clipmap < 2u ? 1u : 1u << (clipmap - 1u);
             if ((m_frameCounter & (frameStride - 1u)) != 0u)
                 continue;
 
@@ -2281,8 +2510,8 @@ namespace pe
         RequestState state{};
         state.gridGeneration = m_gridGeneration;
         state.pageRemovalVersion = m_pageRemovalVersion;
-        state.originX = m_originPageX;
-        state.originY = m_originPageY;
+        state.originX = m_sunView.originX;
+        state.originY = m_sunView.originY;
 
         for (uint32_t s = 0u; s < kVsmMaxSpotLights; ++s)
         {
@@ -2326,7 +2555,7 @@ namespace pe
                 slot.fallbackOnly = false;
             }
 
-            if (visible)
+            if (visible && !IsNextSunLevel(level))
                 m_lastActiveSlots.push_back(cached->second);
 
             return true;
@@ -2346,15 +2575,12 @@ namespace pe
     // and pans always have cached fallback coverage during readback latency.
     uint32_t VirtualShadowMapPass::PinCoarseClipmapPages()
     {
-        constexpr uint32_t kFirstPinned = static_cast<uint32_t>(kClipmapHalfPages) - 2u;
-        constexpr uint32_t kLastPinned = static_cast<uint32_t>(kClipmapHalfPages) + 1u;
-
         uint32_t hits = 0u;
         for (uint32_t level : {kVsmClipmapCount - 1u, kVsmClipmapCount - 2u})
         {
-            for (uint32_t y = kFirstPinned; y <= kLastPinned; ++y)
+            for (uint32_t y = kFirstPinnedPage; y <= kLastPinnedPage; ++y)
             {
-                for (uint32_t x = kFirstPinned; x <= kLastPinned; ++x)
+                for (uint32_t x = kFirstPinnedPage; x <= kLastPinnedPage; ++x)
                     hits += RequestPage(level, x, y, true, false) ? 1u : 0u;
             }
         }
@@ -2362,60 +2588,83 @@ namespace pe
         return hits;
     }
 
-    uint32_t VirtualShadowMapPass::ScanClipmapRequests(const uint32_t *requests, const RequestState &recorded)
+    // The page request words the GPU wrote when this frame slot was last recorded, or null.
+    const uint32_t *VirtualShadowMapPass::RecordedRequestWords(uint32_t frame) const
+    {
+        const bool recorded = frame < m_recordedRequests.size() && m_recordedRequests[frame].valid;
+        const bool readbackMapped = frame < m_pageRequestsReadback.size() &&
+                                    m_pageRequestsReadback[frame] &&
+                                    m_pageRequestsReadback[frame]->Data();
+        if (!recorded || !readbackMapped)
+            return nullptr;
+
+        return static_cast<const uint32_t *>(m_pageRequestsReadback[frame]->Data());
+    }
+
+    void VirtualShadowMapPass::GatherSunRequests(const uint32_t *requests, const VsmSunView &recorded)
     {
         constexpr uint32_t kWordsPerChunk = 8u;
         constexpr uint32_t kEmptyChunk[kWordsPerChunk]{};
         constexpr uint32_t kReceiverRequest = 1u; // VsmMarkPagesCS VSM_REQUEST_RECEIVER
-        constexpr int32_t kPagesPerAxis = static_cast<int32_t>(kVsmPagesPerAxis);
         static_assert(kVsmPagesPerAxis % kWordsPerChunk == 0u, "Clipmap rows are scanned in whole chunks");
 
-        // World page numbers from another sun direction mean nothing here, but every level is centered on the camera:
-        // the same local page still covers the receiver while the sun turns.
-        const bool gridMatches = recorded.gridGeneration == m_gridGeneration;
-
-        uint32_t hits = 0u;
-        for (uint32_t level = 0u; level < kVsmClipmapCount; ++level)
+        m_sunRequests.clear();
+        for (uint32_t firstWord = 0u; firstWord < kVsmTotalVirtualPages; firstWord += kWordsPerChunk)
         {
-            const int32_t scrolledX = gridMatches ? recorded.originX[level] - m_originPageX[level] : 0;
-            const int32_t scrolledY = gridMatches ? recorded.originY[level] - m_originPageY[level] : 0;
-            if (std::abs(scrolledX) >= kPagesPerAxis)
+            // Copied out first: readback memory is slow to read twice.
+            uint32_t chunk[kWordsPerChunk];
+            std::memcpy(chunk, requests + firstWord, sizeof(chunk));
+            if (std::memcmp(chunk, kEmptyChunk, sizeof(chunk)) == 0)
                 continue;
 
-            for (uint32_t y = 0u; y < kVsmPagesPerAxis; ++y)
+            const uint32_t level = firstWord / kVsmPagesPerLevel;
+            const uint32_t localY = firstWord % kVsmPagesPerLevel / kVsmPagesPerAxis;
+            const uint32_t firstX = firstWord % kVsmPagesPerAxis;
+            for (uint32_t i = 0u; i < kWordsPerChunk; ++i)
             {
-                const int32_t localY = static_cast<int32_t>(y) + scrolledY;
-                if (localY < 0 || localY >= kPagesPerAxis)
+                if (chunk[i] == 0u)
                     continue;
 
-                const uint32_t *row = requests + level * kVsmPagesPerLevel + y * kVsmPagesPerAxis;
-                for (uint32_t chunkX = 0u; chunkX < kVsmPagesPerAxis; chunkX += kWordsPerChunk)
-                {
-                    // Copied out first: readback memory is slow to read twice.
-                    uint32_t chunk[kWordsPerChunk];
-                    std::memcpy(chunk, row + chunkX, sizeof(chunk));
-                    if (std::memcmp(chunk, kEmptyChunk, sizeof(chunk)) == 0)
-                        continue;
-
-                    for (uint32_t i = 0u; i < kWordsPerChunk; ++i)
-                    {
-                        const int32_t localX = static_cast<int32_t>(chunkX + i) + scrolledX;
-                        if (chunk[i] == 0u || localX < 0 || localX >= kPagesPerAxis)
-                            continue;
-
-                        const bool fallbackOnly = (chunk[i] & kReceiverRequest) == 0u;
-                        hits += RequestPage(level,
-                                            static_cast<uint32_t>(localX),
-                                            static_cast<uint32_t>(localY),
-                                            fallbackOnly,
-                                            true)
-                                    ? 1u
-                                    : 0u;
-                    }
-                }
+                m_sunRequests.push_back({
+                    .level = level,
+                    .worldX = recorded.originX[level] + static_cast<int32_t>(firstX + i),
+                    .worldY = recorded.originY[level] + static_cast<int32_t>(localY),
+                    .fallbackOnly = (chunk[i] & kReceiverRequest) == 0u,
+                });
             }
         }
+    }
 
+    // Requests the gathered pages from the view on screen. Returns how many were cached.
+    uint32_t VirtualShadowMapPass::RequestSunPages(const VsmSunView &recorded)
+    {
+        const bool sameGrid = recorded.lightRotation == m_sunView.lightRotation &&
+                              recorded.level0Width == m_sunView.level0Width;
+        const float texelPixels = kSunTexelPixels[m_sunDetail];
+
+        uint32_t hits = 0u;
+        const auto request = [&](const VsmSunPage &page)
+        {
+            const uint32_t localX = static_cast<uint32_t>(page.worldX - m_sunView.originX[page.level]);
+            const uint32_t localY = static_cast<uint32_t>(page.worldY - m_sunView.originY[page.level]);
+            if (localX < kVsmPagesPerAxis && localY < kVsmPagesPerAxis)
+                hits += RequestPage(page.level, localX, localY, page.fallbackOnly, true) ? 1u : 0u;
+        };
+        const auto keepsRequestedLevel = [&](const VsmSunPage &page)
+        {
+            const WorldPageKey key{page.level, page.worldX, page.worldY};
+            return sameGrid && (texelPixels == 0.0f || m_worldKeyToSlot.contains(key));
+        };
+
+        const auto toPlan = std::stable_partition(m_sunRequests.begin(), m_sunRequests.end(), keepsRequestedLevel);
+        std::for_each(m_sunRequests.begin(), toPlan, request);
+        m_sunRequests.erase(m_sunRequests.begin(), toPlan);
+        if (m_sunRequests.empty())
+            return hits;
+
+        m_sunPlan.clear();
+        PlanSunPages(m_sunRequests, recorded, m_sunView, m_pixelSize, texelPixels, m_sunPlan);
+        std::for_each(m_sunPlan.begin(), m_sunPlan.end(), request);
         return hits;
     }
 
@@ -2438,14 +2687,10 @@ namespace pe
     // Replays the pages the GPU asked for when this frame slot was last recorded. Returns the cached ones.
     uint32_t VirtualShadowMapPass::ApplyRecordedRequests(uint32_t frame, bool invalidate)
     {
-        const bool recorded = frame < m_recordedRequests.size() && m_recordedRequests[frame].valid;
-        const bool readbackMapped = frame < m_pageRequestsReadback.size() &&
-                                    m_pageRequestsReadback[frame] &&
-                                    m_pageRequestsReadback[frame]->Data();
-        if (!recorded || !readbackMapped)
+        const uint32_t *requests = RecordedRequestWords(frame);
+        if (!requests)
             return 0u;
 
-        const uint32_t *requests = static_cast<const uint32_t *>(m_pageRequestsReadback[frame]->Data());
         const uint32_t summary = requests[kVsmRequestSummarySlot];
         const bool anyRequest = (summary & 1u) != 0u;
         const bool anyMiss = (summary & 2u) != 0u;
@@ -2470,7 +2715,8 @@ namespace pe
         }
 
         m_lastActiveSlots.clear();
-        uint32_t hits = ScanClipmapRequests(requests, state);
+        GatherSunRequests(requests, m_recordedRequests[frame].sunView);
+        uint32_t hits = RequestSunPages(m_recordedRequests[frame].sunView);
 
         for (uint32_t s = 0u; s < kVsmMaxSpotLights; ++s)
         {
@@ -2495,8 +2741,8 @@ namespace pe
     // pages kept ready for camera turns, then the finer clipmaps.
     static uint32_t MissPriority(uint32_t level, bool visible)
     {
-        const bool local = level >= kVsmClipmapCount;
-        const bool coarse = !local && level >= kVsmClipmapCount - 2u;
+        const bool local = !IsSunLevel(level);
+        const bool coarse = !local && SunClipmap(level) >= kVsmClipmapCount - 2u;
         if (coarse)
             return visible ? 3u : 1u;
 
@@ -2506,7 +2752,7 @@ namespace pe
     // Clipmaps are centered on the camera, so this orders their pages nearest first.
     static int32_t SquaredPagesFromCamera(uint32_t level, uint32_t localX, uint32_t localY)
     {
-        if (level >= kVsmClipmapCount)
+        if (!IsSunLevel(level))
             return 0;
 
         const int32_t x = static_cast<int32_t>(2u * localX + 1u) - 2 * kClipmapHalfPages;
@@ -2532,7 +2778,9 @@ namespace pe
         slot.lastUsedFrame = m_frameCounter;
 
         m_worldKeyToSlot[WorldPageKey{miss.level, miss.worldX, miss.worldY}] = physSlot;
-        m_lastActiveSlots.push_back(physSlot);
+        if (!IsNextSunLevel(miss.level))
+            m_lastActiveSlots.push_back(physSlot);
+
         m_dirtyPagesByLevel[miss.level].push_back({
             .localX = miss.localX,
             .localY = miss.localY,
@@ -2542,7 +2790,7 @@ namespace pe
     }
 
     // Gives missing pages a physical slot, up to the redraw budget. Returns how many will be drawn this frame.
-    uint32_t VirtualShadowMapPass::AllocateMissingPages()
+    uint32_t VirtualShadowMapPass::AllocateMissingPages(uint32_t pageLimit)
     {
         if (m_pendingMisses.empty())
             return 0u;
@@ -2571,8 +2819,6 @@ namespace pe
                 ++fallbackOnlyCount;
         }
 
-        const uint32_t budget = EffectiveVsmPageBudget(Settings::Get<SceneSettings>());
-        const uint32_t pageLimit = std::clamp(budget, 1u, kMaxDirtyPagesPerFrame);
         uint32_t allocated = 0u;
         for (const RequestedMiss &miss : m_pendingMisses)
         {
@@ -2623,7 +2869,8 @@ namespace pe
                 if (!slot.occupied || !slot.staticValid)
                     continue;
 
-                if (!slot.dynamicDirty || slot.level >= kVsmTotalLevels)
+                // A page of the next sun view catches up with its moving casters once it is on screen.
+                if (!slot.dynamicDirty || slot.level >= kVsmNextSunLevelBase)
                     continue;
 
                 const bool beforeCursor = physSlot < startCursor[slot.level];
@@ -2651,6 +2898,116 @@ namespace pe
         m_stats.totalDynamicComposites += scheduled;
     }
 
+    // Picks the finest pages of the next sun view that fit the atlas next to the current ones and arrive before the
+    // shadows would visibly step: a caster as far as the receiver then moves its shadow by at most one texel per view.
+    void VirtualShadowMapPass::PlanNextSunView(const VsmSunView &recorded, uint32_t pageLimit)
+    {
+        constexpr uint32_t kMostPages = 480u; // two whole views and the local lights share the atlas
+        constexpr uint32_t kLastDetail = static_cast<uint32_t>(kSunTexelPixels.size()) - 1u;
+
+        const auto plan = [&](uint32_t detail)
+        {
+            m_sunPlan.clear();
+            PlanPinnedPages(m_nextSunView, m_sunPlan);
+            PlanSunPages(m_sunRequests, recorded, m_nextSunView, m_pixelSize, kSunTexelPixels[detail], m_sunPlan);
+        };
+        if (m_nextSunViewPlanned)
+        {
+            plan(m_nextSunDetail);
+            return;
+        }
+
+        const uint32_t pagesInUse = static_cast<uint32_t>(
+            std::count_if(m_physicalSlots.begin(),
+                          m_physicalSlots.end(),
+                          [this](const PhysicalPageSlot &slot)
+                          { return slot.occupied && slot.lastUsedFrame + 1u >= m_frameCounter; }));
+        const uint32_t freePages = kVsmPhysicalPageCount - pagesInUse;
+        const uint32_t capacity = std::clamp(freePages, pageLimit, kMostPages);
+
+        const uint32_t currentDetail = m_sunDetail;
+        for (m_nextSunDetail = currentDetail > 0u ? currentDetail - 1u : 0u;; ++m_nextSunDetail)
+        {
+            plan(m_nextSunDetail);
+
+            // A finer view than the last one needs a margin, or the detail would flip between two steps.
+            uint32_t pages = static_cast<uint32_t>(m_sunPlan.size());
+            if (m_nextSunDetail < currentDetail)
+                pages += pages / 4u;
+
+            const uint32_t frames = (pages + pageLimit - 1u) / pageLimit;
+            const float shadowStep = m_sunRadiansPerFrame * static_cast<float>(frames);
+            const float hiddenStep = std::max(kSunTexelPixels[m_nextSunDetail], kStillTexelPixels) * m_pixelSize.radians;
+            const bool stepsUnseen = frames <= 1u || shadowStep <= hiddenStep;
+            if ((pages <= capacity && stepsUnseen) || m_nextSunDetail == kLastDetail)
+                break;
+        }
+
+        m_nextSunViewPlanned = true;
+    }
+
+    // Draws pages of the next sun view while the current one stays on screen, and shows it once it is complete.
+    uint32_t VirtualShadowMapPass::DrawNextSunView(uint32_t frame, uint32_t pageLimit)
+    {
+        const uint32_t *requests = RecordedRequestWords(frame);
+        if (!requests)
+            return 0u;
+
+        // Pages the current view or a local light still misses get up to half of the budget.
+        const uint32_t nextViewLimit = pageLimit - std::min(pageLimit / 2u, m_waitingPages);
+        const VsmSunView &recorded = m_recordedRequests[frame].sunView;
+        GatherSunRequests(requests, recorded);
+        PlanNextSunView(recorded, pageLimit);
+
+        for (const VsmSunPage &page : m_sunPlan)
+        {
+            RequestPage(kVsmNextSunLevelBase + page.level,
+                        static_cast<uint32_t>(page.worldX - m_nextSunView.originX[page.level]),
+                        static_cast<uint32_t>(page.worldY - m_nextSunView.originY[page.level]),
+                        page.fallbackOnly,
+                        true);
+        }
+
+        const uint32_t drawn = AllocateMissingPages(nextViewLimit);
+        const bool complete = drawn < nextViewLimit || drawn == m_pendingMisses.size();
+        m_pendingMisses.clear();
+        m_queuedMissKeys.clear();
+        if (complete)
+            AdoptNextSunView();
+
+        return drawn;
+    }
+
+    void VirtualShadowMapPass::AdoptNextSunView()
+    {
+        InvalidateLevels(0u, kVsmClipmapCount);
+
+        for (uint32_t physSlot = 0u; physSlot < kVsmPhysicalPageCount; ++physSlot)
+        {
+            PhysicalPageSlot &slot = m_physicalSlots[physSlot];
+            if (!slot.occupied || !IsNextSunLevel(slot.level))
+                continue;
+
+            m_worldKeyToSlot.erase(WorldPageKey{slot.level, slot.worldPageX, slot.worldPageY});
+            slot.level = SunClipmap(slot.level);
+            m_worldKeyToSlot[WorldPageKey{slot.level, slot.worldPageX, slot.worldPageY}] = physSlot;
+        }
+
+        for (uint32_t clipmap = 0u; clipmap < kVsmClipmapCount; ++clipmap)
+            m_dirtyPagesByLevel[clipmap].swap(m_dirtyPagesByLevel[kVsmNextSunLevelBase + clipmap]);
+
+        m_sunView = m_nextSunView;
+        m_sunDetail = m_nextSunDetail;
+        m_drawsNextSunView = false;
+        m_lastActiveSlots.clear();
+        m_cpuPageTableDirty = true;
+        ++m_gridGeneration;
+        ++m_pageRemovalVersion;
+
+        // The lighting of this frame already reads the new pages.
+        UploadUniforms();
+    }
+
     void VirtualShadowMapPass::ProcessPageRequests(uint32_t frame, bool invalidate)
     {
         m_pendingMisses.clear();
@@ -2667,9 +3024,22 @@ namespace pe
             m_lastActiveSlots.clear();
         }
 
+        const uint32_t budget = EffectiveVsmPageBudget(Settings::Get<SceneSettings>());
+        const uint32_t pageLimit = std::clamp(budget, 1u, kMaxDirtyPagesPerFrame);
+        const uint32_t nextViewPages = m_drawsNextSunView ? DrawNextSunView(frame, pageLimit) : 0u;
+        if (!m_drawsNextSunView && m_sunRadiansPerFrame == 0.0f)
+            m_sunDetail = 0u;
+
         const uint32_t pinnedHits = PinCoarseClipmapPages();
         m_stats.cachedHitsLastFrame = pinnedHits + ApplyRecordedRequests(frame, invalidate);
-        m_stats.dirtyPagesLastFrame = AllocateMissingPages();
+        const uint32_t currentViewPages = AllocateMissingPages(pageLimit - nextViewPages);
+        m_waitingPages = static_cast<uint32_t>(
+            std::count_if(m_pendingMisses.begin() + currentViewPages,
+                          m_pendingMisses.end(),
+                          [](const RequestedMiss &miss)
+                          { return miss.visible; }));
+
+        m_stats.dirtyPagesLastFrame = nextViewPages + currentViewPages;
         m_stats.totalPageRenders += m_stats.dirtyPagesLastFrame;
         ScheduleDynamicComposites();
     }
@@ -2687,7 +3057,7 @@ namespace pe
 
             ++allocated;
             DirtyPage page{};
-            if (!LocalPageOf(slot, page))
+            if (IsNextSunLevel(slot.level) || !LocalPageOf(slot, page))
                 continue;
 
             const uint32_t entry = LevelPageTableOffset(slot.level) +
@@ -2841,7 +3211,7 @@ namespace pe
         lists.alphaCut.counterIndex = kShadowAlphaCutCounter;
 
         // A single page already culls to its own frustum. VsmBinDrawsCS projects clipmap pages only.
-        if (level >= kVsmClipmapCount || pages.size() < 2u)
+        if (!IsSunLevel(level) || pages.size() < 2u)
             return lists;
 
         if (binOpaque && pipelines.binOpaque)
@@ -2949,7 +3319,7 @@ namespace pe
                                                        canBin,
                                                        canBin && drawAlphaCut,
                                                        staticMc,
-                                                       level * kVsmMaxDirtyPagesPerLevel);
+                                                       BinPageOffset(level, false));
 
         Attachment atlas = LoadedDepth(m_staticPhysicalAtlas);
         cmd->BeginPass(1, &atlas, "VSM_Static_Level_" + std::to_string(level));
@@ -3250,7 +3620,7 @@ namespace pe
                                                 LevelViewProj(level),
                                                 LevelPagesPerAxis(level),
                                                 LevelVirtualSize(level),
-                                                level >= kVsmClipmapCount,
+                                                !IsSunLevel(level),
                                                 caster.pages))
                 {
                     casters.push_back(caster);
@@ -3409,8 +3779,6 @@ namespace pe
                          LevelTexelSizeWorld(level) * kDynamicTexelScale,
                          dynamicMc);
 
-        // The second half of the dirty-page buffer: the first may still feed this frame's static bins.
-        const uint32_t dirtyPageOffset = (kVsmClipmapCount + level) * kVsmMaxDirtyPagesPerLevel;
         const LevelCasterLists lists = BinLevelCasters(cmd,
                                                        level,
                                                        batch.pages,
@@ -3419,7 +3787,7 @@ namespace pe
                                                        batch.anyOpaque,
                                                        drawAlphaCut,
                                                        dynamicMc,
-                                                       dirtyPageOffset);
+                                                       BinPageOffset(level, true));
 
         const auto drawPages = [&](PassInfo &pipeline, const std::vector<uint8_t> &hasCasters, const CasterList &list)
         {
@@ -3597,17 +3965,17 @@ namespace pe
         hostRead.queueFamilyIndex = readbackBuf->GetTrackInfo().queueFamilyIndex;
         cmd->BufferBarrier(hostRead);
 
-        m_recordedRequests[frame] = {true, CurrentRequestState()};
+        m_recordedRequests[frame] = {true, CurrentRequestState(), m_sunView};
     }
 
     // Redraws what changed since the last frame while the rest of the cache stays valid.
-    void VirtualShadowMapPass::InvalidateChangedPages(uint64_t transformVersion, bool clipmapsChanged)
+    void VirtualShadowMapPass::InvalidateChangedPages(uint64_t transformVersion, bool sunGridChanged)
     {
-        // A new sun direction or depth center only moves the clipmaps: spot and point pages stay valid.
-        if (clipmapsChanged)
+        if (sunGridChanged)
         {
             InvalidateLevels(0u, kVsmClipmapCount);
-            AdoptPendingClipmapView();
+            InvalidateLevels(kVsmNextSunLevelBase, kVsmClipmapCount);
+            m_lastShadowDistance = m_pendingShadowDistance;
         }
 
         for (uint32_t s = 0u; s < kVsmMaxSpotLights; ++s)
@@ -3657,11 +4025,10 @@ namespace pe
         }
         else
         {
-            InvalidateChangedPages(transformVersion, m_pendingClipmapInvalidate);
+            InvalidateChangedPages(transformVersion, m_pendingGridChanged);
         }
 
         m_pendingGridChanged = false;
-        m_pendingClipmapInvalidate = false;
         m_pendingFullInvalidate = false;
         m_pendingSceneInvalidated = false;
         m_pendingSpotInvalidate.fill(false);
@@ -3822,6 +4189,11 @@ namespace pe
         m_dirtyPagesByLevel = {};
         m_dynamicDirtyPagesByLevel = {};
         m_dynamicScanCursor.fill(0u);
+        m_drawsNextSunView = false;
+        m_nextSunViewPlanned = false;
+        m_sunRadiansPerFrame = 0.0f;
+        m_sunDetail = 0u;
+        m_waitingPages = 0u;
 
         m_nodeIsDynamic.clear();
         m_nodePrevVisible.clear();
@@ -3853,7 +4225,6 @@ namespace pe
         m_pendingFullInvalidate = false;
         m_pendingSceneInvalidated = false;
         m_pendingGridChanged = false;
-        m_pendingClipmapInvalidate = false;
         m_atlasNeedsFullClear = true;
         m_pageTableUploadedOnce = false;
         m_cpuPageTableDirty = true;

@@ -20,6 +20,12 @@ static const bool TAA_REVERSE_DEPTH = true;
 #endif
 static const float SKY_DEPTH = TAA_REVERSE_DEPTH ? 0.0 : 1.0;
 
+// Cubic history weight: 0.5 is Catmull-Rom. A moving surface is resampled every frame, and 0.5 softens it each time.
+// 0.7 keeps thin lines closer to their held shape, but below native scale it also sharpens the jitter pattern into dots.
+static const float NATIVE_HISTORY_SHARPNESS = 0.7;
+static const float UPSCALED_HISTORY_SHARPNESS = 0.5;
+static const float OPAQUE_CLIP_RADIUS = 1.5; // in standard deviations of the neighbourhood
+
 struct PushConstants
 {
     float2 resolution;  // input (render) size
@@ -28,9 +34,8 @@ struct PushConstants
     float historyValid; // 0 on the first frame, after a reset and on a camera cut
     float orthoNearOrigin; // depth of view-space zero in near=1 space; zero for perspective
     float4x4 skyReprojection; // current NDC -> previous NDC for the infinitely distant sky
-#ifdef TAA_DEPTH_JITTER
     float2 previousDepthOffset;
-#endif
+    float reactiveClipRadius; // history clip on emissive and transparent pixels, in standard deviations
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> pc;
@@ -86,7 +91,7 @@ float3 ClipToBox(float3 boxMin, float3 boxMax, float3 history)
     return largest > 1.0 ? center + offset / largest : history;
 }
 
-// Catmull-Rom from five bilinear taps. Reuse the cross to test for a change in lighting.
+// Bicubic from five bilinear taps. Reuse the cross to test for a change in lighting.
 float3 SampleHistory(float2 uv, float reactive, out float2 lumaRange)
 {
     const bool bicubic = (TAA_FLAGS & TAA_BICUBIC_HISTORY) != 0u;
@@ -100,10 +105,12 @@ float3 SampleHistory(float2 uv, float reactive, out float2 lumaRange)
     const float2 center = floor(position - 0.5) + 0.5;
     const float2 f = position - center;
 
-    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    const float2 w3 = f * f * (-0.5 + 0.5 * f);
+    const bool upscaled = any(pc.resolution < pc.displaySize);
+    const float sharpness = upscaled ? UPSCALED_HISTORY_SHARPNESS : NATIVE_HISTORY_SHARPNESS;
+    const float2 w0 = -sharpness * f * (1.0 - f) * (1.0 - f);
+    const float2 w1 = 1.0 + f * f * (sharpness - 3.0 + (2.0 - sharpness) * f);
+    const float2 w3 = -sharpness * f * f * (1.0 - f);
+    const float2 w2 = 1.0 - w0 - w1 - w3;
     const float2 w12 = w1 + w2;
 
     const float2 texel = 1.0 / pc.displaySize;
@@ -256,9 +263,7 @@ bool IsDisoccluded(float2 historyUV, float closestDepth)
 {
     // History is resolved, but the depth copy still occupies the previous jittered grid.
     float2 depthUV = historyUV;
-#ifdef TAA_DEPTH_JITTER
     depthUV += pc.previousDepthOffset;
-#endif
 
     // Compare in near=1 space, after selecting taps at native precision.
     const float previousDepth = FarthestPreviousDepth(depthUV);
@@ -296,8 +301,8 @@ float3 ClipHistory(Neighborhood neighborhood, float reactive, float3 history)
     float3 boxMax = neighborhood.boxMax;
     if ((TAA_FLAGS & TAA_VARIANCE_CLIP) != 0u)
     {
-        // A thin line can sit outside one sigma. Keep more of it on opaque surfaces.
-        const float3 radius = neighborhood.sigma * lerp(1.5, 1.0, reactive);
+        // A thin line can sit outside one sigma.
+        const float3 radius = neighborhood.sigma * lerp(OPAQUE_CLIP_RADIUS, pc.reactiveClipRadius, reactive);
         boxMin = max(boxMin, neighborhood.mean - radius);
         boxMax = min(boxMax, neighborhood.mean + radius);
     }

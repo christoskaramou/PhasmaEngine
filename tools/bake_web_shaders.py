@@ -99,8 +99,9 @@ def required_editor_variants():
     yield "Tonemap/AutoExposureHistogram", COMPUTE, "main", ()
     yield "Tonemap/AutoExposureReduce", COMPUTE, "main", ()
     yield "Tonemap/TonemapPS", FRAGMENT, "mainPS", (("AUTO_EXPOSURE", "1"),)
+    yield "Particle/ParticleResolvePS", FRAGMENT, "mainPS", (("PARTICLE_COVERAGE", "1"),)
     for flags in range(16):
-        defines = (("TAA_DEPTH_JITTER", "1"), ("TAA_FLAGS", f"{flags}u"))
+        defines = (("TAA_FLAGS", f"{flags}u"),)
         yield "TAA/TAA", COMPUTE, "main", defines
         yield "TAA/TAA", COMPUTE, "main", (*defines, ("HDR_SCENE", "1"))
     for steps in range(13):
