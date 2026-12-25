@@ -48,11 +48,12 @@ namespace pe
         return out;
     }
 
-    static GpuAdapterType Dx12AdapterType(const DXGI_ADAPTER_DESC3 &desc)
+    static GpuAdapterType Dx12AdapterType(ID3D12Device *device)
     {
-        if (desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE)
-            return GpuAdapterType::Cpu;
-        return desc.DedicatedVideoMemory > 0 ? GpuAdapterType::DiscreteGpu : GpuAdapterType::IntegratedGpu;
+        // Integrated GPUs can report dedicated memory too (Iris Xe: 128 MB)
+        D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+        const HRESULT hr = device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture));
+        return SUCCEEDED(hr) && architecture.UMA ? GpuAdapterType::IntegratedGpu : GpuAdapterType::DiscreteGpu;
     }
 
     static DXGI_GPU_PREFERENCE Dx12GpuPreferenceOrder(GpuAdapterPreference preference)
@@ -434,23 +435,15 @@ namespace pe
             {
                 DXGI_ADAPTER_DESC3 desc{};
                 m_adapter->GetDesc3(&desc);
-                const GpuAdapterType adapterType = Dx12AdapterType(desc);
-                if (adapterType == GpuAdapterType::Cpu)
-                {
-                    m_adapter.Reset();
-                    continue;
-                }
-                if (requireMatch && !MatchesDx12AdapterPreference(preference, adapterType))
-                {
-                    m_adapter.Reset();
-                    continue;
-                }
-                if (SUCCEEDED(D3D12CreateDevice(m_adapter.Get(), D3D_FEATURE_LEVEL_12_0,
-                                                IID_PPV_ARGS(&m_device))))
+                const bool software = (desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE) != 0;
+                if (!software &&
+                    SUCCEEDED(D3D12CreateDevice(m_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&m_device))) &&
+                    (!requireMatch || MatchesDx12AdapterPreference(preference, Dx12AdapterType(m_device.Get()))))
                 {
                     m_adapterName = WideToUtf8(desc.Description);
                     return true;
                 }
+                m_device.Reset();
                 m_adapter.Reset();
             }
             return false;
