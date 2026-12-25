@@ -44,6 +44,7 @@ namespace pe
         bool SupportsDxr() const { return m_rayTracingTier >= D3D12_RAYTRACING_TIER_1_0; }
         const RHI::Caps &GetCaps() const { return m_caps; }
         const std::string &GetAdapterName() const { return m_adapterName; }
+        GpuAdapterType GetAdapterType() const { return m_adapterType; }
 
     private:
         Microsoft::WRL::ComPtr<IDXGIFactory6> m_factory;
@@ -65,6 +66,7 @@ namespace pe
         std::atomic<uint64_t> m_fenceValue{0};
         D3D12_RAYTRACING_TIER m_rayTracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
         std::string m_adapterName;
+        GpuAdapterType m_adapterType = GpuAdapterType::Unknown;
         RHI::Caps m_caps{};
     };
 

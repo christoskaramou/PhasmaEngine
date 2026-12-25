@@ -7228,10 +7228,10 @@ int main(int argc, char *argv[])
     {
         WGPUAdapterInfo info{};
         wgpuAdapterGetInfo(adapter, &info);
-        printf("  GPU: %.*s  vendor: %.*s  backend: %s\n",
+        printf("  GPU: %.*s  vendor: %.*s  backend: %s  type: %d\n",
                static_cast<int>(info.device.length), info.device.data,
                static_cast<int>(info.vendor.length), info.vendor.data,
-               BackendName(info.backendType));
+               BackendName(info.backendType), static_cast<int>(info.adapterType));
         wgpuAdapterInfoFreeMembers(info);
     }
 

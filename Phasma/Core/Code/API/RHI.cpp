@@ -1128,12 +1128,7 @@ namespace pe
                 dx->GetAdapter()->GetDesc3(&adapterDesc);
                 m_gpuAdapterInfo.vendorId = adapterDesc.VendorId;
                 m_gpuAdapterInfo.deviceId = adapterDesc.DeviceId;
-                if (adapterDesc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE)
-                    m_gpuAdapterInfo.type = GpuAdapterType::Cpu;
-                else if (adapterDesc.DedicatedVideoMemory > 0)
-                    m_gpuAdapterInfo.type = GpuAdapterType::DiscreteGpu;
-                else
-                    m_gpuAdapterInfo.type = GpuAdapterType::IntegratedGpu;
+                m_gpuAdapterInfo.type = dx->GetAdapterType();
             }
 
             m_gpuFeatureSupport.textureCompressionBC =

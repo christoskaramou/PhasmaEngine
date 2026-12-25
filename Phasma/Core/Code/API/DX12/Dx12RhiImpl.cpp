@@ -416,6 +416,7 @@ namespace pe
                                             IID_PPV_ARGS(&m_device))))
             {
                 m_adapterName = WideToUtf8(desc.Description);
+                m_adapterType = GpuAdapterType::Cpu;
                 return true;
             }
 
@@ -436,12 +437,15 @@ namespace pe
                 DXGI_ADAPTER_DESC3 desc{};
                 m_adapter->GetDesc3(&desc);
                 const bool software = (desc.Flags & DXGI_ADAPTER_FLAG3_SOFTWARE) != 0;
-                if (!software &&
-                    SUCCEEDED(D3D12CreateDevice(m_adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&m_device))) &&
-                    (!requireMatch || MatchesDx12AdapterPreference(preference, Dx12AdapterType(m_device.Get()))))
+                if (!software && SUCCEEDED(D3D12CreateDevice(m_adapter.Get(), D3D_FEATURE_LEVEL_12_0,
+                                                             IID_PPV_ARGS(&m_device))))
                 {
-                    m_adapterName = WideToUtf8(desc.Description);
-                    return true;
+                    m_adapterType = Dx12AdapterType(m_device.Get());
+                    if (!requireMatch || MatchesDx12AdapterPreference(preference, m_adapterType))
+                    {
+                        m_adapterName = WideToUtf8(desc.Description);
+                        return true;
+                    }
                 }
                 m_device.Reset();
                 m_adapter.Reset();
