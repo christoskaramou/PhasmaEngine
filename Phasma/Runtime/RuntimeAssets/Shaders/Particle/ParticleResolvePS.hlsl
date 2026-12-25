@@ -46,43 +46,33 @@ int2 ClampToImage(float2 texel, float2 size)
 }
 
 #ifndef PARTICLE_COVERAGE
-// The depth texel that hid or showed the particles of an emission texel, as ParticlePS.hlsl picks it.
-int2 SurfaceTexel(int2 pixel, float2 emissionSize, float2 depthSize)
+// Bilinear upsample of the emission that keeps each surface's particles on that surface. Both images have one size here.
+PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
 {
-    const float2 uv = (float2(pixel) + 0.5) / emissionSize + resolveParams.jitter;
-    return ClampToImage(uv * depthSize, depthSize);
-}
-
-// Bilinear upsample of the emission that keeps each surface's particles on that surface.
-float4 SampleOnSurface(float2 uv, float2 emissionSize, float2 depthSize)
-{
-    const int2 centre = ClampToImage((uv + resolveParams.jitter) * depthSize, depthSize);
-    const float centreDepth = depth.Load(int3(centre, 0));
+    const float2 size = EmissionSize();
+    const float2 jitter = resolveParams.jitter * size;
+    const float centreDepth = depth.Load(int3(ClampToImage(input.uv * size + jitter, size), 0));
     const float tolerance = DepthTolerance(centreDepth);
 
-    const float2 position = uv * emissionSize - 0.5;
+    const float2 position = input.uv * size - 0.5;
     const float2 fraction = frac(position);
-    float4 sum = 0.0;
+    float3 sum = 0.0;
     float total = 0.0;
     for (int i = 0; i < 4; ++i)
     {
         const int2 delta = int2(i & 1, i >> 1);
-        const int2 pixel = ClampToImage(floor(position) + float2(delta), emissionSize);
-        const float tapDepth = depth.Load(int3(SurfaceTexel(pixel, emissionSize, depthSize), 0));
+        const int2 pixel = ClampToImage(floor(position) + float2(delta), size);
+        const int2 surface = ClampToImage(float2(pixel) + 0.5 + jitter, size);
+        const float tapDepth = depth.Load(int3(surface, 0));
 
         const float2 bilinear = lerp(1.0 - fraction, fraction, float2(delta));
         const float weight = bilinear.x * bilinear.y * saturate(1.0 - abs(tapDepth - centreDepth) / tolerance);
-        sum += emission.Load(int3(pixel, 0)) * weight;
+        sum += emission.Load(int3(pixel, 0)).rgb * weight;
         total += weight;
     }
 
-    return sum / max(total, 1e-6);
-}
-
-PS_OUTPUT_Color mainPS(PS_INPUT_UV input)
-{
     PS_OUTPUT_Color output;
-    output.color = float4(SampleOnSurface(input.uv, EmissionSize(), DepthSize()).rgb, 1.0);
+    output.color = float4(sum / max(total, 1e-6), 1.0);
     return output;
 }
 #else
