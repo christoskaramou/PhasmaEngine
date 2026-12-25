@@ -350,7 +350,7 @@ float4 ProbeSample(Texture2D<float4> atlas, uint probe, float3 direction)
 }
 
 // Irradiance from one cascade's 8 probes around the normal-biased point (trilinear x facing x visibility); a = 1 when
-// any probe counted. With GI_TRACED_VISIBILITY and gi_tracedVisibility set, a ray from the biased point to each probe
+// any probe counted. With GI_TRACED_VISIBILITY and gi_tracedVisibility set, a ray from the viewpoint to each probe
 // decides its visibility, since the distance moments leak through thin floors near a probe's horizon; a blocked probe
 // keeps 0.001 of its moments' visibility, so a point whose probes are all blocked (contact gaps) falls back to them.
 float4 ProbeCascadeIrradiance(uint cascade, float3 position, float3 normal, bool history)
@@ -359,6 +359,7 @@ float4 ProbeCascadeIrradiance(uint cascade, float3 position, float3 normal, bool
     float3 spacing = gi_spacing[cascade].xyz;
     float3 biased = position + normal * ProbeNormalBias(cascade);
 #ifdef GI_TRACED_VISIBILITY
+    float3 viewpoint = biased;
     const bool traceProbes = gi_tracedVisibility != 0 && rt_traceProbeVisibility;
     // In a gap narrower than the bias (a sphere's underside near where it rests on a floor) the biased point lies
     // inside the floor, where every probe is blocked: a hard-edged dark ellipse around mirrored contacts. There the
@@ -376,6 +377,15 @@ float4 ProbeCascadeIrradiance(uint cascade, float3 position, float3 normal, bool
         }
 
         biased = position + normal * clear;
+        viewpoint = biased;
+
+        // Deep in the gap every probe is still blocked (a hard-edged dark patch in the mirror, 2026-12-25), so probes are
+        // seen from outside it: up to one cell along the surface toward the ray's origin, where the gap opens.
+        const float3 back = -gi_originSpacing[cascade].w * WorldRayDirection();
+        const float3 slide = back - normal * dot(back, normal);
+        const float reach = length(slide);
+        if (reach > 0.0001 && TraceVisibility(biased, slide / reach, reach) >= 0.5)
+            viewpoint += slide;
     }
 #endif
     float3 grid = clamp((biased - origin) / spacing, 0.0, float(gi_gridSize - 1));
@@ -395,7 +405,8 @@ float4 ProbeCascadeIrradiance(uint cascade, float3 position, float3 normal, bool
         uint3 offset = uint3(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
         uint3 cell = base + offset;
         uint probe = ProbeIndex(cascade, cell);
-        float3 toSurface = biased - (origin + float3(cell) * spacing + ProbeOffset(probe));
+        float3 probePosition = origin + float3(cell) * spacing + ProbeOffset(probe);
+        float3 toSurface = biased - probePosition;
         float distance = length(toSurface);
         float3 direction = distance > 0.0001 ? toSurface / distance : normal;
         float2 moments = ProbeSample(gi_distance, probe + GI_DISTANCE_PROBE, direction).xy;
@@ -408,10 +419,12 @@ float4 ProbeCascadeIrradiance(uint cascade, float3 position, float3 normal, bool
         float facing = saturate(dot(normal, -direction) * 0.5 + 0.5);
         float4 sample = ProbeSample(gi_irradiance, probe, normal);
 #ifdef GI_TRACED_VISIBILITY
-        // From the biased point, as the moments measure: from the hit itself, each facet of a tessellated surface
-        // flipped probes near its tangent plane, a stair-stepped seam (2026-10-27).
-        if (traceProbes && weight * sample.a > 0.0 && distance > 0.0001)
-            visibility = max(TraceVisibility(biased, -direction, distance), 0.001 * visibility);
+        // Not from the hit itself: each facet of a tessellated surface flipped probes near its tangent plane, a
+        // stair-stepped seam (2026-10-27).
+        const float3 toProbe = probePosition - viewpoint;
+        const float probeDistance = length(toProbe);
+        if (traceProbes && weight * sample.a > 0.0 && probeDistance > 0.0001)
+            visibility = max(TraceVisibility(viewpoint, toProbe / probeDistance, probeDistance), 0.001 * visibility);
 #endif
 
         weight *= max(0.05, facing * facing) * visibility;
