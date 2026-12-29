@@ -14,25 +14,15 @@ Phasma/MCP/
     Server.h              JSON-RPC dispatch (initialize / tools/list / tools/call / ping)
     HttpTransport.h       httplib-backed HTTP transport (loopback OAuth shim, Origin gate)
     Utils.h               JSON helpers, Base64, UTF-8 sanitize, RGBA->PNG, path-safety check
-    Codebase/             optional, gated by PE_PMCP_CODEBASE CMake option (default ON)
-      BM25Index.h         thread-safe Okapi BM25 index (camelCase / snake_case tokenization)
-      CodebaseIndexer.h   directory walker + line-chunked feeder for BM25Index
-      CodebaseContext.h   owns the index + indexing config + status
   src/
     Server.cpp
     HttpTransport.cpp
-    BM25Index.cpp         } compiled when PE_PMCP_CODEBASE=ON
-    CodebaseIndexer.cpp   }
-    CodebaseContext.cpp   }
   third_party/
     httplib/              vendored single-header HTTP server
     nlohmann/             vendored JSON
 ```
 
-Everything lives in `namespace pmcp`. The `Codebase/` headers are an **optional module** inside the
-same target — they share dependencies with the protocol core (no engine coupling, no scripting, no
-renderer) but are unrelated to JSON-RPC dispatch. Set `-DPE_PMCP_CODEBASE=OFF` to strip them from
-the build for minimal protocol-only deployments.
+Everything lives in `namespace pmcp`.
 
 ## Architecture
 
@@ -47,8 +37,6 @@ the build for minimal protocol-only deployments.
   `structuredContent`, `isError`. Helpers: `Text`, `Json`, `Error`, `ImageBase64`.
 - **`pmcp::Context`** is per-call: cancellation hook, progress reporter, severity-tagged log callback.
   Transports/hosts populate it as their capabilities allow.
-- **`pmcp::BM25Index`** + **`CodebaseIndexer`** (optional) — drop into a tool catalog that wants to
-  expose `find_symbol` / `search_codebase` / `grep_project`-style tools.
 
 ## Minimal usage
 
@@ -113,8 +101,7 @@ auth (reverse proxy, mTLS, etc.).
 ## Build
 
 ```cmake
-add_subdirectory(Phasma/MCP)                      # default: codebase module included
-# add_subdirectory(Phasma/MCP) with -DPE_PMCP_CODEBASE=OFF for protocol-only builds
+add_subdirectory(Phasma/MCP)
 target_link_libraries(MyApp PRIVATE PhasmaMCP)
 ```
 

@@ -55,6 +55,7 @@ namespace pe
             std::filesystem::path webScriptPath;
             bool destinationWritable = false;
             bool destinationExists = false;
+            bool destinationReplaceable = false;
             size_t existingFileCount = 0;
             bool existingFileCountCapped = false;
             std::vector<std::string> blockingErrors;

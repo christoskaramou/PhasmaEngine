@@ -432,10 +432,8 @@ target_compile_definitions(Lua INTERFACE SOL_SAFE_USERTYPE=1)
 endif()
 
 if(PE_BUILD_MCP)
-    # Engine-agnostic MCP server library (protocol + transport + optional codebase indexer). Added
+    # Engine-agnostic MCP server library (protocol + transport). Added
     # BEFORE PhasmaRuntime so the runtime can link it for the opt-in player MCP server (PlayerMcp).
-    # The codebase indexer (BM25 / CodebaseIndexer / CodebaseContext) is included by default inside
-    # the same target; pass -DPE_PMCP_CODEBASE=OFF to strip it for minimal builds.
     add_subdirectory(Phasma/MCP)
 endif()
 
@@ -700,6 +698,12 @@ if(WIN32)
         if(TARGET ${pe_sdl_application})
             target_sources(${pe_sdl_application} PRIVATE "${PE_SDL_APPLICATION_ICON_RESOURCE}")
             set_property(SOURCE "${PE_SDL_APPLICATION_ICON_RESOURCE}" TARGET_DIRECTORY ${pe_sdl_application} APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Phasma/Runtime/Resources/Phasma.ico")
+        endif()
+    endforeach()
+
+    foreach(pe_windows_application IN LISTS PE_SDL_APPLICATION_TARGETS ITEMS PhasmaExport)
+        if(TARGET ${pe_windows_application})
+            target_sources(${pe_windows_application} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Phasma/Runtime/Resources/Utf8.manifest")
         endif()
     endforeach()
 endif()

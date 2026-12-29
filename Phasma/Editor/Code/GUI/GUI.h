@@ -1,5 +1,4 @@
 #pragma once
-#include "Phasma/MCP/Codebase/CodebaseContext.h"
 #include "Widget.h"
 
 struct ImGuiStyle;
@@ -55,10 +54,9 @@ namespace pe
         void QueueMainThreadAction(std::function<void()> fn);
         EditorToolRuntime *GetEditorToolRuntime() const { return m_editorToolRuntime.get(); }
         bool IsMcpServerRunning() const;
-        pmcp::CodebaseIndexStatus GetCodebaseStatus() const { return m_codebase.GetStatus(); }
-        std::shared_ptr<pmcp::BM25Index> GetCodebaseBM25Shared() const { return m_codebase.GetCodebaseBM25Shared(); }
         void SetMcpServerEnabled(bool enabled);
-        std::string QueryEditorActions();
+        // The default asset limit keeps agent replies small; the command palette asks for more.
+        std::string QueryEditorActions(size_t maxAssets = 500);
         std::string SetEditorWindowOpen(const std::string &windowName, const std::string &argsJson);
         std::string InvokeEditorAction(const std::string &actionId, const std::string &argsJson);
         std::string InvokeEditorActionChecked(const std::string &actionId, const std::string &argsJson);
@@ -89,24 +87,11 @@ namespace pe
             return nullptr;
         }
 
-        void StartCodebaseIndexing();
-        void StartCodebaseIndexing(bool fullRebuild);
-        void CancelCodebaseIndexing();
-        bool HasCodebaseIndex() const;
-        size_t GetCodebaseEntryCount() const;
-        bool IsIndexing() const { return m_isIndexing.load(); }
-        int GetIndexProgress() const { return m_indexProgress.load(); }
-        int GetIndexTotal() const { return m_indexTotal.load(); }
         // Leaves play mode the way the toolbar Stop button does (host teardown calls this before a reload).
         void Stop();
 #if !defined(PE_WEB)
         void ImportAndPlaceModelAsync(const std::filesystem::path &srcPath);
 #endif
-        std::string GetIndexCurrentFile() const
-        {
-            std::lock_guard lock(m_indexMutex);
-            return m_indexCurrentFile;
-        }
 
     private:
         friend class Hierarchy;
@@ -201,19 +186,8 @@ namespace pe
         std::vector<std::function<void()>> m_pendingMainThreadActions;
         std::unique_ptr<EditorToolRuntime> m_editorToolRuntime;
         std::unique_ptr<EditorMcp> m_editorMcp;
-        std::shared_ptr<std::atomic<bool>> m_codebaseAlive = std::make_shared<std::atomic<bool>>(true);
-        pmcp::CodebaseContext m_codebase;
         bool m_mcpStartEnabled = false;
 
-        // Codebase indexing state
-        std::atomic<bool> m_isIndexing{false};
-        std::atomic<int> m_indexProgress{0};
-        std::atomic<int> m_indexTotal{0};
-        std::string m_indexCurrentFile;
-        mutable std::mutex m_indexMutex;
-        std::atomic<bool> m_indexCancel{false};
-        void *m_indexerPtr = nullptr; // pmcp::CodebaseIndexer*, guarded by m_indexMutex
-        std::thread m_indexThread;
         std::string m_playModeSnapshot;
         // Scene identity captured when entering play, restored on Stop: play mode may
         // navigate scenes via scene.load() (e.g. a game's ESC->menu), and RestoreSnapshot

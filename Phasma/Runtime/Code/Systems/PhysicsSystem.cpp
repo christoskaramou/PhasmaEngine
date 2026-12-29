@@ -779,6 +779,38 @@ namespace pe
             m_kinematicTargets[state.joltBodyIdRaw] = {pos, glm::normalize(rot)};
     }
 
+    void PhysicsSystem::SetTransform(Scene &scene, NodeId *node, const vec3 &pos, const quat &rot)
+    {
+        auto it = m_nodeToIndex.find(node);
+        if (it == m_nodeToIndex.end() || it->second >= m_bodies.size() || !MatchesNode(m_bodies[it->second], node))
+            return;
+
+        const PhysicsNodeState &state = m_bodies[it->second];
+        const quat rotation = glm::normalize(rot);
+
+        // The node takes the same matrix SyncTransformsFromJolt would write, so it is right before the next step too.
+        mat4 local = glm::translate(mat4(1.f), pos) * glm::mat4_cast(rotation) *
+                     glm::scale(mat4(1.f), state.authoredScale);
+        if (NodeId *parent = scene.GetParent(node))
+            local = glm::inverse(scene.GetWorldMatrix(parent)) * local;
+
+        scene.SetLocalMatrix(node, local);
+
+        if (!state.inWorld || !m_joltSystem)
+            return;
+
+        // A pending MoveKinematic target would drag the body back.
+        m_kinematicTargets.erase(state.joltBodyIdRaw);
+
+        const JPH::BodyID bodyId(state.joltBodyIdRaw);
+        JPH::BodyInterface &bi = m_joltSystem->GetBodyInterface();
+        bi.SetLinearAndAngularVelocity(bodyId, JPH::Vec3::sZero(), JPH::Vec3::sZero());
+        bi.SetPositionAndRotation(bodyId,
+                                  JPH::RVec3(pos.x, pos.y, pos.z),
+                                  JPH::Quat(rotation.x, rotation.y, rotation.z, rotation.w),
+                                  JPH::EActivation::Activate);
+    }
+
     // Each step drives every target body to its pose; once there, MoveKinematic leaves it at rest (zero velocity).
     void PhysicsSystem::ApplyKinematicTargets(float step)
     {

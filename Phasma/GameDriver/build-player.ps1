@@ -52,7 +52,6 @@ $configure = @(
     '-DPE_TLS=ON',
     '-DPE_ENABLE_ASSIMP=ON',
     '-DPE_MATERIALX=ON',
-    '-DPE_PMCP_CODEBASE=OFF',
     '-DPE_PROJECT_NATIVE=OFF'
 )
 

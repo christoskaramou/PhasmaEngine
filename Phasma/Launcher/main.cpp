@@ -49,11 +49,51 @@ namespace
     constexpr size_t kSettingsTextBufferSize = 64 * 1024;
     constexpr size_t kLaunchArgumentsBufferSize = 2048;
 
+    // Every path string inside the launcher is UTF-8: ImGui, SDL and RunProcess arguments take it as is, and
+    // PathFromUtf8 turns it back into a path. Text from phasma_settings.json comes in through PathFromStoredText, and
+    // values the editor and player read go out through NativePathText.
+    std::string GenericPathUtf8(const std::filesystem::path &path)
+    {
+        const auto u8 = path.generic_u8string();
+        return std::string(u8.begin(), u8.end());
+    }
+
+    // Empty when the text is not UTF-8, e.g. a non-ASCII path saved before Utf8.manifest switched the apps to it.
+    std::optional<std::filesystem::path> PathFromStoredText(const std::string &text)
+    {
+        try
+        {
+            return pe::PathFromUtf8(text);
+        }
+        catch (const std::system_error &)
+        {
+            return std::nullopt;
+        }
+    }
+
+    // The editor and player build paths from settings text in the process code page. That is UTF-8 (Utf8.manifest),
+    // except before Windows 10 1903, where it cannot hold every name.
+    bool NativePathText(const std::string &utf8, std::string &native, std::string &error)
+    {
+        try
+        {
+            native = pe::PathFromUtf8(utf8).string();
+            return true;
+        }
+        catch (const std::system_error &)
+        {
+            error = "The editor and player cannot open this path: it has characters outside the Windows system "
+                    "code page. Rename or move the folder: " +
+                    utf8;
+            return false;
+        }
+    }
+
     bool PathElementEquals(const std::filesystem::path &a, const std::filesystem::path &b)
     {
 #if defined(PE_WIN32)
-        std::string left = a.generic_string();
-        std::string right = b.generic_string();
+        std::string left = GenericPathUtf8(a);
+        std::string right = GenericPathUtf8(b);
         std::transform(left.begin(), left.end(), left.begin(), [](unsigned char ch)
                        { return static_cast<char>(std::tolower(ch)); });
         std::transform(right.begin(), right.end(), right.begin(), [](unsigned char ch)
@@ -136,8 +176,8 @@ namespace
         std::error_code ec;
         const std::filesystem::path absolutePath = std::filesystem::absolute(path, ec).lexically_normal();
         if (ec)
-            return EnsureTrailingSlash(path.generic_string());
-        return EnsureTrailingSlash(absolutePath.generic_string());
+            return EnsureTrailingSlash(GenericPathUtf8(path));
+        return EnsureTrailingSlash(GenericPathUtf8(absolutePath));
     }
 
     std::optional<pe::ProjectConfig> TryLoadProjectAtRoot(const std::filesystem::path &projectRoot)
@@ -148,7 +188,16 @@ namespace
             return std::nullopt;
 
         std::string error;
-        std::optional<pe::ProjectConfig> project = pe::ProjectConfig::TryLoadManifest(manifestPath, &error);
+        std::optional<pe::ProjectConfig> project;
+        try
+        {
+            project = pe::ProjectConfig::TryLoadManifest(manifestPath, &error);
+        }
+        catch (const std::system_error &e)
+        {
+            error = "Project manifest has a path that cannot be read: " + pe::PathUtf8(manifestPath) + ": " + e.what();
+        }
+
         if (!project && !error.empty())
             PE_WARN("[Runtime] %s", error.c_str());
         return project;
@@ -197,10 +246,11 @@ namespace
 
     std::filesystem::path ProjectAssetsRoot(const std::string &projectPath)
     {
-        if (std::optional<pe::ProjectConfig> project = TryLoadProjectAtRoot(projectPath))
+        const std::filesystem::path root = pe::PathFromUtf8(projectPath);
+        if (std::optional<pe::ProjectConfig> project = TryLoadProjectAtRoot(root))
             return project->AssetsRoot();
 
-        return std::filesystem::path(projectPath);
+        return root;
     }
 
     std::string NormalizeConfiguredProjectPath(const std::filesystem::path &path)
@@ -240,18 +290,18 @@ namespace
         std::error_code ec;
         const std::filesystem::path absolutePath = std::filesystem::absolute(path, ec).lexically_normal();
         if (ec)
-            return path.generic_string();
+            return GenericPathUtf8(path);
 
         const std::filesystem::path executablePath =
             std::filesystem::absolute(std::filesystem::path(pe::Path::Executable), ec).lexically_normal();
         if (ec || !IsPathInside(absolutePath, executablePath))
-            return absolutePath.generic_string();
+            return GenericPathUtf8(absolutePath);
 
         const std::filesystem::path relative = std::filesystem::relative(absolutePath, executablePath, ec);
         if (ec || relative.empty())
-            return absolutePath.generic_string();
+            return GenericPathUtf8(absolutePath);
 
-        return relative.generic_string();
+        return GenericPathUtf8(relative);
     }
 
     std::string MakeRootRelativeDisplayPath(const std::string &value, const std::string &root)
@@ -260,14 +310,14 @@ namespace
             return value;
 
         std::error_code ec;
-        std::filesystem::path path(value);
+        std::filesystem::path path = pe::PathFromUtf8(value);
         if (path.is_relative())
             path = std::filesystem::path(pe::Path::Executable) / path;
         const std::filesystem::path absolutePath = std::filesystem::absolute(path, ec).lexically_normal();
         if (ec)
             return value;
 
-        std::filesystem::path absoluteRoot = std::filesystem::absolute(root, ec).lexically_normal();
+        std::filesystem::path absoluteRoot = std::filesystem::absolute(pe::PathFromUtf8(root), ec).lexically_normal();
         if (!ec && absoluteRoot.filename().empty())
             absoluteRoot = absoluteRoot.parent_path();
         if (ec || !IsPathInside(absolutePath, absoluteRoot))
@@ -277,7 +327,7 @@ namespace
         if (ec || relative.empty())
             return value;
 
-        return relative.generic_string();
+        return GenericPathUtf8(relative);
     }
 
     bool TryLoadJsonObject(const std::filesystem::path &path, rapidjson::Document &document, std::string &warning)
@@ -291,7 +341,7 @@ namespace
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
         {
-            warning = "Could not open " + path.string();
+            warning = "Could not open " + pe::PathUtf8(path);
             return false;
         }
 
@@ -304,7 +354,7 @@ namespace
         document.Parse(text.c_str(), text.size());
         if (document.HasParseError())
         {
-            warning = "Could not parse " + path.string() + ": " +
+            warning = "Could not parse " + pe::PathUtf8(path) + ": " +
                       rapidjson::GetParseError_En(document.GetParseError());
             document.SetObject();
             return false;
@@ -312,7 +362,7 @@ namespace
 
         if (!document.IsObject())
         {
-            warning = path.string() + " must contain a JSON object";
+            warning = pe::PathUtf8(path) + " must contain a JSON object";
             document.SetObject();
             return false;
         }
@@ -386,14 +436,14 @@ namespace
         std::filesystem::create_directories(path.parent_path(), ec);
         if (ec)
         {
-            error = "Could not create " + path.parent_path().string() + ": " + ec.message();
+            error = "Could not create " + pe::PathUtf8(path.parent_path()) + ": " + ec.message();
             return false;
         }
 
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
         if (!file.is_open())
         {
-            error = "Could not open " + path.string() + " for writing";
+            error = "Could not open " + pe::PathUtf8(path) + " for writing";
             return false;
         }
 
@@ -402,7 +452,7 @@ namespace
         writer.SetIndent(' ', 2);
         if (!document.Accept(writer))
         {
-            error = "Could not serialize " + path.string();
+            error = "Could not serialize " + pe::PathUtf8(path);
             return false;
         }
 
@@ -424,7 +474,7 @@ namespace
         std::ifstream file(path, std::ios::binary);
         if (!file.is_open())
         {
-            error = "Could not open " + path.string();
+            error = "Could not open " + pe::PathUtf8(path);
             return false;
         }
 
@@ -467,14 +517,14 @@ namespace
         std::filesystem::create_directories(path.parent_path(), ec);
         if (ec)
         {
-            error = "Could not create " + path.parent_path().string() + ": " + ec.message();
+            error = "Could not create " + pe::PathUtf8(path.parent_path()) + ": " + ec.message();
             return false;
         }
 
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
         if (!file.is_open())
         {
-            error = "Could not open " + path.string() + " for writing";
+            error = "Could not open " + pe::PathUtf8(path) + " for writing";
             return false;
         }
 
@@ -659,8 +709,11 @@ namespace
         if (rawPath.empty())
             return entry;
 
-        const std::filesystem::path inputPath = pe::PathFromUtf8(rawPath);
-        entry.path = NormalizeConfiguredProjectPath(inputPath);
+        const std::optional<std::filesystem::path> inputPath = PathFromStoredText(rawPath);
+        if (!inputPath)
+            return entry;
+
+        entry.path = NormalizeConfiguredProjectPath(*inputPath);
         const std::filesystem::path root = pe::PathFromUtf8(entry.path);
         entry.name = ProjectDisplayNameFromPath(root);
 
@@ -729,6 +782,9 @@ namespace
                     continue;
 
                 RecentProjectEntry entry = InspectRecentProject(candidate);
+                if (entry.path.empty())
+                    continue;
+
                 const bool duplicate = std::any_of(recents.begin(),
                                                    recents.end(),
                                                    [&entry](const RecentProjectEntry &item)
@@ -804,14 +860,22 @@ namespace
                                  bool launchesEditor,
                                  std::string &error)
     {
+        std::string nativeProjectPath;
+        std::string nativeStartupScene;
+        if (!NativePathText(projectPath, nativeProjectPath, error) ||
+            !NativePathText(startupScene, nativeStartupScene, error))
+        {
+            return false;
+        }
+
         rapidjson::Document document;
         std::string warning;
         if (!TryLoadJsonObject(RuntimeSettingsPath(), document, warning) && !warning.empty())
             PE_WARN("%s; rewriting launcher settings", warning.c_str());
 
         SetJsonStringMember(document, k_graphicsApiKey, pe::GraphicsApiConfigName(api));
-        SetJsonStringMember(document, pe::kProjectPathSettingsKey, projectPath);
-        SetJsonStringMember(document, pe::kStartupSceneSettingsKey, startupScene);
+        SetJsonStringMember(document, pe::kProjectPathSettingsKey, nativeProjectPath);
+        SetJsonStringMember(document, pe::kStartupSceneSettingsKey, nativeStartupScene);
         SetJsonStringMember(document, k_launchTargetKey, launchTarget.empty() ? k_editorLaunchTarget : launchTarget);
         SetJsonStringMember(document, kLaunchArgumentsKey, launchArguments);
         SetJsonIntMember(document, k_displayIndexKey, displayIndex < 0 ? 0 : displayIndex);
@@ -827,7 +891,8 @@ namespace
         RemoveJsonMember(document, "vulkan_configurator_path");
         RemoveJsonMember(document, "dx12_configurator_path");
 
-        const std::filesystem::path projectManifest = pe::ProjectConfig::DefaultManifestPath(projectPath);
+        const std::filesystem::path projectManifest =
+            pe::ProjectConfig::DefaultManifestPath(pe::PathFromUtf8(projectPath));
         std::error_code ec;
         if (std::filesystem::exists(projectManifest, ec))
             SetJsonStringMember(document, pe::kProjectManifestSettingsKey, projectManifest.generic_string());
@@ -840,7 +905,7 @@ namespace
         if (!PersistEditorPresentMode(presentModeOverride, error))
             return false;
 
-        if (launchesEditor && !WriteEditorConfigStartupScene(startupScene, error))
+        if (launchesEditor && !WriteEditorConfigStartupScene(nativeStartupScene, error))
             return false;
 
         return true;
@@ -953,7 +1018,7 @@ namespace
     bool IsExecutableFile(const std::filesystem::path &path)
     {
 #if defined(PE_WIN32)
-        std::string extension = path.extension().string();
+        std::string extension = pe::PathUtf8(path.extension());
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char ch)
                        { return static_cast<char>(std::tolower(ch)); });
         return extension == ".exe";
@@ -972,7 +1037,7 @@ namespace
         if (!IsExecutableFile(path))
             return false;
 
-        const std::string stem = path.stem().string();
+        const std::string stem = pe::PathUtf8(path.stem());
         return stem.rfind("WebGPU", 0) == 0;
     }
 
@@ -1004,12 +1069,12 @@ namespace
             if (!entry.is_regular_file(ec) || !IsDiscoverableSampleExecutable(entry.path()))
                 continue;
 
-            const std::string fileName = entry.path().filename().generic_string();
+            const std::string fileName = GenericPathUtf8(entry.path().filename());
             if (std::find(seenNames.begin(), seenNames.end(), fileName) != seenNames.end())
                 continue;
 
             seenNames.push_back(fileName);
-            targets.push_back({fileName, entry.path().stem().string(), entry.path().lexically_normal(), LaunchTargetKind::Sample});
+            targets.push_back({fileName, pe::PathUtf8(entry.path().stem()), entry.path().lexically_normal(), LaunchTargetKind::Sample});
         }
     }
 
@@ -1043,7 +1108,8 @@ namespace
                                             });
             if (found == targets.end())
             {
-                std::filesystem::path preferredPath(preferredTarget);
+                std::filesystem::path preferredPath =
+                    PathFromStoredText(preferredTarget).value_or(std::filesystem::path());
                 if (preferredPath.is_relative())
                     preferredPath = std::filesystem::path(pe::Path::Root) / preferredPath;
 
@@ -1051,7 +1117,7 @@ namespace
                 if (std::filesystem::exists(preferredPath, ec) && IsExecutableFile(preferredPath))
                 {
                     targets.push_back(
-                        {preferredTarget, preferredPath.stem().string(), preferredPath.lexically_normal(), LaunchTargetKind::Sample});
+                        {preferredTarget, pe::PathUtf8(preferredPath.stem()), preferredPath.lexically_normal(), LaunchTargetKind::Sample});
                 }
             }
         }
@@ -1108,19 +1174,28 @@ namespace
         const LaunchTarget &target = targets[index];
         if (!std::filesystem::exists(target.executablePath, ec))
         {
-            error = "Run target not found: " + target.executablePath.string();
+            error = "Run target not found: " + pe::PathUtf8(target.executablePath);
             return false;
         }
+
+        // Saved for every target, so a path the settings cannot hold blocks them all.
+        const LaunchProfile &profile = ActiveProfile(selection);
+        std::string native;
+        if (!NativePathText(profile.projectPath, native, error) ||
+            !NativePathText(profile.startupScene, native, error))
+        {
+            return false;
+        }
+
         if (!LaunchesProjectScene(target))
             return true;
 
-        const LaunchProfile &profile = ActiveProfile(selection);
         if (profile.projectPath.empty())
         {
             error = "Select a project folder.";
             return false;
         }
-        const std::filesystem::path projectRoot(profile.projectPath);
+        const std::filesystem::path projectRoot = pe::PathFromUtf8(profile.projectPath);
         if (!std::filesystem::exists(projectRoot, ec))
         {
             error = "Project folder does not exist: " + profile.projectPath;
@@ -1134,7 +1209,7 @@ namespace
 
         if (!profile.startupScene.empty())
         {
-            const std::filesystem::path scene(profile.startupScene);
+            const std::filesystem::path scene = pe::PathFromUtf8(profile.startupScene);
             const bool found = scene.is_absolute()
                                    ? std::filesystem::exists(scene, ec)
                                    : (std::filesystem::exists(std::filesystem::path(pe::Path::Executable) / scene, ec) ||
@@ -1278,7 +1353,7 @@ namespace
         const std::filesystem::path executablePath = target.executablePath.lexically_normal();
         if (!std::filesystem::exists(executablePath))
         {
-            error = "Launch target not found: " + executablePath.string();
+            error = "Launch target not found: " + pe::PathUtf8(executablePath);
             return false;
         }
 
@@ -1294,11 +1369,11 @@ namespace
         arguments.insert(arguments.end(), extraArguments.begin(), extraArguments.end());
 
         pe::ProcessOptions options;
-        options.workingDirectory = std::filesystem::path(reinterpret_cast<const char8_t *>(pe::Path::Root.c_str()));
+        options.workingDirectory = std::filesystem::path(pe::Path::Root);
         options.detach = true;
         if (!pe::RunProcess(executablePath, arguments, options).started)
         {
-            error = "Could not launch " + executablePath.string();
+            error = "Could not launch " + pe::PathUtf8(executablePath);
             return false;
         }
 
@@ -1353,7 +1428,7 @@ namespace
         const std::filesystem::path destination = bots / "PhasmaGameDriver.exe";
         std::filesystem::copy_file(driver, destination, std::filesystem::copy_options::overwrite_existing, ec);
         if (ec)
-            pe::Log::Error("Could not copy the Jev driver to " + destination.string() + ": " + ec.message());
+            pe::Log::Error("Could not copy the Jev driver to " + pe::PathUtf8(destination) + ": " + ec.message());
     }
 
     // Locate tools/new_game.py by walking up from the launcher executable. Dev
@@ -1413,7 +1488,7 @@ namespace
             python, {pe::PathUtf8(script), "--name", name, "--template", templateName, "--dir", projectsDir}, options);
         if (!result.started)
         {
-            error = "Could not run " + python.string() + " (is it on PATH?)";
+            error = "Could not run " + pe::PathUtf8(python) + " (is it on PATH?)";
             return false;
         }
         if (result.exitCode != 0)
@@ -1482,7 +1557,7 @@ namespace
         std::error_code ec;
         if (std::filesystem::exists(projectRoot / pe::kProjectManifestFileName, ec))
         {
-            error = "A project already exists at " + projectRoot.string();
+            error = "A project already exists at " + pe::PathUtf8(projectRoot);
             return false;
         }
         const std::filesystem::path scenesDir = projectRoot / "Assets" / "Scenes";
@@ -1505,13 +1580,13 @@ namespace
         std::ofstream sceneFile(scenePath, std::ios::binary | std::ios::trunc);
         if (!sceneFile.is_open())
         {
-            error = "Could not write " + scenePath.string();
+            error = "Could not write " + pe::PathUtf8(scenePath);
             return false;
         }
         sceneFile << kEmptySceneJson;
         if (!sceneFile.good())
         {
-            error = "Failed writing " + scenePath.string();
+            error = "Failed writing " + pe::PathUtf8(scenePath);
             return false;
         }
         return true;
@@ -1662,7 +1737,7 @@ namespace
         ImGuiIO &io = ImGui::GetIO();
         const std::filesystem::path fontPath = std::filesystem::path(pe::Path::ResolveAsset("Fonts/Inter-Regular.ttf"));
         if (std::filesystem::exists(fontPath))
-            io.Fonts->AddFontFromFileTTF(fontPath.string().c_str(), 15.0f);
+            io.Fonts->AddFontFromFileTTF(pe::PathUtf8(fontPath).c_str(), 15.0f);
 
         unsigned char *pixels = nullptr;
         int width = 0;
@@ -1765,22 +1840,31 @@ namespace
                   std::string &error)
     {
 #if defined(PE_WIN32)
-        char fileName[MAX_PATH] = {};
-        const std::string initialDirString = initialDir.string();
+        wchar_t fileName[MAX_PATH] = {};
+        const std::wstring initialDirW = initialDir.wstring();
+        const std::wstring titleW(title, title + std::strlen(title));
 
-        OPENFILENAMEA openFileName{};
+        // The filter is a list of null-terminated ASCII strings, ended by an empty one.
+        std::wstring filterW;
+        for (const char *part = filter; *part; part += std::strlen(part) + 1)
+        {
+            filterW.append(part, part + std::strlen(part));
+            filterW.push_back(L'\0');
+        }
+
+        OPENFILENAMEW openFileName{};
         openFileName.lStructSize = sizeof(openFileName);
         openFileName.hwndOwner = GetNativeWindowHandle(owner);
-        openFileName.lpstrTitle = title;
-        openFileName.lpstrFilter = filter;
+        openFileName.lpstrTitle = titleW.c_str();
+        openFileName.lpstrFilter = filterW.c_str();
         openFileName.lpstrFile = fileName;
-        openFileName.nMaxFile = static_cast<DWORD>(sizeof(fileName));
-        openFileName.lpstrInitialDir = initialDirString.c_str();
+        openFileName.nMaxFile = static_cast<DWORD>(std::size(fileName));
+        openFileName.lpstrInitialDir = initialDirW.c_str();
         openFileName.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
-        if (GetOpenFileNameA(&openFileName))
+        if (GetOpenFileNameW(&openFileName))
         {
-            selectedPath = fileName;
+            selectedPath = pe::PathUtf8(fileName);
             return true;
         }
 
@@ -1820,7 +1904,7 @@ namespace
             close(pipeFd[1]);
 
             const std::string titleArg = std::string("--title=") + title;
-            const std::string filenameArg = "--filename=" + EnsureTrailingSlash(initialDir.generic_string());
+            const std::string filenameArg = "--filename=" + EnsureTrailingSlash(GenericPathUtf8(initialDir));
             std::vector<char *> args;
             args.push_back(const_cast<char *>("zenity"));
             args.push_back(const_cast<char *>("--file-selection"));
@@ -2163,7 +2247,7 @@ namespace
         std::cout << "\nProject: " << ActiveProfile(selection).projectPath << '\n'
                   << "Backend: " << pe::GraphicsApiConfigName(selection.api) << '\n'
                   << "GPU: " << pe::GpuAdapterPreferenceDisplayName(selection.gpuAdapterPreference) << '\n'
-                  << "Settings: " << RuntimeSettingsPath().generic_string() << '\n';
+                  << "Settings: " << GenericPathUtf8(RuntimeSettingsPath()) << '\n';
 
         selection.accepted = PromptLaunch();
         return selection.accepted ? LauncherDialogResult::Launch : LauncherDialogResult::Cancel;
@@ -2181,7 +2265,7 @@ namespace
     // previous project's scene from sticking around and failing validation.
     std::string ProjectDefaultStartupScene(const std::string &projectPath)
     {
-        if (std::optional<pe::ProjectConfig> project = TryLoadProjectAtRoot(projectPath))
+        if (std::optional<pe::ProjectConfig> project = TryLoadProjectAtRoot(pe::PathFromUtf8(projectPath)))
         {
             const std::filesystem::path scene = project->ResolveStartupScene();
             std::error_code ec;
@@ -2193,15 +2277,15 @@ namespace
 
     void ApplyPickedProject(LaunchProfile &profile, const std::string &selectedPath)
     {
-        profile.projectPath = NormalizeConfiguredProjectPath(selectedPath);
+        profile.projectPath = NormalizeConfiguredProjectPath(pe::PathFromUtf8(selectedPath));
         profile.startupScene = ProjectDefaultStartupScene(profile.projectPath);
         RefreshStartupScenes(profile);
     }
 
     void ApplyPickedScene(LaunchProfile &profile, const std::string &selectedPath)
     {
-        profile.projectPath = InferProjectPathFromScene(selectedPath);
-        profile.startupScene = MakeRuntimeRelativePath(selectedPath);
+        profile.projectPath = InferProjectPathFromScene(pe::PathFromUtf8(selectedPath));
+        profile.startupScene = MakeRuntimeRelativePath(pe::PathFromUtf8(selectedPath));
         RefreshStartupScenes(profile);
     }
 
@@ -2624,7 +2708,7 @@ namespace
 
     void CopyBrowsePath(BrowseDialogState &dialog, const std::filesystem::path &path)
     {
-        CopyStringToArray(dialog.pathBuffer, path.generic_string());
+        CopyStringToArray(dialog.pathBuffer, GenericPathUtf8(path));
     }
 
     void ClearBrowseSelection(BrowseDialogState &dialog)
@@ -2657,7 +2741,7 @@ namespace
 
     std::filesystem::path ResolveBrowseInputPath(const BrowseDialogState &dialog)
     {
-        std::filesystem::path path(dialog.pathBuffer);
+        std::filesystem::path path = pe::PathFromUtf8(dialog.pathBuffer);
         if (path.is_relative())
             path = dialog.currentDirectory / path;
 
@@ -2742,7 +2826,7 @@ namespace
             dialog.currentDirectory, std::filesystem::directory_options::skip_permission_denied, ec);
         if (ec)
         {
-            error = "Could not read " + dialog.currentDirectory.string() + ": " + ec.message();
+            error = "Could not read " + pe::PathUtf8(dialog.currentDirectory) + ": " + ec.message();
             return {};
         }
 
@@ -2750,7 +2834,7 @@ namespace
         {
             std::error_code entryEc;
             const std::filesystem::path path = entry.path().lexically_normal();
-            const std::string fileName = path.filename().generic_string();
+            const std::string fileName = GenericPathUtf8(path.filename());
             if (fileName.empty())
                 continue;
 
@@ -2782,7 +2866,7 @@ namespace
                               bool &settingsDirty,
                               std::string &statusText)
     {
-        const std::string selectedPath = path.generic_string();
+        const std::string selectedPath = GenericPathUtf8(path);
         switch (dialog.kind)
         {
         case BrowseDialogKind::Destination:
@@ -3047,6 +3131,35 @@ namespace
         ImGui::Checkbox("##live_profiler", &liveProfiler);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("Pass --profiler to PhasmaPlayer and launch PhasmaProfiler when available.");
+    }
+
+    // Resizes the launcher, no taller than its display has room for, and moves it back if it would leave the display.
+    // The options area scrolls when the height falls short.
+    void SetLauncherHeight(SDL_Window *window, int height)
+    {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(window), &usable) != 0)
+        {
+            SDL_SetWindowSize(window, kLauncherWidth, height);
+            return;
+        }
+
+        int top = 0;
+        int left = 0;
+        int bottom = 0;
+        int right = 0;
+        SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+
+        int x = 0;
+        int y = 0;
+        SDL_GetWindowPosition(window, &x, &y);
+
+        height = std::min(height, usable.h - top - bottom);
+        x = std::max(usable.x + left, std::min(x, usable.x + usable.w - right - kLauncherWidth));
+        y = std::max(usable.y + top, std::min(y, usable.y + usable.h - bottom - height));
+
+        SDL_SetWindowSize(window, kLauncherWidth, height);
+        SDL_SetWindowPosition(window, x, y);
     }
 
     LauncherDialogResult ShowSdlLauncher(LauncherSelection &selection,
@@ -3400,7 +3513,7 @@ namespace
                                           : kCompactHeight;
             if (launcherHeight != desiredHeight)
             {
-                SDL_SetWindowSize(window, kLauncherWidth, desiredHeight);
+                SetLauncherHeight(window, desiredHeight);
                 launcherHeight = desiredHeight;
             }
 
@@ -3520,17 +3633,21 @@ namespace
             pe::TryReadRuntimeStartupScene({}, currentScene, nullptr);
         if (!hasRuntimeStartupScene)
             currentScene = ReadEditorConfigStartupScene();
+        currentScene = GenericPathUtf8(PathFromStoredText(currentScene).value_or(std::filesystem::path()));
 
-        std::string currentProjectPath = ReadJsonStringField(RuntimeSettingsPath(), pe::kProjectPathSettingsKey);
-        if (!currentProjectPath.empty() && std::filesystem::exists(currentProjectPath))
+        const std::filesystem::path storedProject =
+            PathFromStoredText(ReadJsonStringField(RuntimeSettingsPath(), pe::kProjectPathSettingsKey))
+                .value_or(std::filesystem::path());
+        std::string currentProjectPath;
+        std::error_code ec;
+        if (!storedProject.empty() && std::filesystem::exists(storedProject, ec))
         {
-            currentProjectPath = NormalizeConfiguredProjectPath(currentProjectPath);
+            currentProjectPath = NormalizeConfiguredProjectPath(storedProject);
         }
         else
         {
             // No (valid) user project selected: default to the bundled minimal default
             // project copied next to the exe, falling back to the built-in assets root.
-            std::error_code ec;
             const std::filesystem::path defaultProject = std::filesystem::path(pe::Path::Root) / "DefaultProject";
             if (std::filesystem::exists(defaultProject / pe::kProjectManifestFileName, ec))
                 currentProjectPath = NormalizeProjectPath(defaultProject);

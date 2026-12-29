@@ -97,6 +97,27 @@ namespace pe
         return false;
     }
 
+    // A full-width row whose text is drawn as is, "##" included, and never becomes part of its ID.
+    static void SelectableRow(const char *id, const std::string &text, bool selected, float height)
+    {
+        const ImVec2 textMin = ImGui::GetCursorScreenPos();
+        ImGui::Selectable(id, selected, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0.0f, height));
+        if (!ImGui::IsItemVisible())
+            return;
+
+        // Straight to the draw list: a text item would replace the row as the last item the callers query.
+        const ImVec2 textMax(ImGui::GetCurrentWindow()->WorkRect.Max.x, textMin.y + height);
+        const ImRect clip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+        ImGui::RenderTextClippedEx(ImGui::GetWindowDrawList(),
+                                   textMin,
+                                   textMax,
+                                   text.data(),
+                                   text.data() + text.size(),
+                                   nullptr,
+                                   ImVec2(0.0f, 0.5f),
+                                   &clip);
+    }
+
     static bool ContainsSpriteMarker(const std::string &value)
     {
         return ContainsCI(value, "sprite") || ContainsCI(value, "atlas");
@@ -832,15 +853,9 @@ namespace pe
                                 const bool emitterSelected =
                                     selection.GetSelectionType() == SelectionType::Emitter &&
                                     selection.GetSelectedEmitterIndex() == i;
-                                const std::string emitterLabel =
-                                    std::string(" ") + ICON_FA_FIRE + "  " + emitterName + "##emitter_" + std::to_string(i);
-
-                                ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));
-                                ImGui::Selectable(emitterLabel.c_str(),
-                                                  emitterSelected,
-                                                  ImGuiSelectableFlags_AllowDoubleClick,
-                                                  ImVec2(0.0f, treeRowHeight));
-                                ImGui::PopStyleVar();
+                                const std::string emitterId = "##emitter_" + std::to_string(i);
+                                const std::string emitterLabel = std::string(" ") + ICON_FA_FIRE + "  " + emitterName;
+                                SelectableRow(emitterId.c_str(), emitterLabel, emitterSelected, treeRowHeight);
                                 const bool emitterHovered = ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort);
 
                                 if (ImGui::IsItemClicked(ImGuiMouseButton_Left) || ImGui::IsItemClicked(ImGuiMouseButton_Right))
@@ -946,13 +961,15 @@ namespace pe
 
                 uintptr_t uniqueId = reinterpret_cast<uintptr_t>(node);
 
-                if (!filterActive && !anyPopupOpen && !dragActive && !expandRequested && node != selectedNodeForCull &&
+                if (!anyPopupOpen && !dragActive && !expandRequested && node != selectedNodeForCull &&
                     node != m_nodeToExpand && node != s_renameNode &&
                     !ImGui::IsRectVisible(ImVec2(1.0f, rowHeight)))
                 {
                     // TreeNodeEx stores its open state under the id it computes after our PushID(node).
                     ImGui::PushID(node);
-                    const bool open = hasChildren && ImGui::GetStateStorage()->GetInt(ImGui::GetID((void *)uniqueId), 0) != 0;
+                    // A filter forces every parent of a match open.
+                    const bool storedOpen = ImGui::GetStateStorage()->GetInt(ImGui::GetID((void *)uniqueId), 0) != 0;
+                    const bool open = hasVisibleChildren && (filterActive || storedOpen);
                     ImGui::PopID();
                     if (!open)
                     {
@@ -1050,14 +1067,8 @@ namespace pe
                 if (isLeaf)
                 {
                     const std::string rowLabel = std::string(" ") + icon + "  " + nodeName + mainCameraSuffix +
-                                                 (scriptError ? "  " ICON_FA_TRIANGLE_EXCLAMATION : "") +
-                                                 "##node_" + std::to_string(uniqueId);
-                    ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.0f, 0.5f));
-                    ImGui::Selectable(rowLabel.c_str(),
-                                      nodeSelected,
-                                      ImGuiSelectableFlags_AllowDoubleClick,
-                                      ImVec2(0.0f, rowHeight));
-                    ImGui::PopStyleVar();
+                                                 (scriptError ? "  " ICON_FA_TRIANGLE_EXCLAMATION : "");
+                    SelectableRow("##row", rowLabel, nodeSelected, rowHeight);
                 }
                 else
                 {

@@ -126,6 +126,9 @@ namespace pe
         // Drive a kinematic body to this world pose over the next physics step (Jolt MoveKinematic), so it pushes
         // dynamic bodies it sweeps through. The pose holds for every step until the next call.
         void MoveKinematic(NodeId *node, const vec3 &pos, const quat &rot);
+        // Teleport the node and its body to this world pose, at rest and awake. SetLocalMatrix alone leaves a
+        // simulated body where it was, and the next sync puts the node back on it.
+        void SetTransform(Scene &scene, NodeId *node, const vec3 &pos, const quat &rot);
         // World gravity (m/s^2); games at a toy or giant scale set their own.
         void SetGravity(const vec3 &g);
 

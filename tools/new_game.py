@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import sys
 
 import minigamekit as mgk
 
@@ -407,7 +408,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 -- Smoke the scene.instantiate_prefab binding: drop one pickup near the start.
@@ -601,7 +602,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local beacon = kit.scene.find("Beacon")
@@ -698,7 +699,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local gate = kit.scene.find("Gate")
@@ -797,7 +798,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local player = kit.scene.find("Player")
@@ -921,7 +922,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local player = kit.scene.find("Player")
@@ -1079,7 +1080,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local ball = kit.scene.find("LaunchBall")
@@ -1106,31 +1107,27 @@ local function update_hud()
     end
 end
 
-local function zero_body(node)
-    if physics and physics.has_body and physics.has_body(node) then
-        physics.set_velocity(node, 0.0, 0.0, 0.0)
-        physics.set_angular_velocity(node, 0.0, 0.0, 0.0)
+-- node:set_position alone does not move a simulated body; physics.set_transform moves both and stops the body.
+local function place_body(node, x, y, z)
+    if physics and physics.has_body(node) then
+        physics.set_transform(node, x, y, z, 0.0, 0.0, 0.0, 1.0)
     end
 end
 
 local function reset_stack()
     for _, c in ipairs(crates) do
-        c.node:set_position(c.start)
-        c.node:set_rotation(vec3(0.0, 0.0, 0.0))
-        zero_body(c.node)
+        place_body(c.node, c.start.x, c.start.y, c.start.z)
     end
     if ball then
-        ball:set_position(vec3(aim_x, 1.2, 5.5))
-        zero_body(ball)
+        place_body(ball, aim_x, 1.2, 5.5)
     end
     update_hud()
 end
 
 local function launch_ball()
     if not ball then return end
-    ball:set_position(vec3(aim_x, 1.35, 5.5))
-    zero_body(ball)
-    if physics and physics.has_body and physics.has_body(ball) then
+    place_body(ball, aim_x, 1.35, 5.5)
+    if physics and physics.has_body(ball) then
         physics.set_velocity(ball, -aim_x * 0.4, 2.2, -16.5)
     end
     launches = launches + 1
@@ -1170,7 +1167,7 @@ local kit = (function()
     local path = "Scripts/gamekit/init.lua"
     local src = fs.read(path)
     if not src then error("[{name}] gamekit not found at " .. path) end
-    return load(src, "@" .. path, "t", _ENV)()
+    return load(src, "@" .. path, "bt", _ENV)()
 end)()
 
 local player = kit.scene.find("Player")
@@ -1345,9 +1342,9 @@ def ps_single_quote(value):
 
 def sanitize_name(name):
     slug = re.sub(r"[^0-9a-zA-Z]+", "", name).lower()
-    if not slug:
+    if not slug and not any(ch.isalnum() for ch in name):
         raise SystemExit("error: --name must contain alphanumeric characters")
-    return slug
+    return slug or "game"  # a name with no ASCII letters or digits still needs an ASCII script file name
 
 
 def copy_gamekit(project_dir):
@@ -1455,6 +1452,8 @@ def main():
                    extra_prints=extra_prints,
                ))
 
+    if sys.stdout:
+        sys.stdout.reconfigure(errors="backslashreplace")  # a redirected stdout may not hold the project's name
     print("created project:", project_dir)
     print("  startup scene: Assets/Scenes/main.pescene")
     print("  entry script:  %s" % on_play)

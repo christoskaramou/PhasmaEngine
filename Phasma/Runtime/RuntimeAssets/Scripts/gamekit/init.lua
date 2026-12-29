@@ -6,7 +6,7 @@
 --
 --     local kit = (function()
 --         local src = fs.read("Scripts/gamekit/init.lua")
---         return load(src, "@Scripts/gamekit/init.lua", "t", _ENV)()
+--         return load(src, "@Scripts/gamekit/init.lua", "bt", _ENV)()
 --     end)()
 --
 -- Every module is compiled with this chunk's _ENV (the entry script's environment,
@@ -26,7 +26,8 @@ local function read_module(name)
     local path = GAMEKIT_DIR .. name .. ".lua"
     local src = fs and fs.read and fs.read(path)
     if not src then error("[gamekit] missing module: " .. path) end
-    local chunk, err = load(src, "@" .. path, "t", _ENV)
+    -- "bt": a packaged game holds these files as bytecode
+    local chunk, err = load(src, "@" .. path, "bt", _ENV)
     if not chunk then error("[gamekit] compile error in " .. path .. ": " .. tostring(err)) end
     return chunk()
 end

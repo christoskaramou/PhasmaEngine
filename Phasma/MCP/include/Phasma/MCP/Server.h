@@ -23,7 +23,7 @@ namespace pmcp
     };
 
     // Lazy provider rebuilt on every `tools/list` / `tools/call`. Use this when tool availability
-    // depends on engine state (e.g. show codebase tools only once the index is ready).
+    // depends on engine state (e.g. show scene tools only once a scene is loaded).
     using ToolListProvider = std::function<std::vector<ToolDefinition>()>;
 
     // Transport-agnostic MCP protocol core. Owns:

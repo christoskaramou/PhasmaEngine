@@ -4,7 +4,10 @@
 #include "Scene/PassInfoAsset.h"
 #include "Scene/SceneNode.h"
 #include "Scene/Scene.h"
+#include "API/Command.h"
 #include "API/Image.h"
+#include "API/Queue.h"
+#include "API/RHI.h"
 #include <imgui.h>
 
 namespace pe
@@ -24,6 +27,47 @@ namespace pe
         return vec4(0.f);
     }
 
+    // Null when the file cannot be read or decoded. ResourceManager::Load never fails: it hands back an empty Image.
+    static ResourceHandle<Image> LoadSlotTexture(const std::string &path)
+    {
+        std::error_code ec;
+        std::filesystem::path normalized = std::filesystem::weakly_canonical(std::filesystem::path(path), ec);
+        if (ec)
+            normalized = path;
+        const std::string id(reinterpret_cast<const char *>(normalized.u8string().c_str()));
+
+        ResourceHandle<Image> cached = ResourceManager::Get().Find<Image>(id);
+        if (cached && cached->GetSRV())
+            return cached;
+
+        Queue *queue = RHII.GetMainQueue();
+        CommandBuffer *cmd = queue->AcquireCommandBuffer();
+        cmd->Begin();
+        Image *image = Image::LoadRGBA8(cmd, id);
+        cmd->End();
+        queue->Submit(1, &cmd, nullptr, nullptr);
+        cmd->Wait();
+        queue->ReturnCommandBuffer(cmd);
+
+        if (!image)
+            return {};
+
+        std::shared_ptr<Image> shared(image,
+                                      [](Image *img)
+                                      {
+                                          Image::Destroy(img);
+                                      });
+        ResourceManager::Get().Register<Image>(id, shared);
+        return ResourceHandle<Image>(shared);
+    }
+
+    static ResourceHandle<Image> FindTextureOverride(const MaterialInstance &inst, const std::string &name)
+    {
+        const auto &overrides = inst.GetNamedTextureOverrides();
+        const auto it = overrides.find(name);
+        return it != overrides.end() ? it->second : ResourceHandle<Image>();
+    }
+
     bool MaterialEditorWidget::Draw(Mesh *mesh, NodeId *node, Scene &scene)
     {
         if (!mesh || !mesh->material)
@@ -32,6 +76,7 @@ namespace pe
         Material &mat = *mesh->material;
         MaterialInstance *inst = mesh->materialInstance;
         bool modified = false;
+        bool repack = false; // the layout or the bindless texture indices changed, which only a table rebuild refreshes
 
         // Show material name and "Instance" vs "Base" label
         if (!mat.name.empty())
@@ -41,7 +86,12 @@ namespace pe
         else
             ImGui::TextDisabled("Editing: Base Material");
 
-        modified |= DrawPassInfoSelector(mat);
+        if (DrawPassInfoSelector(mat))
+        {
+            m_cachedPassInfoId.clear();
+            scene.SetTexturesDirty();
+            modified = true;
+        }
 
         if (!mat.passInfoAsset)
         {
@@ -82,9 +132,9 @@ namespace pe
             if (texturesOpen)
             {
                 if (inst)
-                    modified |= DrawInstanceTextures(*inst, m_cachedLayout);
+                    repack |= DrawInstanceTextures(*inst, m_cachedLayout);
                 else
-                    modified |= DrawReflectedTextures(mat, m_cachedLayout);
+                    repack |= DrawReflectedTextures(mat, m_cachedLayout);
                 ImGui::TreePop();
             }
         }
@@ -105,13 +155,12 @@ namespace pe
                     }
                     for (const auto &slot : m_cachedLayout.textureSlots)
                     {
-                        Image *texOverride = inst->GetNamedTexture(slot.bindingName);
-                        if (texOverride)
-                            mat.namedTextures[slot.bindingName] = ResourceManager::Get().Load<Image>(texOverride->GetResourceId());
+                        if (ResourceHandle<Image> texOverride = FindTextureOverride(*inst, slot.bindingName))
+                            mat.namedTextures[slot.bindingName] = texOverride;
                     }
                     mat.SyncLegacyFromParams();
                     mat.dirty = true;
-                    modified = true;
+                    repack = true;
                 }
                 ui::ItemTooltip("Copy every instance override back onto the shared base material.");
                 ImGui::SameLine();
@@ -122,11 +171,17 @@ namespace pe
                     for (const auto &slot : m_cachedLayout.textureSlots)
                         inst->ClearNamedTexture(slot.bindingName);
                     inst->dirty = true;
-                    modified = true;
+                    repack = true;
                 }
                 ui::ItemTooltip("Remove every per-instance override and fall back to base material values.");
                 ImGui::TreePop();
             }
+        }
+
+        if (repack)
+        {
+            scene.SetTexturesDirty();
+            modified = true;
         }
 
         if (modified)
@@ -152,7 +207,7 @@ namespace pe
 
         ImGui::Text("PassInfo:");
         ImGui::SameLine();
-        if (ImGui::Button(currentName.c_str(), ImVec2(-1, 0)))
+        if (ImGui::Button((currentName + "###PassInfo").c_str(), ImVec2(-1, 0)))
         {
             // TODO: open file picker for .pass files
         }
@@ -182,7 +237,9 @@ namespace pe
                 {
                     if (valid)
                     {
-                        if (auto loaded = ResourceManager::Get().Load<PassInfoAsset>(pathStr))
+                        // Load always returns an asset; one that failed to open or parse has no variants.
+                        auto loaded = ResourceManager::Get().Load<PassInfoAsset>(pathStr);
+                        if (!loaded->GetVariants().empty())
                         {
                             mat.passInfoAsset = std::move(loaded);
                             mat.dirty = true;
@@ -437,7 +494,7 @@ namespace pe
                     {
                         if (valid)
                         {
-                            if (auto loaded = ResourceManager::Get().Load<Image>(pathStr))
+                            if (ResourceHandle<Image> loaded = LoadSlotTexture(pathStr))
                             {
                                 mat.namedTextures[slot.bindingName] = std::move(loaded);
                                 modified = true;
@@ -525,7 +582,7 @@ namespace pe
                     {
                         if (valid)
                         {
-                            if (auto loaded = ResourceManager::Get().Load<Image>(pathStr))
+                            if (ResourceHandle<Image> loaded = LoadSlotTexture(pathStr))
                             {
                                 inst.SetNamedTexture(slot.bindingName, std::move(loaded));
                                 modified = true;
@@ -564,7 +621,8 @@ namespace pe
                     ui::ItemTooltip("Copy this instance texture to the base material, then clear the override.");
                     if (promoteOverride)
                     {
-                        parent->namedTextures[slot.bindingName] = ResourceManager::Get().Load<Image>(overrideTex->GetResourceId());
+                        if (ResourceHandle<Image> texture = FindTextureOverride(inst, slot.bindingName))
+                            parent->namedTextures[slot.bindingName] = texture;
                         inst.ClearNamedTexture(slot.bindingName);
                         parent->dirty = true;
                         modified = true;

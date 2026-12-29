@@ -20,7 +20,7 @@ On a node, **Add → Lua Script** attaches one. **Browse Existing...** picks a f
 
 ```lua
 local src = fs.read("Assets/Scripts/shared.lua")
-local chunk = load(src, "@Assets/Scripts/shared.lua", "t", _ENV)
+local chunk = load(src, "@Assets/Scripts/shared.lua", "bt", _ENV)
 chunk()
 ```
 
@@ -143,7 +143,7 @@ Vectors are `vec2`, `vec3`, `vec4`, `mat4`, and `quat`.
 
 ## Physics
 
-`physics.add_body(node, bodyType, shapeType, params)` puts a body on a node. `bodyType` is `"dynamic"`, `"static"`, or `"kinematic"`. `shapeType` is `"box"`, `"sphere"`, `"capsule"`, or `"convex"`. `remove_body` takes it off. `set_layer`, `get_layer`, and `set_layers_collide` are the collision layers. `set_velocity(node, x, y, z)`, `get_velocity`, `set_angular_velocity`, `apply_force`, `apply_impulse`, and `apply_torque` move it. `raycast` returns the hit. `is_simulating` and `has_body` are the queries.
+`physics.add_body(node, bodyType, shapeType, params)` puts a body on a node. `bodyType` is `"dynamic"`, `"static"`, or `"kinematic"`. `shapeType` is `"box"`, `"sphere"`, `"capsule"`, or `"convex"`. `remove_body` takes it off. `set_layer`, `get_layer`, and `set_layers_collide` are the collision layers. `set_velocity(node, x, y, z)`, `get_velocity`, `set_angular_velocity`, `apply_force`, `apply_impulse`, and `apply_torque` move it. `set_transform(node, x, y, z, qx, qy, qz, qw)` teleports a body to a world pose, at rest; `node:set_position` alone does not move a simulated body. `raycast` returns the hit. `is_simulating` and `has_body` are the queries.
 
 `add_joint(node, type, params)` adds a joint. `type` is `"fixed"`, `"hinge"`, `"distance"`, or `"slider"`. `params` can set `connected` (a node or a name), `anchor`, and `axis`. `remove_joint`, `set_joint_motor`, `get_joint_value`, and `on_joint_break` follow it.
 
@@ -210,7 +210,7 @@ A node or a pipeline pass can be C++ instead of Lua. The project puts a `Phasma/
 ```lua
 local kit = (function()
     local src = fs.read("Scripts/gamekit/init.lua")
-    return load(src, "@Scripts/gamekit/init.lua", "t", _ENV)()
+    return load(src, "@Scripts/gamekit/init.lua", "bt", _ENV)()
 end)()
 ```
 

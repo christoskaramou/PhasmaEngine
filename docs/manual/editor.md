@@ -23,7 +23,7 @@ Each mode remembers its own dock layout and open panels, so switching never rear
 
 ## Command palette
 
-`Ctrl+P` (or **Search**, **Edit → Command Palette**, **Agent → Command Palette**) searches commands, settings (including synonyms like “brightness”, “vsync”, “lag”, or “inspector”), scene objects, assets/scripts, and help. Type a query, move with Up / Down, then press Enter or click. Exact names come first. Picking a setting jumps straight to that section in [Settings](#settings-browser); picking an object selects it (duplicates show an index and parent). Commands that require extra arguments are not listed.
+`Ctrl+P` (or **Search**, **Edit → Command Palette**, **Agent → Command Palette**) searches commands, settings (including synonyms like “brightness”, “vsync”, “lag”, or “inspector”), scene objects, assets/scripts, and help. Type a query, move with Up / Down, then press Enter or click. Exact names come first. Picking a setting jumps straight to that section in [Settings](#settings-browser); picking an object selects it (duplicates show an index and parent). Commands that require extra arguments are not listed. Assets are read when the palette opens, up to 20,000 files; a note appears below the results if the project has more.
 
 ## Console input
 
@@ -77,7 +77,7 @@ Hold the **right mouse button** in the view to look. While it is held, **WASD** 
 | **Load Scene...** | Open a `.pescene`. |
 | **Save Scene...** | Save (`Ctrl+S`). |
 | **Save Scene As...** | Save to a new `.pescene` path. Overwriting an existing file asks first. |
-| **Build Game...** | Package the project into a standalone playable build. Pick a target and sibling output folder, run preflight validation and overwrite preview, then build into a staging folder and swap atomically so the last good build stays intact on failure. Supports **Cancel**, **Retry**, and **Run Built Game**. On Web (`PE_WEB`), use **Download Scene (.pescene)** to export the current scene instead. |
+| **Build Game...** | Package the project into a standalone playable build. Pick a target and sibling output folder, run preflight validation and overwrite preview, then build into a staging folder and swap atomically so the last good build stays intact on failure. The output folder must be new, empty, or an earlier Build Game output (marked by `.phasma_build`); an earlier output is replaced entirely, including files you added to it. Supports **Cancel**, **Retry**, and **Run Built Game**. On Web (`PE_WEB`), use **Download Scene (.pescene)** to export the current scene instead. |
 | **Exit** | Quit. |
 
 ### Edit
@@ -89,7 +89,6 @@ Undo (`Ctrl+Z`), redo (`Ctrl+Y` / `Ctrl+Shift+Z`), the [Command Palette](#comman
 | Item | What it does |
 |---|---|
 | **MCP Server** | Toggle the editor's loopback MCP server at `http://127.0.0.1:8765/mcp`. External tools can then drive the scene, run Lua, and take screenshots. The engine has no built-in chat model. The status-bar **MCP** button does the same thing; green means it is running. |
-| **Index Codebase** | Build or refresh the BM25 index used by codebase search. |
 
 ### Layout
 
@@ -114,7 +113,7 @@ Undo (`Ctrl+Z`), redo (`Ctrl+Y` / `Ctrl+Shift+Z`), the [Command Palette](#comman
 
 ## Settings Browser
 
-Open from the toolbar **Settings** button, **Edit → Settings**, or a setting deep link in `Ctrl+P`. Settings are organized into four groups: **Editor** (theme, font scale, **Compact Density**, layout), **Project**, **Scene** (rendering, pipeline, **Graphics Presets** with diff preview and 1-step undo), and **Developer**. Press **Escape** to close the window.
+Open from the toolbar **Settings** button, **Edit → Settings**, or a setting deep link in `Ctrl+P`. Settings are organized into four groups: **Editor** (theme, font scale, **Compact Density**, layout), **Project**, **Scene** (rendering, pipeline, **Graphics Presets** with diff preview and 1-step undo), and **Developer**. The audio volumes under **Project** are a preview for the current session and are not saved. Press **Escape** to close an open popup, or the window when none is open.
 
 ### Status bar
 
@@ -331,7 +330,7 @@ Smooth streamed terrain, one node, centred on the node.
 
 | Key | Action |
 |---|---|
-| Ctrl+S | Save scene |
+| Ctrl+S | Save scene. While the text area of the Script or Shader Editor has focus, saves that file instead |
 | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Undo / redo |
 | Ctrl+Shift+L | Reset the dock layout |
 | Ctrl+Shift+M | Toggle agent mode |

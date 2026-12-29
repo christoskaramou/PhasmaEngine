@@ -3,6 +3,7 @@
 #include "GUI/Widget.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -167,6 +168,7 @@ namespace pe
         std::string m_auditColorGradingLut;
         std::string m_auditColorGradingMask;
         bool m_auditDirty = true;
+        std::chrono::steady_clock::time_point m_auditTime{};
         std::vector<MissingAssetRef> m_missingAssets;
         std::unordered_set<const NodeId *> m_nodesWithMissingScript;
     };

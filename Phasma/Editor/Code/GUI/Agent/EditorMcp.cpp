@@ -52,15 +52,13 @@ namespace pe
         m_server = std::make_unique<pmcp::Server>(std::move(serverCfg));
 
         // Per-request tool list: we rebuild it on every dispatch so newly-acquired state
-        // (codebase BM25 instance becoming ready, runtime swap during hot-reload) is picked up.
+        // (e.g. a runtime swap during hot-reload) is picked up.
         m_server->SetToolProvider([this]()
                                   {
             EditorToolCatalogContext ctx;
             ctx.projectRoot = GetEditorRepoRootFromAssets().string();
             ctx.gui = m_gui;
             ctx.runtime = m_runtime;
-            if (m_gui)
-                ctx.codebaseBM25 = m_gui->GetCodebaseBM25Shared();
             return BuildEditorToolDefinitions(ctx); });
 
         pmcp::HttpTransportConfig transportCfg;

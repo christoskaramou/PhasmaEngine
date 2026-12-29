@@ -35,6 +35,9 @@ namespace pe
     {
         constexpr size_t kMaxOverwriteScanEntries = 50000;
         constexpr size_t kMaxBuildLogBytes = 256 * 1024;
+        constexpr const char *kBuildMarkerFileName = ".phasma_build";
+        constexpr const char *kDestinationRefused =
+            "Destination folder is not empty and was not created by Build Game. Choose a new or empty folder.";
 
         Scene *CurrentScene()
         {
@@ -155,10 +158,35 @@ namespace pe
             return {};
         }
 
+        // The same lookup as tools/export_web.py: EMSDK, or ~/emsdk when it is unset. The toolchain file is what the
+        // wasm-player preset loads, so its presence tells a real emsdk from a folder with that name.
+        bool HasEmsdkToolchain()
+        {
+#if defined(PE_WIN32)
+            const char *home = std::getenv("USERPROFILE");
+#else
+            const char *home = std::getenv("HOME");
+#endif
+            const char *emsdk = std::getenv("EMSDK");
+
+            std::filesystem::path root;
+            if (emsdk)
+                root = emsdk;
+            else if (home)
+                root = std::filesystem::path(home) / "emsdk";
+
+            if (root.empty())
+                return false;
+
+            std::error_code ec;
+            return std::filesystem::is_regular_file(
+                root / "upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
+                ec);
+        }
+
         bool IsEmscriptenAvailable()
         {
-            const char *emsdk = std::getenv("EMSDK");
-            if (emsdk && emsdk[0] != '\0')
+            if (HasEmsdkToolchain())
                 return true;
 
             ProcessOptions opts;
@@ -220,6 +248,32 @@ namespace pe
             return true;
         }
 
+        // Replacing a folder deletes everything in it, so only a missing, empty or earlier build folder qualifies.
+        bool CanReplaceFolder(const std::filesystem::path &folder)
+        {
+            std::error_code ec;
+            const std::filesystem::file_status status = std::filesystem::status(folder, ec);
+            if (status.type() == std::filesystem::file_type::not_found)
+                return true;
+
+            if (!std::filesystem::is_directory(status))
+                return false;
+
+            if (std::filesystem::is_regular_file(folder / kBuildMarkerFileName, ec))
+                return true;
+
+            const bool empty = std::filesystem::is_empty(folder, ec);
+            return !ec && empty;
+        }
+
+        bool WriteBuildMarker(const std::filesystem::path &folder)
+        {
+            std::ofstream out(folder / kBuildMarkerFileName, std::ios::binary | std::ios::trunc);
+            out << "Created by Phasma Build Game. The next build to this folder replaces everything in it.\n";
+            out.close();
+            return !out.fail();
+        }
+
         void CountExistingFiles(const std::filesystem::path &dest, size_t &outCount, bool &outCapped)
         {
             outCount = 0;
@@ -258,6 +312,28 @@ namespace pe
             bool cancelled = false;
             int exitCode = -1;
         };
+
+#if defined(PE_WIN32)
+        // Ends every process in the job and waits, up to 5 seconds, until the job is empty.
+        void TerminateJobTree(HANDLE job)
+        {
+            TerminateJobObject(job, 1);
+
+            for (int i = 0; i < 100; ++i)
+            {
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+                const BOOL queried = QueryInformationJobObject(job,
+                                                               JobObjectBasicAccountingInformation,
+                                                               &accounting,
+                                                               sizeof(accounting),
+                                                               nullptr);
+                if (!queried || accounting.ActiveProcesses == 0)
+                    return;
+
+                Sleep(50);
+            }
+        }
+#endif
 
         CancellableProcessResult RunCancellableProcess(const std::filesystem::path &exe,
                                                        const std::vector<std::string> &args,
@@ -340,7 +416,7 @@ namespace pe
                                          nullptr,
                                          nullptr,
                                          TRUE,
-                                         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                         CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
                                          nullptr,
                                          cwdPtr,
                                          &startup.StartupInfo,
@@ -353,6 +429,28 @@ namespace pe
             if (!created)
             {
                 CloseHandle(readPipe);
+                return result;
+            }
+
+            // The job holds the tools the child starts too (cmake, ninja, the player), so a cancel or an editor
+            // crash ends all of them. The child stays suspended until it is in the job, so none can escape.
+            const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            const bool contained =
+                job &&
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+                AssignProcessToJobObject(job, procInfo.hProcess);
+
+            if (!contained || ResumeThread(procInfo.hThread) == static_cast<DWORD>(-1))
+            {
+                TerminateProcess(procInfo.hProcess, 1);
+                if (job)
+                    CloseHandle(job);
+
+                CloseHandle(readPipe);
+                CloseHandle(procInfo.hThread);
+                CloseHandle(procInfo.hProcess);
                 return result;
             }
 
@@ -380,7 +478,8 @@ namespace pe
                 if (cancelRequested.load())
                 {
                     result.cancelled = true;
-                    TerminateProcess(procInfo.hProcess, 1);
+                    TerminateJobTree(job);
+                    // The job can read empty just before the child has closed its files in the staging folder.
                     WaitForSingleObject(procInfo.hProcess, 5000);
                     break;
                 }
@@ -397,8 +496,13 @@ namespace pe
                 DWORD exitCode = 1;
                 if (GetExitCodeProcess(procInfo.hProcess, &exitCode))
                     result.exitCode = static_cast<int>(exitCode);
+
+                // A finished build leaves alone whatever its tools keep running, such as a compiler server.
+                limits.BasicLimitInformation.LimitFlags = 0;
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
             }
 
+            CloseHandle(job);
             CloseHandle(readPipe);
             CloseHandle(procInfo.hThread);
             CloseHandle(procInfo.hProcess);
@@ -434,6 +538,8 @@ namespace pe
 
             if (pid == 0)
             {
+                // Its own process group, so a cancel reaches the tools it starts too.
+                setpgid(0, 0);
                 close(pipefd[0]);
                 dup2(pipefd[1], STDOUT_FILENO);
                 dup2(pipefd[1], STDERR_FILENO);
@@ -446,6 +552,8 @@ namespace pe
                 _exit(127);
             }
 
+            // Set from both sides: whichever runs first, the group exists before a cancel signals it.
+            setpgid(pid, pid);
             close(pipefd[1]);
             result.started = true;
 
@@ -480,7 +588,7 @@ namespace pe
                 if (cancelRequested.load())
                 {
                     result.cancelled = true;
-                    kill(pid, SIGTERM);
+                    kill(-pid, SIGTERM);
                     for (int i = 0; i < 20; ++i)
                     {
                         if (waitpid(pid, &status, WNOHANG) == pid)
@@ -491,9 +599,10 @@ namespace pe
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
 
+                    // The rest of the group can outlive its leader.
+                    kill(-pid, SIGKILL);
                     if (!exited)
                     {
-                        kill(pid, SIGKILL);
                         waitpid(pid, &status, 0);
                         exited = true;
                     }
@@ -577,7 +686,7 @@ namespace pe
     {
 #if !defined(PE_WEB)
         const ProjectSelection selection = ResolveProjectSelection();
-        const std::filesystem::path exeDir = NormalizeAbsolute(PathFromUtf8(Path::Executable));
+        const std::filesystem::path exeDir = NormalizeAbsolute(std::filesystem::path(Path::Executable));
         const std::filesystem::path rawRoot =
             selection.project.root.empty() ? exeDir : selection.project.root;
         const std::filesystem::path projectRoot = NormalizeAbsolute(rawRoot);
@@ -671,12 +780,15 @@ namespace pe
                 (report.startupScenePath.empty() ? std::string("(not configured)") : PathUtf8(report.startupScenePath)));
         }
 
-        const std::filesystem::path exeDir = PathFromUtf8(Path::Executable);
+        const std::filesystem::path exeDir = std::filesystem::path(Path::Executable);
         report.exporterPath = exeDir / ExporterBinaryName();
         report.playerPath = exeDir / PlayerBinaryName();
         report.corePath = FindCoreLibraryInDir(exeDir);
         report.runtimeAssetsPath = exeDir / "RuntimeAssets";
+#if defined(PE_WIN32)
+        // tools/bake_web_shaders.py, a step of the web export, only knows the Windows player and its DLL.
         report.webScriptPath = FindWebExportScript(exeDir);
+#endif
         report.webScriptAvailable = !report.webScriptPath.empty();
 
         if (!report.webScriptAvailable && m_target == Target::Web)
@@ -737,7 +849,11 @@ namespace pe
             }
 
             report.destinationExists = std::filesystem::is_directory(normDest, ec);
-            if (report.destinationExists)
+            report.destinationReplaceable = CanReplaceFolder(normDest);
+            if (report.destinationWritable && !report.destinationReplaceable)
+                report.blockingErrors.push_back(kDestinationRefused);
+
+            if (report.destinationExists && report.destinationReplaceable)
                 CountExistingFiles(normDest, report.existingFileCount, report.existingFileCountCapped);
         }
 
@@ -793,7 +909,7 @@ namespace pe
         JoinBuildThread();
 
         const std::filesystem::path projectRoot = m_validation.projectSelection.project.root;
-        const std::filesystem::path destination = NormalizeDirectoryPath(PathFromUtf8(m_destinationBuf));
+        const std::filesystem::path destination = NormalizeAbsolute(PathFromUtf8(m_destinationBuf));
         const std::filesystem::path exporterExe = m_validation.exporterPath;
         const std::filesystem::path webScriptPath = m_validation.webScriptPath;
         const Target target = m_target;
@@ -831,6 +947,7 @@ namespace pe
         const std::filesystem::path parentDir = normDest.parent_path();
         const std::string leafName = PathUtf8(normDest.filename());
         const std::filesystem::path stagingDir = parentDir / PathFromUtf8(leafName + ".__staging");
+        const std::filesystem::path stagedBuild = stagingDir / "build";
         const std::filesystem::path prevDir = parentDir / PathFromUtf8(leafName + ".__prev");
 
         auto finish = [&](BuildState state, const std::string &message, const std::filesystem::path &builtOut = {})
@@ -861,8 +978,25 @@ namespace pe
             }
         }
 
+        for (const std::filesystem::path &workDir : {stagingDir, prevDir})
+        {
+            if (!CanReplaceFolder(workDir))
+            {
+                finish(BuildState::Failed,
+                       "Build Game needs the folder name " + PathUtf8(workDir) +
+                           ", which holds files it did not create. Move that folder or choose another destination.");
+                return;
+            }
+        }
+
+        // The marker goes in first, so the next build recognises a staging folder that a crash left behind.
         std::filesystem::remove_all(stagingDir, ec);
-        ec.clear();
+        std::filesystem::create_directories(stagingDir, ec);
+        if (!WriteBuildMarker(stagingDir))
+        {
+            finish(BuildState::Failed, "Could not write to the staging folder " + PathUtf8(stagingDir) + ".");
+            return;
+        }
 
         std::filesystem::path processExe;
         std::vector<std::string> args;
@@ -877,7 +1011,7 @@ namespace pe
                 "--project",
                 PathUtf8(projectRoot),
                 "--output",
-                PathUtf8(stagingDir),
+                PathUtf8(stagedBuild),
                 "--desktop",
                 PathUtf8(exporterExe.parent_path()),
             };
@@ -890,7 +1024,7 @@ namespace pe
                 "--project",
                 PathUtf8(projectRoot),
                 "--output",
-                PathUtf8(stagingDir),
+                PathUtf8(stagedBuild),
                 "--target",
                 TargetId(static_cast<int>(target)),
                 "--force",
@@ -938,7 +1072,7 @@ namespace pe
 
         if (target == Target::Desktop)
         {
-            const std::filesystem::path stagedPlayer = stagingDir / PlayerBinaryName();
+            const std::filesystem::path stagedPlayer = stagedBuild / PlayerBinaryName();
             if (!std::filesystem::is_regular_file(stagedPlayer, ec))
             {
                 std::filesystem::remove_all(stagingDir, ec);
@@ -949,7 +1083,7 @@ namespace pe
         }
         else if (target == Target::Web)
         {
-            const std::filesystem::path stagedHtml = stagingDir / "PhasmaPlayer.html";
+            const std::filesystem::path stagedHtml = stagedBuild / "PhasmaPlayer.html";
             if (!std::filesystem::is_regular_file(stagedHtml, ec))
             {
                 std::filesystem::remove_all(stagingDir, ec);
@@ -959,9 +1093,25 @@ namespace pe
             }
         }
 
-        std::filesystem::remove_all(prevDir, ec);
-        ec.clear();
+        if (!WriteBuildMarker(stagedBuild))
+        {
+            std::filesystem::remove_all(stagingDir, ec);
+            finish(BuildState::Failed, "Could not write to the finished build. Last good build was kept.");
+            return;
+        }
 
+        // Checked again here: both folders can have changed while the build ran.
+        if (CanReplaceFolder(prevDir))
+            std::filesystem::remove_all(prevDir, ec);
+
+        if (!CanReplaceFolder(normDest))
+        {
+            std::filesystem::remove_all(stagingDir, ec);
+            finish(BuildState::Failed, kDestinationRefused);
+            return;
+        }
+
+        ec.clear();
         const bool hadExisting = std::filesystem::exists(normDest, ec);
         if (hadExisting)
         {
@@ -975,7 +1125,7 @@ namespace pe
             }
         }
 
-        std::filesystem::rename(stagingDir, normDest, ec);
+        std::filesystem::rename(stagedBuild, normDest, ec);
         if (ec)
         {
             const std::string renameError = ec.message();
@@ -992,11 +1142,10 @@ namespace pe
             return;
         }
 
+        std::error_code cleanupEc;
+        std::filesystem::remove_all(stagingDir, cleanupEc);
         if (hadExisting)
-        {
-            std::error_code cleanupEc;
             std::filesystem::remove_all(prevDir, cleanupEc);
-        }
 
         finish(BuildState::Succeeded, "Build succeeded.", normDest);
 #else
@@ -1066,14 +1215,14 @@ namespace pe
         }
 
         ImGui::PushTextWrapPos(0.0f);
-        if (m_validation.destinationExists && m_validation.existingFileCount > 0)
+        if (m_validation.destinationReplaceable && m_validation.existingFileCount > 0)
         {
             const std::string countText =
                 std::to_string(m_validation.existingFileCount) + (m_validation.existingFileCountCapped ? "+" : "");
             ImGui::TextColored(
                 ui::StatusColor(ui::StatusTone::Warning),
-                "Overwrite impact: %s existing file(s) in destination will be replaced only if the new build "
-                "succeeds (last good build is kept on failure).",
+                "Overwrite impact: the previous build's folder, including any files added to it, is replaced "
+                "(%s file(s)) if the new build succeeds. It is kept if the build fails.",
                 countText.c_str());
         }
 
@@ -1224,6 +1373,10 @@ namespace pe
             }
             ui::ItemTooltip("Package a browser-ready WebGPU build using tools/export_web.py.");
         }
+#if !defined(PE_WIN32)
+        ImGui::SameLine();
+        ImGui::TextDisabled("Web builds need the Windows editor: their shader bake runs the Windows player.");
+#endif
 
         ImGui::Spacing();
         ImGui::SeparatorText("Destination");

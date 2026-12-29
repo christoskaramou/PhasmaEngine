@@ -1,5 +1,6 @@
 #include "AskPhasma.h"
 
+#include "API/RHI.h"
 #include "Base/Path.h"
 #include "Base/Settings.h"
 #include "Camera/Camera.h"
@@ -341,13 +342,20 @@ namespace pe
             return false;
         }
 
+        // The same rule as SceneRequestsHDR, without the HDR setting itself.
         std::string HdrForcedReason(const SceneSettings &settings)
         {
             if (settings.linear_color)
                 return "Linear Color";
 
-            if (IsFullRayTracing(settings.render_mode))
-                return "Ray/Path Tracing";
+            if (!RHII.GetCaps().rayTracing)
+                return {};
+
+            if (IsPathTracing(settings.render_mode))
+                return "Path Tracing";
+
+            if (settings.NeedsProbeTracing())
+                return settings.global_illumination ? "Global Illumination" : "Ray-Traced Reflections";
 
             return {};
         }
@@ -577,14 +585,20 @@ namespace pe
         const uint32_t scriptGeneration = scene->GetScriptAttachGeneration();
         const SceneSettings &settings = Settings::Get<SceneSettings>();
 
-        const bool sceneKeyUnchanged = m_auditScene == scene &&
-                                       m_auditGeneration == generation &&
-                                       m_auditNodeCount == nodeCount &&
-                                       m_auditScriptGeneration == scriptGeneration;
+        const bool sceneUnchanged = m_auditScene == scene && m_auditGeneration == generation;
+        const bool nodesUnchanged = m_auditNodeCount == nodeCount && m_auditScriptGeneration == scriptGeneration;
         const bool settingsPathsUnchanged = m_auditSkyboxPath == settings.skybox_path &&
                                             m_auditColorGradingLut == settings.color_grading_lut &&
                                             m_auditColorGradingMask == settings.color_grading_mask;
-        if (!force && !m_auditDirty && sceneKeyUnchanged && settingsPathsUnchanged)
+
+        // A playing scene can spawn nodes every frame, and each audit checks every scripted node's file on disk.
+        const auto now = std::chrono::steady_clock::now();
+        const bool recentlyAudited = now - m_auditTime < std::chrono::seconds(1);
+        const bool upToDate = !m_auditDirty &&
+                              sceneUnchanged &&
+                              settingsPathsUnchanged &&
+                              (nodesUnchanged || recentlyAudited);
+        if (!force && upToDate)
             return;
 
         m_auditScene = scene;
@@ -595,6 +609,7 @@ namespace pe
         m_auditColorGradingLut = settings.color_grading_lut;
         m_auditColorGradingMask = settings.color_grading_mask;
         m_auditDirty = false;
+        m_auditTime = now;
         m_missingAssets.clear();
         m_nodesWithMissingScript.clear();
 
@@ -943,35 +958,17 @@ namespace pe
 
         if (console)
         {
-            const std::vector<LogEntry> logs = console->GetLogs();
-            std::vector<const LogEntry *> recentErrors;
-            recentErrors.reserve(5);
-
-            for (auto it = logs.rbegin(); it != logs.rend() && recentErrors.size() < 5; ++it)
-            {
-                if (it->type == LogType::Error)
-                    recentErrors.push_back(&(*it));
-            }
-
-            if (recentErrors.empty())
-            {
-                for (auto it = logs.rbegin(); it != logs.rend() && recentErrors.size() < 5; ++it)
-                {
-                    if (it->type == LogType::Warn)
-                        recentErrors.push_back(&(*it));
-                }
-            }
-
-            if (!recentErrors.empty())
+            const std::vector<LogEntry> recentIssues = console->GetRecentIssues(5);
+            if (!recentIssues.empty())
             {
                 ImGui::TextDisabled("Recent issues (up to 5):");
-                for (const LogEntry *entry : recentErrors)
+                for (const LogEntry &entry : recentIssues)
                 {
-                    const ui::StatusTone tone = entry->type == LogType::Error
+                    const ui::StatusTone tone = entry.type == LogType::Error
                                                     ? ui::StatusTone::Error
                                                     : ui::StatusTone::Warning;
                     ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(tone));
-                    ImGui::TextWrapped("- %s", entry->text.c_str());
+                    ImGui::TextWrapped("- %s", entry.text.c_str());
                     ImGui::PopStyleColor();
                 }
             }

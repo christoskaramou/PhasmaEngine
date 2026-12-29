@@ -1579,6 +1579,7 @@ namespace pe
                 {
                     Log::Error(PeFormat("[CppScript] pipeline script '%s' is not a pipeline script in the game module", script.c_str()));
                     UnloadPipelineScript();
+                    m_cppPipeline = script; // SyncPipelineScript retries it at the next module load
                     m_pipelineApplyDefaults = false;
                     return false;
                 }

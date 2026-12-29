@@ -332,7 +332,7 @@ namespace pe
                                                 ? PathUtf8(m_projectSelection.project.manifestPath)
                                                 : "None (built-in assets root)");
                 DrawReadOnlyRow("Project Root", PathUtf8(m_projectSelection.project.root));
-                DrawReadOnlyRow("Assets Root", Path::Assets);
+                DrawReadOnlyRow("Assets Root", PathUtf8(std::filesystem::path(Path::Assets)));
 
                 FocusItemIfMatching(m_focus, "startup_scene");
                 const std::string startup = !m_runtimeStartupScene.empty()
@@ -362,6 +362,9 @@ namespace pe
 
                 if (auto *audio = GetGlobalSystem<AudioSystem>())
                 {
+                    ImGui::SeparatorText("Volume Preview");
+                    ImGui::TextColored(ui::StatusColor(ui::StatusTone::Warning), "This session only. Not saved to the project.");
+
                     FocusItemIfMatching(m_focus, "master_volume");
                     float master = audio->GetMasterVolume();
                     if (ImGui::SliderFloat("Master Volume", &master, 0.0f, 1.0f, "%.2f"))
@@ -472,7 +475,7 @@ namespace pe
 
 #if !defined(PE_WEB)
         const bool focusServices = m_focus.active && m_focus.section == "Services";
-        if (focusServices || MatchesFilter("Services MCP Server Codebase Index"))
+        if (focusServices || MatchesFilter("Services MCP Server"))
         {
             if (focusServices)
                 ImGui::SetNextItemOpen(true, ImGuiCond_Always);
@@ -488,30 +491,6 @@ namespace pe
                 ImGui::TextColored(ui::StatusColor(mcpRunning ? ui::StatusTone::Success : ui::StatusTone::Warning),
                                    "[%s]",
                                    mcpRunning ? "Running" : "Stopped");
-
-                ImGui::Spacing();
-                const bool indexing = m_gui->IsIndexing();
-                if (indexing)
-                {
-                    ImGui::Text("Codebase Index: Indexing (%d / %d)",
-                                m_gui->GetIndexProgress(),
-                                m_gui->GetIndexTotal());
-                    if (ImGui::Button("Cancel Indexing"))
-                        m_gui->CancelCodebaseIndexing();
-                }
-                else
-                {
-                    if (m_gui->HasCodebaseIndex())
-                        ImGui::Text("Codebase Index: Ready (%zu entries)", m_gui->GetCodebaseEntryCount());
-                    else
-                        ImGui::TextDisabled("Codebase Index: Not built");
-
-                    if (ImGui::Button("Index Codebase"))
-                        m_gui->StartCodebaseIndexing(false);
-                    ImGui::SameLine();
-                    if (ImGui::Button("Rebuild Index"))
-                        m_gui->StartCodebaseIndexing(true);
-                }
             }
         }
 #endif
@@ -547,9 +526,18 @@ namespace pe
         const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
         if (focused && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
         {
-            m_open = false;
-            ImGui::End();
-            return;
+            // ImGui may have closed the popup on this same key press, before this window draws.
+            const int openPopups = ImGui::GetCurrentContext()->OpenPopupStack.Size;
+            if (openPopups > 0)
+            {
+                ImGui::ClosePopupToLevel(openPopups - 1, true);
+            }
+            else if (!m_popupWasOpen)
+            {
+                m_open = false;
+                ImGui::End();
+                return;
+            }
         }
 
         const bool hasFilter = m_filter[0] != '\0';
@@ -600,6 +588,7 @@ namespace pe
         }
         ImGui::EndChild();
 
+        m_popupWasOpen = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup);
         ImGui::End();
     }
 } // namespace pe

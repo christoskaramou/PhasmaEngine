@@ -35,6 +35,7 @@ namespace pe
         SettingsFocusRequest m_focus{};
         char m_filter[128] = {};
         bool m_focusWindow = false;
+        bool m_popupWasOpen = false;
         bool m_projectInfoLoaded = false;
         ProjectSelection m_projectSelection{};
         std::string m_runtimeStartupScene;

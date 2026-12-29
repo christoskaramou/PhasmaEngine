@@ -3013,6 +3013,30 @@ namespace pe
         };
         std::vector<ByteDirtyEntry> byteDirtyEntries;
 
+        // A record whose layout changed size since CreateMaterialTable packed it would overwrite its neighbours:
+        // request the rebuild that packs it again instead of writing.
+        auto fitsPackedRecord = [&](uint32_t offset, uint32_t packedSize, size_t byteSize)
+        {
+            const bool inBounds = offset <= m_materialByteBufferUsed &&
+                                  byteSize <= m_materialByteBufferUsed - offset;
+            if (byteSize == packedSize && inBounds)
+                return true;
+
+            m_texturesDirty = true;
+            pendingDirty = true;
+            return false;
+        };
+
+        // The table build caches the layout of every material it packs, so an invalid one here means the pass has none
+        // or changed since. Without a layout there is no record to write, now or on a retry.
+        auto hasByteRecord = [](Material &mat)
+        {
+            if (!mat.cachedLayout.valid)
+                mat.cachedLayout = ReflectMaterialLayout(*mat.passInfoAsset);
+
+            return mat.cachedLayout.valid && !mat.cachedLayout.structMembers.empty();
+        };
+
         auto collectByteIfDirty = [&](Material *mat)
         {
             if (!mat->dirty)
@@ -3025,14 +3049,14 @@ namespace pe
                 mat->dirty = false;
                 return;
             }
-            if (mat->gpuByteOffset == 0xFFFFFFFF || !mat->cachedLayout.valid)
-            {
-                pendingDirty = true;
-                return;
-            }
-            if (mat->cachedLayout.structMembers.empty())
+            if (!hasByteRecord(*mat))
             {
                 mat->dirty = false;
+                return;
+            }
+            if (mat->gpuByteOffset == 0xFFFFFFFF)
+            {
+                pendingDirty = true;
                 return;
             }
 
@@ -3043,6 +3067,9 @@ namespace pe
                 mat->dirty = false;
                 return;
             }
+
+            if (!fitsPackedRecord(mat->gpuByteOffset, mat->gpuByteSize, byteData.size()))
+                return;
 
             byteDirtyEntries.push_back({mat->gpuByteOffset, &mat->dirty, std::move(byteData)});
         };
@@ -3089,16 +3116,14 @@ namespace pe
                     }
 
                     std::vector<uint8_t> byteData = BuildOpenPBRBytes(*inst, m_imageViewIndices);
-                    const bool sameLayout = inst->gpuOpenPBRModule == GetOpenPBRSource(*inst).module->index &&
-                                            byteData.size() == inst->gpuByteSize;
-                    const bool inBounds = inst->gpuByteOffset <= m_materialByteBufferUsed &&
-                                          byteData.size() <= m_materialByteBufferUsed - inst->gpuByteOffset;
-                    if (!sameLayout || !inBounds)
+                    if (inst->gpuOpenPBRModule != GetOpenPBRSource(*inst).module->index)
                     {
                         m_texturesDirty = true;
                         pendingDirty = true;
                         continue;
                     }
+                    if (!fitsPackedRecord(inst->gpuByteOffset, inst->gpuByteSize, byteData.size()))
+                        continue;
 
                     byteDirtyEntries.push_back({inst->gpuByteOffset, &inst->dirty, std::move(byteData)});
                     continue;
@@ -3106,7 +3131,7 @@ namespace pe
 
                 // CreateMaterialTable packs an instance with its mesh material's layout. A prefab's first instance keeps
                 // the model's material as parent, which no mesh draws with, so that layout is never reflected.
-                const Material *packed = mesh.material ? mesh.material : parent;
+                Material *packed = mesh.material ? mesh.material : parent;
 
                 // Standard PBR instances only need the structured material table upload above.
                 if (!packed->passInfoAsset)
@@ -3114,14 +3139,14 @@ namespace pe
                     inst->dirty = false;
                     continue;
                 }
-                if (inst->gpuByteOffset == 0xFFFFFFFF || !packed->cachedLayout.valid)
-                {
-                    pendingDirty = true;
-                    continue;
-                }
-                if (packed->cachedLayout.structMembers.empty())
+                if (!hasByteRecord(*packed))
                 {
                     inst->dirty = false;
+                    continue;
+                }
+                if (inst->gpuByteOffset == 0xFFFFFFFF)
+                {
+                    pendingDirty = true;
                     continue;
                 }
 
@@ -3132,6 +3157,9 @@ namespace pe
                     inst->dirty = false;
                     continue;
                 }
+
+                if (!fitsPackedRecord(inst->gpuByteOffset, inst->gpuByteSize, byteData.size()))
+                    continue;
 
                 byteDirtyEntries.push_back({inst->gpuByteOffset, &inst->dirty, std::move(byteData)});
             }

@@ -46,6 +46,7 @@ namespace pe
         uint32_t m_nodeCount = 0;
         char m_query[128] = {};
         int m_cursor = 0;
+        bool m_assetsTruncated = false;
         bool m_cursorMoved = false;
         bool m_justOpened = false;
     };

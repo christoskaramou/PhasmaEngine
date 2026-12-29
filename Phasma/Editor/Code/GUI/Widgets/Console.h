@@ -2,7 +2,11 @@
 #include "GUI/Widget.h"
 #include "imgui/imgui.h"
 
+#include <array>
 #include <atomic>
+#include <deque>
+#include <string_view>
+#include <unordered_map>
 
 namespace pe
 {
@@ -27,8 +31,11 @@ namespace pe
         std::vector<LogEntry> GetLogs() const
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            return m_logs;
+            return {m_logs.begin(), m_logs.end()};
         }
+
+        // Newest first: the latest errors, or the latest warnings when there are no errors.
+        std::vector<LogEntry> GetRecentIssues(size_t maxCount) const;
 
         int GetWarnCount() const { return m_warnCount.load(); }
         int GetErrorCount() const { return m_errorCount.load(); }
@@ -45,15 +52,40 @@ namespace pe
         }
 
     private:
-        struct GroupedLogEntry
+        // One drawn row: a log line that passes the filters, or the first of its identical lines when grouping.
+        struct LogRow
         {
             size_t logIndex = 0;
             int count = 1;
+            float height = -1.0f; // negative until measured
+        };
+
+        struct GroupKey
+        {
+            LogType type = LogType::Info;
+            std::string_view text;
+
+            bool operator==(const GroupKey &other) const
+            {
+                return type == other.type && text == other.text;
+            }
+        };
+
+        struct GroupKeyHash
+        {
+            size_t operator()(const GroupKey &key) const
+            {
+                const size_t h1 = std::hash<int>{}(static_cast<int>(key.type));
+                const size_t h2 = std::hash<std::string_view>{}(key.text);
+                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+            }
         };
 
         void TrimLogs();
-        void MeasureLogs(float wrapWidth);
-        void RebuildGroupedEntries();
+        void ResetRows();
+        bool PassesFilters(const LogEntry &entry) const;
+        void SyncRows();
+        void MeasureRows(float wrapWidth);
         void DrawLogs(bool copy, float reservedHeight);
         void DrawInput();
         void ExecuteInput(std::string code);
@@ -84,11 +116,18 @@ namespace pe
         char m_commandsFilter[128] = {};
         std::vector<std::string> m_commandList;
 
-        std::vector<LogEntry> m_logs;
-        std::vector<GroupedLogEntry> m_groupedEntries;
-        std::vector<float> m_offsets; // m_offsets[i] = top of m_logs[i] in the wrapped layout, back() = total height
-        uint64_t m_logRevision = 0;
-        uint64_t m_groupCacheRevision = 0;
+        // A deque: the m_groupRows keys view the texts, which must not move on push_back
+        std::deque<LogEntry> m_logs;
+
+        // The rows to draw, in log order, and what they were built with
+        std::vector<LogRow> m_rows;
+        std::unordered_map<GroupKey, size_t, GroupKeyHash> m_groupRows; // row of each distinct line, while grouping
+        size_t m_syncedLogs = 0;                                        // leading m_logs already in m_rows
+        std::string m_rowsFilter;
+        std::array<bool, 4> m_rowsToggles{}; // severities and grouping
+
+        // m_offsets[i] = top of m_rows[i] in the wrapped layout, back() = total height
+        std::vector<float> m_offsets;
         float m_layoutWidth = 0.0f;
         float m_layoutFontSize = 0.0f;
         ImFont *m_layoutFont = nullptr;

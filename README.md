@@ -114,9 +114,9 @@ PhasmaEngine has no in-engine LLM. Instead, PhasmaEditor runs an in-process MCP 
   "phasmaeditor": { "command": "npx", "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp"] }
   ```
 
-Toggle the server from **Connection → MCP Server** in the editor. The **Connection → RAG** submenu controls codebase indexing. Status bar shows live MCP and indexing state.
+Toggle the server from **Connection → MCP Server** in the editor. Status bar shows live MCP state.
 
-**Available MCP tools:** scene/model management, camera, lights, materials, shaders, Lua execution, screenshots, mouse injection, editor actions, codebase search (BM25), file read/write, and more. See [PhasmaMCP README](Phasma/MCP/README.md) for the underlying library.
+**Available MCP tools:** scene/model management, camera, lights, materials, shaders, Lua execution, screenshots, mouse injection, editor actions, file read/write, and more. See [PhasmaMCP README](Phasma/MCP/README.md) for the underlying library.
 
 PhasmaPlayer also has an opt-in loopback MCP (Lua execution, screenshots, state, plus script-registered tools) for testing shipped games.
 

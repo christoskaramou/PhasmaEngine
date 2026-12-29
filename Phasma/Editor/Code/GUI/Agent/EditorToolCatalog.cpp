@@ -3,7 +3,6 @@
 #include "GUI/GUI.h"
 #include "GUI/Widgets/Console.h"
 #include "Phasma/MCP/Utils.h"
-#include "Phasma/MCP/Codebase/BM25Index.h"
 
 #include "Base/Process.h"
 
@@ -128,9 +127,6 @@ namespace pe
         void AppendWorkspaceTools(std::vector<ToolDefinition> &tools, EditorToolRuntime *runtime,
                                   const std::function<void(const std::string &)> &onFeatureRequest);
         void AppendEditorActionTools(std::vector<ToolDefinition> &tools, EditorToolRuntime *runtime);
-        void AppendCodebaseManagementTools(std::vector<ToolDefinition> &tools, GUI *gui);
-        void AppendCodebaseTools(std::vector<ToolDefinition> &tools,
-                                 const std::shared_ptr<pmcp::BM25Index> &codebaseBM25);
         void AppendVisualTools(std::vector<ToolDefinition> &tools, EditorToolRuntime *runtime, GUI *gui);
     } // namespace
 
@@ -161,9 +157,7 @@ namespace pe
                 break;
         }
 
-        // No source tree (e.g. release zip): use the runtime root. addIfExists checks in
-        // ApplyDefaultCodebaseIndexingConfig will skip missing source dirs, leaving the
-        // indexing arrays empty rather than pointing at bogus paths.
+        // No source tree (e.g. release zip): use the runtime root.
         return fs::path(Path::Root).lexically_normal();
     }
 
@@ -178,8 +172,6 @@ namespace pe
         AppendProjectFileTools(tools, projectRoot);
         AppendWorkspaceTools(tools, context.runtime, context.onFeatureRequest);
         AppendEditorActionTools(tools, context.runtime);
-        AppendCodebaseManagementTools(tools, context.gui);
-        AppendCodebaseTools(tools, context.codebaseBM25);
         AppendVisualTools(tools, context.runtime, context.gui);
         return tools;
     }
@@ -1758,7 +1750,6 @@ namespace pe
                     {"path", "Optional path for load/save actions", schema::String()},
                     {"discard_unsaved", "Allow new/load/exit to discard unsaved scene changes", schema::Boolean()},
                     {"overwrite", "Allow save_scene with path to overwrite an existing file", schema::Boolean()},
-                    {"full_rebuild", "Force codebase index rebuild for connection.index_codebase", schema::Boolean()},
                     {"steps", "Undo/redo step count", schema::Integer()},
                     {"style", "Style id for layout.style, e.g. classic, dark, light, modern, unity, unreal", schema::String()},
                     {"preset", "Font preset for layout.font, e.g. small, medium, large, extra_large", schema::String()},
@@ -1769,380 +1760,6 @@ namespace pe
                     if (!runtime)
                         return RuntimeUnavailable();
                     return RuntimeJsonResult(runtime->InvokeEditorAction(args.value("action", ""), args.dump()));
-                };
-                tools.push_back(std::move(tool));
-            }
-        }
-
-        // Parse "// File: path (lines X-Y) | ..." chunk header. Used by both find_symbol and
-        // search_codebase to surface readable file/line metadata from BM25 results.
-        bool ParseChunkHeader(const std::string &content, std::string &file, std::string &lines)
-        {
-            constexpr std::string_view prefix = "// File: ";
-            if (content.compare(0, prefix.size(), prefix) != 0)
-                return false;
-            auto start = prefix.size();
-            auto paren = content.find(" (lines ", start);
-            if (paren == std::string::npos)
-                return false;
-            file = content.substr(start, paren - start);
-            auto linesStart = paren + 8;
-            auto linesEnd = content.find(')', linesStart);
-            if (linesEnd == std::string::npos)
-                return false;
-            lines = content.substr(linesStart, linesEnd - linesStart);
-            return true;
-        }
-
-        std::pair<int, int> ParseLineRange(const std::string &lines)
-        {
-            auto dash = lines.find('-');
-            if (dash == std::string::npos)
-                return {0, 0};
-            try
-            {
-                return {std::stoi(lines.substr(0, dash)), std::stoi(lines.substr(dash + 1))};
-            }
-            catch (...)
-            {
-                return {0, 0};
-            }
-        }
-
-        std::string ExtractHeaderField(const std::string &header, const std::string &tag)
-        {
-            auto pos = header.find(tag);
-            if (pos == std::string::npos)
-                return "";
-            pos += tag.size();
-            auto end = header.find(" |", pos);
-            return end != std::string::npos ? header.substr(pos, end - pos) : header.substr(pos);
-        }
-
-        int SymbolDefinitionPriority(const std::string &file, const std::string &header, const std::string &nameLower)
-        {
-            const std::string fileLower = ToLower(file);
-            const std::string headerLower = ToLower(header);
-            auto slash = fileLower.rfind('/');
-            if (slash == std::string::npos)
-                slash = fileLower.rfind('\\');
-            std::string stem = (slash != std::string::npos) ? fileLower.substr(slash + 1) : fileLower;
-            auto dot = stem.rfind('.');
-            if (dot != std::string::npos)
-                stem = stem.substr(0, dot);
-            if (stem == nameLower)
-                return 3;
-            for (const char *tag : {"class: ", "method: ", "struct: "})
-            {
-                auto pos = headerLower.find(tag);
-                if (pos != std::string::npos &&
-                    headerLower.substr(pos + strlen(tag), nameLower.size()) == nameLower)
-                    return 2;
-            }
-            if (fileLower.find(nameLower) != std::string::npos)
-                return 1;
-            return 0;
-        }
-
-        int SymbolDefinitionPriorityMulti(const std::string &file,
-                                          const std::string &header,
-                                          const std::vector<std::string> &queriesLower)
-        {
-            const std::string fileLower = ToLower(file);
-            const std::string headerLower = ToLower(header);
-            auto slash = fileLower.rfind('/');
-            if (slash == std::string::npos)
-                slash = fileLower.rfind('\\');
-            std::string stem = (slash != std::string::npos) ? fileLower.substr(slash + 1) : fileLower;
-            auto dot = stem.rfind('.');
-            if (dot != std::string::npos)
-                stem = stem.substr(0, dot);
-            for (const auto &queryLower : queriesLower)
-            {
-                if (stem == queryLower)
-                    return 3;
-                for (const char *tag : {"class: ", "method: ", "struct: "})
-                {
-                    auto pos = headerLower.find(tag);
-                    if (pos != std::string::npos &&
-                        headerLower.substr(pos + strlen(tag), queryLower.size()) == queryLower)
-                        return 2;
-                }
-                if (fileLower.find(queryLower) != std::string::npos)
-                    return 1;
-            }
-            return 0;
-        }
-
-        nlohmann::json BuildSymbolMatch(const std::string &content, const std::string &file, const std::string &lines)
-        {
-            const auto [startLine, endLine] = ParseLineRange(lines);
-            std::string header;
-            if (auto nl = content.find('\n'); nl != std::string::npos)
-                header = content.substr(0, nl);
-            else
-                header = content;
-
-            nlohmann::json match = {{"file", file}, {"start_line", startLine}, {"end_line", endLine}};
-            if (auto ns = ExtractHeaderField(header, "Namespace: "); !ns.empty())
-                match["namespace"] = ns;
-            if (auto cls = ExtractHeaderField(header, "Class: "); !cls.empty())
-                match["class"] = cls;
-            if (auto method = ExtractHeaderField(header, "Method: "); !method.empty())
-                match["method"] = method;
-            return match;
-        }
-
-        void AppendCodebaseTools(std::vector<ToolDefinition> &tools,
-                                 const std::shared_ptr<pmcp::BM25Index> &codebaseBM25)
-        {
-            {
-                ToolDefinition tool;
-                tool.name = "find_symbol";
-                tool.description = "Searches the codebase index for a single class, function, method, or struct by name. "
-                                   "Returns file path and exact line range - use with read_project_file(start_line, end_line). "
-                                   "Far more efficient than grep_project for symbol lookup. "
-                                   "Requires the codebase index to be built. "
-                                   "Tip: when you need to look up several symbols at once, use search_codebase instead.";
-                tool.inputSchema = schema::Object({
-                    {"name", "Symbol name to search for (e.g. 'CommandBuffer', 'CreatePipeline', 'RenderGraph')", schema::String(), true},
-                    {"max_results", "Maximum matches to return, 1-20 (default: 5)", schema::Integer()},
-                });
-                tool.handler = [codebaseBM25](const nlohmann::json &args, Context &) -> CallToolResult
-                {
-                    std::string symbolName = args.value("name", "");
-                    if (symbolName.empty())
-                        return CallToolResult::Error("missing name");
-
-                    int64_t maxResults = args.value("max_results", static_cast<int64_t>(5));
-                    if (maxResults < 1)
-                        maxResults = 1;
-                    if (maxResults > 20)
-                        maxResults = 20;
-
-                    if (!codebaseBM25 || codebaseBM25->Size() == 0)
-                        return CallToolResult::Error("codebase index not built");
-
-                    auto results = codebaseBM25->Search(symbolName, static_cast<int>(maxResults) * 6);
-                    if (results.empty())
-                        return CallToolResult::Error("no symbols found matching: " + symbolName);
-
-                    const std::string nameLower = ToLower(symbolName);
-
-                    struct Candidate
-                    {
-                        std::string content;
-                        std::string file;
-                        std::string lines;
-                        int priority;
-                    };
-
-                    std::vector<Candidate> candidates;
-                    candidates.reserve(results.size());
-                    for (auto &result : results)
-                    {
-                        std::string file, lines;
-                        if (!ParseChunkHeader(result.content, file, lines))
-                            continue;
-                        std::string header;
-                        if (auto nl = result.content.find('\n'); nl != std::string::npos)
-                            header = result.content.substr(0, nl);
-                        else
-                            header = result.content.substr(0, std::min(result.content.size(), static_cast<size_t>(200)));
-                        candidates.push_back({result.content, file, lines, SymbolDefinitionPriority(file, header, nameLower)});
-                    }
-
-                    std::stable_sort(candidates.begin(), candidates.end(),
-                                     [](const Candidate &a, const Candidate &b)
-                                     { return a.priority > b.priority; });
-
-                    nlohmann::json matches = nlohmann::json::array();
-                    std::set<std::string> seen;
-                    for (auto &c : candidates)
-                    {
-                        if (static_cast<int64_t>(matches.size()) >= maxResults)
-                            break;
-                        const std::string key = c.file + ":" + c.lines;
-                        if (!seen.insert(key).second)
-                            continue;
-                        matches.push_back(BuildSymbolMatch(c.content, c.file, c.lines));
-                    }
-
-                    if (matches.empty())
-                        return CallToolResult::Error("no indexed symbols found for: " + symbolName);
-                    return CallToolResult::Json(nlohmann::json{{"matches", std::move(matches)}});
-                };
-                tools.push_back(std::move(tool));
-            }
-
-            {
-                ToolDefinition tool;
-                tool.name = "search_codebase";
-                tool.description = "Search the indexed codebase for multiple symbols or concepts simultaneously. "
-                                   "Use this instead of calling find_symbol multiple times - pass all related names "
-                                   "in one call to save round-trips. Requires the codebase index to be built. "
-                                   "Example: search for 'RenderGraph', 'AddPass', and 'IRenderPass' all at once.";
-                tool.inputSchema = schema::Object({
-                    {"queries", "Array of symbol names or concepts to search simultaneously (e.g. [\"RenderGraph\", \"AddPass\"])", schema::ArrayOf(schema::String()), true},
-                    {"max_results", "Maximum total matches to return, 1-30 (default: 10)", schema::Integer()},
-                });
-                tool.handler = [codebaseBM25](const nlohmann::json &args, Context &) -> CallToolResult
-                {
-                    std::vector<std::string> queries;
-                    if (args.contains("queries") && args["queries"].is_array())
-                    {
-                        for (const auto &q : args["queries"])
-                            if (q.is_string())
-                                queries.push_back(q.get<std::string>());
-                    }
-                    if (queries.empty())
-                        return CallToolResult::Error("missing queries array");
-                    if (queries.size() > 16)
-                        queries.resize(16);
-
-                    int64_t maxResults = args.value("max_results", static_cast<int64_t>(10));
-                    if (maxResults < 1)
-                        maxResults = 1;
-                    if (maxResults > 30)
-                        maxResults = 30;
-
-                    if (!codebaseBM25 || codebaseBM25->Size() == 0)
-                        return CallToolResult::Error("codebase index not built");
-
-                    auto bm25Results = codebaseBM25->SearchMulti(queries, static_cast<int>(maxResults) * 6);
-
-                    std::vector<std::string> queriesLower;
-                    queriesLower.reserve(queries.size());
-                    for (const auto &q : queries)
-                        queriesLower.push_back(ToLower(q));
-
-                    struct ScoredEntry
-                    {
-                        std::string content;
-                        std::string file;
-                        std::string lines;
-                        float score;
-                        int priority;
-                    };
-
-                    std::vector<ScoredEntry> candidates;
-                    candidates.reserve(bm25Results.size());
-                    for (auto &result : bm25Results)
-                    {
-                        std::string file, lines;
-                        if (!ParseChunkHeader(result.content, file, lines))
-                            continue;
-                        std::string header;
-                        if (auto nl = result.content.find('\n'); nl != std::string::npos)
-                            header = result.content.substr(0, nl);
-                        else
-                            header = result.content.substr(0, std::min(result.content.size(), static_cast<size_t>(200)));
-                        candidates.push_back({result.content, file, lines, result.score,
-                                              SymbolDefinitionPriorityMulti(file, header, queriesLower)});
-                    }
-
-                    std::stable_sort(candidates.begin(), candidates.end(),
-                                     [](const ScoredEntry &a, const ScoredEntry &b)
-                                     { return a.priority != b.priority ? a.priority > b.priority : a.score > b.score; });
-
-                    nlohmann::json matches = nlohmann::json::array();
-                    std::set<std::string> seen;
-                    for (auto &c : candidates)
-                    {
-                        if (static_cast<int64_t>(matches.size()) >= maxResults)
-                            break;
-                        const std::string key = c.file + ":" + c.lines;
-                        if (!seen.insert(key).second)
-                            continue;
-                        matches.push_back(BuildSymbolMatch(c.content, c.file, c.lines));
-                    }
-
-                    if (matches.empty())
-                        return CallToolResult::Error("no indexed symbols found for the given queries");
-
-                    nlohmann::json queryArr = nlohmann::json::array();
-                    for (const auto &q : queries)
-                        queryArr.push_back(q);
-                    return CallToolResult::Json(nlohmann::json{
-                        {"matches", std::move(matches)},
-                        {"queries", std::move(queryArr)},
-                    });
-                };
-                tools.push_back(std::move(tool));
-            }
-        }
-
-        void AppendCodebaseManagementTools(std::vector<ToolDefinition> &tools, GUI *gui)
-        {
-            {
-                ToolDefinition tool;
-                tool.name = "get_codebase_index_status";
-                tool.description = "Returns the status of the BM25 codebase index used by find_symbol and search_codebase. "
-                                   "Call this first if you are unsure whether the index is ready. "
-                                   "Indexing is asynchronous - poll this after rebuild_codebase_index until index_ready is true. "
-                                   "Key fields: has_index, index_ready, is_indexing, entry_count, progress/total, current_file.";
-                tool.inputSchema = schema::Object({});
-                tool.handler = [gui](const nlohmann::json &, Context &) -> CallToolResult
-                {
-                    if (!gui)
-                        return CallToolResult::Error("GUI not available");
-
-                    const auto status = gui->GetCodebaseStatus();
-                    return CallToolResult::Json(nlohmann::json{
-                        {"has_index", gui->HasCodebaseIndex()},
-                        {"is_indexing", gui->IsIndexing()},
-                        {"index_ready", status.ready},
-                        {"progress", gui->GetIndexProgress()},
-                        {"total", gui->GetIndexTotal()},
-                        {"current_file", gui->GetIndexCurrentFile()},
-                        {"entry_count", gui->GetCodebaseEntryCount()},
-                    });
-                };
-                tools.push_back(std::move(tool));
-            }
-
-            {
-                ToolDefinition tool;
-                tool.name = "rebuild_codebase_index";
-                tool.description = "Builds or rebuilds the BM25 codebase index required by find_symbol and search_codebase. "
-                                   "Indexing runs asynchronously in the background - use get_codebase_index_status to poll for completion. "
-                                   "Use full_rebuild=true (default) to clear stale data before indexing. "
-                                   "Call this when get_codebase_index_status reports has_index=false or the index is clearly out of date.";
-                tool.inputSchema = schema::Object({
-                    {"full_rebuild", "When true, clears the current index before indexing. Default: true.", schema::Boolean()},
-                });
-                tool.handler = [gui](const nlohmann::json &args, Context &) -> CallToolResult
-                {
-                    if (!gui)
-                        return CallToolResult::Error("GUI not available");
-                    if (gui->IsIndexing())
-                        return CallToolResult::Json(nlohmann::json{{"status", "already_running"}});
-
-                    const bool fullRebuild = args.value("full_rebuild", true);
-                    gui->QueueMainThreadAction([gui, fullRebuild]()
-                                               { gui->StartCodebaseIndexing(fullRebuild); });
-                    return CallToolResult::Json(nlohmann::json{
-                        {"status", "started"},
-                        {"full_rebuild", fullRebuild},
-                    });
-                };
-                tools.push_back(std::move(tool));
-            }
-
-            {
-                ToolDefinition tool;
-                tool.name = "cancel_codebase_index";
-                tool.description = "Cancels a running rebuild_codebase_index job. "
-                                   "Only call this if indexing is confirmed running via get_codebase_index_status and you need to abort it.";
-                tool.inputSchema = schema::Object({});
-                tool.handler = [gui](const nlohmann::json &, Context &) -> CallToolResult
-                {
-                    if (!gui)
-                        return CallToolResult::Error("GUI not available");
-
-                    gui->QueueMainThreadAction([gui]()
-                                               { gui->CancelCodebaseIndexing(); });
-                    return CallToolResult::Json(nlohmann::json{{"status", "cancelling"}});
                 };
                 tools.push_back(std::move(tool));
             }

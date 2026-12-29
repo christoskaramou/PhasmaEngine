@@ -12,8 +12,23 @@ Open it from the build folder (`PhasmaLauncher.exe` on Windows, `PhasmaLauncher`
 |---|---|
 | **Open Project** | Enter or browse to the folder containing `phasma_project.json`. |
 | **New Project** | Choose an empty folder or enter a new path in **Destination**. The last folder name becomes the project name. |
-| **Starter** | **Blank scene** includes a camera and directional light. **Top-down mini-game** uses Python and the engine tools to create a playable sample. |
+| **Starter** | What the new project starts with; see [Starters](#starters). |
 | **Create Project** | Writes the new project and selects it. Check the target next to **Launch**, then press **Launch** to start it. |
+
+### Starters
+
+**Empty Project** needs nothing else. The other starters are playable samples and need Python and the engine tools.
+
+| Starter | What you get |
+|---|---|
+| **Empty Project** | A camera and a directional light. |
+| **Top-Down Arena** | Angled orthographic camera, WASD movement, enemy waves, a pickup prefab and a HUD. |
+| **Lit 3D Showcase** | A stepped plinth with directional and point lights, an orbit camera and a beacon you change with E. |
+| **First-Person** | A courtyard with pillars. WASD to move, arrow keys or right-mouse drag to look, Space to jump, E for the switch and gate. |
+| **Third-Person** | An arena with obstacles and a follow camera. WASD to move, Space to jump, gold goals to collect. |
+| **Platformer** | Fixed and moving platforms, jumping, respawning and gold coins to collect. |
+| **Physics Playground** | A stack of rigid-body crates. Space launches the ball, A/D aims, R resets the stack. |
+| **2D Arcade** | An orthographic 2D view. WASD or arrow keys to move, targets to collect and patrolling bumpers to avoid. |
 
 ## Launch Options
 

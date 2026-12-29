@@ -313,6 +313,11 @@ namespace
             const std::string assetPath = "Assets/" + relative.generic_string();
             if (IsIgnored(assetPath, ignoreRules))
                 continue;
+
+            // The editor's import records hold local source paths.
+            if (relative.filename().string().starts_with('.') && assetPath.ends_with(".pemesh.source"))
+                continue;
+
             if (entry.path().extension() == ".lua" && HasEditorOnlyMarker(entry.path()))
                 continue;
 

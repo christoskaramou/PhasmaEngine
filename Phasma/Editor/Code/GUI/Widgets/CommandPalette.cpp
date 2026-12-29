@@ -13,6 +13,7 @@ namespace pe
     {
         constexpr const char *kPopupId = "##CommandPalette";
         constexpr int kMaxVisibleRows = 12;
+        constexpr size_t kMaxAssets = 20000;
 
         std::string Lower(std::string s)
         {
@@ -101,12 +102,15 @@ namespace pe
     void CommandPalette::Refresh()
     {
         m_entries.clear();
+        m_assetsTruncated = false;
         if (!m_gui)
             return;
 
-        const nlohmann::json j = nlohmann::json::parse(m_gui->QueryEditorActions(), nullptr, false);
+        const nlohmann::json j = nlohmann::json::parse(m_gui->QueryEditorActions(kMaxAssets), nullptr, false);
         if (!j.is_discarded())
         {
+            m_assetsTruncated = j.value("assets_truncated", false);
+
             if (j.contains("actions") && j["actions"].is_array())
             {
                 for (const auto &a : j["actions"])
@@ -162,6 +166,12 @@ namespace pe
 
     void CommandPalette::AddObjects()
     {
+        std::erase_if(m_entries,
+                      [](const Entry &entry)
+                      {
+                          return entry.object.nodeId != nullptr;
+                      });
+
         Scene *scene = CurrentScene();
         m_scene = scene;
         if (!scene)
@@ -374,19 +384,22 @@ namespace pe
                                                      &CommandPalette::InputCallback,
                                                      this);
         const Scene *scene = CurrentScene();
-        const bool changed = scene != m_scene ||
-                             (scene && (scene->GetGeneration() != m_generation || scene->GetNodeCount() != m_nodeCount));
-        if (changed)
+        const bool sceneSwitched = scene != m_scene || (scene && scene->GetGeneration() != m_generation);
+        if (sceneSwitched)
             Refresh();
+        else if (edited && scene && scene->GetNodeCount() != m_nodeCount)
+            AddObjects(); // Only on typing, which resets the row anyway; Available() rejects deleted nodes.
 
-        if (edited || changed)
+        if (edited || sceneSwitched)
             Filter();
 
         bool run = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
         DrawResults(run);
+        if (m_assetsTruncated)
+            ImGui::TextDisabled("Only the first %zu asset files are searched. Use the File Browser for the rest.", kMaxAssets);
 
         const bool valid = m_cursor >= 0 && m_cursor < static_cast<int>(m_matches.size());
-        if (run && valid && !changed)
+        if (run && valid && !sceneSwitched)
         {
             const Entry entry = m_entries[m_matches[m_cursor]];
             if (Available(entry))

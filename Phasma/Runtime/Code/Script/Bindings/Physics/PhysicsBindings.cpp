@@ -341,6 +341,15 @@ namespace pe
                         ps->MoveKinematic(h.nodeId, vec3(x, y, z), quat(qw, qx, qy, qz));
                 });
 
+                // set_transform(node, x, y, z, qx, qy, qz, qw): teleport a body to this world pose, at rest and awake.
+                physics.set_function("set_transform", [](SceneNodeHandle &h, float x, float y, float z,
+                                                         float qx, float qy, float qz, float qw) {
+                    auto *ps = GetGlobalSystem<PhysicsSystem>();
+                    Scene *scene = GetActiveScene();
+                    if (ps && scene && h.IsValid(*scene))
+                        ps->SetTransform(*scene, h.nodeId, vec3(x, y, z), quat(qw, qx, qy, qz));
+                });
+
                 physics.set_function("has_body", [](SceneNodeHandle &h) -> bool {
                     auto *ps = GetGlobalSystem<PhysicsSystem>();
                     return ps && h.nodeId && ps->HasBody(h.nodeId);

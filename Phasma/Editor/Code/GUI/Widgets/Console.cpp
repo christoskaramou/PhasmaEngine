@@ -6,7 +6,6 @@
 #include "Script/ScriptSystem.h"
 
 #include <nlohmann/json.hpp>
-#include <unordered_map>
 
 namespace pe
 {
@@ -15,6 +14,7 @@ namespace pe
         constexpr size_t kMaxLogs = 10000;
         constexpr size_t kTrimLogs = kMaxLogs / 10; // trim in batches so the erase is paid once per kTrimLogs lines
         constexpr int kMaxSuggestionRows = 8;
+        constexpr float kBadgeSpacing = 4.0f;
         constexpr const char *kCommandsCmd = "/commands";
 
         bool IsTokenChar(char c)
@@ -209,27 +209,6 @@ namespace pe
             std::string args;
         };
 
-        struct GroupKey
-        {
-            LogType type = LogType::Info;
-            std::string_view text;
-
-            bool operator==(const GroupKey &other) const
-            {
-                return type == other.type && text == other.text;
-            }
-        };
-
-        struct GroupKeyHash
-        {
-            size_t operator()(const GroupKey &key) const
-            {
-                const size_t h1 = std::hash<int>{}(static_cast<int>(key.type));
-                const size_t h2 = std::hash<std::string_view>{}(key.text);
-                return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
-            }
-        };
-
         LogDiagnosis DiagnoseLogEntry(const LogEntry &entry)
         {
             if (entry.type != LogType::Warn && entry.type != LogType::Error)
@@ -335,9 +314,21 @@ namespace pe
             return clicked;
         }
 
-        float MeasureLogEntryHeight(const LogEntry &entry, float wrapWidth)
+        std::string RepeatBadge(int repeatCount)
         {
-            float height = ImTrunc(ImGui::CalcTextSize(entry.text.c_str(), nullptr, false, wrapWidth).y);
+            return "[x" + std::to_string(repeatCount) + "]";
+        }
+
+        float MeasureLogRowHeight(const LogEntry &entry, int repeatCount, float wrapWidth)
+        {
+            float textWrap = wrapWidth;
+            if (repeatCount > 1)
+            {
+                const float badgeWidth = ImGui::CalcTextSize(RepeatBadge(repeatCount).c_str()).x;
+                textWrap = std::max(1.0f, wrapWidth - badgeWidth - kBadgeSpacing);
+            }
+
+            float height = ImTrunc(ImGui::CalcTextSize(entry.text.c_str(), nullptr, false, textWrap).y);
 
             if (entry.type != LogType::Warn && entry.type != LogType::Error)
                 return height;
@@ -358,10 +349,8 @@ namespace pe
         {
             if (repeatCount > 1)
             {
-                char badge[24];
-                std::snprintf(badge, sizeof(badge), "[x%d]", repeatCount);
-                ImGui::TextDisabled("%s", badge);
-                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::TextDisabled("%s", RepeatBadge(repeatCount).c_str());
+                ImGui::SameLine(0.0f, kBadgeSpacing);
             }
 
             ImGui::PushStyleColor(ImGuiCol_Text, LogColor(log.type));
@@ -418,37 +407,82 @@ namespace pe
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_logs.clear();
-        m_groupedEntries.clear();
-        m_offsets.clear();
-        ++m_logRevision;
-        m_groupCacheRevision = m_logRevision;
+        ResetRows();
         m_trimmedHeight = 0.0f;
         m_warnCount.store(0);
         m_errorCount.store(0);
     }
 
-    void Console::RebuildGroupedEntries()
+    std::vector<LogEntry> Console::GetRecentIssues(size_t maxCount) const
     {
-        m_groupedEntries.clear();
-        std::unordered_map<GroupKey, size_t, GroupKeyHash> indexMap;
-        indexMap.reserve(m_logs.size());
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-        for (size_t i = 0; i < m_logs.size(); i++)
+        const int errorCount = m_errorCount.load();
+        const LogType type = errorCount > 0 ? LogType::Error : LogType::Warn;
+        const int available = errorCount > 0 ? errorCount : m_warnCount.load();
+        const size_t wanted = std::min(maxCount, static_cast<size_t>(available));
+
+        std::vector<LogEntry> issues;
+        for (auto it = m_logs.rbegin(); it != m_logs.rend() && issues.size() < wanted; ++it)
         {
-            const GroupKey key{m_logs[i].type, m_logs[i].text};
-            const auto it = indexMap.find(key);
-            if (it != indexMap.end())
-            {
-                ++m_groupedEntries[it->second].count;
-            }
-            else
-            {
-                indexMap.emplace(key, m_groupedEntries.size());
-                m_groupedEntries.push_back({i, 1});
-            }
+            if (it->type == type)
+                issues.push_back(*it);
         }
 
-        m_groupCacheRevision = m_logRevision;
+        return issues;
+    }
+
+    void Console::ResetRows()
+    {
+        m_rows.clear();
+        m_groupRows.clear();
+        m_offsets.clear();
+        m_syncedLogs = 0;
+    }
+
+    bool Console::PassesFilters(const LogEntry &entry) const
+    {
+        const bool severityShown = entry.type == LogType::Error  ? m_showError
+                                   : entry.type == LogType::Warn ? m_showWarn
+                                                                 : m_showInfo;
+        return severityShown && m_filter.PassFilter(entry.text.c_str());
+    }
+
+    // Folds the lines logged since the last call into m_rows; starts over when a filter or the grouping changed.
+    void Console::SyncRows()
+    {
+        const std::array<bool, 4> toggles = {m_showError, m_showWarn, m_showInfo, m_groupRepeated};
+        if (m_rowsFilter != m_filter.InputBuf || m_rowsToggles != toggles)
+        {
+            ResetRows();
+            m_trimmedHeight = 0.0f;
+            m_rowsFilter = m_filter.InputBuf;
+            m_rowsToggles = toggles;
+        }
+
+        for (; m_syncedLogs < m_logs.size(); m_syncedLogs++)
+        {
+            const LogEntry &entry = m_logs[m_syncedLogs];
+            if (!PassesFilters(entry))
+                continue;
+
+            if (m_groupRepeated)
+            {
+                const auto [it, inserted] = m_groupRows.try_emplace(GroupKey{entry.type, entry.text}, m_rows.size());
+                if (!inserted)
+                {
+                    // The badge can change the wrapping: measure this row again and shift the ones below it
+                    const size_t rowIndex = it->second;
+                    m_rows[rowIndex].count++;
+                    m_rows[rowIndex].height = -1.0f;
+                    if (m_offsets.size() > rowIndex + 1)
+                        m_offsets.resize(rowIndex + 1);
+                    continue;
+                }
+            }
+
+            m_rows.push_back({m_syncedLogs});
+        }
     }
 
     void Console::TrimLogs()
@@ -471,21 +505,33 @@ namespace pe
 
         m_logs.erase(m_logs.begin(), m_logs.begin() + trimCount);
 
-        if (m_offsets.size() <= trimCount)
+        const auto firstKept = std::lower_bound(m_rows.begin(),
+                                                m_rows.end(),
+                                                trimCount,
+                                                [](const LogRow &row, size_t logIndex)
+                                                {
+                                                    return row.logIndex < logIndex;
+                                                });
+        for (auto it = m_rows.begin(); it != firstKept; ++it)
+            m_trimmedHeight += std::max(0.0f, it->height);
+
+        // ponytail: an evicted line may lead a group that lives on further down, so regroup from scratch once per
+        // kTrimLogs lines; keep each group's line indices if that ever shows up in a profile
+        if (m_groupRepeated)
         {
-            m_offsets.clear();
+            ResetRows();
             return;
         }
 
-        const float removedHeight = m_offsets[trimCount];
-        m_offsets.erase(m_offsets.begin(), m_offsets.begin() + trimCount);
-        for (float &offset : m_offsets)
-            offset -= removedHeight;
+        m_rows.erase(m_rows.begin(), firstKept);
+        for (LogRow &row : m_rows)
+            row.logIndex -= trimCount;
 
-        m_trimmedHeight += removedHeight;
+        m_offsets.clear(); // summed again from the kept heights
+        m_syncedLogs -= std::min(m_syncedLogs, trimCount);
     }
 
-    void Console::MeasureLogs(float wrapWidth)
+    void Console::MeasureRows(float wrapWidth)
     {
         ImFont *font = ImGui::GetFont();
         const float fontSize = ImGui::GetFontSize();
@@ -494,6 +540,9 @@ namespace pe
                                    fontSize != m_layoutFontSize;
         if (layoutChanged)
         {
+            for (LogRow &row : m_rows)
+                row.height = -1.0f;
+
             m_offsets.clear();
             m_layoutWidth = wrapWidth;
             m_layoutFont = font;
@@ -504,10 +553,13 @@ namespace pe
             m_offsets.push_back(0.0f);
 
         // ItemSize truncates each line advance; truncate the same way so offsets match the drawn layout
-        for (size_t i = m_offsets.size() - 1; i < m_logs.size(); i++)
+        for (size_t i = m_offsets.size() - 1; i < m_rows.size(); i++)
         {
-            const float height = MeasureLogEntryHeight(m_logs[i], wrapWidth);
-            m_offsets.push_back(m_offsets.back() + height);
+            LogRow &row = m_rows[i];
+            if (row.height < 0.0f)
+                row.height = MeasureLogRowHeight(m_logs[row.logIndex], row.count, wrapWidth);
+
+            m_offsets.push_back(m_offsets.back() + row.height);
         }
     }
 
@@ -525,7 +577,6 @@ namespace pe
         m_logs.push_back({std::string(buf), type});
         if (m_logs.size() > kMaxLogs)
             TrimLogs();
-        ++m_logRevision;
 
         if (type == LogType::Warn)
             m_warnCount.fetch_add(1);
@@ -579,13 +630,13 @@ namespace pe
         ui::ItemTooltip("Open the current engine log file externally.");
 
         char errorsLabel[48];
-        std::snprintf(errorsLabel, sizeof(errorsLabel), "Errors (%d)##filter_errors", m_errorCount.load());
+        std::snprintf(errorsLabel, sizeof(errorsLabel), "Errors (%d)###filter_errors", m_errorCount.load());
         const ImVec4 errorColor = ui::StatusColor(ui::StatusTone::Error);
         ui::SameLineIfFits(ui::ButtonWidth(errorsLabel));
         DrawFilterToggle(errorsLabel, m_showError, &errorColor, "Show or hide error messages.");
 
         char warnsLabel[48];
-        std::snprintf(warnsLabel, sizeof(warnsLabel), "Warnings (%d)##filter_warnings", m_warnCount.load());
+        std::snprintf(warnsLabel, sizeof(warnsLabel), "Warnings (%d)###filter_warnings", m_warnCount.load());
         const ImVec4 warnColor = ui::StatusColor(ui::StatusTone::Warning);
         ui::SameLineIfFits(ui::ButtonWidth(warnsLabel));
         DrawFilterToggle(warnsLabel, m_showWarn, &warnColor, "Show or hide warning messages.");
@@ -629,11 +680,10 @@ namespace pe
             // Held only while drawing: Lua or recovery actions may log through AddLog, which takes this lock too.
             std::lock_guard<std::mutex> lock(m_mutex);
 
-            const bool allSeverities = m_showInfo && m_showWarn && m_showError;
-            const bool useFastClippedPath = !m_groupRepeated && !m_filter.IsActive() && allSeverities;
+            SyncRows();
 
             // Keep the same entries in view after TrimLogs removed lines above them
-            if (m_trimmedHeight > 0.0f && useFastClippedPath)
+            if (m_trimmedHeight > 0.0f)
                 ImGui::SetNextWindowScroll(ImVec2(-1.0f, std::max(0.0f, m_scrollY - m_trimmedHeight)));
             m_trimmedHeight = 0.0f;
 
@@ -645,73 +695,35 @@ namespace pe
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 
-            auto passesSeverity = [&](LogType type) -> bool
+            // ImGuiListClipper assumes equal heights; wrapped entries differ, so clip by measured offsets
+            MeasureRows(ImGui::CalcWrapWidthForPos(ImGui::GetCursorScreenPos(), 0.0f));
+
+            const float viewTop = ImGui::GetScrollY() - ImGui::GetCursorPosY();
+            const float viewBottom = viewTop + ImGui::GetWindowHeight();
+            const auto firstIt = std::upper_bound(m_offsets.begin(), m_offsets.end(), viewTop);
+            const auto endIt = std::lower_bound(firstIt, m_offsets.end(), viewBottom);
+            size_t first = firstIt == m_offsets.begin() ? 0 : size_t(firstIt - m_offsets.begin()) - 1;
+            size_t end = std::min(m_rows.size(), size_t(endIt - m_offsets.begin()));
+
+            // The clipboard capture only sees submitted rows, so that one frame draws them all
+            if (copy)
             {
-                switch (type)
-                {
-                case LogType::Error:
-                    return m_showError;
-                case LogType::Warn:
-                    return m_showWarn;
-                case LogType::Info:
-                default:
-                    return m_showInfo;
-                }
-            };
-
-            if (useFastClippedPath)
-            {
-                // ImGuiListClipper assumes equal heights; wrapped entries differ, so clip by measured offsets
-                MeasureLogs(ImGui::CalcWrapWidthForPos(ImGui::GetCursorScreenPos(), 0.0f));
-
-                const float viewTop = ImGui::GetScrollY() - ImGui::GetCursorPosY();
-                const float viewBottom = viewTop + ImGui::GetWindowHeight();
-                const auto firstIt = std::upper_bound(m_offsets.begin(), m_offsets.end(), viewTop);
-                const size_t first = firstIt == m_offsets.begin() ? 0 : size_t(firstIt - m_offsets.begin()) - 1;
-                const auto endIt = std::lower_bound(firstIt, m_offsets.end(), viewBottom);
-                const size_t end = std::min(m_logs.size(), size_t(endIt - m_offsets.begin()));
-
-                if (m_offsets[first] > 0.0f)
-                    ImGui::Dummy(ImVec2(0.0f, m_offsets[first]));
-
-                for (size_t i = first; i < end; i++)
-                    DrawLogRow(i, m_logs[i], 1, pendingAction);
-
-                const float tailHeight = m_offsets.back() - m_offsets[end];
-                if (tailHeight > 0.0f)
-                    ImGui::Dummy(ImVec2(0.0f, tailHeight));
+                first = 0;
+                end = m_rows.size();
             }
-            else if (m_groupRepeated)
+
+            if (m_offsets[first] > 0.0f)
+                ImGui::Dummy(ImVec2(0.0f, m_offsets[first]));
+
+            for (size_t i = first; i < end; i++)
             {
-                if (m_groupCacheRevision != m_logRevision)
-                    RebuildGroupedEntries();
-
-                for (const GroupedLogEntry &group : m_groupedEntries)
-                {
-                    const LogEntry &entry = m_logs[group.logIndex];
-                    if (!passesSeverity(entry.type))
-                        continue;
-
-                    if (m_filter.IsActive() && !m_filter.PassFilter(entry.text.c_str()))
-                        continue;
-
-                    DrawLogRow(group.logIndex, entry, group.count, pendingAction);
-                }
+                const LogRow &row = m_rows[i];
+                DrawLogRow(row.logIndex, m_logs[row.logIndex], row.count, pendingAction);
             }
-            else
-            {
-                for (size_t i = 0; i < m_logs.size(); i++)
-                {
-                    const LogEntry &entry = m_logs[i];
-                    if (!passesSeverity(entry.type))
-                        continue;
 
-                    if (m_filter.IsActive() && !m_filter.PassFilter(entry.text.c_str()))
-                        continue;
-
-                    DrawLogRow(i, entry, 1, pendingAction);
-                }
-            }
+            const float tailHeight = m_offsets.back() - m_offsets[end];
+            if (tailHeight > 0.0f)
+                ImGui::Dummy(ImVec2(0.0f, tailHeight));
 
             ImGui::PopStyleVar();
 

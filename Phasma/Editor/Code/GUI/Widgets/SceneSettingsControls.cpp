@@ -29,7 +29,8 @@ namespace pe
         static float committed = 0.f;
         static float pending = 0.f;
 
-        const bool switched = owner != scene || version != generation || frame != lastFrame + 1;
+        // Two panels may draw this in one frame; only a skipped frame drops the pending value.
+        const bool switched = owner != scene || version != generation || frame - lastFrame > 1;
         if (switched || committed != scale)
             pending = scale;
 

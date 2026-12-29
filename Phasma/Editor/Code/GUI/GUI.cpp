@@ -49,7 +49,6 @@
 #include "Widgets/SettingsBrowser.h"
 #include "Widgets/ShaderEditor.h"
 #include "Widgets/SpriteEditor.h"
-#include "Phasma/MCP/Codebase/CodebaseIndexer.h"
 #include "Widgets/TransformWidget.h"
 #ifdef PE_PHYSICS
 #include "Widgets/PhysicsWidget.h"
@@ -139,7 +138,7 @@ namespace pe
 #else
             const char *name = "libPhasmaEditorModule.so";
 #endif
-            return std::filesystem::path(reinterpret_cast<const char8_t *>(Path::Executable.c_str())) / name;
+            return std::filesystem::path(Path::Executable) / name;
         }
 
         std::string FormatFileTime(std::filesystem::file_time_type t)
@@ -839,6 +838,18 @@ namespace pe
             return list;
         }
 
+        // The Script and Shader editors save their own file on Ctrl+S while these child windows have focus.
+        bool SourceEditorHasFocus()
+        {
+            const ImGuiWindow *focused = ImGui::GetCurrentContext()->NavWindow;
+            if (!focused)
+                return false;
+
+            const std::string_view name(focused->Name);
+            return name.find("/##script_editor_child") != std::string_view::npos ||
+                   name.find("/##shader_editor") != std::string_view::npos;
+        }
+
         bool ShouldSkipAssetDir(const std::string &name)
         {
             if (name.empty() || name[0] == '.')
@@ -863,10 +874,10 @@ namespace pe
             return "Asset";
         }
 
-        nlohmann::json BuildAssetSearchEntries()
+        nlohmann::json BuildAssetSearchEntries(size_t maxAssets, bool &truncated)
         {
+            truncated = false;
             nlohmann::json list = nlohmann::json::array();
-            constexpr size_t kMaxAssets = 500;
 
             std::error_code ec;
             const std::filesystem::path root(Path::Assets);
@@ -877,7 +888,7 @@ namespace pe
                 root, std::filesystem::directory_options::skip_permission_denied, ec);
             const std::filesystem::recursive_directory_iterator end;
 
-            for (; it != end && list.size() < kMaxAssets; it.increment(ec))
+            for (; it != end; it.increment(ec))
             {
                 if (ec)
                 {
@@ -907,14 +918,14 @@ namespace pe
                 if (ShouldSkipAssetExt(ext))
                     continue;
 
-                const std::filesystem::path rel = std::filesystem::relative(entryPath, root, ec);
-                if (ec)
+                if (list.size() >= maxAssets)
                 {
-                    ec.clear();
-                    continue;
+                    truncated = true;
+                    break;
                 }
 
-                std::string relStr = PathUtf8(rel);
+                // Entries extend `root`, so no per-file disk access is needed to make them relative.
+                std::string relStr = PathUtf8(entryPath.lexically_relative(root));
                 std::replace(relStr.begin(), relStr.end(), '\\', '/');
                 list.push_back({
                     {"id", "file.reveal_asset"},
@@ -938,11 +949,9 @@ namespace pe
             {
                 if (j.contains("mcp"))
                     ordered["mcp"] = j["mcp"];
-                if (j.contains("indexing"))
-                    ordered["indexing"] = j["indexing"];
                 for (auto it = j.begin(); it != j.end(); ++it)
                 {
-                    if (it.key() == "mcp" || it.key() == "indexing")
+                    if (it.key() == "mcp")
                         continue;
                     ordered[it.key()] = it.value();
                 }
@@ -955,95 +964,6 @@ namespace pe
             std::ofstream out(path);
             if (out)
                 out << ordered.dump(2) << "\n";
-        }
-
-        void ApplyDefaultCodebaseIndexingConfig(const std::filesystem::path &repoRoot,
-                                                pmcp::CodebaseIndexingConfig &config)
-        {
-            auto makePath = [&](const std::string &relative)
-            { return (repoRoot / relative).string(); };
-
-            auto addIfExists = [&](std::vector<std::string> &values, const std::string &path)
-            {
-                if (std::filesystem::exists(path))
-                    values.push_back(path);
-            };
-
-            addIfExists(config.directories, makePath("Phasma/MCP"));
-            addIfExists(config.directories, makePath("Phasma/Core"));
-            addIfExists(config.directories, makePath("Phasma/Editor"));
-            addIfExists(config.directories, makePath("Phasma/Runtime"));
-            addIfExists(config.directories, makePath("Phasma/WebGPU"));
-
-            addIfExists(config.skip_directories, makePath("Phasma/MCP/third_party"));
-            addIfExists(config.skip_directories, makePath("Phasma/Core/third_party"));
-            addIfExists(config.skip_directories, makePath("Phasma/Runtime/third_party"));
-            addIfExists(config.skip_directories, makePath("Phasma/WebGPU/WgslBridge/target"));
-            addIfExists(config.skip_directories, makePath("Phasma/Editor/Agent"));
-            config.skip_files.clear();
-            config.skip_regex.clear();
-            config.skip_extensions = {
-                ".png",
-                ".jpg",
-                ".jpeg",
-                ".bmp",
-                ".tga",
-                ".hdr",
-                ".exr",
-                ".ktx",
-                ".ktx2",
-                ".dds",
-                ".obj",
-                ".fbx",
-                ".gltf",
-                ".glb",
-                ".stl",
-                ".ply",
-                ".dae",
-                ".ttf",
-                ".otf",
-                ".woff",
-                ".woff2",
-                ".wav",
-                ".mp3",
-                ".ogg",
-                ".flac",
-                ".zip",
-                ".tar",
-                ".gz",
-                ".7z",
-                ".rar",
-                ".exe",
-                ".dll",
-                ".so",
-                ".dylib",
-                ".lib",
-                ".a",
-                ".o",
-                ".pdb",
-                ".spv",
-                ".dxo",
-                ".cso",
-            };
-        }
-
-        nlohmann::json BuildDefaultAgentConfig(const std::filesystem::path &repoRoot)
-        {
-            pmcp::CodebaseIndexingConfig config;
-            ApplyDefaultCodebaseIndexingConfig(repoRoot, config);
-
-            return nlohmann::json{
-                {"mcp", false},
-                {"indexing",
-                 {
-                     {"directories", config.directories},
-                     {"include_files", config.include_files},
-                     {"skip_directories", config.skip_directories},
-                     {"skip_files", config.skip_files},
-                     {"skip_extensions", config.skip_extensions},
-                     {"skip_regex", config.skip_regex},
-                 }},
-            };
         }
 
         bool MergeJsonDefaults(nlohmann::json &target, const nlohmann::json &defaults)
@@ -1078,38 +998,6 @@ namespace pe
                 }
             }
 
-            return changed;
-        }
-
-        bool AddJsonStringArrayItem(nlohmann::json &object, const char *key, const std::string &value)
-        {
-            if (value.empty())
-                return false;
-
-            if (!object.is_object())
-                object = nlohmann::json::object();
-
-            auto &array = object[key];
-            if (!array.is_array())
-                array = nlohmann::json::array();
-
-            for (const auto &item : array)
-                if (item.is_string() && item.get<std::string>() == value)
-                    return false;
-
-            array.push_back(value);
-            return true;
-        }
-
-        bool AddDefaultJsonStringArrayItems(nlohmann::json &object, const nlohmann::json &defaults, const char *key)
-        {
-            if (!defaults.is_object() || !defaults.contains(key) || !defaults[key].is_array())
-                return false;
-
-            bool changed = false;
-            for (const auto &item : defaults[key])
-                if (item.is_string())
-                    changed |= AddJsonStringArrayItem(object, key, item.get<std::string>());
             return changed;
         }
 
@@ -1150,10 +1038,6 @@ namespace pe
     GUI::~GUI()
     {
         EventSystem::UnregisterCallback(EventType::AfterCommandWait, m_afterCommandWaitToken);
-        *m_codebaseAlive = false;
-        CancelCodebaseIndexing();
-        if (m_indexThread.joinable())
-            m_indexThread.join();
 
         if (GUIState::s_viewportTextureId)
             ReleaseImageTexture(GUIState::s_viewportTextureId);
@@ -1246,7 +1130,6 @@ namespace pe
             return;
         }
 
-        CancelCodebaseIndexing();
         m_editorMcp->Stop();
     }
 
@@ -1271,7 +1154,7 @@ namespace pe
         pe::SetSceneViewAspectMode(mode);
     }
 
-    std::string GUI::QueryEditorActions()
+    std::string GUI::QueryEditorActions(size_t maxAssets)
     {
         auto &globalSettings = Settings::Get<SceneSettings>();
         nlohmann::json result;
@@ -1364,8 +1247,6 @@ namespace pe
         addAction("connection.mcp.toggle", "MCP Server", "Connection", "toggle", true, IsMcpServerRunning(), true);
         addAction("connection.mcp.start", "Start MCP Server", "Connection", "command", !IsMcpServerRunning(), false, false);
         addAction("connection.mcp.stop", "Stop MCP Server", "Connection", "command", IsMcpServerRunning(), false, false);
-        addAction("connection.index_codebase", "Index Codebase", "Connection", "command", !m_isIndexing.load(), false, false);
-        addAction("connection.rebuild_codebase_index", "Rebuild Codebase Index", "Connection", "command", !m_isIndexing.load(), false, false);
 #endif
 
         addAction("viewport.floating", "Viewport Floating", "Window", "toggle", true, GUIState::s_sceneViewFloating, true);
@@ -1468,7 +1349,12 @@ namespace pe
         addAskPhasmaAction("ask_phasma.cancel", "Ask Phasma: Cancel Previewed Plan", false);
 
         result["settings"] = BuildSettingsSearchEntries(globalSettings, *this);
-        result["assets"] = BuildAssetSearchEntries();
+
+        bool assetsTruncated = false;
+        result["assets"] = BuildAssetSearchEntries(maxAssets, assetsTruncated);
+        result["assets_truncated"] = assetsTruncated;
+        result["assets_limit"] = maxAssets;
+
         result["help"] = nlohmann::json::array({
             {
                 {"id", "help.editor"},
@@ -1962,12 +1848,6 @@ namespace pe
             SetMcpServerEnabled(enabled);
             return ok({{"mcp_running", IsMcpServerRunning()}});
         }
-
-        if (action == "connection.index_codebase" || action == "connection.rebuild_codebase_index")
-        {
-            StartCodebaseIndexing(action == "connection.rebuild_codebase_index" || args.value("full_rebuild", false));
-            return ok({{"status", "indexing"}});
-        }
 #endif
 
         if (action == "viewport.floating")
@@ -2289,7 +2169,7 @@ namespace pe
     // Path to the PhasmaCook tool, which sits next to the editor executable.
     static std::filesystem::path PhasmaCookExePath()
     {
-        const std::filesystem::path exeDir(reinterpret_cast<const char8_t *>(Path::Executable.c_str()));
+        const std::filesystem::path exeDir(Path::Executable);
 #if defined(PE_WIN32)
         return exeDir / "PhasmaCook.exe";
 #else
@@ -2436,9 +2316,6 @@ namespace pe
 #if !defined(PE_WEB)
     namespace
     {
-        std::mutex s_cookedSourceMutex;
-        std::unordered_map<std::string, std::string> s_cookedSourceByOutput;
-
         std::string NormalizedPathKey(const std::filesystem::path &path)
         {
             std::error_code ec;
@@ -2446,10 +2323,47 @@ namespace pe
             return PathUtf8(ec ? path.lexically_normal() : canonical);
         }
 
+        // Hidden file next to a cooked model: the source path (UTF-8), then the cooked file's write time.
+        std::filesystem::path CookedSourceSidecarPath(const std::filesystem::path &outPemesh)
+        {
+            std::filesystem::path name(".");
+            name += outPemesh.filename();
+            name += ".source";
+            return outPemesh.parent_path() / name;
+        }
+
+        std::string CookedFileStamp(const std::filesystem::path &outPemesh)
+        {
+            std::error_code ec;
+            const auto time = std::filesystem::last_write_time(outPemesh, ec);
+            return ec ? std::string() : std::to_string(static_cast<int64_t>(time.time_since_epoch().count()));
+        }
+
         void RecordCookedSourceOwner(const std::filesystem::path &src, const std::filesystem::path &outPemesh)
         {
-            std::lock_guard lock(s_cookedSourceMutex);
-            s_cookedSourceByOutput[NormalizedPathKey(outPemesh)] = NormalizedPathKey(src);
+            // A model cooked beside its own source is never checked for an owner.
+            if (outPemesh.parent_path() == src.parent_path())
+                return;
+
+            std::ofstream out(CookedSourceSidecarPath(outPemesh), std::ios::binary | std::ios::trunc);
+            out << NormalizedPathKey(src) << '\n'
+                << CookedFileStamp(outPemesh) << '\n';
+            out.flush();
+
+            if (!out)
+                PE_WARN("[Import] Could not record the source of %s", PathUtf8(outPemesh).c_str());
+        }
+
+        // Empty when unknown, or when the cooked file was replaced or edited after the record was written.
+        std::string ReadCookedSourceOwner(const std::filesystem::path &outPemesh)
+        {
+            std::ifstream in(CookedSourceSidecarPath(outPemesh), std::ios::binary);
+            std::string owner;
+            std::string stamp;
+            if (!std::getline(in, owner) || !std::getline(in, stamp))
+                return {};
+
+            return stamp == CookedFileStamp(outPemesh) ? owner : std::string();
         }
 
         std::filesystem::path ResolveCollisionSafePemeshPath(const std::filesystem::path &srcPath, bool &outUpToDate)
@@ -2457,7 +2371,7 @@ namespace pe
             outUpToDate = false;
 
             std::error_code ec;
-            const std::filesystem::path assetsRoot = PathFromUtf8(Path::Assets);
+            const std::filesystem::path assetsRoot(Path::Assets);
             const std::filesystem::path normAssets =
                 std::filesystem::weakly_canonical(assetsRoot, ec);
             const std::filesystem::path resolvedAssets = ec ? assetsRoot.lexically_normal() : normAssets;
@@ -2495,16 +2409,7 @@ namespace pe
                     return candidate;
                 }
 
-                const std::string candidateKey = NormalizedPathKey(candidate);
-                std::string existingOwner;
-                {
-                    std::lock_guard lock(s_cookedSourceMutex);
-                    auto it = s_cookedSourceByOutput.find(candidateKey);
-                    if (it != s_cookedSourceByOutput.end())
-                        existingOwner = it->second;
-                }
-
-                if (existingOwner.empty() || existingOwner != srcKey)
+                if (ReadCookedSourceOwner(candidate) != srcKey)
                     continue;
 
                 outUpToDate = CookTargetUpToDate(srcPath, candidate);
@@ -2612,16 +2517,20 @@ namespace pe
                     if (CookTargetUpToDate(src, outPemesh))
                     {
                         ++skipped; // already cooked and source unchanged
+#if !defined(PE_WEB)
+                        if (ReadCookedSourceOwner(outPemesh).empty())
+                            RecordCookedSourceOwner(src, outPemesh);
+#endif
                         continue;
                     }
                     jobs.emplace_back(std::move(src), std::move(outPemesh));
                 }
                 const int ok = CookModelsToPemesh(jobs); // one PhasmaCook process for the whole set
 #if !defined(PE_WEB)
-                std::error_code ownerEc;
                 for (const auto &job : jobs)
                 {
-                    if (std::filesystem::exists(job.second, ownerEc))
+                    // A failed cook leaves the old file, which may belong to another source.
+                    if (CookTargetUpToDate(job.first, job.second))
                         RecordCookedSourceOwner(job.first, job.second);
                 }
 #endif
@@ -3279,8 +3188,7 @@ namespace pe
     void GUI::LoadAgentConfig()
     {
         const std::string configPath = Path::Assets + "Agent/agent_config.json";
-        const auto repoRoot = GetEditorRepoRootFromAssets();
-        const nlohmann::json defaultConfig = BuildDefaultAgentConfig(repoRoot);
+        const nlohmann::json defaultConfig = {{"mcp", false}};
 
         m_mcpStartEnabled = false;
 
@@ -3289,7 +3197,6 @@ namespace pe
         {
             WriteAgentConfigFile(configPath, defaultConfig);
             PE_INFO("[MCP] Created default agent_config.json");
-            ApplyDefaultCodebaseIndexingConfig(repoRoot, m_codebase.MutableIndexingConfig());
             return;
         }
 
@@ -3301,18 +3208,10 @@ namespace pe
         catch (...)
         {
             PE_WARN("[Agent] Failed to parse agent_config.json — leaving file unchanged and using defaults for this run");
-            ApplyDefaultCodebaseIndexingConfig(repoRoot, m_codebase.MutableIndexingConfig());
             return;
         }
 
         bool changed = MergeJsonDefaults(j, defaultConfig);
-        if (j.contains("indexing") && j["indexing"].is_object() &&
-            defaultConfig.contains("indexing") && defaultConfig["indexing"].is_object())
-        {
-            changed |= AddDefaultJsonStringArrayItems(j["indexing"], defaultConfig["indexing"], "directories");
-            changed |= AddDefaultJsonStringArrayItems(j["indexing"], defaultConfig["indexing"], "include_files");
-            changed |= AddDefaultJsonStringArrayItems(j["indexing"], defaultConfig["indexing"], "skip_directories");
-        }
 
         // Migration: scrub the obsolete `completion` block written by builds prior to the
         // PhasmaAgent → PhasmaMCP refactor. The in-engine AICompletionService was retired
@@ -3333,32 +3232,6 @@ namespace pe
         }
 
         m_mcpStartEnabled = j.value("mcp", false);
-
-        // Indexing config — always start from defaults so a partial JSON doesn't leave skip lists empty
-        auto &config = m_codebase.MutableIndexingConfig();
-        ApplyDefaultCodebaseIndexingConfig(repoRoot, config);
-        if (j.contains("indexing") && j["indexing"].is_object())
-        {
-            const auto &idx = j["indexing"];
-
-            const auto loadStrings = [&](const char *key, std::vector<std::string> &vec)
-            {
-                if (idx.contains(key) && idx[key].is_array())
-                {
-                    vec.clear();
-                    for (const auto &item : idx[key])
-                        if (item.is_string())
-                            vec.push_back(item.get<std::string>());
-                }
-            };
-
-            loadStrings("directories", config.directories);
-            loadStrings("include_files", config.include_files);
-            loadStrings("skip_directories", config.skip_directories);
-            loadStrings("skip_files", config.skip_files);
-            loadStrings("skip_extensions", config.skip_extensions);
-            loadStrings("skip_regex", config.skip_regex);
-        }
 
         PE_INFO("[MCP] Startup: %s", m_mcpStartEnabled ? "enabled" : "disabled");
     }
@@ -3757,8 +3630,6 @@ namespace pe
             const bool mcpRunning = IsMcpServerRunning();
             if (ImGui::MenuItem("MCP Server", nullptr, mcpRunning))
                 SetMcpServerEnabled(!mcpRunning);
-            if (ImGui::MenuItem("Index Codebase", nullptr, false, !m_isIndexing.load()))
-                StartCodebaseIndexing();
 #endif
             ImGui::Separator();
             if (ImGui::MenuItem("Command Palette", "Ctrl+P"))
@@ -3945,7 +3816,7 @@ namespace pe
                 p.clear();
 
 #if !defined(PE_WEB)
-            std::filesystem::path searchDir = PathFromUtf8(Path::Executable);
+            std::filesystem::path searchDir(Path::Executable);
             std::error_code ec;
             for (int depth = 0; depth < 6 && !searchDir.empty(); ++depth)
             {
@@ -4222,16 +4093,13 @@ namespace pe
 
 #if !defined(PE_WEB)
             const bool connectionMenuOpen = ImGui::BeginMenu("Connection");
-            ui::ItemTooltip("Editor service and indexing commands.");
+            ui::ItemTooltip("Editor service commands.");
             if (connectionMenuOpen)
             {
                 const bool mcpRunning = IsMcpServerRunning();
                 if (ImGui::MenuItem("MCP Server", nullptr, mcpRunning))
                     SetMcpServerEnabled(!mcpRunning);
                 ui::ItemTooltip("Toggle the editor MCP server.");
-                if (ImGui::MenuItem("Index Codebase"))
-                    StartCodebaseIndexing();
-                ui::ItemTooltip("Start or refresh the editor codebase index.");
                 ImGui::EndMenu();
             }
 #endif
@@ -4462,114 +4330,6 @@ namespace pe
             }
             ImGui::EndMainMenuBar();
         }
-    }
-
-    void GUI::StartCodebaseIndexing()
-    {
-        StartCodebaseIndexing(false);
-    }
-
-    void GUI::StartCodebaseIndexing(bool fullRebuild)
-    {
-        const auto &indexingConfig = m_codebase.GetIndexingConfig();
-        const auto &dirs = indexingConfig.directories;
-        if (dirs.empty())
-        {
-            PE_WARN("[Agent] No indexing directories configured");
-            return;
-        }
-        if (m_isIndexing.load())
-        {
-            PE_WARN("[Agent] Codebase indexing already running");
-            return;
-        }
-
-        m_codebase.EnsureStores();
-        auto codebaseBM25 = m_codebase.GetCodebaseBM25Shared();
-
-        if (m_indexThread.joinable())
-            m_indexThread.join();
-
-        m_codebase.SetIndexing(true);
-        m_isIndexing.store(true);
-        m_indexCancel.store(false);
-        m_indexProgress.store(0);
-        m_indexTotal.store(0);
-        {
-            std::lock_guard lock(m_indexMutex);
-            m_indexCurrentFile.clear();
-        }
-
-        if (fullRebuild)
-            codebaseBM25->Clear();
-
-        auto includeFiles = indexingConfig.include_files;
-        auto skipDirs = indexingConfig.skip_directories;
-        auto skipFiles = indexingConfig.skip_files;
-        auto skipExts = indexingConfig.skip_extensions;
-        auto skipRegex = indexingConfig.skip_regex;
-
-        m_indexThread = std::thread([this, codebaseBM25, dirs, includeFiles, skipDirs, skipFiles, skipExts, skipRegex]()
-                                    {
-            pmcp::IndexerConfig config;
-            config.directories = dirs;
-            config.include_files = includeFiles;
-            config.skip_directories = skipDirs;
-            config.skip_files = skipFiles;
-            if (!skipExts.empty())
-                config.skip_extensions = skipExts;
-            config.skip_regex = skipRegex;
-
-            PE_INFO("[Agent] Indexing started (%d directories)", static_cast<int>(config.directories.size()));
-
-            auto pIndexer = std::make_unique<pmcp::CodebaseIndexer>(codebaseBM25.get(),
-                [this](int done, int total, const std::string &file)
-                {
-                    m_indexProgress.store(done);
-                    m_indexTotal.store(total);
-                    {
-                        std::lock_guard lock(m_indexMutex);
-                        m_indexCurrentFile = file;
-                    }
-                    if (done % 50 == 0 || done == total)
-                        PE_INFO("[Agent] %d/%d  %s", done, total, file.c_str());
-                });
-
-            {
-                std::lock_guard lock(m_indexMutex);
-                m_indexerPtr = pIndexer.get();
-            }
-
-            int chunks = pIndexer->Index(config);
-
-            {
-                std::lock_guard lock(m_indexMutex);
-                m_indexerPtr = nullptr;
-            }
-
-            PE_INFO("[Agent] Indexing %s: %d chunks", m_indexCancel.load() ? "cancelled" : "finished", chunks);
-            m_codebase.SetIndexing(false);
-            m_isIndexing.store(false); });
-    }
-
-    void GUI::CancelCodebaseIndexing()
-    {
-        m_indexCancel.store(true);
-        std::lock_guard lock(m_indexMutex);
-        if (m_indexerPtr)
-            static_cast<pmcp::CodebaseIndexer *>(m_indexerPtr)->Cancel();
-    }
-
-    bool GUI::HasCodebaseIndex() const
-    {
-        auto bm25 = m_codebase.GetCodebaseBM25Shared();
-        return bm25 && bm25->Size() > 0;
-    }
-
-    size_t GUI::GetCodebaseEntryCount() const
-    {
-        auto bm25 = m_codebase.GetCodebaseBM25Shared();
-        return bm25 ? bm25->Size() : 0;
     }
 
     void GUI::Init()
@@ -5023,7 +4783,7 @@ namespace pe
                 }
 
                 // Ctrl+S - save scene (asks for confirmation before overwriting)
-                if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_S, false))
+                if (!SourceEditorHasFocus() && ImGui::IsKeyPressed(ImGuiKey_S, false))
                 {
                     RequestSaveScene();
                 }

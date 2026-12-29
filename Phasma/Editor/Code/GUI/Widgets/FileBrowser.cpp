@@ -1045,7 +1045,10 @@ namespace pe
                     entry.childFolders.push_back(std::move(child));
                 }
 
-                if (loadEntries)
+                // The editor's import records (".<model>.pemesh.source") are not assets.
+                const std::string name = PathToUtf8(it->path().filename());
+                const bool importRecord = name.starts_with('.') && name.ends_with(".pemesh.source");
+                if (loadEntries && !importRecord)
                 {
                     FileEntry fileEntry;
                     fileEntry.path = it->path();
