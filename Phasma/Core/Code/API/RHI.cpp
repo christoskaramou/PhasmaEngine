@@ -1185,7 +1185,7 @@ namespace pe
             m_gpuLimits.maxComputeWorkgroupsPerDimension = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
             m_mainQueue = Queue::Create(0, "Main_queue");
             m_stagingManager = new StagingManager();
-            CreateDescriptorPool(150);
+            CreateDescriptorPool(1024);
 
             // Swapchain creation is deferred to RHI::InitSwapchain (called from App after the
             // preferred present mode is applied), so DX12 is born with the requested present mode
@@ -1226,7 +1226,7 @@ namespace pe
 
             m_mainQueue = Queue::Create(0, "Main_queue");
             m_stagingManager = new StagingManager();
-            CreateDescriptorPool(150);
+            CreateDescriptorPool(1024);
             if (window) // RHI test programs run without a canvas
                 m_surface = Surface::Create(m_window);
 
@@ -1259,7 +1259,7 @@ namespace pe
         if (vk->m_descriptorHeaps)
             m_caps.bindlessBudget = std::min(m_caps.bindlessBudget, VulkanHeapTextureBudget());
 
-        CreateDescriptorPool(150); // General purpose descriptor pool
+        CreateDescriptorPool(1024); // General purpose descriptor pool
 
         m_stagingManager = new StagingManager();
 

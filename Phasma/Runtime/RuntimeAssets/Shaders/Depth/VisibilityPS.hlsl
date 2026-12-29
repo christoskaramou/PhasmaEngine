@@ -31,6 +31,11 @@ uint4 mainPS(PS_INPUT_Position_Uv_ID input) : SV_TARGET0
         if (PeSubjectHole(input.position.xyz, pc.cutawayParams.z))
             discard;
 
+        uint2 size;
+        subjectDepth.GetDimensions(size.x, size.y);
+        if (constants[id].renderType == 1u && PeFadeHole(input.position.xy, input.alphaFactor, float(size.y)))
+            discard;
+
         const PeCutaway cut = {pc.cutawayA, pc.cutawayB, pc.cutawayParams};
         if (PeCutawayHole(cut, input.position.xy, PeCutawayCoverage(cut, input.position.xy, input.position.z)))
             discard;

@@ -42,4 +42,13 @@ bool PeCutawayHole(PeCutaway cut, float2 pixel, float coverage)
     return coverage > (float(kPeCutawayDither[cell.y * 4u + cell.x]) + 0.5) / 16.0;
 }
 
+// An opaque marked mesh keeps the share of its pixels that its base colour's alpha says, in the same pattern. The
+// target's height gives the dither cell (as GetCutawayConstants), so it needs no capsule.
+bool PeFadeHole(float2 pixel, float kept, float height)
+{
+    PeCutaway cut = (PeCutaway)0;
+    cut.params.y = 1.0 / max(1.0, round(height / 1080.0));
+    return PeCutawayHole(cut, pixel, 1.0 - kept);
+}
+
 #endif

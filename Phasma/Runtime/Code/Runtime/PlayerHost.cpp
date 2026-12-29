@@ -934,6 +934,10 @@ namespace pe
             if (!TryParseRuntimeDisplayIndexArg(argc, argv, displayIndex, &displayError))
                 PE_ERROR("%s", displayError.c_str());
 
+#if defined(PE_WIN32)
+            // With Windows display scaling the game draws the screen's real pixels, not a smaller picture that Windows stretches.
+            SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
             RuntimeSdlSession sdl;
             CoreEventSession events;
 
