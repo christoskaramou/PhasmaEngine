@@ -1464,6 +1464,7 @@ namespace pe
         const Camera &camera = *GetActiveScene()->GetActiveCamera();
 
         m_ubo.invViewProj = camera.GetInvViewProjection();
+        m_ubo.viewProj = camera.GetViewProjection();
         m_ubo.camPos = vec4(camera.GetPosition(), 1.0f);
         m_ubo.camForward = vec4(camera.GetFront(), m_depthStencilRT->GetClearColor().x);
         m_ubo.ssao = EncodeAmbientOcclusionFlags(pp, m_ssaoRT);

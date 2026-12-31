@@ -5,6 +5,29 @@
 
 namespace pe
 {
+    namespace
+    {
+        // The sphere round everything the path reaches takes the rectangle's place, for the tile culling.
+        void BendAreaLight(AreaLight &light, const std::vector<LightPathPoint> &path, size_t firstPoint)
+        {
+            vec3 low(path[0].position);
+            vec3 high = low;
+            for (const LightPathPoint &point : path)
+            {
+                low = min(low, vec3(point.position));
+                high = max(high, vec3(point.position));
+            }
+
+            const vec3 center = 0.5f * (low + high);
+            float reach = 0.0f;
+            for (const LightPathPoint &point : path)
+                reach = std::max(reach, distance(center, vec3(point.position)) + point.position.w);
+
+            light.position = vec4(center, reach);
+            light.size = vec4(0.0f, 0.0f, static_cast<float>(firstPoint), static_cast<float>(path.size()));
+        }
+    } // namespace
+
     NodeId *Scene::CreateLightNode(const std::string &name, const mat4 &localMatrix, NodeId *parent)
     {
         NodeId *node = CreateNode(name, parent);
@@ -161,9 +184,20 @@ namespace pe
                 m_spotLightsPOD.push_back(Packed(l));
 
         m_areaLightsPOD.clear();
+        m_lightPathPoints.clear();
         for (const auto &l : m_areaLights)
-            if (nodeEnabled(l.nodeId))
-                m_areaLightsPOD.push_back(Packed(l));
+        {
+            if (!nodeEnabled(l.nodeId))
+                continue;
+
+            AreaLight &packed = m_areaLightsPOD.emplace_back(Packed(l));
+            packed.size.z = packed.size.w = 0.0f;
+            if (l.path.empty())
+                continue;
+
+            BendAreaLight(packed, l.path, m_lightPathPoints.size());
+            m_lightPathPoints.insert(m_lightPathPoints.end(), l.path.begin(), l.path.end());
+        }
 
         // Probe GI restarts its averaging when any light changes (Scene::GetGiInputVersion).
         uint64_t lightsHash = 0;
@@ -177,6 +211,8 @@ namespace pe
         hashLights(m_pointLightsPOD.data(), m_pointLightsPOD.size() * sizeof(PointLight));
         hashLights(m_spotLightsPOD.data(), m_spotLightsPOD.size() * sizeof(SpotLight));
         hashLights(m_areaLightsPOD.data(), m_areaLightsPOD.size() * sizeof(AreaLight));
+        if (!m_lightPathPoints.empty())
+            hashLights(m_lightPathPoints.data(), m_lightPathPoints.size() * sizeof(LightPathPoint));
         if (lightsHash != m_lightsHash)
         {
             m_lightsHash = lightsHash;
@@ -195,7 +231,9 @@ namespace pe
         const uint32_t offsetPoint = offsetDirectional + align16(static_cast<uint32_t>(sizeDirectional));
         const uint32_t offsetSpot = offsetPoint + align16(static_cast<uint32_t>(sizePoint));
         const uint32_t offsetArea = offsetSpot + align16(static_cast<uint32_t>(sizeSpot));
-        const uint32_t totalSize = offsetArea + static_cast<uint32_t>(sizeArea);
+        const size_t sizePathPoints = m_lightPathPoints.size() * sizeof(LightPathPoint);
+        const uint32_t offsetPathPoints = offsetArea + static_cast<uint32_t>(sizeArea);
+        const uint32_t totalSize = offsetPathPoints + static_cast<uint32_t>(sizePathPoints);
 
         // Resize storage buffer for current frame if needed
         const int frameIndex = RHII.GetFrameIndex();
@@ -218,7 +256,7 @@ namespace pe
 
         // Upload packed light data to storage buffer
         std::vector<BufferRange> uploadRanges;
-        uploadRanges.reserve(4);
+        uploadRanges.reserve(5);
         if (sizeDirectional > 0)
             uploadRanges.push_back({m_directionalLightsPOD.data(), sizeDirectional, static_cast<size_t>(offsetDirectional)});
         if (sizePoint > 0)
@@ -227,6 +265,8 @@ namespace pe
             uploadRanges.push_back({m_spotLightsPOD.data(), sizeSpot, static_cast<size_t>(offsetSpot)});
         if (sizeArea > 0)
             uploadRanges.push_back({m_areaLightsPOD.data(), sizeArea, static_cast<size_t>(offsetArea)});
+        if (sizePathPoints > 0)
+            uploadRanges.push_back({m_lightPathPoints.data(), sizePathPoints, static_cast<size_t>(offsetPathPoints)});
 
         if (!uploadRanges.empty())
             sb->Copy(static_cast<uint32_t>(uploadRanges.size()), uploadRanges.data(), true);

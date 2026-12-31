@@ -14,7 +14,7 @@ namespace phasma
     // and ScriptModule layouts are frozen. Modules accept any host ScriptApi with version >= their
     // ScriptAbiVersion and size >= their sizeof(ScriptApi); PhasmaGetScriptModule(hostVersion) returns
     // the module when hostVersion >= its ScriptAbiVersion; hosts accept [ScriptAbiMinVersion, ScriptAbiVersion].
-    inline constexpr uint32_t ScriptAbiVersion = 34;
+    inline constexpr uint32_t ScriptAbiVersion = 35;
     inline constexpr uint32_t ScriptAbiMinVersion = 5; // v4 modules demand an exact host match
     using Node = uint64_t;
     struct Vec3
@@ -449,6 +449,13 @@ namespace phasma
         // v34: mark current raster mesh instances in this subtree, not their shared meshes or materials.
         // Returns zero for a stale node or a subtree without raster meshes.
         uint32_t (*setCutawaySubject)(void *, Node, uint32_t enabled) noexcept;
+
+        // v35: bends the area lights the node or a descendant owns into one soft line through 2 to 8 world points, each
+        // with its reach in metres and its share of the light's intensity. It shines to all sides and what stands on
+        // screen throws a soft shadow; fewer than 2 points make it flat again. Runtime only. 0 for a node without an
+        // area light, more points or a value that is not finite or negative.
+        uint32_t (*setLightPath)(void *, Node, const Vec3 *points, const float *reaches, const float *strengths,
+                                 uint32_t count) noexcept;
     };
     struct ScriptDesc
     {
@@ -651,6 +658,11 @@ namespace phasma
         bool SetLightIntensity(Node node, float intensity) const
         {
             return m_api.setLightIntensity(m_api.context, node, intensity) != 0;
+        }
+        bool SetLightPath(Node node, const Vec3 *points, const float *reaches, const float *strengths,
+                          uint32_t count) const
+        {
+            return m_api.setLightPath(m_api.context, node, points, reaches, strengths, count) != 0;
         }
         bool Vibrate(int32_t ms) const { return m_api.vibrate(m_api.context, ms) != 0; }
         bool Touch(uint32_t index, int64_t &id, float &x, float &y) const

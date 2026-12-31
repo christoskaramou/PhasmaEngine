@@ -433,7 +433,7 @@ struct AreaLight
     float4 color;    // .w = intensity
     float4 position; // .w = range
     float4 rotation; // quaternion
-    float4 size;     // .x = width, .y = height
+    float4 size;     // .x = width, .y = height, .z = first path point, .w = their number (0 = flat)
 };
 // -----------------------------------------
 struct Particle

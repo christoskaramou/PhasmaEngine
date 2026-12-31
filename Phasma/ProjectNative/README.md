@@ -201,6 +201,11 @@ radial-deadzoned sticks (`lx/ly`, `rx/ry` in `[-1, 1]`, `0.15` deadzone), and tr
 returning false only for a null output pointer; `Rumble` clamps intensities to `[0, 1]` and duration to `[1, 5000]` ms
 (rejecting negative/non-finite intensities or `ms <= 0`). `Vibrate` on desktop also rumbles the active controller.
 
+ABI 35 adds `SetLightPath(node, points, reaches, strengths, count)`: the area lights the node or a descendant owns
+become one soft line of light through 2 to 8 world points (a flame, a bolt), each with its own reach and share of the
+intensity. It keeps the light's colour, shines to all sides and has a soft screen-space shadow. Fewer than 2 points make it
+flat again. Runtime only; the ray-traced passes take it for a tiny flat light in its middle.
+
 The ABI is append-only: new `ScriptApi` function pointers go at the end with a
 `ScriptAbiVersion` bump, and the `ScriptDesc` / `ScriptModule` / `UiQuad` / `UiSurface` layouts are
 frozen. A module runs on any same-or-newer host; hosts accept modules from `ScriptAbiMinVersion` (5)

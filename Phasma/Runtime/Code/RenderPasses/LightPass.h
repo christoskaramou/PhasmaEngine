@@ -40,6 +40,8 @@ namespace pe
         uint32_t linear_color = 0;  // albedo target holds sRGB-encoded albedo
         uint32_t screen_probes = 0; // opaque pass reads ScreenProbePass irradiance
         uint32_t reflections = 0;   // opaque pass reads ReflectionPass radiance
+        uint32_t padding = 0;
+        mat4 viewProj = mat4(1.0f);
     };
 
     class Image;

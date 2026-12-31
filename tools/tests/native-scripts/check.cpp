@@ -101,6 +101,35 @@ static void CheckCutawaySubject()
     Require(!marked[0] && !marked[1]);
 }
 
+static void CheckLightPath()
+{
+    float reached = 0.0f;
+    phasma::ScriptApi api{phasma::ScriptAbiVersion, sizeof(phasma::ScriptApi), &reached};
+    api.setLightPath = [](void *ctx,
+                          phasma::Node node,
+                          const phasma::Vec3 *points,
+                          const float *reaches,
+                          const float *strengths,
+                          uint32_t count) noexcept -> uint32_t
+    {
+        float &sum = *static_cast<float *>(ctx);
+        sum = 0.0f;
+        for (uint32_t i = 0; i < count; ++i)
+            sum += points[i].x * reaches[i] * strengths[i];
+
+        return node == 2;
+    };
+
+    const phasma::World world(api);
+    const phasma::Vec3 points[] = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}};
+    const float reaches[] = {1, 10, 100};
+    const float strengths[] = {1, 0.5f, 2};
+    Require(world.SetLightPath(2, points, reaches, strengths, 3));
+    Require(reached == 611.0f);
+    Require(!world.SetLightPath(0, nullptr, nullptr, nullptr, 0));
+    Require(reached == 0.0f);
+}
+
 static void CheckController(const char *path)
 {
     struct State
@@ -1145,6 +1174,7 @@ int main(int argc, char **argv)
     CheckDetachedTask();
     CheckGameKit();
     CheckCutawaySubject();
+    CheckLightPath();
     CheckController(argv[7]);
     CheckInstalledLoad(argv[1]);
     CheckLiveReloadPolicy(argv[1]);

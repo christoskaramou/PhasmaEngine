@@ -1438,6 +1438,45 @@ namespace pe
                 NodeId *node = static_cast<CppScriptSystem *>(ctx)->Resolve(handle);
                 return node && GetActiveScene()->SetCutawaySubject(node, enabled != 0); });
         };
+        m_api.setLightPath = [](void *ctx,
+                                phasma::Node handle,
+                                const phasma::Vec3 *points,
+                                const float *reaches,
+                                const float *strengths,
+                                uint32_t count) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            {
+                NodeId *node = static_cast<CppScriptSystem *>(ctx)->Resolve(handle);
+                if (!node || count > MaxLightPathPoints || (count && (!points || !reaches || !strengths)))
+                    return 0;
+
+                std::vector<LightPathPoint> path;
+                for (uint32_t i = 0; count > 1 && i < count; ++i)
+                {
+                    const vec3 position(points[i].x, points[i].y, points[i].z);
+                    const bool finite = std::isfinite(position.x + position.y + position.z) &&
+                                        std::isfinite(reaches[i]) &&
+                                        std::isfinite(strengths[i]);
+                    if (!finite || reaches[i] < 0.0f || strengths[i] < 0.0f)
+                        return 0;
+
+                    path.push_back({vec4(position, reaches[i]), vec4(strengths[i], 0.0f, 0.0f, 0.0f)});
+                }
+
+                Scene &scene = *GetActiveScene();
+                uint32_t set = 0;
+                for (SceneAreaLight &light : scene.GetAreaLights())
+                {
+                    if (light.nodeId && OwnedBy(scene, light.nodeId, node))
+                    {
+                        light.path = path;
+                        set = 1;
+                    }
+                }
+
+                return set; });
+        };
     }
 
     bool CppScriptSystem::HasModule() const

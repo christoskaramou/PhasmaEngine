@@ -64,6 +64,8 @@ TexSamplerDecl(6, 0, Emission)
     uint        cb_linearColor; // albedo target holds sRGB-encoded albedo
     uint        cb_screenProbes; // opaque pass reads ScreenProbePass irradiance (gi_screenIrradiance)
     uint        cb_reflections; // opaque pass reads ReflectionPass radiance (gi_reflections)
+    uint        cb_padding;
+    float4x4    cb_viewProj;
 };
 TexSamplerDecl(8, 0, Transparency)
 TexSamplerDecl(9, 0, LutIBL)
@@ -1231,9 +1233,139 @@ float3 AreaRepresentativePoint(AreaRect rect, float3 worldPos, float3 R, float3 
     return t > 0 ? ClampToRect(rect, worldPos + t * R) : closestPoint;
 }
 
+struct LightPathPoint
+{
+    float4 position; // .w = reach
+    float strength;
+};
+
+LightPathPoint LoadLightPathPoint(uint index)
+{
+    const uint offset = cb_offsetAreaLights + cb_numAreaLights * 64 + index * 32;
+    LightPathPoint pathPoint;
+    pathPoint.position = asfloat(LightsBuffer.Load4(offset));
+    pathPoint.strength = asfloat(LightsBuffer.Load(offset + 16));
+    return pathPoint;
+}
+
+struct LightPathSum
+{
+    float3 arriving; // towards the light, as long as it is strong
+    float3 source;   // where most of it comes from
+    float3 along;    // the way the path runs there
+};
+
+// Every straight piece of the path is a line light: the closed integral of toLight / (distance^2 + soften)^1.5.
+LightPathSum GatherLightPath(AreaLight light, float3 worldPos, float3 N)
+{
+    const uint first = uint(light.size.z);
+    const uint count = uint(light.size.w);
+    const float soften = cb_physicalPointFalloff > 0.5 ? 1e-4 : 1.0;
+
+    LightPathSum sum = (LightPathSum)0;
+    float weight = 1e-6f;
+    LightPathPoint end = LoadLightPathPoint(first);
+    for (uint i = 1u; i < count; ++i)
+    {
+        const LightPathPoint start = end;
+        end = LoadLightPathPoint(first + i);
+
+        const float3 piece = end.position.xyz - start.position.xyz;
+        const float span = max(length(piece), 1e-4f);
+        const float3 along = piece / span;
+        const float3 toStart = start.position.xyz - worldPos;
+        const float foot = -dot(toStart, along);
+        const float nearest = saturate(foot / span);
+        const float nearestDist = length(toStart + piece * nearest);
+        const float reach = lerp(start.position.w, end.position.w, nearest);
+        if (nearestDist >= reach)
+            continue;
+
+        const float3 toFoot = toStart + along * foot;
+        const float height = dot(toFoot, toFoot) + soften;
+        const float2 ends = float2(-foot, span - foot);
+        const float2 inv = rsqrt(height + ends * ends);
+        float3 arriving = toFoot * ((ends.y * inv.y - ends.x * inv.x) / height) + along * (inv.x - inv.y);
+        arriving *= 0.5f * (start.strength + end.strength) * RangeWindow(nearestDist, reach);
+        if (dot(N, arriving) <= 0.0f)
+            continue;
+
+        const float strength = length(arriving);
+        sum.arriving += arriving;
+        sum.source += strength * (start.position.xyz + piece * lerp(0.5f, nearest, 0.5f));
+        sum.along += strength * along;
+        weight += strength;
+    }
+
+    sum.source /= weight;
+    sum.along /= weight;
+    return sum;
+}
+
+// How much of the way is free: a march through the depth picture. Loads, for a filtered depth is a wall at every edge.
+float ScreenVisibility(float3 from, float3 to, float offset)
+{
+    const uint steps = 14u;
+    const float4 clipFrom = mul(float4(from, 1.0f), cb_viewProj);
+    const float4 clipTo = mul(float4(to, 1.0f), cb_viewProj);
+    const float4 seenDepth = mul(cb_invViewProj, float4(cb_camForward.xyz, 0.0f));
+    const float4 seenScale = mul(cb_invViewProj, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    const float2 depths = float2(dot(from, cb_camForward.xyz), dot(to, cb_camForward.xyz));
+    const float way = length(to - from);
+
+    float hidden = 0.0f;
+    for (uint i = 0u; i < steps; ++i)
+    {
+        const float at = (float(i) + offset) / float(steps);
+        const float t = at * lerp(at, 1.0f, 0.5f); // closer together near the surface
+        const float4 clip = lerp(clipFrom, clipTo, t);
+        const float2 ndc = clip.xy / clip.w;
+        const float2 uv = NdcToUv(ndc);
+        if (any(uv != saturate(uv)))
+            break;
+
+        // What is seen there hides the light if the way runs less than half a metre behind it.
+        const float4 seen = float4(ndc, Depth.Load(int3(uv * pc.framebufferSize, 0)).r, 1.0f);
+        const float behind = lerp(depths.x, depths.y, t) - dot(seen, seenDepth) / dot(seen, seenScale);
+        const float soft = 0.05f + 0.25f * t * way;
+        hidden = max(hidden, smoothstep(0.03f, 0.03f + soft, behind) * (1.0f - smoothstep(0.5f, 0.9f, behind)));
+    }
+
+    return 1.0f - hidden;
+}
+
+float3 ComputeLightPath(AreaLight light, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float3 energyCompensation)
+{
+    const float3 fromLight = worldPos - light.position.xyz;
+    if (dot(fromLight, fromLight) > light.position.w * light.position.w)
+        return 0.0f;
+
+    const LightPathSum sum = GatherLightPath(light, worldPos, N);
+    const float strength = length(sum.arriving);
+    if (strength * light.color.w <= 1e-3f)
+        return 0.0f;
+
+    // The light is a little wide, so its shadows are soft: rays to four places round its middle, with steps between each other's.
+    const uint rays = 4u;
+    const float halfWidth = 0.18f;
+    float visible = 0.0f;
+    for (uint i = 0u; i < rays; ++i)
+    {
+        const float at = (float(i) + 0.5f) / float(rays);
+        const float3 target = sum.source + sum.along * halfWidth * (2.0f * at - 1.0f);
+        visible += ScreenVisibility(worldPos + N * 0.04f, target, frac(at + 0.5f * float(i & 1u)));
+    }
+
+    const float3 radiance = light.color.rgb * light.color.w * strength * visible / float(rays);
+    return radiance * EvaluateBrdf(material, N, V, sum.arriving / strength, occlusion, energyCompensation);
+}
+
 float3 ComputeAreaLight(int lightIndex, Material material, float3 worldPos, float3 V, float3 N, float3 occlusion, float3 energyCompensation)
 {
     const AreaLight light = LoadAreaLight(lightIndex);
+    if (light.size.w > 0.0f)
+        return ComputeLightPath(light, material, worldPos, V, N, occlusion, energyCompensation);
+
     const float range = light.position.w;
 
     // Conservative range test before constructing the rectangle basis and closest point.

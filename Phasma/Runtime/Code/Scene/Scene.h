@@ -57,8 +57,17 @@ namespace pe
         vec4 color;    // .w = intensity
         vec4 position; // .w = range
         vec4 rotation; // quaternion
-        vec4 size;     // .x = width, .y = height
+        vec4 size;     // .x = width, .y = height, .z = first LightPathPoint, .w = their number (0 = flat)
     };
+
+    // A bent area light shines from the line through these. They follow the area lights in the light storage buffer.
+    struct LightPathPoint
+    {
+        vec4 position; // .w = reach
+        vec4 strength; // .x = share of the light's intensity
+    };
+
+    inline constexpr uint32_t MaxLightPathPoints = 8;
 
     // --- Scene light structs (GPU data + scene metadata) ---
     struct SceneDirectionalLight : public DirectionalLight
@@ -83,6 +92,7 @@ namespace pe
     {
         std::string name;
         NodeId *nodeId = nullptr;
+        std::vector<LightPathPoint> path; // world space, runtime only; empty = flat
     };
 
     struct LightsUBO
@@ -1510,6 +1520,7 @@ namespace pe
         std::vector<PointLight> m_pointLightsPOD;
         std::vector<SpotLight> m_spotLightsPOD;
         std::vector<AreaLight> m_areaLightsPOD;
+        std::vector<LightPathPoint> m_lightPathPoints;
     };
 
     inline bool SceneNodeHandle::IsValid(const Scene &scene) const
