@@ -1,6 +1,7 @@
 #pragma once
 #include <filesystem>
 #include <vector>
+#include "Base/Prefetch.h"
 
 namespace pe
 {
@@ -27,7 +28,12 @@ namespace pe
 
         // Player/editor: load a cooked ".pemesh" into a fresh ModelAsset (Assimp-free, GPU ready).
         // Returns nullptr on a missing/invalid/incompatible file.
-        static ModelAsset *Load(const std::filesystem::path &file) { return Load(file, false); }
+        static ModelAsset *Load(const std::filesystem::path &file);
+
+        // Reads the file, its textures and its simplified meshes on workers; the Load of the same path that follows
+        // only makes the GPU half. DropPrefetched lets go of whatever was not loaded.
+        static void Prefetch(const std::filesystem::path &file);
+        static void DropPrefetched();
 
         // The skeleton and clips of a cooked file without touching the GPU: the editor swaps clips into a live
         // model when the Animator re-saves it. Returns false on a missing/invalid/incompatible file.
@@ -45,7 +51,9 @@ namespace pe
         static bool IsCurrentVersion(const std::filesystem::path &file);
 
     private:
-        // cpuOnly stops after the tables: streams, skeleton and clips parsed, no materials or buffers uploaded.
-        static ModelAsset *Load(const std::filesystem::path &file, bool cpuOnly);
+        struct Parsed;
+        // Streams, tables, skeleton and clips, no materials or buffers uploaded; no model on a bad file.
+        static Parsed Parse(const std::filesystem::path &file);
+        static PrefetchCache<std::shared_ptr<Parsed>> &PrefetchedModels();
     };
 } // namespace pe

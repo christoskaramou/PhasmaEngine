@@ -25,6 +25,7 @@ namespace pe
         static bool ReplaceFile(const std::filesystem::path &source, const std::filesystem::path &target);
 
     private:
+        size_t ReadWhole(char *data); // into Size() bytes, returns how many came
         inline std::iostream &Stream() { return m_fromPack ? static_cast<std::iostream &>(m_memStream) : m_fstream; }
 
         std::string m_file;

@@ -28,6 +28,12 @@ namespace pe
         std::shared_ptr<ClusterGeometry> clusters;
     };
 
+    struct MeshInfoLod
+    {
+        std::vector<uint32_t> indices;
+        float error = 0.f;
+    };
+
     struct NodeInfo
     {
         int parent = -1;
@@ -58,6 +64,10 @@ namespace pe
         bool RemoveNode(int nodeIndex);
 
         ResourceHandle<Image> LoadTexture(CommandBuffer *cmd, const std::filesystem::path &texturePath);
+        // The name LoadTexture keeps a file's image under.
+        static std::string TextureKey(const std::filesystem::path &texturePath);
+        // Reads the file on a worker for the LoadTexture that follows, unless its image is loaded already.
+        static void PrefetchTexture(const std::filesystem::path &texturePath);
 
         // Embedded textures (e.g. inside a .glb) have no source file on disk. The cook calls this to
         // recover the ORIGINAL encoded bytes (PNG/JPG) so it can write them next to the .pemesh and
@@ -144,6 +154,11 @@ namespace pe
         Skeleton &GetMutableSkeleton() { return m_skeleton; }
         int GetJointCount() const { return m_skeleton.GetBoneCount(); }
 
+        // The coarser levels of every mesh for an lod_count, made on the pool. Prepared ones are handed over once.
+        using MeshLods = std::vector<std::vector<MeshInfoLod>>;
+        MeshLods BuildLods(uint32_t lodCount) const;
+        MeshLods TakeLods(uint32_t lodCount);
+
         struct DefaultResources
         {
             Image *black = nullptr;
@@ -208,5 +223,8 @@ namespace pe
 
         Skeleton m_skeleton;
         std::vector<AnimationClip> m_animations;
+
+        MeshLods m_preparedLods;
+        uint32_t m_preparedLodCount = 0; // the lod_count they were made for; 0 = none
     };
 } // namespace pe

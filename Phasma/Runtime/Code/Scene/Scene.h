@@ -173,8 +173,10 @@ namespace pe
         SceneNodeHandle InstantiatePrefab(const std::filesystem::path &file, NodeId *parent = nullptr);
 
         // Two-phase async loading
+        struct PrefetchScope;
         struct ScenePreload
         {
+            std::shared_ptr<PrefetchScope> prefetch; // what was read ahead goes with the preload
             std::filesystem::path filePath;
             std::string jsonText;
             std::vector<ModelAsset *> models;
@@ -903,6 +905,13 @@ namespace pe
             vec4 primitiveParams = vec4(0.f);
             uint32_t primitiveParamCount = 0;
             size_t modelId = 0;
+
+            // filePath, absolute and normalised.
+            const std::filesystem::path &FullPath() const;
+
+        private:
+            mutable std::filesystem::path m_fullPath;
+            mutable std::filesystem::path m_fullPathOf;
         };
 
         struct MeshSourceInfo

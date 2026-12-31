@@ -1,9 +1,7 @@
 #include "Scene/Scene.h"
-#include <meshoptimizer.h> // meshopt_simplify for mesh LOD generation
 #include "Scene/HingeField.h"
 #include "Scene/Material.h"
 #include "Scene/ModelAsset.h"
-#include "Scene/MeshLod.h"
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/SceneRuntimeHooks.h"
 #include "Render/SceneRenderTargets.h"
@@ -823,6 +821,7 @@ namespace pe
             m_samplerStore.push_back(samp);
 
         // Create scene meshes from ModelAsset meshes
+        const auto lods = model->TakeLods(std::clamp(Settings::Get<SceneSettings>().lod_count, 1u, Mesh::kMaxLods));
         std::vector<int> meshMap(model->GetMeshInfoCount(), -1);
         for (int i = 0; i < model->GetMeshInfoCount(); i++)
         {
@@ -850,51 +849,17 @@ namespace pe
                 SelectOpenPBRRenderType(mesh);
             }
 
-            // Build discrete LODs: meshopt_simplify yields reduced index sets that index the SAME
-            // vertices (subset), so every level shares mesh.vertexOffset; we append each to the shared
-            // index store and record its range. Skinned levels retain the original weights and use a
-            // dense skin-weight metric to protect deformation boundaries. Main/shadow culling picks LOD.
+            // Every level shares mesh.vertexOffset; its indices are appended to the shared index store.
             mesh.lodIndexOffset[0] = mesh.indexOffset;
             mesh.lodIndexCount[0] = mesh.indexCount;
             mesh.lodCount = 1;
-            const uint32_t wantLods = std::clamp(Settings::Get<SceneSettings>().lod_count, 1u, Mesh::kMaxLods);
-            const uint32_t baseIdxCount = mesh.indexCount;
-            if (wantLods > 1 && baseIdxCount >= 256 && mi->verticesCount > 0)
+            for (const MeshInfoLod &level : lods[i])
             {
-                const uint32_t *baseIndices = srcIndices.data() + mi->indexOffset; // 0-based within this mesh
-                const float *positions = reinterpret_cast<const float *>(srcVerts.data() + mi->vertexOffset);
-                const size_t vtxCount = mi->verticesCount;
-                std::vector<float> skinAttributes, skinWeights;
-                const bool canSimplify = !mesh.skinned ||
-                                         BuildSkinningLodAttributes({srcVerts.data() + mi->vertexOffset, vtxCount},
-                                                                    model->GetJointCount(), skinAttributes, skinWeights);
-                static constexpr float kRatios[Mesh::kMaxLods] = {1.0f, 0.5f, 0.25f, 0.12f};
-                std::vector<uint32_t> simplified(baseIdxCount);
-                uint32_t prevCount = baseIdxCount;
-                for (uint32_t lod = 1; canSimplify && lod < wantLods; ++lod)
-                {
-                    size_t target = (static_cast<size_t>(baseIdxCount * kRatios[lod]) / 3) * 3; // whole tris
-                    if (target < 12)
-                        break;
-                    float err = 0.0f;
-                    size_t resCount = mesh.skinned
-                                          ? meshopt_simplifyWithAttributes(simplified.data(), baseIndices, baseIdxCount,
-                                                                           positions, vtxCount, sizeof(Vertex),
-                                                                           skinAttributes.data(), skinWeights.size() * sizeof(float),
-                                                                           skinWeights.data(), skinWeights.size(), nullptr,
-                                                                           target, 0.01f, 0, &err)
-                                          : meshopt_simplify(simplified.data(), baseIndices, baseIdxCount, positions,
-                                                             vtxCount, sizeof(Vertex), target, 0.1f, 0, &err);
-                    if (resCount == 0 || resCount >= static_cast<size_t>(prevCount * 0.95f))
-                        break; // no meaningful reduction past this level
-                    uint32_t off = static_cast<uint32_t>(m_indexStore.size());
-                    m_indexStore.insert(m_indexStore.end(), simplified.begin(), simplified.begin() + resCount);
-                    mesh.lodIndexOffset[lod] = off;
-                    mesh.lodIndexCount[lod] = static_cast<uint32_t>(resCount);
-                    mesh.lodError[lod] = err;
-                    mesh.lodCount = lod + 1;
-                    prevCount = static_cast<uint32_t>(resCount);
-                }
+                const uint32_t lod = mesh.lodCount++;
+                mesh.lodIndexOffset[lod] = static_cast<uint32_t>(m_indexStore.size());
+                mesh.lodIndexCount[lod] = static_cast<uint32_t>(level.indices.size());
+                mesh.lodError[lod] = level.error;
+                m_indexStore.insert(m_indexStore.end(), level.indices.begin(), level.indices.end());
             }
 
             int sceneMeshIdx = AddMesh(std::move(mesh));

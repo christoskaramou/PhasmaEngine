@@ -1,7 +1,10 @@
 #include "Scene/ModelAsset.h"
+#include <meshoptimizer.h> // meshopt_simplify for mesh LOD generation
 #include "API/Image.h"
 #include "API/RHI.h"
+#include "Base/ThreadPool.h"
 #include "Scene/Material.h"
+#include "Scene/MeshLod.h"
 #include "Scene/ModelAssetCooked.h"
 #include "Scene/OpenPBRMaterial.h"
 #if defined(PE_ENABLE_ASSIMP)
@@ -220,17 +223,83 @@ namespace pe
         return m_nodeToMesh[nodeIndex];
     }
 
+    std::string ModelAsset::TextureKey(const std::filesystem::path &texturePath)
+    {
+        std::error_code ec;
+        std::filesystem::path normalized = std::filesystem::weakly_canonical(texturePath, ec);
+        if (ec)
+            normalized = texturePath;
+        return reinterpret_cast<const char *>(normalized.u8string().c_str());
+    }
+
+    void ModelAsset::PrefetchTexture(const std::filesystem::path &texturePath)
+    {
+        const std::string key = TextureKey(texturePath);
+        if (!ResourceManager::Get().Find<Image>(key))
+            Image::Prefetch(key);
+    }
+
+    // meshopt_simplify yields reduced index sets that index the SAME vertices (subset). Skinned levels retain the
+    // original weights and use a dense skin-weight metric to protect deformation boundaries. Main/shadow culling picks LOD.
+    ModelAsset::MeshLods ModelAsset::BuildLods(uint32_t lodCount) const
+    {
+        MeshLods lods(m_meshInfos.size());
+        ThreadPool::Update.ParallelFor(lods.size(), 1, 8, [&](size_t begin, size_t end)
+                                       {
+            for (size_t i = begin; i < end; ++i)
+            {
+                const MeshInfo &mi = m_meshInfos[i];
+                const uint32_t baseIdxCount = mi.indicesCount;
+                if (lodCount <= 1 || baseIdxCount < 256 || mi.verticesCount == 0)
+                    continue;
+
+                const uint32_t *baseIndices = m_indices.data() + mi.indexOffset; // 0-based within this mesh
+                const float *positions = reinterpret_cast<const float *>(m_vertices.data() + mi.vertexOffset);
+                const size_t vtxCount = mi.verticesCount;
+                std::vector<float> skinAttributes, skinWeights;
+                if (mi.skinned && !BuildSkinningLodAttributes({m_vertices.data() + mi.vertexOffset, vtxCount}, GetJointCount(),
+                                                              skinAttributes, skinWeights))
+                    continue;
+                static constexpr float kRatios[Mesh::kMaxLods] = {1.0f, 0.5f, 0.25f, 0.12f};
+                std::vector<uint32_t> simplified(baseIdxCount);
+                uint32_t prevCount = baseIdxCount;
+                for (uint32_t lod = 1; lod < lodCount; ++lod)
+                {
+                    size_t target = (static_cast<size_t>(baseIdxCount * kRatios[lod]) / 3) * 3; // whole tris
+                    if (target < 12)
+                        break;
+                    float err = 0.0f;
+                    size_t resCount = mi.skinned
+                                          ? meshopt_simplifyWithAttributes(simplified.data(), baseIndices, baseIdxCount,
+                                                                           positions, vtxCount, sizeof(Vertex),
+                                                                           skinAttributes.data(), skinWeights.size() * sizeof(float),
+                                                                           skinWeights.data(), skinWeights.size(), nullptr,
+                                                                           target, 0.01f, 0, &err)
+                                          : meshopt_simplify(simplified.data(), baseIndices, baseIdxCount, positions,
+                                                             vtxCount, sizeof(Vertex), target, 0.1f, 0, &err);
+                    if (resCount == 0 || resCount >= static_cast<size_t>(prevCount * 0.95f))
+                        break; // no meaningful reduction past this level
+                    lods[i].push_back({{simplified.begin(), simplified.begin() + resCount}, err});
+                    prevCount = static_cast<uint32_t>(resCount);
+                }
+            } });
+        return lods;
+    }
+
+    ModelAsset::MeshLods ModelAsset::TakeLods(uint32_t lodCount)
+    {
+        if (std::exchange(m_preparedLodCount, 0u) == lodCount)
+            return std::move(m_preparedLods);
+        m_preparedLods.clear();
+        return BuildLods(lodCount);
+    }
+
     ResourceHandle<Image> ModelAsset::LoadTexture(CommandBuffer *cmd, const std::filesystem::path &texturePath)
     {
         if (texturePath.empty())
             return ResourceHandle<Image>();
 
-        std::error_code ec;
-        std::filesystem::path normalized = std::filesystem::weakly_canonical(texturePath, ec);
-        if (ec)
-            normalized = texturePath;
-
-        std::string normalizedStr(reinterpret_cast<const char *>(normalized.u8string().c_str()));
+        const std::string normalizedStr = TextureKey(texturePath);
 
         ResourceHandle<Image> handle = ResourceManager::Get().Find<Image>(normalizedStr);
         if (!handle)

@@ -1,6 +1,7 @@
 #include "Scene/Scene.h"
 #include "Scene/Material.h"
 #include "Scene/ModelAsset.h"
+#include "Scene/ModelAssetCooked.h"
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/Primitives.h"
 #include "Scene/SceneHost.h"
@@ -2125,10 +2126,16 @@ namespace pe
             scene.SetMaterialDirty();
         }
 
+        const char *const kTextureSlotNames[] = {"base_color", "metallic_roughness", "normal", "occlusion", "emissive"};
+
+        // The images a prefab's meshes name, by their text in the file: hundreds of meshes share a few.
+        using TexturesByName = std::unordered_map<std::string, ResourceHandle<Image>>;
+
         void RestoreMaterialTexturesFromJson(CommandBuffer *cmd,
                                              Material &material,
                                              const rapidjson::Value &meshValue,
-                                             const std::filesystem::path *relativeToDir)
+                                             const std::filesystem::path *relativeToDir,
+                                             TexturesByName &loaded)
         {
             if (!meshValue.HasMember("textures") || !meshValue["textures"].IsObject())
                 return;
@@ -2138,23 +2145,92 @@ namespace pe
                 return;
 
             const auto &texVal = meshValue["textures"];
-            const char *texSlotNames[] = {"base_color", "metallic_roughness", "normal", "occlusion", "emissive"};
-            ModelAsset textureLoader;
             for (int k = 0; k < 5; k++)
             {
-                if (!texVal.HasMember(texSlotNames[k]))
+                if (!texVal.HasMember(kTextureSlotNames[k]))
                     continue;
 
-                const std::filesystem::path texPath = ResolveSerializedTexturePath(texVal[texSlotNames[k]], relativeToDir);
-                if (texPath.empty() || !AssetFileExists(texPath))
-                    continue;
-
-                ResourceHandle<Image> img = textureLoader.LoadTexture(cmd, texPath);
-                if (img)
-                    material.textures[k] = img;
+                const rapidjson::Value &name = texVal[kTextureSlotNames[k]];
+                auto [it, added] = loaded.try_emplace(name.IsString() ? name.GetString() : "");
+                if (added)
+                {
+                    const std::filesystem::path texPath = ResolveSerializedTexturePath(name, relativeToDir);
+                    if (!texPath.empty() && AssetFileExists(texPath))
+                        it->second = ModelAsset().LoadTexture(cmd, texPath);
+                }
+                if (it->second)
+                    material.textures[k] = it->second;
             }
         }
+
+        // The mesh textures of a prefab or scene that no loaded image covers yet, read on workers.
+        void PrefetchMeshTextures(const rapidjson::Value &meshes, const std::filesystem::path &dir)
+        {
+            constexpr size_t kMost = 32; // ponytail: holds that many decoded at once; read by a window as the models are if a scene needs more
+            std::unordered_set<std::string> names;
+            for (const auto &mesh : meshes.GetArray())
+            {
+                if (!mesh.HasMember("textures") || !mesh["textures"].IsObject())
+                    continue;
+                for (const char *slot : kTextureSlotNames)
+                {
+                    const auto texture = mesh["textures"].FindMember(slot);
+                    if (texture == mesh["textures"].MemberEnd() || !texture->value.IsString() || names.size() >= kMost ||
+                        !names.insert(texture->value.GetString()).second)
+                        continue;
+                    const std::filesystem::path path = ResolveSerializedTexturePath(texture->value, &dir);
+                    if (!path.empty() && AssetFileExists(path))
+                        ModelAsset::PrefetchTexture(path);
+                }
+            }
+        }
+
+        // Model files about to be loaded one after the other, a few read ahead on workers.
+        class ModelQueue
+        {
+        public:
+            void Add(const std::filesystem::path &file)
+            {
+                if (ModelAssetCooked::IsCookedPath(file))
+                    m_files.push_back(file);
+            }
+
+            // Before a model is loaded: keeps the next ones coming.
+            void Advance(const std::filesystem::path &file)
+            {
+                while (m_loading < m_files.size() && m_files[m_loading] != file)
+                    ++m_loading;
+                for (; m_read < std::min(m_files.size(), m_loading + kAhead); ++m_read)
+                    ModelAssetCooked::Prefetch(m_files[m_read]);
+            }
+
+        private:
+            static constexpr size_t kAhead = 16; // bounds the memory: read and decoded, not yet uploaded
+            std::vector<std::filesystem::path> m_files;
+            size_t m_loading = 0;
+            size_t m_read = 0;
+        };
     } // namespace
+
+    // Nothing read ahead outlives the load it was for, so a file changed later is always read anew.
+    struct Scene::PrefetchScope
+    {
+        ~PrefetchScope()
+        {
+            ModelAssetCooked::DropPrefetched();
+            Image::DropPrefetched();
+        }
+    };
+
+    const std::filesystem::path &Scene::SceneSource::FullPath() const
+    {
+        if (m_fullPathOf != filePath)
+        {
+            m_fullPath = std::filesystem::absolute(filePath).lexically_normal();
+            m_fullPathOf = filePath;
+        }
+        return m_fullPath;
+    }
 
     struct SceneSerializationHelper
     {
@@ -3633,6 +3709,20 @@ namespace pe
         {
             const auto &sourcesVal = d["sources"];
             result.models.resize(sourcesVal.Size(), nullptr);
+            auto pathOf = [&](const rapidjson::Value &source)
+            {
+                std::filesystem::path modelPath = source["path"].GetString();
+                if (modelPath.is_relative())
+                    modelPath = file.parent_path() / modelPath;
+                return modelPath.lexically_normal();
+            };
+            result.prefetch = std::make_shared<PrefetchScope>();
+            if (d.HasMember("meshes") && d["meshes"].IsArray())
+                PrefetchMeshTextures(d["meshes"], file.parent_path());
+            ModelQueue queue;
+            for (const auto &source : sourcesVal.GetArray())
+                if (!source.HasMember("primitive_type") && source.HasMember("path"))
+                    queue.Add(pathOf(source));
             for (rapidjson::SizeType si = 0; si < sourcesVal.Size(); si++)
             {
                 const auto &sv = sourcesVal[si];
@@ -3645,10 +3735,8 @@ namespace pe
                 }
                 else if (sv.HasMember("path"))
                 {
-                    std::filesystem::path modelPath = sv["path"].GetString();
-                    if (modelPath.is_relative())
-                        modelPath = file.parent_path() / modelPath;
-                    modelPath = modelPath.lexically_normal();
+                    const std::filesystem::path modelPath = pathOf(sv);
+                    queue.Advance(modelPath);
                     if (!std::filesystem::is_directory(modelPath))
                         model = ModelAsset::Load(modelPath);
                 }
@@ -4562,10 +4650,45 @@ namespace pe
                 if (meshIndex >= 0 && meshIndex < static_cast<int>(m_meshSourceInfos.size()))
                     spriteSources.insert(m_meshSourceInfos[meshIndex].sourceIndex);
         }
+        PrefetchScope prefetch;
         if (d.HasMember("sources") && d["sources"].IsArray())
         {
             const auto &sourcesVal = d["sources"];
             sourceMeshMaps.resize(sourcesVal.Size());
+
+            // The loaded source a saved one can share, or -1.
+            auto findSource = [&](const rapidjson::Value &sv, const std::filesystem::path &modelPath, const vec4 &params, uint32_t paramCount)
+            {
+                const bool primitive = sv.HasMember("primitive_type") && sv["primitive_type"].IsString();
+                if (mutablePrefabGeometry || (!primitive && modelPath.empty()))
+                    return -1;
+                const std::filesystem::path fullPath = primitive ? modelPath : std::filesystem::absolute(modelPath).lexically_normal();
+                for (int i = 0; i < static_cast<int>(m_sources.size()); ++i)
+                {
+                    const SceneSource &source = m_sources[i];
+                    if (spriteSources.count(i) || source.primitiveType == "skinned_strip_2d")
+                        continue;
+                    const bool matches = primitive
+                                             ? source.primitiveType == sv["primitive_type"].GetString() &&
+                                                   source.primitiveParamCount == paramCount && source.primitiveParams == params
+                                             : !source.filePath.empty() && source.FullPath() == fullPath;
+                    if (matches && m_models.find(source.modelId) != m_models.end())
+                        return i;
+                }
+                return -1;
+            };
+            auto pathOf = [&](const rapidjson::Value &sv)
+            {
+                const bool primitive = sv.HasMember("primitive_type") && sv["primitive_type"].IsString();
+                return !primitive && sv.HasMember("path") ? ResolveSerializedFilePath(sv["path"], &prefabDir) : std::filesystem::path();
+            };
+            ModelQueue modelQueue;
+            for (const auto &sv : sourcesVal.GetArray())
+            {
+                const std::filesystem::path modelPath = pathOf(sv);
+                if (!modelPath.empty() && findSource(sv, modelPath, vec4(0.f), 0) < 0)
+                    modelQueue.Add(modelPath);
+            }
 
             for (rapidjson::SizeType si = 0; si < sourcesVal.Size(); si++)
             {
@@ -4574,37 +4697,19 @@ namespace pe
                 const bool primitive = sv.HasMember("primitive_type") && sv["primitive_type"].IsString();
                 uint32_t paramCount = 0;
                 const vec4 params = primitive ? ReadPrimitiveParams(sv, paramCount) : vec4(0.f);
-                const std::filesystem::path modelPath = !primitive && sv.HasMember("path")
-                                                            ? ResolveSerializedFilePath(sv["path"], &prefabDir)
-                                                            : std::filesystem::path();
-                int sourceIndex = -1;
-                ModelAsset *model = nullptr;
-                for (int i = 0; i < static_cast<int>(m_sources.size()); ++i)
-                {
-                    const SceneSource &source = m_sources[i];
-                    if (mutablePrefabGeometry || spriteSources.count(i) || source.primitiveType == "skinned_strip_2d")
-                        continue;
-                    const bool matches = primitive
-                                             ? source.primitiveType == sv["primitive_type"].GetString() &&
-                                                   source.primitiveParamCount == paramCount && source.primitiveParams == params
-                                             : !modelPath.empty() && !source.filePath.empty() &&
-                                                   std::filesystem::absolute(source.filePath).lexically_normal() ==
-                                                       std::filesystem::absolute(modelPath).lexically_normal();
-                    auto it = matches ? m_models.find(source.modelId) : m_models.end();
-                    if (it != m_models.end())
-                    {
-                        model = *it;
-                        sourceIndex = i;
-                        break;
-                    }
-                }
+                const std::filesystem::path modelPath = pathOf(sv);
+                int sourceIndex = findSource(sv, modelPath, params, paramCount);
+                ModelAsset *model = sourceIndex >= 0 ? *m_models.find(m_sources[sourceIndex].modelId) : nullptr;
 
                 if (!model)
                 {
                     if (primitive)
                         model = CreatePrimitiveModelFromSource(sv["primitive_type"].GetString(), params, paramCount);
                     else if (!modelPath.empty() && !std::filesystem::is_directory(modelPath))
+                    {
+                        modelQueue.Advance(modelPath);
                         model = ModelAsset::Load(modelPath);
+                    }
                 }
                 if (!model)
                     continue;
@@ -4691,6 +4796,9 @@ namespace pe
             savedMeshToSceneMesh.assign(meshesVal.Size(), -1);
             std::unordered_set<Material *> loadedSharedMaterials;
             std::unordered_set<int> claimedMeshes;
+            TexturesByName loadedTextures;
+            if (needsTextureUpload)
+                PrefetchMeshTextures(meshesVal, prefabDir);
 
             for (rapidjson::SizeType mi = 0; mi < meshesVal.Size(); mi++)
             {
@@ -4747,7 +4855,7 @@ namespace pe
                         loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                     }
                     ReadMaterialWpoFromJson(mVal, *loadTarget);
-                    RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, &prefabDir);
+                    RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, &prefabDir, loadedTextures);
 
                     if (!isInstanced && target)
                         loadedSharedMaterials.insert(target);
@@ -5304,6 +5412,7 @@ namespace pe
 
                     const auto &meshesVal = d["meshes"];
                     std::unordered_set<Material *> loadedSharedMaterials;
+                    TexturesByName loadedTextures;
                     Queue *queue = RHII.GetMainQueue();
                     CommandBuffer *cmd = queue ? queue->AcquireCommandBuffer() : nullptr;
                     if (cmd)
@@ -5348,7 +5457,7 @@ namespace pe
                                 loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                             }
                             ReadMaterialWpoFromJson(mVal, *loadTarget);
-                            RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr);
+                            RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr, loadedTextures);
 
                             if (!isInstanced && target)
                                 loadedSharedMaterials.insert(target);
@@ -5695,6 +5804,7 @@ namespace pe
                     const auto &meshesVal = d["meshes"];
                     savedMeshToSceneMesh.assign(meshesVal.Size(), -1);
                     std::unordered_set<Material *> loadedSharedMaterials;
+                    TexturesByName loadedTextures;
                     std::unordered_set<int> claimedMeshes;
 
                     for (rapidjson::SizeType mi = 0; mi < meshesVal.Size(); mi++)
@@ -5750,7 +5860,7 @@ namespace pe
                                 loadTarget->UnpackLegacyFactors(factors, loadTarget->textureMask);
                             }
                             ReadMaterialWpoFromJson(mVal, *loadTarget);
-                            RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr);
+                            RestoreMaterialTexturesFromJson(cmd, *loadTarget, mVal, nullptr, loadedTextures);
 
                             if (!isInstanced && target)
                                 loadedSharedMaterials.insert(target);

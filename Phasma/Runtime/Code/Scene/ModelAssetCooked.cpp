@@ -4,6 +4,7 @@
 #include "Scene/Material.h"
 #include "Scene/OpenPBRMaterial.h"
 #include "Scene/PassInfoAsset.h"
+#include "Scene/SceneNode.h"
 #include "API/Command.h"
 #include "API/Image.h"
 #include "API/Queue.h"
@@ -148,6 +149,7 @@ namespace pe
             std::string name;
             MaterialScalarRecord scalars{};
             std::array<std::string, kTextureSlotCount> texturePaths{};
+            std::array<std::string, kTextureSlotCount> textureKeys{}; // the files found for them
             std::string documentPath;
             std::string documentMaterial;
         };
@@ -1355,19 +1357,101 @@ namespace pe
         return true;
     }
 
+    // A cooked file up to its GPU half.
+    struct ModelAssetCooked::Parsed
+    {
+        std::unique_ptr<ModelAsset> model;
+        Header header{};
+        std::vector<int32_t> meshMaterialIndices;
+        std::vector<int32_t> parents;
+        std::vector<CookedMaterialRecord> materialRecords;
+
+        Parsed() = default;
+        Parsed(std::nullptr_t) {} // a bad file
+        void FindTextures(const std::filesystem::path &file);
+    };
+
     bool ModelAssetCooked::ReadAnimations(const std::filesystem::path &file, Skeleton &skeleton,
                                           std::vector<AnimationClip> &clips)
     {
-        ModelAsset *model = Load(file, true);
+        const std::unique_ptr<ModelAsset> model = Parse(file).model;
         if (!model)
             return false;
         skeleton = model->m_skeleton;
         clips = std::move(model->m_animations);
-        delete model;
         return true;
     }
 
-    ModelAsset *ModelAssetCooked::Load(const std::filesystem::path &file, bool cpuOnly)
+    void ModelAssetCooked::Parsed::FindTextures(const std::filesystem::path &file)
+    {
+        for (CookedMaterialRecord &record : materialRecords)
+        {
+            const char *name = record.name.empty() ? "Cooked" : record.name.c_str();
+            for (int slot = 0; slot < kTextureSlotCount; slot++)
+            {
+                const std::string &relPathString = record.texturePaths[slot];
+                if (relPathString.empty())
+                    continue;
+
+                const std::filesystem::path relPath = PathFromUtf8String(relPathString);
+                if (!IsPortableRelativePath(relPath))
+                {
+                    PE_WARN("[ModelAssetCooked] Ignoring non-relative texture path for material '%s': %s",
+                            name, relPathString.c_str());
+                    continue;
+                }
+
+                std::filesystem::path texturePath = (file.parent_path() / relPath).lexically_normal();
+                if (!AssetFileExists(texturePath))
+                {
+                    std::filesystem::path ddsPath = texturePath;
+                    ddsPath.replace_extension(".dds");
+                    if (ddsPath != texturePath && AssetFileExists(ddsPath))
+                        texturePath = std::move(ddsPath);
+                }
+
+                if (!AssetFileExists(texturePath))
+                {
+                    PE_WARN("[ModelAssetCooked] Missing texture for material '%s': %s",
+                            name, PathToUtf8String(texturePath).c_str());
+                    continue;
+                }
+
+                record.textureKeys[slot] = PathToUtf8String(NormalizeExistingPath(texturePath));
+            }
+        }
+    }
+
+    PrefetchCache<std::shared_ptr<ModelAssetCooked::Parsed>> &ModelAssetCooked::PrefetchedModels()
+    {
+        static PrefetchCache<std::shared_ptr<Parsed>> cache;
+        return cache;
+    }
+
+    void ModelAssetCooked::Prefetch(const std::filesystem::path &file)
+    {
+        const uint32_t lodCount = std::clamp(Settings::Get<SceneSettings>().lod_count, 1u, Mesh::kMaxLods);
+        PrefetchedModels().Add(PathToUtf8String(file), [file, lodCount]()
+                               {
+            auto parsed = std::make_shared<Parsed>(Parse(file));
+            if (!parsed->model)
+                return parsed;
+            parsed->FindTextures(file);
+            for (const CookedMaterialRecord &record : parsed->materialRecords)
+                for (const std::string &key : record.textureKeys)
+                    if (!key.empty())
+                        ModelAsset::PrefetchTexture(PathFromUtf8String(key));
+            parsed->model->m_preparedLods = parsed->model->BuildLods(lodCount);
+            parsed->model->m_preparedLodCount = lodCount;
+            return parsed; });
+    }
+
+    void ModelAssetCooked::DropPrefetched()
+    {
+        PrefetchedModels().Clear();
+    }
+
+    ModelAssetCooked::Parsed ModelAssetCooked::Parse(const std::filesystem::path &file)
     {
         if (!AssetFileExists(file))
         {
@@ -1829,8 +1913,32 @@ namespace pe
             }
         }
 
-        if (cpuOnly)
-            return model;
+        Parsed parsed;
+        parsed.model.reset(model);
+        parsed.header = header;
+        parsed.meshMaterialIndices = std::move(meshMaterialIndices);
+        parsed.parents = std::move(parents);
+        parsed.materialRecords = std::move(materialRecords);
+        return parsed;
+    }
+
+    ModelAsset *ModelAssetCooked::Load(const std::filesystem::path &file)
+    {
+        std::shared_ptr<Parsed> parsed = PrefetchedModels().Take(PathToUtf8String(file)).value_or(nullptr);
+        if (!parsed)
+        {
+            parsed = std::make_shared<Parsed>(Parse(file));
+            if (parsed->model)
+                parsed->FindTextures(file);
+        }
+        if (!parsed->model)
+            return nullptr;
+        ModelAsset *model = parsed->model.release();
+        const Header &header = parsed->header;
+        const auto &meshMaterialIndices = parsed->meshMaterialIndices;
+        const auto &parents = parsed->parents;
+        const auto &materialRecords = parsed->materialRecords;
+        const std::string pathStr = PathToUtf8String(file);
 
         Queue *queue = RHII.GetMainQueue();
         if (!queue)
@@ -1842,6 +1950,7 @@ namespace pe
 
         CommandBuffer *cmd = queue->AcquireCommandBuffer();
         cmd->Begin();
+        bool uploads = !ModelAsset::GetDefaultResources().sampler;
 
         model->ResetResources(cmd);
         model->m_materials.clear();
@@ -1856,36 +1965,9 @@ namespace pe
 
             for (int slot = 0; slot < kTextureSlotCount; slot++)
             {
-                const std::string &relPathString = record.texturePaths[slot];
-                if (relPathString.empty())
+                const std::string &textureKey = record.textureKeys[slot];
+                if (textureKey.empty())
                     continue;
-
-                const std::filesystem::path relPath = PathFromUtf8String(relPathString);
-                if (!IsPortableRelativePath(relPath))
-                {
-                    PE_WARN("[ModelAssetCooked] Ignoring non-relative texture path for material '%s': %s",
-                            material->name.c_str(), relPathString.c_str());
-                    continue;
-                }
-
-                std::filesystem::path texturePath = (file.parent_path() / relPath).lexically_normal();
-                if (!AssetFileExists(texturePath))
-                {
-                    std::filesystem::path ddsPath = texturePath;
-                    ddsPath.replace_extension(".dds");
-                    if (ddsPath != texturePath && AssetFileExists(ddsPath))
-                        texturePath = std::move(ddsPath);
-                }
-
-                if (!AssetFileExists(texturePath))
-                {
-                    PE_WARN("[ModelAssetCooked] Missing texture for material '%s': %s",
-                            material->name.c_str(), PathToUtf8String(texturePath).c_str());
-                    continue;
-                }
-
-                const std::filesystem::path textureKeyPath = NormalizeExistingPath(texturePath);
-                const std::string textureKey = PathToUtf8String(textureKeyPath);
 
                 ResourceHandle<Image> image;
                 auto it = loadedTextures.find(textureKey);
@@ -1895,7 +1977,9 @@ namespace pe
                 }
                 else
                 {
-                    image = model->LoadTexture(cmd, textureKeyPath);
+                    const auto texturePath = PathFromUtf8String(textureKey);
+                    uploads = uploads || !ResourceManager::Get().Find<Image>(ModelAsset::TextureKey(texturePath));
+                    image = model->LoadTexture(cmd, texturePath);
                     loadedTextures[textureKey] = image;
                 }
 
@@ -1910,8 +1994,11 @@ namespace pe
         }
 
         cmd->End();
-        queue->Submit(1, &cmd, nullptr, nullptr);
-        cmd->Wait();
+        if (uploads) // else every picture was on the card already: nothing to wait for
+        {
+            queue->Submit(1, &cmd, nullptr, nullptr);
+            cmd->Wait();
+        }
         cmd->Return();
 
         for (size_t i = 0; i < materialRecords.size(); ++i)

@@ -3,6 +3,7 @@
 #include "API/Command.h"
 #include "API/Downsampler/Downsampler.h"
 #include "API/RHI.h"
+#include "Base/Prefetch.h"
 #include <atomic>
 #if defined(PE_VULKAN)
 #include "API/Vulkan/VulkanImageImpl.h"
@@ -505,7 +506,66 @@ namespace pe
             }
         }
 
-        Image *LoadDdsCompressed(CommandBuffer *cmd, const std::string &path, const std::vector<uint8_t> &fileData)
+        bool DdsHasZeroAlpha(const std::vector<uint8_t> &fileData, const DdsInfo &dds)
+        {
+            return DetectZeroAlpha(fileData.data() + dds.dataOffset, dds.dataSize, dds.format, dds.width, dds.height);
+        }
+
+        // A picture file in memory: a DDS as it is on disk, anything else decoded.
+        struct ImageFile
+        {
+            std::vector<uint8_t> dds;
+            std::unique_ptr<void, void (*)(void *)> pixels{nullptr, stbi_image_free};
+            int width = 0;
+            int height = 0;
+            std::optional<bool> zeroAlpha; // already looked for by a prefetch
+        };
+
+        ImageFile ReadImageFile(const std::string &path, bool isFloat)
+        {
+            ImageFile image;
+            std::vector<uint8_t> fileData;
+            {
+                FileSystem file(path, std::ios::in | std::ios::binary);
+                if (!file.IsOpen())
+                {
+                    PE_WARN("[Image] Failed to open image file: %s", path.c_str());
+                    return image;
+                }
+                fileData = file.ReadAllBytes();
+            }
+
+            if (fileData.size() >= 4 && std::memcmp(fileData.data(), "DDS ", 4) == 0)
+            {
+                if (isFloat)
+                    PE_WARN("[Image] DDS float decode is not supported for '%s'", path.c_str());
+                else
+                    image.dds = std::move(fileData);
+                return image;
+            }
+
+            int channels;
+            const int size = static_cast<int>(fileData.size());
+            if (isFloat)
+                image.pixels.reset(stbi_loadf_from_memory(fileData.data(), size, &image.width, &image.height, &channels, STBI_rgb_alpha));
+            else
+                image.pixels.reset(stbi_load_from_memory(fileData.data(), size, &image.width, &image.height, &channels, STBI_rgb_alpha));
+
+            if (!image.pixels)
+            {
+                const char *reason = stbi_failure_reason();
+                PE_WARN("[Image] Decode failed for '%s': %s", path.c_str(), reason ? reason : "unknown");
+            }
+            return image;
+        }
+
+        PrefetchCache<ImageFile> &PrefetchedImages()
+        {
+            static PrefetchCache<ImageFile> cache;
+            return cache;
+        }
+
+        Image *LoadDdsCompressed(CommandBuffer *cmd, const std::string &path, const std::vector<uint8_t> &fileData, std::optional<bool> zeroAlpha)
         {
             DdsInfo dds{};
             std::string reason;
@@ -565,9 +625,23 @@ namespace pe
             toRead.mipLevels = dds.mipLevels;
             cmd->ImageBarrier(toRead);
 
-            image->SetHasZeroAlpha(
-                DetectZeroAlpha(fileData.data() + dds.dataOffset, dds.dataSize, dds.format, dds.width, dds.height));
+            image->SetHasZeroAlpha(zeroAlpha ? *zeroAlpha : DdsHasZeroAlpha(fileData, dds));
             return image;
+        }
+
+        // Box downsampling on non-square or NPOT mip chains can sample out-of-bounds zeros and
+        // round small positive alpha values down to zero in lower mips. Only clear m_hasZeroAlpha
+        // across generated mips when every mip read stays in bounds (square power-of-two) and
+        // every texel has full alpha (or the format carries no alpha channel).
+        bool UploadHasZeroAlpha(const void *data, size_t size, ::PeFormat format, uint32_t width, uint32_t height, uint32_t mipLevels)
+        {
+            const bool isSquarePot = width > 0u && width == height && (width & (width - 1u)) == 0u;
+            const bool scannedAlphaFormat =
+                format == PE_FORMAT_R8G8B8A8_UNORM || format == PE_FORMAT_R8G8B8A8_SRGB ||
+                format == PE_FORMAT_B8G8R8A8_UNORM || format == PE_FORMAT_B8G8R8A8_SRGB ||
+                format == PE_FORMAT_R16G16B16A16_UNORM || format == PE_FORMAT_R32G32B32A32_SFLOAT;
+            return (mipLevels > 1u && !isSquarePot && scannedAlphaFormat) ||
+                   DetectZeroAlpha(data, size, format, width, height, mipLevels > 1u);
         }
 
         Image *CreateImageAndUpload(CommandBuffer *cmd,
@@ -579,7 +653,8 @@ namespace pe
                                     ::PeFormat format,
                                     uint32_t mipLevels,
                                     PeImageUsageFlags usage,
-                                    const SamplerDesc &samplerInfo)
+                                    const SamplerDesc &samplerInfo,
+                                    std::optional<bool> zeroAlpha = std::nullopt)
         {
             ImageDesc desc{};
             desc.format = format;
@@ -608,20 +683,7 @@ namespace pe
             barrier.accessMask = PE_ACCESS_SHADER_SAMPLED_READ;
             cmd->ImageBarrier(barrier);
 
-            // Box downsampling on non-square or NPOT mip chains can sample out-of-bounds zeros and
-            // round small positive alpha values down to zero in lower mips. Only clear m_hasZeroAlpha
-            // across generated mips when every mip read stays in bounds (square power-of-two) and
-            // every texel has full alpha (or the format carries no alpha channel).
-            const bool isSquarePot = width > 0u && width == height && (width & (width - 1u)) == 0u;
-            const bool scannedAlphaFormat =
-                format == PE_FORMAT_R8G8B8A8_UNORM || format == PE_FORMAT_R8G8B8A8_SRGB ||
-                format == PE_FORMAT_B8G8R8A8_UNORM || format == PE_FORMAT_B8G8R8A8_SRGB ||
-                format == PE_FORMAT_R16G16B16A16_UNORM || format == PE_FORMAT_R32G32B32A32_SFLOAT;
-            const bool hasZeroAlpha =
-                (mipLevels > 1u && !isSquarePot && scannedAlphaFormat)
-                    ? true
-                    : DetectZeroAlpha(data, size, format, width, height, mipLevels > 1u);
-            image->SetHasZeroAlpha(hasZeroAlpha);
+            image->SetHasZeroAlpha(zeroAlpha ? *zeroAlpha : UploadHasZeroAlpha(data, size, format, width, height, mipLevels));
             return image;
         }
     } // namespace
@@ -918,41 +980,18 @@ namespace pe
 
     Image *Image::LoadRGBA(CommandBuffer *cmd, const std::string &path, ::PeFormat format, bool isFloat)
     {
-        std::vector<uint8_t> fileData;
-        {
-            FileSystem file(path, std::ios::in | std::ios::binary);
-            if (!file.IsOpen())
-            {
-                PE_WARN("[Image] Failed to open image file: %s", path.c_str());
-                return nullptr;
-            }
-            fileData = file.ReadAllBytes();
-        }
-
-        if (fileData.size() >= 4 && std::memcmp(fileData.data(), "DDS ", 4) == 0)
-        {
-            if (isFloat)
-            {
-                PE_WARN("[Image] DDS float decode is not supported for '%s'", path.c_str());
-                return nullptr;
-            }
-            return LoadDdsCompressed(cmd, path, fileData);
-        }
-
-        int texWidth, texHeight, texChannels;
-        void *pixels = nullptr;
-        if (isFloat)
-            pixels = stbi_loadf_from_memory(fileData.data(), static_cast<int>(fileData.size()), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-        else
-            pixels = stbi_load_from_memory(fileData.data(), static_cast<int>(fileData.size()), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-
-        if (!pixels)
-        {
-            const char *reason = stbi_failure_reason();
-            PE_WARN("[Image] Decode failed for '%s': %s", path.c_str(), reason ? reason : "unknown");
+        std::optional<ImageFile> ahead;
+        if (!isFloat && format == PE_FORMAT_R8G8B8A8_UNORM)
+            ahead = PrefetchedImages().Take(path);
+        ImageFile file = ahead ? std::move(*ahead) : ReadImageFile(path, isFloat);
+        if (!file.dds.empty())
+            return LoadDdsCompressed(cmd, path, file.dds, file.zeroAlpha);
+        if (!file.pixels)
             return nullptr;
-        }
 
+        const int texWidth = file.width;
+        const int texHeight = file.height;
+        void *pixels = file.pixels.release();
         size_t floatBytes = 16;
 #if defined(PE_WEB)
         // rgba32f needs the optional float32-filterable feature; rgba16f filters on every adapter.
@@ -978,12 +1017,32 @@ namespace pe
         samplerInfo.borderColor = PE_SAMPLER_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 
         Image *image = CreateImageAndUpload(cmd, path, pixels, texWidth * texHeight * (isFloat ? floatBytes : 4),
-                                            texWidth, texHeight, format, mipLevels, usage, samplerInfo);
+                                            texWidth, texHeight, format, mipLevels, usage, samplerInfo, file.zeroAlpha);
 
         cmd->AddAfterWaitCallback([pixels]()
                                   { stbi_image_free(pixels); });
 
         return image;
+    }
+
+    void Image::Prefetch(const std::string &path)
+    {
+        PrefetchedImages().Add(path, [path]()
+                               {
+            ImageFile file = ReadImageFile(path, false);
+            DdsInfo dds{};
+            std::string reason;
+            if (file.pixels)
+                file.zeroAlpha = UploadHasZeroAlpha(file.pixels.get(), size_t(file.width) * file.height * 4, PE_FORMAT_R8G8B8A8_UNORM,
+                                                    file.width, file.height, CalculateMips(file.width, file.height));
+            else if (!file.dds.empty() && ParseDdsInfo(file.dds, dds, reason))
+                file.zeroAlpha = DdsHasZeroAlpha(file.dds, dds);
+            return file; });
+    }
+
+    void Image::DropPrefetched()
+    {
+        PrefetchedImages().Clear();
     }
 
     Image *Image::LoadRGBAFromMemory(CommandBuffer *cmd, void *data, int size, ::PeFormat format, bool isFloat)

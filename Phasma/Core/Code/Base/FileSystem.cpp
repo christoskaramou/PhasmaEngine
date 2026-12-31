@@ -3,6 +3,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <share.h>
 #endif
 
 namespace pe
@@ -61,19 +62,37 @@ namespace pe
 
     std::string FileSystem::ReadAll()
     {
-        SetReadCursor(0);
-        std::string content;
-        content.reserve(m_size); // Reserve memory for performance improvement
-        content.assign(std::istreambuf_iterator<char>(Stream()), std::istreambuf_iterator<char>());
+        std::string content(m_size, '\0');
+        content.resize(ReadWhole(content.data()));
         return content;
     }
 
     std::vector<uint8_t> FileSystem::ReadAllBytes()
     {
-        SetReadCursor(0);
         std::vector<uint8_t> bytes(m_size);
-        Stream().read(reinterpret_cast<char *>(bytes.data()), m_size);
+        ReadWhole(reinterpret_cast<char *>(bytes.data()));
         return bytes;
+    }
+
+    size_t FileSystem::ReadWhole(char *data)
+    {
+#ifdef _WIN32
+        // MSVC's fstream reads 4 KB at a time, many times slower than one read for files Windows has not cached.
+        if (!m_fromPack && m_fstream.is_open() && !(m_mode & std::ios_base::out))
+        {
+            const std::filesystem::path filePath(reinterpret_cast<const char8_t *>(m_file.c_str()));
+            if (FILE *file = _wfsopen(filePath.c_str(), L"rbS", _SH_DENYNO))
+            {
+                const size_t size = fread(data, 1, m_size, file);
+                fclose(file);
+                SetReadCursor(size);
+                return size;
+            }
+        }
+#endif
+        SetReadCursor(0);
+        Stream().read(data, static_cast<std::streamsize>(m_size));
+        return static_cast<size_t>(Stream().gcount());
     }
 
     std::string FileSystem::ReadLine()
