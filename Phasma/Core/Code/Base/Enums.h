@@ -193,6 +193,15 @@ namespace pe
         UnlitAlpha = 8,    // unlit alpha-blended decal/effect meshes drawn directly by LinesPass
     };
 
+    // Outside the indirect, shadow and ray tracing paths: only LinesPass reads the material, on the CPU each frame.
+    constexpr bool IsDrawnByLinesPass(RenderType type)
+    {
+        return type == RenderType::Lines ||
+               type == RenderType::SpriteOutline ||
+               type == RenderType::Additive ||
+               type == RenderType::UnlitAlpha;
+    }
+
     enum class ReflectionVariableType
     {
         None,

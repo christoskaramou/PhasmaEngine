@@ -493,6 +493,9 @@ namespace pe
         bool HasDirtyCameras() const;
         bool HasPendingRenderUpdate() const;
         void SetMaterialDirty() { m_materialDirty = true; }
+        // After a colour change on the mesh's own instance. A LinesPass mesh needs no upload: its instance stays dirty
+        // and is uploaded when its render type changes, which marks the materials.
+        void SetMaterialDirty(const Mesh &mesh) { m_materialDirty |= !IsDrawnByLinesPass(mesh.renderType); }
         void SetTexturesDirty() { m_texturesDirty = true; }
         void SetWindDirection(const vec2 &dir);
         vec2 GetWindDirection() const { return m_windDir; }

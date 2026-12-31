@@ -169,6 +169,37 @@ namespace pe
             BindUniforms(*m_additivePassInfo, frame, storage);
     }
 
+    void LinesPass::GatherDraws(const Scene &scene, size_t lastMatrix)
+    {
+        m_draws.clear();
+        for (uint32_t i = 0; i < scene.GetNodeCount(); i++)
+        {
+            const NodeId *node = scene.GetNodeId(i);
+            const NodeRuntime &rt = scene.GetNodeRuntime(node);
+            if (rt.gpuPending || !rt.hasUniformData || !rt.gpuData.renderVisible)
+                continue;
+
+            if (rt.dataOffset > lastMatrix || rt.dataOffset > UINT32_MAX - (sizeof(mat4) - 1))
+                continue;
+
+            for (int meshIdx : scene.GetMeshRefs(node))
+            {
+                if (!scene.IsValidMeshIndex(meshIdx))
+                    continue;
+
+                const Mesh &mesh = scene.GetMesh(meshIdx);
+                if (!IsDrawnByLinesPass(mesh.renderType) || mesh.indexCount == 0)
+                    continue;
+
+                // Most nodes have no such mesh: only those that do pay for the walk up their parents.
+                if (!scene.IsNodeHierarchyEnabled(node))
+                    break;
+
+                m_draws.push_back({mesh.renderType, meshIdx, static_cast<uint32_t>(rt.dataOffset)});
+            }
+        }
+    }
+
     void LinesPass::ExecutePass(CommandBuffer *cmd)
     {
         PE_ERROR_IF(m_scene == nullptr, "Scene was not set");
@@ -182,33 +213,13 @@ namespace pe
         if (!geometry || !storage || storage->Size() < sizeof(mat4))
             return;
 
-        const size_t lastMatrix = storage->Size() - sizeof(mat4);
+        GatherDraws(*scene, storage->Size() - sizeof(mat4));
         const auto forEachMesh = [&](RenderType targetType, const auto &draw)
         {
-            for (uint32_t i = 0; i < scene->GetNodeCount(); i++)
+            for (const MeshDraw &entry : m_draws)
             {
-                NodeId *node = scene->GetNodeId(i);
-                const NodeRuntime &rt = scene->GetNodeRuntime(node);
-                if (rt.gpuPending || !rt.hasUniformData || !rt.gpuData.renderVisible)
-                    continue;
-
-                if (rt.dataOffset > lastMatrix || rt.dataOffset > UINT32_MAX - (sizeof(mat4) - 1))
-                    continue;
-
-                if (!scene->IsNodeHierarchyEnabled(node))
-                    continue;
-
-                for (int meshIdx : scene->GetMeshRefs(node))
-                {
-                    if (!scene->IsValidMeshIndex(meshIdx))
-                        continue;
-
-                    const Mesh &mesh = scene->GetMesh(meshIdx);
-                    if (mesh.renderType != targetType || mesh.indexCount == 0)
-                        continue;
-
-                    draw(mesh, meshIdx, static_cast<uint32_t>(rt.dataOffset));
-                }
+                if (entry.type == targetType)
+                    draw(scene->GetMesh(entry.meshIndex), entry.meshIndex, entry.dataOffset);
             }
         };
 

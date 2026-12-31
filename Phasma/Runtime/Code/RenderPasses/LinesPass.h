@@ -29,6 +29,15 @@ namespace pe
         }
 
     private:
+        struct MeshDraw
+        {
+            RenderType type;
+            int meshIndex;
+            uint32_t dataOffset;
+        };
+        void GatherDraws(const Scene &scene, size_t lastMatrix);
+
+        std::vector<MeshDraw> m_draws; // this frame's meshes of every type it draws, in node order
         Image *m_viewportRT;
         Image *m_depthRT;
         Scene *m_scene = nullptr;

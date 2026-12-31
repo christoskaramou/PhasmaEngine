@@ -34,10 +34,7 @@ namespace pe
 
     static bool IsRasterIndirectMesh(const Mesh &mesh)
     {
-        return mesh.renderType != RenderType::Lines &&
-               mesh.renderType != RenderType::SpriteOutline &&
-               mesh.renderType != RenderType::Additive &&
-               mesh.renderType != RenderType::UnlitAlpha;
+        return !IsDrawnByLinesPass(mesh.renderType);
     }
 
     static bool IsOpenPBRSkinningMesh(const Mesh &mesh, const NodeGpuData &node)

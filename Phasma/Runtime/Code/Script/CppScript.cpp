@@ -604,7 +604,7 @@ namespace pe
                          MaterialInstance *inst = mesh.materialInstance ? mesh.materialInstance : scene->CreateMaterialInstance(mesh);
                          if (!inst) return 0;
                          const bool baseChanged = inst->SetBaseColorFactor(vec4(base.r, base.g, base.b, base.a));
-                         if (inst->SetEmissiveFactor(vec3(emissive.x, emissive.y, emissive.z)) || baseChanged) scene->SetMaterialDirty();
+                         if (inst->SetEmissiveFactor(vec3(emissive.x, emissive.y, emissive.z)) || baseChanged) scene->SetMaterialDirty(mesh);
                          return 1; });
                  },
                  [](void *, const char *clip) noexcept -> uint32_t

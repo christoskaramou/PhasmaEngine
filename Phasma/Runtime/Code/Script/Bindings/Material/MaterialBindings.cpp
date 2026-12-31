@@ -522,7 +522,7 @@ namespace pe
                     if (prop == "base_color")
                         changed = inst->SetBaseColorFactor(value);
                     if (changed)
-                        s->SetMaterialDirty();
+                        s->SetMaterialDirty(mesh);
                 };
                 auto setVec3 = [ensureInstance](Scene *s, NodeId * /*nodeId*/, int meshIdx, const std::string &prop, vec3 value) {
                     if (meshIdx < 0) return;
@@ -536,7 +536,7 @@ namespace pe
                     else if (prop == "emissive")
                         changed = inst->SetEmissiveFactor(value);
                     if (changed)
-                        s->SetMaterialDirty();
+                        s->SetMaterialDirty(mesh);
                 };
                 auto setFloat = [ensureInstance](Scene *s, NodeId * /*nodeId*/, int meshIdx, const std::string &prop, float value) {
                     if (meshIdx < 0) return;
@@ -907,11 +907,10 @@ namespace pe
                 // Batched emissive writes (mesh slot 0): one crossing for N nodes.
                 // `t` is a flat interleaved scratch array {node, r, g, b, ...}, `count` the
                 // number of node entries; stale tail beyond count*4 is ignored. Invalid
-                // handles are skipped. SetMaterialDirty fires once for the whole batch.
+                // handles are skipped.
                 mat.set_function("set_emissives", [ensureInstance](sol::table t, int count) {
                     Scene *s = GetScene();
                     if (!s) return;
-                    bool anyChanged = false;
                     for (int i = 0; i < count; i++)
                     {
                         int base = i * 4;
@@ -929,10 +928,8 @@ namespace pe
                             continue;
                         MaterialInstance *inst = ensureInstance(s, mesh);
                         if (inst && inst->SetEmissiveFactor(vec3(*r, *g, *b)))
-                            anyChanged = true;
+                            s->SetMaterialDirty(mesh);
                     }
-                    if (anyChanged)
-                        s->SetMaterialDirty();
                 });
 
                 auto getRenderTypeStr = [](Scene *s, int meshIdx) -> std::string {
