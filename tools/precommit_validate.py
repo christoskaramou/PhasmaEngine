@@ -270,7 +270,7 @@ def hygiene_steps(v: Validator) -> None:
     if not linter.exists():
         v.add("wiki lint", "SKIP", f"No wiki linter at {linter}")
     elif shutil.which("bash"):
-        v.run_cmd("wiki lint", ["bash", str(linter)], log_name="wiki_lint")
+        v.run_cmd("wiki lint", ["bash", linter.relative_to(ROOT).as_posix()], log_name="wiki_lint")
     else:
         python_wiki_lint(v, wiki)
 
