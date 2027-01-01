@@ -876,6 +876,23 @@ namespace pe
             screen.needsSort = true;
     }
 
+    bool RuntimeUiSystem::SetQuadCrop(const std::string &screenId, const std::string &widgetId, const float (&crop)[4])
+    {
+        Screen *screen = FindScreen(screenId);
+        if (!screen)
+            return false;
+
+        for (Widget &widget : screen->widgets)
+        {
+            if (widget.id == widgetId && widget.type == WidgetType::Quad)
+            {
+                std::copy(std::begin(crop), std::end(crop), widget.imageCrop);
+                return true;
+            }
+        }
+        return false;
+    }
+
     void RuntimeUiSystem::SyncSceneWidgets(Scene &scene)
     {
         uint32_t surfW = 0, surfH = 0;
@@ -1567,6 +1584,7 @@ namespace pe
                         // Same text proportions on desktop and Android: DPI is cancelled
                         // here, so do not reintroduce a platform readability bump.
                         quadDesc.cornerRadius = widget.cornerRadius * zoom.scale;
+                        std::copy(std::begin(widget.imageCrop), std::end(widget.imageCrop), quadDesc.imageCrop);
                         quadDesc.radialSegments = widget.radialSegments;
                         quadDesc.radialFilled = widget.radialFilled;
                         quadDesc.fontScale = widget.fontScale * zoom.scale * zoom.textScale / m_frameUiScale;

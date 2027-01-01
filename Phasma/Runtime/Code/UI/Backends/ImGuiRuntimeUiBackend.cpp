@@ -1367,7 +1367,19 @@ namespace pe
                             // Lit the same way as a plate, so an image button reacts
                             // to the pointer through its own art rather than a wash.
                             const ImU32 imgTint = ToColor(pointerLit(quad.imageTint));
-                            if (quad.fillColor.a <= 0.0f && !themed)
+                            const ImVec2 from(quad.imageCrop[0], quad.imageCrop[1]);
+                            const ImVec2 to(quad.imageCrop[2], quad.imageCrop[3]);
+                            const bool cropped = from.x != 0.0f || from.y != 0.0f || to.x != 1.0f || to.y != 1.0f;
+                            if (cropped && to.x > from.x && to.y > from.y)
+                            {
+                                const ImVec2 whole(size.x / (to.x - from.x), size.y / (to.y - from.y));
+                                const ImVec2 corner(pos.x - from.x * whole.x, pos.y - from.y * whole.y);
+                                drawList->PushClipRect(corner, ImVec2(corner.x + whole.x, corner.y + whole.y), true);
+                                drawList->AddImageRounded((ImTextureID)textureID, pos, max, from, to, imgTint,
+                                                          quad.cornerRadius > 0.0f ? rounding : 0.0f);
+                                drawList->PopClipRect();
+                            }
+                            else if (quad.fillColor.a <= 0.0f && !themed)
                             {
                                 drawList->AddImage((ImTextureID)textureID, pos, max, ImVec2(0.0f, 0.0f),
                                                    ImVec2(1.0f, 1.0f), imgTint);

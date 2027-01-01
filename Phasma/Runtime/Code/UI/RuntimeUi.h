@@ -121,6 +121,8 @@ namespace pe
         // Set it to half the smaller edge to draw a circle — there is no separate
         // circle primitive, and a rounded square IS one at that radius.
         float cornerRadius = -1.0f;
+        // The part of the picture an Image quad shows, in shares of it; nothing is drawn past its edges.
+        float imageCrop[4] = {0.0f, 0.0f, 1.0f, 1.0f};
         // Image-style fills can show discrete charges as clockwise pie slices.
         uint32_t radialSegments = 0;
         uint32_t radialFilled = 0;
@@ -291,6 +293,7 @@ namespace pe
                      const std::string &widgetId,
                      const RuntimeUiQuadDesc &desc,
                      const std::string &path = {});
+        bool SetQuadCrop(const std::string &screenId, const std::string &widgetId, const float (&crop)[4]);
         void SyncSceneWidgets(Scene &scene);
 
         bool GetBool(const std::string &screenId, const std::string &widgetId, bool fallback = false) const;
@@ -354,6 +357,7 @@ namespace pe
             bool bringToFront = false;
             bool noInput = false;
             float cornerRadius = -1.0f;
+            float imageCrop[4] = {0.0f, 0.0f, 1.0f, 1.0f};
             uint32_t radialSegments = 0;
             uint32_t radialFilled = 0;
             float fontScale = 1.0f;

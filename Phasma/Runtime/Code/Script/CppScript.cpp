@@ -1477,6 +1477,16 @@ namespace pe
 
                 return set; });
         };
+        m_api.setQuadCrop = [](void *, const char *screen, const char *id, float u0, float v0, float u1, float v1) noexcept -> uint32_t
+        {
+            return GuardApi([&]() -> uint32_t
+                            {
+                RuntimeUiSystem *ui = GetActiveRuntimeUi();
+                const float crop[] = {u0, v0, u1, v1};
+                for (const float value : crop)
+                    if (!std::isfinite(value)) return 0;
+                return ui && screen && id && ui->SetQuadCrop(screen, id, crop); });
+        };
     }
 
     bool CppScriptSystem::HasModule() const

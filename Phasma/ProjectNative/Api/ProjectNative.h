@@ -14,7 +14,7 @@ namespace phasma
     // and ScriptModule layouts are frozen. Modules accept any host ScriptApi with version >= their
     // ScriptAbiVersion and size >= their sizeof(ScriptApi); PhasmaGetScriptModule(hostVersion) returns
     // the module when hostVersion >= its ScriptAbiVersion; hosts accept [ScriptAbiMinVersion, ScriptAbiVersion].
-    inline constexpr uint32_t ScriptAbiVersion = 35;
+    inline constexpr uint32_t ScriptAbiVersion = 36;
     inline constexpr uint32_t ScriptAbiMinVersion = 5; // v4 modules demand an exact host match
     using Node = uint64_t;
     struct Vec3
@@ -456,6 +456,11 @@ namespace phasma
         // area light, more points or a value that is not finite or negative.
         uint32_t (*setLightPath)(void *, Node, const Vec3 *points, const float *reaches, const float *strengths,
                                  uint32_t count) noexcept;
+
+        // v36: the part of an Image quad's picture that fills it, in shares of the picture from its upper left corner
+        // (0, 0, 1, 1: all of it, the default); past the picture's own edges nothing is drawn. It stays until the widget
+        // is removed, and cornerRadius rounds the quad. False when no such quad exists or a value is not finite.
+        uint32_t (*setQuadCrop)(void *, const char *screen, const char *id, float u0, float v0, float u1, float v1) noexcept;
     };
     struct ScriptDesc
     {
@@ -538,6 +543,10 @@ namespace phasma
         bool Play(Node node, const char *clip, bool loop = true) const { return m_api.playAnimation(m_api.context, node, clip, loop) != 0; }
         bool ShowScreen(const char *screen, bool visible = true, bool overlay = true) const { return m_api.showScreen(m_api.context, screen, visible, overlay) != 0; }
         bool SetQuad(const char *screen, const char *id, const UiQuad &quad) const { return m_api.setQuad(m_api.context, screen, id, &quad) != 0; }
+        bool SetQuadCrop(const char *screen, const char *id, float u0, float v0, float u1, float v1) const
+        {
+            return m_api.setQuadCrop(m_api.context, screen, id, u0, v0, u1, v1) != 0;
+        }
         bool RemoveWidget(const char *screen, const char *id) const { return m_api.removeWidget(m_api.context, screen, id) != 0; }
         bool SurfaceSize(UiSurface &surface) const { return m_api.getSurfaceSize(m_api.context, &surface) != 0; }
         bool WidgetState(const char *screen, const char *id, UiWidgetState &state) const { return m_api.getWidgetState(m_api.context, screen, id, &state) != 0; }
